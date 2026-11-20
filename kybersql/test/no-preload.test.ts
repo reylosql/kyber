@@ -295,6 +295,15 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     assert.equal((await admin.query("select 1 from pg_stat_activity where backend_type like 'kyber %'")).length, 0, "no launcher, no sweeper");
   });
 
+  test("coalesced writes: refused with what to do until kyber is preloaded, and a table's writes written at once", { timeout: 60_000 }, async () => {
+    const { sql } = await fresh();
+    await sql.query("create table c (id int primary key, x int)");
+    await assert.rejects(sql.query("select kyber.loss_window('c', '50 ms', coalesced => true)"), /a loss window needs kyber in shared_preload_libraries/);
+    await sql.query("insert into c values (1, 1)");
+    await sql.query("update c set x = 2 where id = 1");
+    assert.deepEqual(await sql.query("select id, x from c"), [{ id: 1, x: 2 }]);
+  });
+
   test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
     const { name, sql } = await fresh();
     const made: Postgres[] = [];

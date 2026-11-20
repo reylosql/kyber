@@ -1807,6 +1807,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	off_path_json(&s, &copy);
 	kyber_tick_json(&s);
 	kyber_sweep_json(&s);
+	kyber_coalesce_json(&s);
 	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }

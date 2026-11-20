@@ -38,7 +38,7 @@ Postgres's own settings matter too:
 | Setting | Why |
 | --- | --- |
 | `wal_level = logical` | Needed before Postgres 19. Postgres 19 switches logical WAL on at the first live query |
-| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server, and [expiry](#expiry-and-connections) one for the server and one for each database with something to expire |
+| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server, and [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) one for the server and one for each database with something to expire or write |
 | `max_slot_wal_keep_size` | Bounds the WAL the worker's slot may hold back. Without it, a worker that falls far behind holds WAL until the disk is full. Past it, the worker ends, and every live query in its database subscribes again |
 
 ## Access to live queries
@@ -191,6 +191,19 @@ SELECT kyber.loss_window('cursors', '50 ms');
 - **What it takes:** the preload, and one of `max_worker_processes` for the flusher from the first such commit on.
 - **Failover:** a synchronous standby is not waited for either, so a failover can lose up to a window of commits.
 
+## Coalesced writes
+
+A table written many times a second by key, such as cursors or presence, can hold its writes for its loss window and write only the newest row for each key ([the rules](../extension/README.md#coalesced-writes)).
+
+```sql
+SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
+```
+
+- **What it saves:** one row version for each key a window, in one commit, which live queries see as one change.
+- **What a crash takes back:** the writes still held, at most a window of them while the sweeper keeps up. A clean shutdown writes them first.
+- **What it takes:** the preload; the database's sweeper, one of `max_worker_processes`; and shared memory for what is held, up to `kyber.coalesce_memory` (64 MB) across the server.
+- **What the writer sees:** `INSERT 0 1` at once, and its row once the sweeper has written it. A write the table refuses then, by a policy or a constraint, is dropped, counted and logged.
+
 ## Expiry and connections
 
 A table's rows can be deleted at the time in one of their columns, and rows that belong to one of the app's clients can end with it ([the rules](../extension/README.md#expiry-and-connections)).
@@ -302,6 +315,7 @@ The fields to watch:
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 | `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
+| `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |
 
 [The extension's README](../extension/README.md) lists every field. The view `pg_stat_activity` shows the statement the worker is running, under `backend_type = 'kyber worker'`, and `pg_cancel_backend` on the worker ends that run and its live query.
 

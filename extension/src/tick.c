@@ -25,6 +25,8 @@
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_index.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/pg_largeobject.h"
 #include "catalog/pg_largeobject_metadata.h"
 #include "catalog/pg_type.h"
@@ -58,6 +60,7 @@
 #include "utils/pgstat_internal.h"
 #endif
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 
@@ -109,6 +112,7 @@ typedef struct WindowEntry
 {
 	Oid			relid;
 	int64		window;
+	bool		coalesced;		/* its writes are held and written once per window (coalesce.c) */
 } WindowEntry;
 
 #define NEEDS_NO_FLUSH (-1)
@@ -140,9 +144,9 @@ window_relcache_callback(Datum arg, Oid relid)
 		(void) hash_search(window_cache, &relid, HASH_REMOVE, NULL);
 }
 
-/* The window kyber.loss_windows holds for a table, as a WindowEntry's value. */
+/* The window kyber.loss_windows holds for a table, as a WindowEntry's value, and whether the table is coalesced. */
 static int64
-read_window(Oid relid)
+read_window(Oid relid, bool *coalesced)
 {
 	char		persistence = get_rel_persistence(relid);
 	Oid			ns;
@@ -151,7 +155,9 @@ read_window(Oid relid)
 	SysScanDesc scan;
 	HeapTuple	tuple;
 	int64		window = 0;
+	TupleDesc	desc;
 
+	*coalesced = false;
 	if (persistence == RELPERSISTENCE_TEMP || persistence == RELPERSISTENCE_UNLOGGED)
 		return NEEDS_NO_FLUSH;
 	ns = get_namespace_oid("kyber", true);
@@ -161,8 +167,10 @@ read_window(Oid relid)
 	if (!OidIsValid(loss_windows_relid))
 		return 0;
 	rel = table_open(loss_windows_relid, AccessShareLock);
-	/* Read only as the install script made it: a table and its window. */
-	if (RelationGetDescr(rel)->natts != 2 || TupleDescAttr(RelationGetDescr(rel), 0)->atttypid != REGCLASSOID || TupleDescAttr(RelationGetDescr(rel), 1)->atttypid != INTERVALOID)
+	desc = RelationGetDescr(rel);
+	/* Read only as the install script made it: a table, its window, and whether it is coalesced, a column an earlier build of 0.2.0 did not have. */
+	if (desc->natts < 2 || desc->natts > 3 || TupleDescAttr(desc, 0)->atttypid != REGCLASSOID || TupleDescAttr(desc, 1)->atttypid != INTERVALOID ||
+		(desc->natts == 3 && TupleDescAttr(desc, 2)->atttypid != BOOLOID))
 	{
 		table_close(rel, AccessShareLock);
 		return 0;
@@ -175,18 +183,25 @@ read_window(Oid relid)
 	if (HeapTupleIsValid(tuple))
 	{
 		bool		isnull;
-		Datum		value = heap_getattr(tuple, 2, RelationGetDescr(rel), &isnull);
+		Datum		value = heap_getattr(tuple, 2, desc, &isnull);
 
 		if (!isnull)
 			window = DatumGetIntervalP(value)->time;
+		value = desc->natts == 3 ? heap_getattr(tuple, 3, desc, &isnull) : BoolGetDatum(false);
+		*coalesced = desc->natts == 3 && !isnull && DatumGetBool(value);
 	}
 	systable_endscan(scan);
 	table_close(rel, AccessShareLock);
-	return window > 0 ? window : 0;
+	if (window <= 0)
+	{
+		window = 0;
+		*coalesced = false;
+	}
+	return window;
 }
 
 static int64
-table_window(Oid relid)
+table_window(Oid relid, bool *coalesced)
 {
 	WindowEntry *e;
 	int64		window;
@@ -209,22 +224,74 @@ table_window(Oid relid)
 	}
 	e = hash_search(window_cache, &relid, HASH_FIND, NULL);
 	if (e)
+	{
+		*coalesced = e->coalesced;
 		return e->window;
+	}
 	/* Entered only once read, so that an error leaves no entry, and only if no message came in while it was read. */
 	generation = window_cache_generation;
-	window = read_window(relid);
+	window = read_window(relid, coalesced);
 	if (generation == window_cache_generation && !window_cache_stale)
 	{
 		e = hash_search(window_cache, &relid, HASH_ENTER, NULL);
 		e->window = window;
+		e->coalesced = *coalesced;
 	}
 	return window;
+}
+
+/* A coalesced table's window, or 0 for a table that is not coalesced. Preloaded backends only. */
+int64
+kyber_table_coalesced(Oid relid)
+{
+	bool		coalesced;
+	int64		window = table_window(relid, &coalesced);
+
+	return coalesced ? window : 0;
+}
+
+/* This transaction waits for its flush whatever it wrote: the sweeper's apply of coalesced writes, whose window has already passed. */
+void
+kyber_tick_wait_for_flush(void)
+{
+	xact_ordinary = true;
+}
+
+/* Whether any table of this database is coalesced, read in a transaction: its sweeper stays for them. */
+bool
+kyber_any_coalesced(void)
+{
+	Oid			ns = get_namespace_oid("kyber", true);
+	Oid			relid = OidIsValid(ns) ? get_relname_relid("loss_windows", ns) : InvalidOid;
+	Relation	rel;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		any = false;
+
+	if (!OidIsValid(relid))
+		return false;
+	rel = table_open(relid, AccessShareLock);
+	if (RelationGetDescr(rel)->natts == 3 && TupleDescAttr(RelationGetDescr(rel), 2)->atttypid == BOOLOID)
+	{
+		scan = systable_beginscan(rel, InvalidOid, false, GetActiveSnapshot(), 0, NULL);
+		while (!any && HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			bool		isnull;
+			Datum		value = heap_getattr(tuple, 3, RelationGetDescr(rel), &isnull);
+
+			any = !isnull && DatumGetBool(value);
+		}
+		systable_endscan(scan);
+	}
+	table_close(rel, AccessShareLock);
+	return any;
 }
 
 static void
 note_relation(Oid relid)
 {
-	int64		window = OidIsValid(relid) ? table_window(relid) : 0;
+	bool		coalesced;
+	int64		window = OidIsValid(relid) ? table_window(relid, &coalesced) : 0;
 
 	if (window == NEEDS_NO_FLUSH)
 		return;
@@ -664,6 +731,47 @@ check_table(Oid relid)
 }
 
 /*
+ * Refuses a table that cannot be coalesced: its rows are kept by its primary key, which ON CONFLICT
+ * takes as its arbiter, and a statement on it writes it alone.
+ */
+static void
+check_coalescing(Oid relid)
+{
+	Relation	rel = table_open(relid, AccessShareLock);
+	const char *name = RelationGetRelationName(rel);
+	HeapTuple	index;
+	bool		immediate;
+
+	list_free(RelationGetIndexList(rel));
+	if (!OidIsValid(rel->rd_pkindex))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("\"%s\" has no primary key, which a coalesced table keeps its rows by", name),
+				 errhint("Add one first: ALTER TABLE %s ADD PRIMARY KEY (…).", quote_identifier(name))));
+	index = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(rel->rd_pkindex));
+	if (!HeapTupleIsValid(index))
+		elog(ERROR, "cache lookup failed for index %u", rel->rd_pkindex);
+	immediate = ((Form_pg_index) GETSTRUCT(index))->indimmediate;
+	ReleaseSysCache(index);
+	if (!immediate)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("\"%s\"'s primary key is deferrable, which ON CONFLICT cannot take as its arbiter", name),
+				 errdetail("Kyber writes a coalesced table's rows with INSERT … ON CONFLICT on its primary key.")));
+	if (has_subclass(relid) || has_superclass(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("\"%s\" inherits or is inherited from, which a coalesced table may not", name),
+				 errdetail("A statement on a table in an inheritance tree can write its other tables too.")));
+	if (rel->rd_rules != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("\"%s\" has rules, which a coalesced table may not", name),
+				 errdetail("Kyber writes a coalesced table's rows with INSERT … ON CONFLICT, which a table with rules does not take.")));
+	table_close(rel, AccessShareLock);
+}
+
+/*
  * Runs one statement on one of kyber's tables as that table's owner, the only role that may write it,
  * under a fixed search_path (sweep.c's tables too). Returns false where the table is gone.
  */
@@ -699,12 +807,13 @@ kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, 
 
 PG_FUNCTION_INFO_V1(kyber_set_loss_window);
 
-/* Declares a table's window, or ends it. The table's owner may, and any member of the owning role. */
+/* Declares a table's window, and whether it is coalesced, or ends both. The table's owner may, and any member of the owning role. */
 Datum
 kyber_set_loss_window(PG_FUNCTION_ARGS)
 {
 	Oid			relid;
 	int64		window = 0;
+	bool		coalesced = PG_NARGS() > 2 && !PG_ARGISNULL(2) && PG_GETARG_BOOL(2);
 	Interval   *result;
 
 	kyber_refuse_in_worker();
@@ -732,17 +841,24 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 					 errmsg("a loss window is from 1 ms to 1 minute, or 0 for none"),
 					 errdetail("The WAL writer flushes on its own within three times wal_writer_delay, so a longer window would never be reached.")));
 	}
+	if (coalesced && window == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("a coalesced table needs a loss window"),
+				 errdetail("Its writes are held and written once per window.")));
 	/* Checked before the lock, so that no other role can queue one on the table, and again once it is held, against a change in between. */
 	check_table(relid);
 	/* Conflicts with every writer: once this commits, every commit to the table is under the new window. */
 	LockRelationOid(relid, ShareRowExclusiveLock);
 	check_table(relid);
+	if (coalesced)
+		check_coalescing(relid);
 	if (window > 0)
 	{
-		Oid			types[] = {OIDOID, INTERVALOID};
-		Datum		values[] = {ObjectIdGetDatum(relid), PG_GETARG_DATUM(1)};
+		Oid			types[] = {OIDOID, INTERVALOID, BOOLOID};
+		Datum		values[] = {ObjectIdGetDatum(relid), PG_GETARG_DATUM(1), BoolGetDatum(coalesced)};
 
-		(void) kyber_write_as_owner("loss_windows", "insert into kyber.loss_windows (relid, loss_window) values ($1::regclass, $2) on conflict (relid) do update set loss_window = excluded.loss_window", 2, types, values);
+		(void) kyber_write_as_owner("loss_windows", "insert into kyber.loss_windows (relid, loss_window, coalesced) values ($1::regclass, $2, $3) on conflict (relid) do update set loss_window = excluded.loss_window, coalesced = excluded.coalesced", 3, types, values);
 	}
 	else
 	{

@@ -45,17 +45,20 @@ COMMENT ON FUNCTION kyber.server() IS 'Whether kyber is preloaded here, and its 
 -- one background worker for the server flushes by the end of each window. kyber.loss_window is the
 -- way to write this table: it checks that the role owns the table, and tells every backend.
 -- pg_dump keeps the rows, naming each table. A dropped table's row goes with it (kyber_forget_dropped,
--- below), so that a table that takes its OID later does not take its window.
+-- below), so that a table that takes its OID later does not take its window. A coalesced table's
+-- INSERTs and DELETEs by key are held in shared memory and written by its database's sweeper once
+-- per window (coalesce.c).
 CREATE TABLE kyber.loss_windows (
   relid regclass PRIMARY KEY,
-  loss_window interval NOT NULL
+  loss_window interval NOT NULL,
+  coalesced boolean NOT NULL DEFAULT false
 );
 SELECT pg_catalog.pg_extension_config_dump('kyber.loss_windows', '');
 GRANT SELECT ON kyber.loss_windows TO PUBLIC;
 
-CREATE FUNCTION kyber.loss_window(rel regclass, loss_window interval) RETURNS interval
+CREATE FUNCTION kyber.loss_window(rel regclass, loss_window interval, coalesced boolean DEFAULT false) RETURNS interval
   AS 'MODULE_PATHNAME', 'kyber_set_loss_window' LANGUAGE C VOLATILE;
-COMMENT ON FUNCTION kyber.loss_window(regclass, interval) IS 'Declares how long a crash may take back this table''s acknowledged commits, from 1 ms to 1 minute; null or 0 ends it. Its owner may. Needs kyber preloaded';
+COMMENT ON FUNCTION kyber.loss_window(regclass, interval, boolean) IS 'Declares how long a crash may take back this table''s acknowledged commits, from 1 ms to 1 minute; null or 0 ends it. Coalesced, its INSERTs and DELETEs by key are held and written once per window, the newest row per key. Its owner may. Needs kyber preloaded';
 
 CREATE FUNCTION kyber.loss_window(rel regclass) RETURNS interval
   LANGUAGE sql STABLE
@@ -185,7 +188,7 @@ CREATE FUNCTION kyber.connection_id() RETURNS uuid
 COMMENT ON FUNCTION kyber.connection_id() IS 'The connection whose token the setting kyber.connection holds: null where it is empty, an error where it names no open connection. As a column''s default, the connection that wrote the row';
 
 -- A commit that adds a row to either table asks for its database's sweeper, which ends once it has
--- nothing to do. Without kyber preloaded, there is no sweeper to ask, and they refuse.
+-- nothing to do. Without kyber preloaded, there is no sweeper to ask, and they do nothing.
 CREATE FUNCTION kyber.sweep_wanted() RETURNS trigger
   AS 'MODULE_PATHNAME', 'kyber_sweep_wanted' LANGUAGE C;
 CREATE TRIGGER sweep_wanted AFTER INSERT OR UPDATE ON kyber.expirations FOR EACH STATEMENT EXECUTE FUNCTION kyber.sweep_wanted();

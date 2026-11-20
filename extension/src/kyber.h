@@ -129,10 +129,25 @@ extern void kyber_refuse_in_worker(void);
 extern void kyber_tick_init(void);
 extern void kyber_tick_json(StringInfo s);
 extern bool kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values);
+extern int64 kyber_table_coalesced(Oid relid);
+extern void kyber_tick_wait_for_flush(void);
+extern bool kyber_any_coalesced(void);
 
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);
+extern void kyber_want_sweeper(Oid dboid);
+
+/* coalesce.c: a coalesced table's writes, held and written once per window by its database's sweeper */
+extern bool kyber_in_sweeper;
+extern void kyber_coalesce_init(void);
+extern void kyber_coalesce_json(StringInfo s);
+extern bool kyber_coalesce_ticker(Oid dboid, bool on);
+extern TimestampTz kyber_coalesce_due(void);
+extern bool kyber_coalesce_waiting(void);
+extern bool kyber_coalesce_apply(bool all);
+extern bool kyber_coalesce_recycle(void);
+extern void kyber_coalesce_discard(Oid dboid);
 
 /* delivery.c: each client's channel and what waits there, in shared memory */
 

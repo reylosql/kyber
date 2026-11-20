@@ -176,6 +176,14 @@ want_sweeper(Oid dboid)
 		SetLatch(latch);
 }
 
+/* For a commit that queued coalesced writes (coalesce.c), with no sweeper reading its queue. */
+void
+kyber_want_sweeper(Oid dboid)
+{
+	if (sweep != NULL)
+		want_sweeper(dboid);
+}
+
 static void
 sweep_xact_callback(XactEvent event, void *arg)
 {
@@ -391,10 +399,13 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	const char *opened = sweep != NULL ? opens_database(stmt) : NULL;
 	SweepSlot  *volatile held = NULL;
 	Oid			held_db = InvalidOid;
+	Oid			dropped = InvalidOid;
 	bool		ran = false;
 
 	if (name != NULL)
 		held = hold_sweeper(name, &held_db, &ran);
+	if (sweep != NULL && IsA(stmt, DropdbStmt))
+		dropped = get_database_oid(((DropdbStmt *) stmt)->dbname, true);
 	PG_TRY();
 	{
 		if (held != NULL)
@@ -411,9 +422,11 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	/* A database dropped has no sweeper to come back to. */
+	/* A database dropped has no sweeper to come back to, and its coalesced writes nowhere to go. */
 	if (held != NULL)
 		release_sweeper(held, held_db, ran && !IsA(stmt, DropdbStmt));
+	if (OidIsValid(dropped) && !OidIsValid(get_database_oid(((DropdbStmt *) stmt)->dbname, true)))
+		kyber_coalesce_discard(dropped);
 	if (opened != NULL)
 	{
 		Oid			dboid = get_database_oid(opened, true);
@@ -715,15 +728,64 @@ typedef struct Expiring
 static SweepSlot *my_slot = NULL;
 static MemoryContext sweep_cxt = NULL;
 
+/*
+ * A SIGTERM, from a shutdown or a statement that needs the database alone: the sweeper writes the
+ * coalesced writes it holds and ends. It cancels a delete under way, which a cancel can, and the
+ * sweep, which the next sweeper does again.
+ */
+static volatile sig_atomic_t got_sigterm = false;
+/* While it writes coalesced writes, which a SIGTERM lets finish. */
+static volatile sig_atomic_t applying = false;
+/* Ending to start afresh, its memory grown: the launcher starts the next whatever is left. */
+static bool recycling = false;
+
+static void
+sweeper_sigterm(SIGNAL_ARGS)
+{
+	int			save_errno = errno;
+
+	got_sigterm = true;
+	if (!applying)
+	{
+		InterruptPending = true;
+		QueryCancelPending = true;
+	}
+	SetLatch(MyLatch);
+	errno = save_errno;
+}
+
+/*
+ * Writes the coalesced writes that are due, or all of them, and says whether any waits for a later
+ * try. Cancels are taken, so that lock_timeout ends a wait on a lock and that write is kept for the
+ * next try; a SIGTERM's cancel is not.
+ */
+static bool
+apply_coalesced(bool all)
+{
+	bool		waits;
+
+	applying = true;
+	QueryCancelPending = false;
+	RESUME_CANCEL_INTERRUPTS();
+	waits = kyber_coalesce_apply(all);
+	HOLD_CANCEL_INTERRUPTS();
+	applying = false;
+	return waits;
+}
+
 static void
 sweeper_exit(int code, Datum arg)
 {
 	Latch	   *latch = NULL;
 	TimestampTz now = GetCurrentTimestamp();
+	/* Coalesced writes that came after its last apply are the next sweeper's. */
+	bool		waiting = kyber_coalesce_ticker(my_slot->dboid, false);
 
 	SpinLockAcquire(&sweep->mutex);
 	my_slot->pid = 0;
 	my_slot->starting = false;
+	if (waiting || recycling)
+		my_slot->wanted = true;
 	/* Kept while a commit wants another, which the launcher starts, or a statement holds it, whose end looks at it again. */
 	if (my_slot->wanted)
 		latch = sweep->launcher;
@@ -800,7 +862,7 @@ scan_expirations(MemoryContext cxt, Expiring **tables, int *n, Oid *proxies)
 
 /*
  * The tables to sweep, kept in sweep_cxt. False when the database has no work: no kyber, or no
- * table but kyber.proxies, and no proxy open.
+ * table but kyber.proxies, no proxy open, and no coalesced table.
  */
 static bool
 read_expirations(Expiring **tables, int *n)
@@ -814,7 +876,7 @@ read_expirations(Expiring **tables, int *n)
 	for (i = 0; i < *n; i++)
 		if ((*tables)[i].relid != proxies)
 			others = true;
-	return others || (OidIsValid(proxies) && has_rows(proxies));
+	return others || (OidIsValid(proxies) && has_rows(proxies)) || kyber_any_coalesced();
 }
 
 /* When the sweeper last logged a table's failure: each is logged at most once a minute. */
@@ -973,6 +1035,8 @@ sweep_table(Expiring e)
 	char	   *volatile failure = NULL;
 	uint64		deleted = 0;
 
+	if (got_sigterm)
+		return;
 	/* now(), which a background worker's transactions take from here: no client message sets it. */
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -1003,8 +1067,9 @@ sweep_table(Expiring e)
 				if (SPI_connect() != SPI_OK_CONNECT)
 					elog(ERROR, "kyber: SPI_connect failed");
 				PushActiveSnapshot(GetTransactionSnapshot());
-				/* A cancel that came while the sweeper slept was for nothing it is doing now. */
-				QueryCancelPending = false;
+				/* A cancel that came while the sweeper slept was for nothing it is doing now; a SIGTERM's still stands. */
+				if (!got_sigterm)
+					QueryCancelPending = false;
 				RESUME_CANCEL_INTERRUPTS();
 				deleted = delete_expired(name, quote_identifier(NameStr(e.attname)), &failure);
 				HOLD_CANCEL_INTERRUPTS();
@@ -1037,7 +1102,7 @@ sweep_table(Expiring e)
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(old);
-	if (failure != NULL && log_due(e.relid))
+	if (failure != NULL && !got_sigterm && log_due(e.relid))
 		ereport(LOG,
 				(errmsg("kyber's sweeper could not delete the expired rows of %s: %s", name ? name : "a table", failure),
 				 errdetail("It tries again at its next sweep.")));
@@ -1099,10 +1164,12 @@ kyber_sweeper_main(Datum arg)
 {
 	Oid			dboid = DatumGetObjectId(arg);
 	TimestampTz now = GetCurrentTimestamp();
+	TimestampTz next_sweep = 0;
+	bool		work = true;
 	bool		mine = false;
 	int			i;
 
-	pqsignal(SIGTERM, die);
+	pqsignal(SIGTERM, sweeper_sigterm);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	SpinLockAcquire(&sweep->mutex);
@@ -1125,6 +1192,9 @@ kyber_sweeper_main(Datum arg)
 		proc_exit(0);
 	/* Before the connection, which can refuse this sweeper: its slot must not stay taken. */
 	before_shmem_exit(sweeper_exit, (Datum) 0);
+	/* Its upserts and expiry's deletes are written at once, where a coalesced table's would be held. */
+	kyber_in_sweeper = true;
+	(void) kyber_coalesce_ticker(dboid, true);
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	SetConfigOption("application_name", "kyber sweeper", PGC_USERSET, PGC_S_SESSION);
 	/* A database's settings do not make an error end it, or cut short a delete that has a backlog to clear. */
@@ -1141,6 +1211,8 @@ kyber_sweeper_main(Datum arg)
 	for (;;)
 	{
 		bool		held;
+		TimestampTz due;
+		TimestampTz wake;
 
 		CHECK_FOR_INTERRUPTS();
 		if (ConfigReloadPending)
@@ -1153,11 +1225,36 @@ kyber_sweeper_main(Datum arg)
 		my_slot->wanted = false;
 		held = my_slot->held_until > now;
 		SpinLockRelease(&sweep->mutex);
-		if (held || !sweep_once())
+		/* Ending: what it holds is written first, as at a clean shutdown, a write kept for a lock tried again for a second as the sessions holding it end too. */
+		if (got_sigterm || held)
+		{
+			for (i = 0; apply_coalesced(true) && i < 10; i++)
+				pg_usleep(100 * 1000L);
 			break;
-		MemoryContextReset(sweep_cxt);
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, kyber_sweep_interval, PG_WAIT_EXTENSION);
-		ResetLatch(MyLatch);
+		}
+		if (now >= next_sweep)
+		{
+			work = sweep_once();
+			MemoryContextReset(sweep_cxt);
+			next_sweep = TimestampTzPlusMilliseconds(now, kyber_sweep_interval);
+		}
+		apply_coalesced(false);
+		/* Grown past what it should keep for good, it ends here, and the launcher starts the next. */
+		if (kyber_coalesce_recycle())
+		{
+			recycling = true;
+			break;
+		}
+		if (!work && !kyber_coalesce_waiting())
+			break;
+		due = kyber_coalesce_due();
+		wake = due != 0 && due < next_sweep ? due : next_sweep;
+		now = GetCurrentTimestamp();
+		if (wake > now)
+		{
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, (long) ((wake - now + 999) / 1000), PG_WAIT_EXTENSION);
+			ResetLatch(MyLatch);
+		}
 	}
 	proc_exit(0);
 }

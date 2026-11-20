@@ -185,6 +185,7 @@ _PG_init(void)
 	/* After the worker: its commit callback, registered last, runs first, so the worker's sees the setting it leaves. */
 	kyber_tick_init();
 	kyber_sweep_init();
+	kyber_coalesce_init();
 }
 
 PG_FUNCTION_INFO_V1(kyber_version);

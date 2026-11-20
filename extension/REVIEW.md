@@ -38,10 +38,12 @@ Keep no pointer into memory Postgres owns past that memory's lifetime. Copy what
 - **Taught by:**
   - A decoding error freed the plugin's state without its shutdown callback, and the relcache callback read that freed state at the next invalidation (be62cda).
   - A `DeltaPlan` kept pointers to the constants, targets and limit of a plan that was freed after its run (a799a9a).
+  - The coalesced writes' apply allocated its list of writes after `SPI_connect`, in SPI's procedure context, and read it after `SPI_finish` had deleted that context. The crash hunt's AddressSanitizer caught it in the sweeper before coalesced writes shipped.
 - **Check:**
   - For each pointer stored in a static or in a structure that outlives the call, name who frees what it points to.
   - A static that a callback reaches is cleared through `MemoryContextRegisterResetCallback`.
   - Anything kept from a plan or a tuple is copied into Kyber's own context.
+  - Between `SPI_connect` and `SPI_finish` the current context is SPI's: anything read after `SPI_finish` comes from `SPI_palloc` or from a context named at the call.
 
 ### Caches that never shrink
 
