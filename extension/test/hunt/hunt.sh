@@ -53,7 +53,8 @@ if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
 IFS=';' read -ra settings <<< "${HUNT_SETTINGS:-}"
-for setting in "${settings[@]}"; do
+# An empty array is unbound to bash 3.2, macOS's, under set -u.
+for setting in ${settings[@]+"${settings[@]}"}; do
   name="$(printf '%s' "${setting%%=*}" | tr -d ' ')"
   [ -n "$name" ] || continue
   value="$(printf '%s' "${setting#*=}" | sed -E 's/^ +//; s/ +$//')"
@@ -79,6 +80,7 @@ check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL=
 check leak env KYBERSQL="$root/kybersql/src/index.ts" LEAK_PG="$url" LEAK_LOG="$log" env -u NODE_COMPAT nub "$here/leak.ts" --rounds "${HUNT_LEAK_ROUNDS:-12}" --warmup 3 --sanitized --out "$results/leak.json"
 check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed "${HUNT_FUZZ_SEED:-1}" --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
+check fuzz-loss-windows nub_ "$here/fuzz.ts" --url "$url" --seed 5000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --chaos --loss-windows --log "$log" --out "$results/fuzz-loss-windows"
 # Every delivered state against the history of commits, from one writer, and against what a state must hold alone, from four: in each
 # mode, crash last, since it restarts the server. Each mode sets what it needs and resets it.
 history() { # oracle

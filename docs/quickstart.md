@@ -27,7 +27,7 @@ docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_leve
 ```
  version 
 ---------
- 0.1.0
+ 0.2.0
 (1 row)
 
  wal_level 
@@ -77,7 +77,7 @@ sudo -u postgres psql -c "SELECT kyber.version()"
 CREATE EXTENSION
  version 
 ---------
- 0.1.0
+ 0.2.0
 (1 row)
 ```
 
@@ -108,7 +108,7 @@ The driver, `kybersql`, is not on npm yet. Pack it in the checkout, then install
 (cd /path/to/kyber/kybersql && npm install && npm pack)
 mkdir todo-live && cd todo-live
 npm init -y && npm pkg set type=module
-npm install /path/to/kyber/kybersql/kybersql-0.1.0.tgz
+npm install /path/to/kyber/kybersql/kybersql-0.2.0.tgz
 ```
 
 Save this as `live.ts`:

@@ -546,6 +546,13 @@ refuse_in_worker(void)
 				 errmsg("a live query cannot call kyber's own functions")));
 }
 
+/* The same, for kyber's functions outside this file (tick.c). */
+void
+kyber_refuse_in_worker(void)
+{
+	refuse_in_worker();
+}
+
 /* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
 static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)
@@ -1798,6 +1805,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	coarse_json(&s, &copy);
 	appendStringInfoString(&s, ",\"off_path_statements\":");
 	off_path_json(&s, &copy);
+	kyber_tick_json(&s);
 	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -2395,6 +2403,27 @@ kyber_worker_wake(Oid dboid, bool sweep)
 	SpinLockRelease(&shared->mutex);
 	if (latch)
 		SetLatch(latch);
+}
+
+/*
+ * Wakes every database's worker, for WAL the flusher has just flushed (tick.c): decoding reads only
+ * flushed WAL, and before Postgres 16, or with max_wal_senders at 0, no flush wakes the worker
+ * otherwise. It reads the table without the lock, as the commit callback does.
+ */
+void
+kyber_worker_wake_all(void)
+{
+	int			i;
+
+	if (shared == NULL)
+		return;
+	for (i = 0; i < kyber_max_databases; i++)
+	{
+		Latch	   *latch = shared->dbs[i].latch;
+
+		if (latch)
+			SetLatch(latch);
+	}
 }
 
 static Sub *
@@ -4117,6 +4146,33 @@ probe_invalidated(uint64 from, PlannedStmt *stmt, const Oid *ptypes, int nptypes
 static int	probe_faults_left = 0;
 #endif
 
+static uint64 async_flushed = 0;
+
+/*
+ * Flushes every commit visible now. A synchronous commit's record is flushed before it is visible,
+ * and an asynchronous one's, a loss window's among them, may not be. Only with one about, begun
+ * since the last flush that followed all those then done, is a flush needed.
+ */
+static void
+flush_async_commits(void)
+{
+	if (kyber_preloaded && pg_atomic_read_u64(&my_db->async_started) != async_flushed)
+	{
+		uint64		done = pg_atomic_read_u64(&my_db->async_done);
+
+		XLogFlush(GetXLogInsertEndRecPtr());
+		async_flushed = done;
+	}
+	/* Without the preload no backend counts its asynchronous commits, so whatever is not yet flushed is: nothing is done when nothing is. A standby's records are replayed, each one flushed. */
+	else if (!kyber_preloaded && !RecoveryInProgress())
+		XLogFlush(GetXLogInsertEndRecPtr());
+}
+
+/*
+ * Begins a batch, whose runs and probes read as of one snapshot. Every commit it shows is flushed
+ * before any of them reads: decoding reads only flushed WAL, and a state built from a commit a
+ * crash could take back would show a client something the server then forgets.
+ */
 static void
 batch_begin(MemoryContext batch)
 {
@@ -4126,6 +4182,7 @@ batch_begin(MemoryContext batch)
 	batch_snapshot = GetTransactionSnapshot();
 	PushActiveSnapshot(batch_snapshot);
 	empty_caches_for_types(batch_snapshot);
+	flush_async_commits();
 	batch_invalidations = invalidations;
 	MemoryContextSwitchTo(batch);
 }
@@ -7552,10 +7609,8 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 }
 
 
-static uint64 probe_async_flushed = 0;
-
 /*
- * Reads the WAL up to where it stands now, so that every commit this batch's snapshot shows, taken just before, has reached the queries it reached: a commit's record is written before it becomes visible. False when it cannot: a catalog change is on its way through decoding, when decoding and running must not share caches, and this batch's queries run. Anything decoding took in here that moves the catalog does the same for what follows.
+ * Reads the WAL up to where it stands now, so that every commit this batch's snapshot shows, taken just before and flushed since (batch_begin), has reached the queries it reached: a commit's record is written before it becomes visible. False when it cannot: a catalog change is on its way through decoding, when decoding and running must not share caches, and this batch's queries run. Anything decoding took in here that moves the catalog does the same for what follows.
  */
 static bool
 probe_catch_up(bool *advanced)
@@ -7565,17 +7620,6 @@ probe_catch_up(bool *advanced)
 
 	if (catalog_moved || before < catalog_moved_at)
 		return false;
-	/* A synchronous commit's record is flushed before it is visible. Only with an asynchronous one about, begun since the last flush that followed all those then done, is more needed. */
-	if (kyber_preloaded && pg_atomic_read_u64(&my_db->async_started) != probe_async_flushed)
-	{
-		uint64		done = pg_atomic_read_u64(&my_db->async_done);
-
-		XLogFlush(GetXLogInsertEndRecPtr());
-		probe_async_flushed = done;
-	}
-	/* Without the preload no backend counts its asynchronous commits, so whatever is not yet flushed is: nothing is done when nothing is. A standby's records are replayed, each one flushed. */
-	else if (!kyber_preloaded && !RecoveryInProgress())
-		XLogFlush(GetXLogInsertEndRecPtr());
 	end = flush_ptr();
 	decode_to(end);
 	*advanced = dctx->reader->EndRecPtr != before;
@@ -9677,7 +9721,8 @@ kyber_worker_main(Datum arg)
 		 * that commits wakes the worker by its latch. On a standby no backend commits, and an
 		 * asynchronous commit on a primary is not in what the worker may read when its backend wakes
 		 * it: there the WAL's reaching where it may be read wakes the worker, by the condition variable
-		 * it wakes a logical walsender with (from Postgres 16; before that, the timer). Without the
+		 * it wakes a logical walsender with (from Postgres 16; before that, the timer), and by the
+		 * flusher's wake after it flushes for a loss window (tick.c). Without the
 		 * preload no backend wakes it, so that condition variable is the whole of it, which a flush
 		 * broadcasts only with max_wal_senders above 0: otherwise, and before 16, it looks every
 		 * POLL_WAIT_MS.

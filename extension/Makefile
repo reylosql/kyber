@@ -1,8 +1,8 @@
 # kyber, built with PGXS: make PG_CONFIG=/path/to/pg_config && make install PG_CONFIG=…
 MODULE_big = kyber
-OBJS = src/kyber.o src/observer.o src/decoder.o src/worker.o src/delivery.o src/delta.o
+OBJS = src/kyber.o src/observer.o src/decoder.o src/worker.o src/delivery.o src/delta.o src/tick.o
 EXTENSION = kyber
-DATA = sql/kyber--0.1.0.sql
+DATA = sql/kyber--0.1.0.sql sql/kyber--0.2.0.sql sql/kyber--0.1.0--0.2.0.sql
 PG_CPPFLAGS = -Isrc
 REGRESS = capture decode decode_error
 REGRESS_OPTS = --inputdir=test --outputdir=test --load-extension=kyber

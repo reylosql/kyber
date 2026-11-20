@@ -39,13 +39,14 @@ A rerun runs inside your server, so one live query's reruns are limited, by sett
 
 ### Preloading
 
-Live queries run without it. Adding `shared_preload_libraries = 'kyber'`, keeping any other library already listed, takes a restart and changes three things:
+Live queries run without it. Adding `shared_preload_libraries = 'kyber'`, keeping any other library already listed, takes a restart and changes four things:
 
 | | Without the preload | Preloaded |
 | --- | --- | --- |
 | `DROP DATABASE` | Refused while that database has live queries and for 5 s after, even `WITH (FORCE)`. `ALTER DATABASE … ALLOW_CONNECTIONS false` ends its worker, and the drop works | Works at once |
 | Commits in other databases | Wake each worker, 12 µs per commit | Wake nothing |
 | Commit to event on Postgres 14 and 15, or at `max_wal_senders = 0` | About 9 ms, looking every 10 ms | Under a millisecond |
+| [Loss windows](#loss-windows) | Refused | Available |
 
 Before Postgres 17, `ALTER SYSTEM SET kyber.…` needs `LOAD 'kyber'` first in that session, since the server knows no such setting until the library loads. `postgresql.conf` takes one at any time.
 
@@ -55,10 +56,29 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 
 A query whose result is, row by row, a function of one table's rows does not run whole when that table changes: the worker runs its statement for the changed rows alone, and puts what comes back in the result it holds ([the delta path](https://github.com/colinhacks/kyber/blob/main/docs/design.md#the-delta-path)). `kyber.delta_path` (on) turns that off. `kyber.delta_probation` (64, 0 for none) is how many of a statement's changes, after each time it is classified for the path, are run as well and held against what the path built, the run's result being the one delivered: a difference keeps the statement on runs while the server is up. `kyber.delta_check_seconds` (60, 0 for never) is how often the worker runs a query that took changes since its last check, to hold the result it built against a real one: a difference is logged, counted and repaired. `kyber.delta_scrub_share` (2, in percent; 0 for none) is the share of its time the worker spends, when it has nothing else to do, making those checks before their time. `kyber.pass_gap_ms` (0, off) is the most the worker waits after a pass while commits come at two or more to that gap, so that they share a batch, a commit then waiting up to that long more to be reflected; with fewer, nothing waits. All five are read by the worker: set them with `ALTER DATABASE … SET` and start a new worker, or in the configuration file and reload.
 
+## Loss windows
+
+A table's loss window is how long a crash may take back its acknowledged commits. A transaction that writes only such tables commits without waiting for its WAL flush, and kyber flushes by the end of each window.
+
+```sql
+SELECT kyber.loss_window('positions', '50 ms');  -- from 1 ms to 1 minute
+SELECT kyber.loss_window('positions');           -- 00:00:00.05, or 0 for none
+SELECT kyber.loss_window('positions', null);     -- ends it, as 0 does
+```
+
+- **Who may set one:** the table's owner, or a member of the owning role, on a logged table that is neither partitioned nor a partition. The preload is needed.
+- **What waits as before:** a transaction that writes any other table, changes a catalog, or sets `synchronous_commit` itself. Temporary and unlogged tables count as neither.
+- **The flusher:** one background worker for the server, started by the first such commit, and one of `max_worker_processes`. Until it runs, commits wait for their flush.
+- **Live queries:** decoding reads only flushed WAL, so a commit reaches them within its window. A state they show is one a crash keeps.
+- **Failover:** these commits do not wait for a synchronous standby either, so a failover can lose up to a window of them.
+
+The windows are rows of `kyber.loss_windows`, which `pg_dump` keeps, and a dropped table's row goes with it ([the design](https://github.com/colinhacks/kyber/blob/main/docs/design.md#loss-windows)).
+
 ## Upgrading and uninstalling
 
 Nothing of the worker outlives it: its slot is temporary, so a stopped server has none, and what a crash leaves goes at the next start.
 
+- **To update the extension:** install the new files, restart, and run `ALTER EXTENSION kyber UPDATE` in each database that has it.
 - **To upgrade with `pg_upgrade`:** stop the server and run it as usual, with the extension's files installed for the new version, and `kyber` in the new cluster's `shared_preload_libraries` if the old one preloaded it. No slot is in its way.
 - **To uninstall:** `DROP EXTENSION kyber` in each database that has it, then take `kyber` out of `shared_preload_libraries` and restart. Lower `wal_level` too if nothing else needs it. A restart without the preload is safe in any order, since no slot stays behind.
 
@@ -76,7 +96,9 @@ Nothing of the worker outlives it: its slot is temporary, so a stopped server ha
 | `kyber.unsubscribe(id)` | Ends a subscription |
 | `kyber.position() → pg_lsn` | A WAL position past the commit of every transaction visible now, flushed: a live query has caught up once the worker passes it |
 | `kyber.log_standby_snapshot() → pg_lsn` | On a primary: logs its running transactions, which a logical slot being made on a standby waits for; `pg_log_standby_snapshot()` for any role, at most once a second across the server and only with a standby connected |
-| `kyber.server() → text` | Whether the extension is preloaded here (`preloaded`), and its worker for this database: its pid and what it waits for, if it has no slot yet (`worker`, `waiting`), its `epoch`, its live queries and the subscriptions sharing them (`queries`, `subscriptions`), the runs so far (`reruns`), the batches the worker ran (`batches`), the families reruns ran in and the queries those ran (`families`, `family_queries`), the plans it keeps (`plans`), the read sets its changes were checked against one by one (`checks`) and how far it has processed (`processed`), what it holds against its limit (`memory`, `max_memory`, and `decoding` beside it), what waits in shared memory (`undelivered_bytes`, `request_bytes`, `evictions`), whether it runs on a standby and is enabled here (`standby`, `enabled`), the reruns a recovery conflict cancelled (`conflicts`), and the queries whose last run read a table whole, so that every write to it reruns them: their count (`coarse`) and the commonest statements (`coarse_queries`, each with its tables and how many queries run it, the statement and tables shown as `<insufficient privilege>` to a role `pg_stat_activity` would not show them to), the delta path's `deltas` (results changed without a run), `probes` (keys run), `probe_ms` and `run_ms` (what probes and runs took, in milliseconds), `probe_wait_ms` and `run_wait_ms` (how long their charges under `kyber.rerun_max_share` put their queries off for), `probation_passes` and `probation_failures` (changes on probation a run agreed with, and those it did not), `off_path` (statements a result built wrong took off the path), `off_path_statements` (the latest eight of them, each with `why`: `probation`, `check` or `scrub`, its text shown as `coarse_queries` shows a statement's), `scrubs` (checks made early, while the worker had nothing else to do), `delta_queries` (queries on the path now), `delta_breaks` (turns a query ran because applying its changes would have cost more), `delta_revalidations` (runs a cache invalidation cost queries on the path), `delta_checks` (runs that held a built result against a real one) and `delta_mismatches` (of those, found to differ), and the workers that ended to give back memory Postgres keeps for good (`recycles`, and when the last did, `last_recycle`) |
+| `kyber.server() → text` | Whether the extension is preloaded here (`preloaded`), and its worker for this database: its pid and what it waits for, if it has no slot yet (`worker`, `waiting`), its `epoch`, its live queries and the subscriptions sharing them (`queries`, `subscriptions`), the runs so far (`reruns`), the batches the worker ran (`batches`), the families reruns ran in and the queries those ran (`families`, `family_queries`), the plans it keeps (`plans`), the read sets its changes were checked against one by one (`checks`) and how far it has processed (`processed`), what it holds against its limit (`memory`, `max_memory`, and `decoding` beside it), what waits in shared memory (`undelivered_bytes`, `request_bytes`, `evictions`), whether it runs on a standby and is enabled here (`standby`, `enabled`), the reruns a recovery conflict cancelled (`conflicts`), and the queries whose last run read a table whole, so that every write to it reruns them: their count (`coarse`) and the commonest statements (`coarse_queries`, each with its tables and how many queries run it, the statement and tables shown as `<insufficient privilege>` to a role `pg_stat_activity` would not show them to), the delta path's `deltas` (results changed without a run), `probes` (keys run), `probe_ms` and `run_ms` (what probes and runs took, in milliseconds), `probe_wait_ms` and `run_wait_ms` (how long their charges under `kyber.rerun_max_share` put their queries off for), `probation_passes` and `probation_failures` (changes on probation a run agreed with, and those it did not), `off_path` (statements a result built wrong took off the path), `off_path_statements` (the latest eight of them, each with `why`: `probation`, `check` or `scrub`, its text shown as `coarse_queries` shows a statement's), `scrubs` (checks made early, while the worker had nothing else to do), `delta_queries` (queries on the path now), `delta_breaks` (turns a query ran because applying its changes would have cost more), `delta_revalidations` (runs a cache invalidation cost queries on the path), `delta_checks` (runs that held a built result against a real one) and `delta_mismatches` (of those, found to differ), the workers that ended to give back memory Postgres keeps for good (`recycles`, and when the last did, `last_recycle`), and, preloaded, what loss windows did since the server started (`loss_windows`: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid while it runs, `flusher`) |
+| `kyber.loss_window(table, interval) → interval` | Sets how long a crash may take back the table's acknowledged commits, from 1 ms to 1 minute; null or 0 ends it ([loss windows](#loss-windows)) |
+| `kyber.loss_window(table) → interval` | The table's loss window, 0 for none |
 | `kyber.version() → text` | The extension's version |
 
 The read set's text is documented in `src/kyber.h`; how it is used in [the design](https://github.com/colinhacks/kyber/blob/main/docs/design.md).

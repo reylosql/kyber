@@ -122,6 +122,12 @@ extern void kyber_types_changed(TransactionId xid);
 /* worker.c */
 extern void kyber_worker_init(void);
 extern void kyber_worker_wake(Oid dboid, bool sweep);
+extern void kyber_worker_wake_all(void);
+extern void kyber_refuse_in_worker(void);
+
+/* tick.c: loss windows, and the flusher that keeps them */
+extern void kyber_tick_init(void);
+extern void kyber_tick_json(StringInfo s);
 
 /* delivery.c: each client's channel and what waits there, in shared memory */
 

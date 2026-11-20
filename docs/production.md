@@ -38,7 +38,7 @@ Postgres's own settings matter too:
 | Setting | Why |
 | --- | --- |
 | `wal_level = logical` | Needed before Postgres 19. Postgres 19 switches logical WAL on at the first live query |
-| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it |
+| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server |
 | `max_slot_wal_keep_size` | Bounds the WAL the worker's slot may hold back. Without it, a worker that falls far behind holds WAL until the disk is full. Past it, the worker ends, and every live query in its database subscribes again |
 
 ## Access to live queries
@@ -178,6 +178,19 @@ Each state a live query delivers comes from Postgres in one of two ways:
 
 Probed states are checked against runs. A statement new to the delta path runs as well as probes for its first 64 changes (`kyber.delta_probation`), and the run's result is the one delivered. After that, a query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed, and sooner while the worker has nothing else to do (`kyber.delta_scrub_share`). Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
 
+## Loss windows
+
+A table can trade durability for commit speed, by a bound its owner names ([the rules](../extension/README.md#loss-windows)). A transaction that writes only such tables commits without waiting for the disk.
+
+```sql
+SELECT kyber.loss_window('cursors', '50 ms');
+```
+
+- **What a crash takes back:** at most the last window of commits, and only of transactions that wrote nothing else. The WAL writer flushes on its own too, within three times `wal_writer_delay` (600 ms by default), so a longer window changes nothing.
+- **What live queries see:** a commit once it is flushed, so within its window. Every state they show is flushed before they show it.
+- **What it takes:** the preload, and one of `max_worker_processes` for the flusher from the first such commit on.
+- **Failover:** a synchronous standby is not waited for either, so a failover can lose up to a window of commits.
+
 ## On a standby
 
 From Postgres 16, live queries can run on a physical standby instead of the primary. The worker, its slot and its memory then live on the standby, and a crash of the worker restarts the standby rather than the primary.
@@ -273,6 +286,7 @@ The fields to watch:
 | `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
+| `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 
 [The extension's README](../extension/README.md) lists every field. The view `pg_stat_activity` shows the statement the worker is running, under `backend_type = 'kyber worker'`, and `pg_cancel_backend` on the worker ends that run and its live query.
 

@@ -7,9 +7,11 @@
 // writes are checked one by one. A failure is written out with its statement, settings and the writes before it.
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/fuzz.ts --url <postgres url> --seed 1 --rounds 20 \
-//     [--queries 40] [--writers 4] [--ddl] [--chaos] [--crash] [--no-families] [--log <server log>] [--out <directory>] [--seeds 10] [--only-query <text>] [--max-failures 50]
+//     [--queries 40] [--writers 4] [--ddl] [--chaos] [--crash] [--loss-windows] [--no-families] [--log <server log>] [--out <directory>] [--seeds 10] [--only-query <text>] [--max-failures 50]
 //
 // With --standby <url> the live queries and their fresh runs are on that standby, and --url is its primary, which takes the writes; --promote promotes it halfway through the first seed, and the writes follow it.
+//
+// --loss-windows gives each plain table a loss window, so that its writes commit without waiting for a flush and the worker flushes them before it shows them.
 //
 // Each seed also holds families: one statement live many times with other parameters and identities, under row-level security, so that the worker runs them as one execution and takes changes on the delta path. --chaos terminates and cancels the worker at random moments. --crash kills it with SIGKILL, which restarts the server, so the persistent slot and every client go through a crash; run it on a server of its own, on this machine. A run ends by checking nothing is left behind: no subscription, no query, no undelivered byte.
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -30,6 +32,7 @@ const { values: args } = parseArgs({
     ddl: { type: "boolean", default: false },
     chaos: { type: "boolean", default: false },
     crash: { type: "boolean", default: false },
+    "loss-windows": { type: "boolean", default: false },
     "no-families": { type: "boolean", default: false },
     standby: { type: "string" },
     promote: { type: "boolean", default: false },
@@ -403,6 +406,8 @@ const runSeed = async (seed: number): Promise<number> => {
   };
 
   for (const s of schema(p).split(/;\n/)) if (s.trim()) await admin.query(s);
+  // From 1 to 50 ms by table and seed, apart from the seeded stream, so that the run is the same one as without the flag.
+  if (args["loss-windows"]) for (const [i, t] of ["a", "b", "c", "n", "dead", "e"].entries()) await admin.query(`select kyber.loss_window('${p}_${t}', '${1 + ((seed * 7 + i * 13) % 50)} ms')`);
 
   await replayed();
   const lives: Tracked[] = [];

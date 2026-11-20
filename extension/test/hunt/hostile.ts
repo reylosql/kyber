@@ -290,6 +290,36 @@ test("position, server, version, on every state", () => {
   q("begin read only; select kyber.position(), kyber.server(); rollback;");
   q("begin; select kyber.position(); select 1/0; select kyber.position(); rollback;");
 });
+test("loss_window: NULLs, extremes, every kind of relation, other roles, and inside a live query", () => {
+  q(`create table if not exists h_lw (id int primary key, v text)`);
+  q(`do $$ begin create role h_m login; exception when duplicate_object then null; end $$`);
+  q(`create unlogged table if not exists h_lw_unlogged (id int)`);
+  q(`create table if not exists h_lw_parted (id int) partition by range (id)`);
+  q(`create table if not exists h_lw_part partition of h_lw_parted for values from (0) to (10)`);
+  q(`create or replace view h_lw_view as select * from h_lw`);
+  q(`create sequence if not exists h_lw_seq`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_lw'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'pg_largeobject'", "'h_lw_pkey'", "'h_lw_seq'", "'h_lw_view'", "'h_lw_unlogged'", "'h_lw_parted'", "'h_lw_part'", `'${toast}'`, "'kyber.loss_windows'"]) {
+    const table = rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`;
+    for (const w of ["null", "'0'", "'1 microsecond'", "'1 ms'", "'1 minute'", "'1 minute 1 microsecond'", "'-1 ms'", "'1 day'", "'1 mon'", "'178000000 years'", "'-178000000 years'"]) q(`select kyber.loss_window(${table}, ${w}::interval)`);
+    q(`select kyber.loss_window(${table})`);
+  }
+  q(`create temp table h_lw_temp (id int); select kyber.loss_window('h_lw_temp', '1 ms'); select kyber.loss_window('pg_temp.h_lw_temp')`);
+  for (const w of ["'infinity'", "'-infinity'"]) q(`select kyber.loss_window('h_lw', ${w}::interval)`);
+  must(!q(`select kyber.loss_window('h_lw', '1 ms')`, { user: "h_m" }).ok, "a role that does not own the table");
+  must(!q(`delete from kyber.loss_windows`, { user: "h_m" }).ok, "a role writing the table itself");
+  must(!q(`select kyber.loss_window('kyber.loss_windows', '1 ms')`).ok, "kyber's own table");
+  must(first(`select kyber.loss_window('h_lw', '1 ms')`).includes("cannot call kyber's own functions"), "inside a live query");
+  // Writes under a window, through each way in, then the table changed under it and dropped in the transaction that wrote it.
+  q(`select kyber.loss_window('h_lw', '1 ms')`);
+  q(`insert into h_lw select g, 'x' from generate_series(1, 2000) g on conflict (id) do update set v = excluded.v`);
+  q(`begin; insert into h_lw values (-1, 'a') on conflict do nothing; select lo_create(0); savepoint s; insert into h_lw values (-2, 'b'); rollback to s; commit`);
+  q(`do $$ begin for i in 1..200 loop update h_lw set v = i::text where id = i; end loop; end $$`);
+  q(`alter table h_lw set unlogged; insert into h_lw values (-3, 'c'); alter table h_lw set logged`);
+  q(`begin; insert into h_lw values (-4, 'd'); drop table h_lw cascade; commit`);
+  must(q(`select count(*) from kyber.loss_windows where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's window left behind");
+  q(`drop table if exists h_lw_parted, h_lw_unlogged; drop view if exists h_lw_view; drop sequence if exists h_lw_seq`);
+});
 test("client mode's functions are gone", () => {
   for (const s of ["select kyber.capture_begin()", "select kyber.capture_end(null, null)", "select kyber.capture_reset()", "select kyber.watch('s', '1', 'A')", "select kyber.unwatch('s', '1')"]) {
     const r = q(s);

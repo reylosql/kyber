@@ -187,7 +187,7 @@ This is decided by the text outside comments, string literals and dollar quotes.
 
 The read runs again on the primary when the replica:
 
-- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off` that the primary has not flushed yet, or is paused. The statement behind the check is cancelled there, not waited for.
+- has not replayed the position within 50 ms, which includes a commit made with `synchronous_commit = off`, or to a table with a [loss window](../extension/README.md#loss-windows), that the primary has not flushed yet, or is paused. The statement behind the check is cancelled there, not waited for.
 - has all `max` of its connections busy for a second.
 - refuses the statement as read-only (a function that writes), so the write happens once, on the primary.
 - ends it with a recovery conflict, or with an error only a standby gives: an unlogged table, a function that needs a primary, or a table it does not have, such as a temporary one on a primary's session.
