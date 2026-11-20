@@ -275,7 +275,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await live.close();
   });
 
-  test("expiry and connections: installed by CREATE EXTENSION, and refused with what to do until kyber is preloaded", { timeout: 60_000 }, async () => {
+  test("expiry and connections: installed by CREATE EXTENSION, refused with what to do until kyber is preloaded, and a dump's rows restored all the same", { timeout: 60_000 }, async () => {
     const { sql } = await fresh();
     assert.deepEqual(await sql.query("select relid::text, attname::text from kyber.expirations"), [{ relid: "kyber.proxies", attname: "expires_at" }]);
     await sql.query("create table e (ends timestamptz)");
@@ -285,6 +285,12 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     assert.deepEqual(await sql.query("select kyber.expiry('e', null) as c"), [{ c: null }]);
     await assert.rejects(sql.query("select kyber.open_proxy()"), /expiry and connections need kyber in shared_preload_libraries/);
     assert.equal((await sql.query("select 1 from kyber.proxies")).length, 0);
+    // A restore writes kyber's tables as their owner, which fires their triggers as any insert does: the rows wait for a sweeper.
+    await sql.query("insert into kyber.proxies (token_hash, lapse, expires_at) values ('\\x00', '1 minute', now())");
+    await sql.query("insert into kyber.expirations (relid, attname) values ('e'::regclass, 'ends')");
+    assert.equal((await sql.query("select 1 from kyber.proxies")).length, 1);
+    await sql.query("delete from kyber.expirations where relid = 'e'::regclass");
+    await sql.query("delete from kyber.proxies");
     assert.deepEqual(await sql.query("select kyber.connection_id() as id"), [{ id: null }]);
     assert.equal((await admin.query("select 1 from pg_stat_activity where backend_type like 'kyber %'")).length, 0, "no launcher, no sweeper");
   });

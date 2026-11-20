@@ -205,20 +205,34 @@ sweep_xact_callback(XactEvent event, void *arg)
 
 PG_FUNCTION_INFO_V1(kyber_sweep_wanted);
 
-/* A statement trigger on kyber.expirations and kyber.proxies: their rows are a sweeper's work, a restored dump's among them. */
+/*
+ * A statement trigger on kyber.expirations and kyber.proxies: their rows are a sweeper's work, a
+ * restored dump's among them. Without the preload, which runs the sweepers, the rows wait for one: a
+ * dump restores into any server, and kyber.expiry and kyber.open_proxy are what refuse.
+ */
 Datum
 kyber_sweep_wanted(PG_FUNCTION_ARGS)
 {
 	if (!CALLED_AS_TRIGGER(fcinfo))
 		ereport(ERROR, (errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED), errmsg("kyber.sweep_wanted is called as a trigger only")));
+	if (sweep != NULL)
+		sweep_poke = true;
+	return PointerGetDatum(NULL);
+}
+
+PG_FUNCTION_INFO_V1(kyber_need_sweeper);
+
+/* Refuses unless kyber is preloaded: a proxy lapses only when a sweeper deletes it. */
+Datum
+kyber_need_sweeper(PG_FUNCTION_ARGS)
+{
 	if (sweep == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("expiry and connections need kyber in shared_preload_libraries"),
 				 errdetail("A background worker deletes what has expired, and it runs only when kyber is preloaded."),
 				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
-	sweep_poke = true;
-	return PointerGetDatum(NULL);
+	PG_RETURN_VOID();
 }
 
 /*

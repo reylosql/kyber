@@ -111,8 +111,12 @@ SELECT pg_catalog.pg_extension_config_dump('kyber.proxies', '');
 SELECT pg_catalog.pg_extension_config_dump('kyber.connections', '');
 GRANT SELECT ON kyber.proxies, kyber.connections TO PUBLIC;
 GRANT REFERENCES (id) ON kyber.proxies, kyber.connections TO PUBLIC;
--- Before the triggers below, which need kyber preloaded: CREATE EXTENSION does not.
+-- Before the triggers below, so that installing kyber starts no sweeper.
 INSERT INTO kyber.expirations (relid, attname) VALUES ('kyber.proxies', 'expires_at');
+
+CREATE FUNCTION kyber.need_sweeper() RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_need_sweeper' LANGUAGE C;
+COMMENT ON FUNCTION kyber.need_sweeper() IS 'Refuses unless kyber is preloaded, which runs the sweepers: what kyber.open_proxy calls first';
 
 CREATE FUNCTION kyber.open_proxy(lapse interval DEFAULT interval '30 seconds') RETURNS text
   LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -120,6 +124,7 @@ CREATE FUNCTION kyber.open_proxy(lapse interval DEFAULT interval '30 seconds') R
 DECLARE
   token text := replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '');
 BEGIN
+  PERFORM kyber.need_sweeper();
   IF lapse IS NULL OR lapse < interval '1 second' OR lapse > interval '1 day' THEN
     RAISE EXCEPTION 'a proxy''s lapse is from 1 second to 1 day' USING ERRCODE = 'invalid_parameter_value';
   END IF;
