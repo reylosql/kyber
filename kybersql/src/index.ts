@@ -31,6 +31,7 @@ export { ConnectionError, PostgresError } from "./errors.ts";
 export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowEvent, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { Identity } from "./identity.ts";
+export type { Connection } from "./connections.ts";
 export type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
 export type { ListResult, Watchable, WatchNeedsATotalOrder } from "./statement.ts";
 

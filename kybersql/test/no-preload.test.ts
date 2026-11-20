@@ -275,6 +275,20 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await live.close();
   });
 
+  test("expiry and connections: installed by CREATE EXTENSION, and refused with what to do until kyber is preloaded", { timeout: 60_000 }, async () => {
+    const { sql } = await fresh();
+    assert.deepEqual(await sql.query("select relid::text, attname::text from kyber.expirations"), [{ relid: "kyber.proxies", attname: "expires_at" }]);
+    await sql.query("create table e (ends timestamptz)");
+    await sql.query("create index on e (ends)");
+    await assert.rejects(sql.query("select kyber.expiry('e', 'ends')"), /expiry needs kyber in shared_preload_libraries/);
+    // Ending it needs no sweeper.
+    assert.deepEqual(await sql.query("select kyber.expiry('e', null) as c"), [{ c: null }]);
+    await assert.rejects(sql.query("select kyber.open_proxy()"), /expiry and connections need kyber in shared_preload_libraries/);
+    assert.equal((await sql.query("select 1 from kyber.proxies")).length, 0);
+    assert.deepEqual(await sql.query("select kyber.connection_id() as id"), [{ id: null }]);
+    assert.equal((await admin.query("select 1 from pg_stat_activity where backend_type like 'kyber %'")).length, 0, "no launcher, no sweeper");
+  });
+
   test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
     const { name, sql } = await fresh();
     const made: Postgres[] = [];

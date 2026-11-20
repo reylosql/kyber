@@ -81,6 +81,7 @@ check leak env KYBERSQL="$root/kybersql/src/index.ts" LEAK_PG="$url" LEAK_LOG="$
 check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed "${HUNT_FUZZ_SEED:-1}" --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz"
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
 check fuzz-loss-windows nub_ "$here/fuzz.ts" --url "$url" --seed 5000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --chaos --loss-windows --log "$log" --out "$results/fuzz-loss-windows"
+check fuzz-expiry nub_ "$here/fuzz.ts" --url "$url" --seed 6000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --chaos --expiry --log "$log" --out "$results/fuzz-expiry"
 # Every delivered state against the history of commits, from one writer, and against what a state must hold alone, from four: in each
 # mode, crash last, since it restarts the server. Each mode sets what it needs and resets it.
 history() { # oracle

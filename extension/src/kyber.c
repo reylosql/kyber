@@ -3,7 +3,8 @@
  *
  *   kyber.version() -> text
  *
- * The other SQL functions are the worker's (worker.c), and those of loss windows (tick.c).
+ * The other SQL functions are the worker's (worker.c), loss windows' (tick.c), and expiry's and
+ * connections' (sweep.c).
  */
 #include "postgres.h"
 
@@ -183,6 +184,7 @@ _PG_init(void)
 	kyber_worker_init();
 	/* After the worker: its commit callback, registered last, runs first, so the worker's sees the setting it leaves. */
 	kyber_tick_init();
+	kyber_sweep_init();
 }
 
 PG_FUNCTION_INFO_V1(kyber_version);

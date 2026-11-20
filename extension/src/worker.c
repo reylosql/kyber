@@ -1806,6 +1806,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	appendStringInfoString(&s, ",\"off_path_statements\":");
 	off_path_json(&s, &copy);
 	kyber_tick_json(&s);
+	kyber_sweep_json(&s);
 	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }

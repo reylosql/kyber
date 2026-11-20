@@ -21,7 +21,7 @@ The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgre
 
 ## What kybersql adds
 
-Beside postgres.js's API, the client has `.watch()`, `as()`, `query()` and two options.
+Beside postgres.js's API, the client has `.watch()`, `as()`, `query()`, `openConnection()` and three options.
 
 ```ts
 const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
@@ -32,6 +32,8 @@ await using todos = await sql.watch(listTodos, { owner: "ada" });    // live
 
 postgres(url, { replicas: [replica1Url, replica2Url] });             // reads on read replicas, never stale
 postgres(url, { watchUrl: standbyUrl });                             // live queries on a standby
+
+const conn = await sql.openConnection();                             // rows that end with one of the app's clients
 ```
 
 Everything else is postgres.js's own code, run as it is: its helpers, `sql.begin()`, `reserve()`, `listen()`, `subscribe()`, its errors and types. Its test suite, at 4.1.1, passes against kybersql.
@@ -118,6 +120,28 @@ Statements as identities run on lanes: up to half of the pool's connections, eac
 As an identity, a statement that begins or ends a transaction is refused, since it would leave the transaction that sets the identity: `user.begin()` makes one, and refuses a `COMMIT` inside it. A text of several statements runs in a transaction of its own, and `COPY` is refused.
 
 Live queries with the same statement, parameters, role and settings share one rerun in the worker. Within one client they also share one subscription, so the worker sends each change once and the client parses it once, however many `watch()`es there are ([below](#shared-subscriptions)). So a role that row-level security does not filter (the table's owner, or `BYPASSRLS`), watched with no per-user settings, reruns once for every subscriber, while a role a policy filters by a user's settings reruns once per user, each on one plan where it can.
+
+### Connections
+
+Rows that belong to one of the app's own clients, such as a cursor or a presence row, can end with it. Each `sql.openConnection()` is a row of `kyber.connections`, and a row written with its settings takes its id.
+
+```sql
+create table cursors (
+  connection_id uuid not null default kyber.connection_id() references kyber.connections on delete cascade,
+  x int,
+  y int
+);
+```
+
+```ts
+const conn = await sql.openConnection();
+await sql.as({ settings: conn.settings })`insert into cursors (x, y) values (${x}, ${y})`;  // connection_id is conn.id
+socket.on("close", () => conn.close());                                                    // its cursors go too
+
+sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims, ...conn.settings } });  // beside a user's identity
+```
+
+The client opens one proxy for its connections, renews it every third of `proxyLapse` (30 s by default), and closes it at `sql.end()`. A process that dies stops renewing it, and its connections and their rows go within the lapse. A connection's `ended` resolves to `"closed"` or `"lapsed"`. It needs kyber preloaded ([the extension's rules](../extension/README.md#connections)).
 
 ### Prepared statements
 

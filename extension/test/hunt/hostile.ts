@@ -320,6 +320,68 @@ test("loss_window: NULLs, extremes, every kind of relation, other roles, and ins
   must(q(`select count(*) from kyber.loss_windows where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's window left behind");
   q(`drop table if exists h_lw_parted, h_lw_unlogged; drop view if exists h_lw_view; drop sequence if exists h_lw_seq`);
 });
+test("expiry and connections: NULLs, every kind of relation and column, other roles, hostile tokens, DDL under the sweeper, and inside a live query", async () => {
+  q(`create table if not exists h_ex (id int primary key, ends timestamptz, local timestamp, n int, t text)`);
+  q(`create index if not exists h_ex_ends on h_ex (ends)`);
+  q(`do $$ begin create role h_m login; exception when duplicate_object then null; end $$`);
+  q(`create table if not exists h_ex_parted (id int, ends timestamptz) partition by range (id)`);
+  q(`create table if not exists h_ex_part partition of h_ex_parted for values from (0) to (10)`);
+  q(`create index if not exists h_ex_parted_ends on h_ex_parted (ends)`);
+  q(`create or replace view h_ex_view as select * from h_ex`);
+  q(`create sequence if not exists h_ex_seq`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_ex'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'pg_largeobject'", "'h_ex_ends'", "'h_ex_seq'", "'h_ex_view'", "'h_ex_parted'", "'h_ex_part'", `'${toast}'`, "'kyber.proxies'", "'kyber.connections'", "'kyber.expirations'"]) {
+    const table = rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`;
+    for (const c of ["null", "''", "'ends'", "'local'", "'n'", "'t'", "'xmin'", "'ctid'", "'tableoid'", "'nope'", `'${"x".repeat(100)}'`, "'........pg.dropped.2........'", "'expires_at'"]) q(`select kyber.expiry(${table}, ${c}::name)`);
+    q(`select kyber.expiry(${table})`);
+  }
+  q(`create temp table h_ex_temp (ends timestamptz); create index on h_ex_temp (ends); select kyber.expiry('h_ex_temp', 'ends'); select kyber.expiry('pg_temp.h_ex_temp')`);
+  q(`drop view if exists h_ex_view; drop sequence if exists h_ex_seq`);
+  must(!q(`select kyber.expiry('h_ex', 'ends')`, { user: "h_m" }).ok, "a role that does not own the table");
+  must(!q(`delete from kyber.expirations`, { user: "h_m" }).ok, "a role writing kyber.expirations itself");
+  must(!q(`insert into kyber.proxies (token_hash, lapse, expires_at) values ('\\x00', '1 day', 'infinity')`, { user: "h_m" }).ok, "a role writing kyber.proxies itself");
+  must(!q(`select kyber.expiry('kyber.proxies', 'expires_at')`).ok, "kyber's own table");
+  must(first(`select kyber.expiry('h_ex', 'ends')`).includes("cannot call kyber's own functions"), "kyber.expiry inside a live query");
+  must(first(`select kyber.connection_id()`, { settings: ["kyber.connection", "x"] }).includes("cannot call kyber's own functions"), "kyber.connection_id inside a live query");
+  // Lapses and tokens: extremes, empty, long, not hex, and a stored hash passed as a token.
+  const opened: string[] = [];
+  for (const lapse of ["null", "'0'", "'1 second'", "'1 day'", "'1 day 1 microsecond'", "'-1 s'", "'infinity'", "'-infinity'", "'1 mon'", "'178000000 years'"]) {
+    const r = q(`select kyber.open_proxy(${lapse}::interval)`);
+    if (r.ok && r.out) opened.push(r.out);
+  }
+  const proxy = q(`select kyber.open_proxy('1 day')`).out;
+  must(/^[0-9a-f]{64}$/.test(proxy), `open_proxy: ${proxy.slice(0, 80)}`);
+  const conn = q(`select token from kyber.open_connection('${proxy}')`).out;
+  const hash = q(`select encode(token_hash, 'hex') from kyber.proxies limit 1`).out;
+  for (const t of ["null", "''", "'x'", `'${"a".repeat(200000)}'`, "'\u00e9'", `'${hash}'`, `'${proxy.toUpperCase()}'`, `'${proxy} '`]) {
+    q(`select kyber.renew_proxy(${t}); select * from kyber.open_connection(${t}); select kyber.close_connection(${t}); select kyber.close_proxy(${t})`);
+    q(`select set_config('kyber.connection', coalesce(${t}, ''), false); select kyber.connection_id()`);
+  }
+  must(q(`set kyber.connection = '${conn}'; select kyber.connection_id() is not null`).out === "t", "the connection's own token");
+  q(`select kyber.renew_proxy('${proxy}')`, { user: "h_m" });
+  q(`select * from kyber.open_connection('${proxy}')`, { user: "h_m" });
+  // Rows expiring under DDL: a rename, a refused retype, a column dropped in the transaction that wrote rows, a table dropped while the sweeper reads it.
+  q(`select kyber.expiry('h_ex', 'ends')`);
+  q(`insert into h_ex select g, now() - interval '1 second' * (g % 3), null, g, 'x' from generate_series(1, 5000) g on conflict (id) do update set ends = excluded.ends`);
+  q(`alter table h_ex rename column ends to ends2`);
+  must(!q(`alter table h_ex alter column ends2 type timestamp`).ok, "a retype of the column rows expire by");
+  q(`begin; insert into h_ex values (-1, now()) on conflict do nothing; alter table h_ex drop column ends2; commit`);
+  must(q(`select count(*) from kyber.expirations where relid = 'h_ex'::regclass`).out === "0", "a dropped column's expiry left behind");
+  q(`select kyber.expiry('h_ex_parted', 'ends'); insert into h_ex_parted select g % 10, now() from generate_series(1, 2000) g`);
+  await sleep(200);
+  q(`begin; insert into h_ex_parted values (1, now()); drop table h_ex_parted cascade; commit`);
+  // Proxies by the hundred, lapsing at once, each with connections and rows that cascade.
+  q(`create table if not exists h_ex_rows (c uuid references kyber.connections (id) on delete cascade, v int)`);
+  q(`do $$ declare p text; begin for i in 1..200 loop p := kyber.open_proxy('1 second'); insert into h_ex_rows select (select id from kyber.open_connection(p)), g from generate_series(1, 5) g; end loop; end $$`);
+  for (let i = 0; i < 100 && q(`select count(*) from kyber.proxies where lapse = '1 second'`).out !== "0"; i++) await sleep(100);
+  must(q(`select count(*) from kyber.proxies where lapse = '1 second'`).out === "0", "proxies left after their lapse");
+  must(q(`select count(*) from h_ex_rows`).out === "0", "rows left after their connections lapsed");
+  // Closed, so that no later case meets this database's sweeper.
+  for (const token of [proxy, ...opened]) q(`select kyber.close_proxy('${token}')`);
+  must(q(`select count(*) from kyber.expirations where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's expiry left behind");
+  q(`drop table if exists h_ex, h_ex_rows`);
+  must(q(`select (select count(*) from kyber.proxies) + (select count(*) from kyber.expirations where relid <> 'kyber.proxies'::regclass)`).out === "0", "something left to expire");
+});
 test("client mode's functions are gone", () => {
   for (const s of ["select kyber.capture_begin()", "select kyber.capture_end(null, null)", "select kyber.capture_reset()", "select kyber.watch('s', '1', 'A')", "select kyber.unwatch('s', '1')"]) {
     const r = q(s);
@@ -958,7 +1020,9 @@ test("no replication slot to be had: a refusal with the reason, and it works onc
   must(first("select 1 as again").includes('"rows"'), "after the slots came back");
 });
 test("every background worker slot taken: a refusal with the reason, and it works once one is free", () => {
-  restartServer({ max_worker_processes: "1", max_parallel_workers: "0", max_logical_replication_workers: "0" });
+  // Preloaded, kyber's launcher holds one more for the server.
+  const launcher = Number(q(`select count(*) from pg_stat_activity where backend_type = 'kyber launcher'`).out);
+  restartServer({ max_worker_processes: String(1 + launcher), max_parallel_workers: "0", max_logical_replication_workers: "0" });
   try {
     must(first("select 1 as one_worker").includes('"rows"'), "one worker, in one database");
     q(`drop database if exists h_w2 with (force)`, { db: "postgres" });

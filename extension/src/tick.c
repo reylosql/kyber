@@ -663,12 +663,15 @@ check_table(Oid relid)
 	ReleaseSysCache(tuple);
 }
 
-/* Runs one statement on kyber.loss_windows as its owner, the only role that may write it, under a fixed search_path. Returns false where the table is gone. */
-static bool
-write_windows(const char *sql, int nargs, Oid *types, Datum *values)
+/*
+ * Runs one statement on one of kyber's tables as that table's owner, the only role that may write it,
+ * under a fixed search_path (sweep.c's tables too). Returns false where the table is gone.
+ */
+bool
+kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values)
 {
 	Oid			ns = get_namespace_oid("kyber", true);
-	Oid			relid = OidIsValid(ns) ? get_relname_relid("loss_windows", ns) : InvalidOid;
+	Oid			relid = OidIsValid(ns) ? get_relname_relid(table, ns) : InvalidOid;
 	Relation	rel;
 	Oid			save_userid;
 	int			save_sec_context;
@@ -686,7 +689,7 @@ write_windows(const char *sql, int nargs, Oid *types, Datum *values)
 		elog(ERROR, "kyber: SPI_connect failed");
 	ret = SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0);
 	if (ret < 0)
-		elog(ERROR, "kyber: writing kyber.loss_windows failed: %s", SPI_result_code_string(ret));
+		elog(ERROR, "kyber: writing kyber.%s failed: %s", table, SPI_result_code_string(ret));
 	SPI_finish();
 	AtEOXact_GUC(true, save_nestlevel);
 	SetUserIdAndSecContext(save_userid, save_sec_context);
@@ -739,14 +742,14 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 		Oid			types[] = {OIDOID, INTERVALOID};
 		Datum		values[] = {ObjectIdGetDatum(relid), PG_GETARG_DATUM(1)};
 
-		(void) write_windows("insert into kyber.loss_windows (relid, loss_window) values ($1::regclass, $2) on conflict (relid) do update set loss_window = excluded.loss_window", 2, types, values);
+		(void) kyber_write_as_owner("loss_windows", "insert into kyber.loss_windows (relid, loss_window) values ($1::regclass, $2) on conflict (relid) do update set loss_window = excluded.loss_window", 2, types, values);
 	}
 	else
 	{
 		Oid			types[] = {OIDOID};
 		Datum		values[] = {ObjectIdGetDatum(relid)};
 
-		(void) write_windows("delete from kyber.loss_windows where relid = $1::regclass", 1, types, values);
+		(void) kyber_write_as_owner("loss_windows", "delete from kyber.loss_windows where relid = $1::regclass", 1, types, values);
 	}
 	/* Every backend reads the table's window again once this commits. */
 	CacheInvalidateRelcacheByRelid(relid);
@@ -757,15 +760,19 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 	PG_RETURN_INTERVAL_P(result);
 }
 
-PG_FUNCTION_INFO_V1(kyber_forget_loss_windows);
+PG_FUNCTION_INFO_V1(kyber_forget_dropped);
 
-/* An event trigger on sql_drop: a dropped table's window goes with it, so that a table that later takes its OID does not take its window. */
+/*
+ * An event trigger on sql_drop: a dropped table's loss window and expiry go with it, so that a table
+ * that takes its OID later takes neither, and a dropped column's expiry.
+ */
 Datum
-kyber_forget_loss_windows(PG_FUNCTION_ARGS)
+kyber_forget_dropped(PG_FUNCTION_ARGS)
 {
 	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
-		ereport(ERROR, (errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED), errmsg("kyber.forget_loss_windows is called as an event trigger only")));
+		ereport(ERROR, (errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED), errmsg("kyber.forget_dropped is called as an event trigger only")));
 	/* Gone where the drop was of kyber itself, or of its schema. */
-	(void) write_windows("delete from kyber.loss_windows w using pg_event_trigger_dropped_objects() d where d.classid = 'pg_class'::regclass and d.objsubid = 0 and w.relid = d.objid", 0, NULL, NULL);
+	(void) kyber_write_as_owner("loss_windows", "delete from kyber.loss_windows w using pg_event_trigger_dropped_objects() d where d.classid = 'pg_class'::regclass and d.objsubid = 0 and w.relid = d.objid", 0, NULL, NULL);
+	(void) kyber_write_as_owner("expirations", "delete from kyber.expirations e using pg_event_trigger_dropped_objects() d where d.classid = 'pg_class'::regclass and (d.objsubid = 0 or e.attname = d.address_names[3]) and e.relid = d.objid", 0, NULL, NULL);
 	PG_RETURN_NULL();
 }

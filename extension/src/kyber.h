@@ -128,6 +128,11 @@ extern void kyber_refuse_in_worker(void);
 /* tick.c: loss windows, and the flusher that keeps them */
 extern void kyber_tick_init(void);
 extern void kyber_tick_json(StringInfo s);
+extern bool kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values);
+
+/* sweep.c: expiry by time, the launcher and each database's sweeper */
+extern void kyber_sweep_init(void);
+extern void kyber_sweep_json(StringInfo s);
 
 /* delivery.c: each client's channel and what waits there, in shared memory */
 

@@ -38,7 +38,7 @@ Postgres's own settings matter too:
 | Setting | Why |
 | --- | --- |
 | `wal_level = logical` | Needed before Postgres 19. Postgres 19 switches logical WAL on at the first live query |
-| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server |
+| `max_worker_processes`, `max_replication_slots` | Each database with live queries takes one worker and one slot, beside what the server uses them for otherwise. A live query past either limit gets an error naming it. [Loss windows](#loss-windows) take one more worker for the server, and [expiry](#expiry-and-connections) one for the server and one for each database with something to expire |
 | `max_slot_wal_keep_size` | Bounds the WAL the worker's slot may hold back. Without it, a worker that falls far behind holds WAL until the disk is full. Past it, the worker ends, and every live query in its database subscribes again |
 
 ## Access to live queries
@@ -191,6 +191,20 @@ SELECT kyber.loss_window('cursors', '50 ms');
 - **What it takes:** the preload, and one of `max_worker_processes` for the flusher from the first such commit on.
 - **Failover:** a synchronous standby is not waited for either, so a failover can lose up to a window of commits.
 
+## Expiry and connections
+
+A table's rows can be deleted at the time in one of their columns, and rows that belong to one of the app's clients can end with it ([the rules](../extension/README.md#expiry-and-connections)).
+
+```sql
+SELECT kyber.expiry('sessions', 'expires_at');
+```
+
+- **How soon:** within `kyber.sweep_interval` (100 ms) of a row's time, while the sweeper keeps up. A connection's rows go within its proxy's lapse and a sweep of the process dying.
+- **What it takes:** the preload; a launcher, one of `max_worker_processes` for the server; and a sweeper, one more, in each database with something to expire. With none free, the server's log says so once a minute, and rows stay until one is.
+- **What it costs:** one delete a sweep for each table, each in its own transaction, through the index on the column. Live queries see each delete as a commit.
+- **Locks and refusals:** a table locked for more than a second is passed over until the next sweep, and a row a foreign key or a trigger holds stays while the others go. Either is in the server's log, once a minute per table. DDL that needs the database to itself, such as `DROP DATABASE`, stops its sweeper first.
+- **A standby:** its rows go as the primary deletes them. Expiry is set on the primary.
+
 ## On a standby
 
 From Postgres 16, live queries can run on a physical standby instead of the primary. The worker, its slot and its memory then live on the standby, and a crash of the worker restarts the standby rather than the primary.
@@ -287,6 +301,7 @@ The fields to watch:
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
+| `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
 
 [The extension's README](../extension/README.md) lists every field. The view `pg_stat_activity` shows the statement the worker is running, under `backend_type = 'kyber worker'`, and `pg_cancel_backend` on the worker ends that run and its live query.
 
