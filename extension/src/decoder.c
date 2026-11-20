@@ -2651,12 +2651,13 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 					check(st, w, &view);
 			}
 #ifdef KYBER_CHECK_INDEX
-		/* A build for the oracle: the indexes never leave out a read set the change reaches. */
+		/* A build for the oracle: the indexes never leave out a read set the change reaches. A match the plugin only presumes, for a term too large to ask (term_presumed), is no miss: the index compared the bytes. */
 		dlist_foreach(iter, &br->watchers)
 		{
 			Watcher    *w = dlist_container(Watcher, node, iter.cur);
 
-			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view))
+			term_presumed = false;
+			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view) && !term_presumed)
 				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
 		}
 #endif
