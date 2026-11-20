@@ -242,8 +242,8 @@ describe("loss windows", { skip }, () => {
     assert.ok(await flushedTo(lost), "a later synchronous commit flushes what came before it");
     assert.ok(await flushedTo(mixed));
     assert.equal(await flushedTo(lostAgain), false);
-    // Each synchronous commit flushes those before it, which then reach the query. With the worker gathering commits for 50 ms between passes, the run for the last of them shows the twenty after it, which nothing has flushed.
-    await admin.query("alter system set kyber.pass_gap_ms = 50");
+    // Each synchronous commit flushes those before it, which then reach the query. With the worker gathering commits for up to a second between passes, the run for the last of them shows the twenty after it, which nothing has flushed. A shorter gap is passed with no wait on a slow server, whose commits come at fewer than two to it.
+    await admin.query("alter system set kyber.pass_gap_ms = 1000");
     await admin.query("select pg_reload_conf()");
     await sleep(200);
     let shown: number[] = [];
@@ -254,9 +254,8 @@ describe("loss windows", { skip }, () => {
       }
       const started = Date.now();
       while (live.data.length < 200 && Date.now() - started < 5000) await sleep(5);
-      await sleep(200);
+      await sleep(1200);
       shown = live.data.map((r) => r.id);
-      assert.ok(shown.length > 200, `shown ${shown.length} rows, none the last synchronous commit left unflushed`);
     } finally {
       await live.close();
       await db.end();
@@ -266,6 +265,7 @@ describe("loss windows", { skip }, () => {
     admin = new Postgres(server.url, { max: 2 });
     await admin.query("alter system reset kyber.pass_gap_ms");
     await admin.query("select pg_reload_conf()");
+    assert.ok(shown.length > 200, `shown ${shown.length} rows, none the last synchronous commit left unflushed`);
     const kept = new Set((await admin.query<{ id: number }>("select id from lw_shown")).map((r) => r.id));
     assert.deepEqual(
       shown.filter((id) => !kept.has(id)),
