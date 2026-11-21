@@ -671,7 +671,7 @@ kyber_flusher_main(Datum arg)
 			{
 				if (pg_atomic_compare_exchange_u64(&ticks->deadline, &deadline, NO_DEADLINE) && !RecoveryInProgress())
 				{
-					XLogFlush(GetXLogInsertEndRecPtr());
+					XLogFlush(kyber_insert_end());
 					pg_atomic_fetch_add_u64(&ticks->flushes, 1);
 					/* Live queries read only flushed WAL, so what was just flushed is theirs to read now. */
 					kyber_worker_wake_all();

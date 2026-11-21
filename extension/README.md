@@ -168,6 +168,17 @@ When a transaction's rows cannot wait in shared memory, its commit reaches every
 - Past `kyber.tracked_memory` across the server (64 MB by default, reloadable), or past 4,096 transactions waiting, whose places take 224 kB at startup
 - A prepared transaction
 
+### On a managed host
+
+A host that runs Postgres for its users can let a role that is not a superuser create the extension. The host does the rest of the install:
+
+- installs the files, built against its own Postgres; live queries need no preload;
+- marks the control file `trusted = true`, or lists `kyber` where its own tooling does (Supabase's `supautils.privileged_extensions`);
+- sets `wal_level = logical` before Postgres 19, and leaves room in `max_worker_processes` and `max_replication_slots` for one of each per database with live queries;
+- grants the role that runs a database the limits a superuser sets otherwise: `GRANT SET ON PARAMETER kyber.rerun_timeout, kyber.rerun_max_share, kyber.max_result_rows, kyber.max_result_bytes TO <role>` from Postgres 15, or `kyber.*` in Supabase's `supautils.privileged_role_allowed_configs`. A role holding them can raise its own.
+
+The install script makes schema `kyber` itself and refuses one that is there already, so whoever runs `CREATE EXTENSION`, its functions sit in a schema no other role owns.
+
 ## Upgrading and uninstalling
 
 Nothing of the worker outlives it: its slot is temporary, so a stopped server has none, and what a crash leaves goes at the next start.

@@ -123,6 +123,7 @@ extern void kyber_types_changed(TransactionId xid);
 extern void kyber_worker_init(void);
 extern void kyber_worker_wake(Oid dboid, bool sweep);
 extern void kyber_worker_wake_all(void);
+extern XLogRecPtr kyber_insert_end(void);
 extern void kyber_refuse_in_worker(void);
 extern bool kyber_is_worker(void);
 extern bool kyber_worker_running(void);

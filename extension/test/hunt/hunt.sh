@@ -7,7 +7,8 @@
 #
 # HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20), HUNT_FUZZ_ROUNDS (10) and HUNT_HISTORY_SEEDS (as many as HUNT_FUZZ_SEEDS) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
 # server that does not preload kyber. HUNT_FUZZ_SEED (1) is the first seed of the fuzz part, to run a stretch of seeds again. HUNT_SETTINGS adds server
-# settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. Exits nonzero on any finding.
+# settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. HUNT_CORPUS_COMPARE=0 runs the corpus
+# without holding each live result against a fresh run. Exits nonzero on any finding.
 set -uo pipefail
 version="${1:?a Postgres version, as 18.6}"
 work="${2:?a work directory}"
@@ -35,10 +36,13 @@ hold() {
   [ -n "${HUNT_MAX_LOAD:-}" ] || return 0
   while [ "$(uptime | sed -E 's/.*load averages?: *([0-9]+).*/\1/')" -gt "$HUNT_MAX_LOAD" ]; do /bin/sleep 30; done
 }
+# HUNT_ONLY names the parts to run, as a regular expression, for a part to run again. HUNT_SKIP names parts to leave out.
+wanted() {
+  { [ -z "${HUNT_ONLY:-}" ] || [[ "$1" =~ $HUNT_ONLY ]]; } && ! { [ -n "${HUNT_SKIP:-}" ] && [[ "$1" =~ $HUNT_SKIP ]]; }
+}
 check() { # name, then the command: its output goes to <name>.log
   local name="$1"; shift
-  # HUNT_ONLY names the parts to run, as a regular expression, for a part to run again.
-  if [ -n "${HUNT_ONLY:-}" ] && ! [[ "$name" =~ $HUNT_ONLY ]]; then return; fi
+  wanted "$name" || return 0
   hold
   step "$name"
   if "$@" > "$results/$name.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/$name.log" | tee -a "$results/summary.txt"; fail=1; fi
@@ -53,7 +57,6 @@ if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
 psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
 IFS=';' read -ra settings <<< "${HUNT_SETTINGS:-}"
-# An empty array is unbound to bash 3.2, macOS's, under set -u.
 for setting in ${settings[@]+"${settings[@]}"}; do
   name="$(printf '%s' "${setting%%=*}" | tr -d ' ')"
   [ -n "$name" ] || continue
@@ -66,14 +69,15 @@ log="/tmp/kyber-cluster-$port.log"
 url="postgres://postgres@127.0.0.1:$port/postgres"
 
 check regress make -C "$work/ext-$version" installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres
-if [ -z "${HUNT_ONLY:-}" ] || [[ driver =~ $HUNT_ONLY ]]; then
+if wanted driver; then
   hold
   step "driver suite, with the oracle"
   if (cd "$root/kybersql" && KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$log" KYBER_ORACLE=3 nub_ run test) > "$results/driver.log" 2>&1; then echo "  pass" | tee -a "$results/summary.txt"; else echo "  FAIL, see $results/driver.log" | tee -a "$results/summary.txt"; fail=1; fi
 fi
 corpus=(--bin "$bin" --port "$port" --log "$log" --source "$work/src/postgresql-$version" --libdir "$work/build-$version/src/test/regress" --contrib)
-check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --compare --out "$results/corpus"
-check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --compare --out "$results/corpus-untemp"
+[ "${HUNT_CORPUS_COMPARE:-1}" = 0 ] || corpus+=(--compare)
+check corpus nub_ "$here/corpus.ts" "${corpus[@]}" --out "$results/corpus"
+check corpus-untemp nub_ "$here/corpus.ts" "${corpus[@]}" --untemp --out "$results/corpus-untemp"
 check hostile nub_ "$here/hostile.ts" --bin "$bin" --port "$port" --log "$log" --out "$results/hostile.md" --big
 check delta nub_ "$here/delta.ts" --url "$url" --bin "$bin" --out "$results/delta.json"
 check soak env SOAK_PG="$url" SOAK_SECONDS="${HUNT_SOAK_SECONDS:-300}" KYBERSQL="$root/kybersql/src/index.ts" env -u NODE_COMPAT nub "$here/soak.ts"
