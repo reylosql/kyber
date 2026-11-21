@@ -2216,7 +2216,8 @@ write_one(Applied *a)
 {
 	ApplyTable *t = a->table;
 	Datum		params[MaxHeapAttributeNumber];
-	char		nulls[MaxHeapAttributeNumber];
+	/* Zeroed for GCC, which cannot tell that each plan reads only what its loop fills. */
+	char		nulls[MaxHeapAttributeNumber] = {0};
 	int			i;
 	int			ret;
 
