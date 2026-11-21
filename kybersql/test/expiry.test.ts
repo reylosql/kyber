@@ -440,6 +440,23 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("the stuck proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
   });
 
+  test("a deadlock between the sweeper and a client's statement ends the sweeper's delete, not the statement", async () => {
+    await admin.query("create table ex_dropped (connection_id uuid references kyber.connections (id))");
+    // The sweeper's delete holds kyber.connections half a second before it checks the foreign key: the DROP below waits first, as it did once on a slow runner.
+    await admin.query("create function public.ex_slow() returns trigger language plpgsql as $$ begin perform pg_sleep(0.5); return old; end $$");
+    await admin.query("create trigger ex_slow before delete on kyber.connections for each row execute function public.ex_slow()");
+    try {
+      const [{ token }] = (await admin.query<{ token: string }>("select kyber.open_proxy('1 second') as token")) as [{ token: string }];
+      await admin.query("insert into ex_dropped select id from kyber.open_connection($1)", [token]);
+      await until("the sweeper in the lapsed proxy's delete", 5000, async () => (await admin.query("select 1 from pg_stat_activity where backend_type = 'kyber sweeper' and wait_event = 'PgSleep'")).length > 0);
+      await admin.query("drop table ex_dropped");
+    } finally {
+      await admin.query("drop trigger if exists ex_slow on kyber.connections");
+      await admin.query("drop function if exists public.ex_slow()");
+    }
+    await until("the proxy lapsed once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
+  });
+
   test("a restart: the launcher asks every database, and its sweeper deletes what expires, with no commit to ask for it", async () => {
     const db = await database("ex_restart");
     await db.query("create table t (id int, ends timestamptz)");

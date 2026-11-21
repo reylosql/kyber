@@ -215,7 +215,7 @@ SELECT kyber.expiry('sessions', 'expires_at');
 - **How soon:** within `kyber.sweep_interval` (100 ms) of a row's time, while the sweeper keeps up. A connection's rows go within its proxy's lapse and a sweep of the process dying.
 - **What it takes:** the preload; a launcher, one of `max_worker_processes` for the server; and a sweeper, one more, in each database with something to expire. With none free, the server's log says so once a minute, and rows stay until one is.
 - **What it costs:** one delete a sweep for each table, each in its own transaction, through the index on the column. Live queries see each delete as a commit.
-- **Locks and refusals:** a table locked for more than a second is passed over until the next sweep, and a row a foreign key or a trigger holds stays while the others go. Either is in the server's log, once a minute per table. DDL that needs the database to itself, such as `DROP DATABASE`, stops its sweeper first.
+- **Locks and refusals:** a table locked for more than a second is passed over until the next sweep. In a deadlock with a client's statement, the sweeper gives way. A row a foreign key or a trigger holds stays while the others go. Either is in the server's log, once a minute per table. DDL that needs the database to itself, such as `DROP DATABASE`, stops its sweeper first.
 - **A standby:** its rows go as the primary deletes them. Expiry is set on the primary.
 
 ## Unlogged tables

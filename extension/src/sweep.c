@@ -1208,6 +1208,15 @@ kyber_sweeper_main(Datum arg)
 #endif
 	/* A table locked for long is passed over until the next sweep, not waited on, so that the others are swept. */
 	SetConfigOption("lock_timeout", "1000", PGC_SUSET, PGC_S_OVERRIDE);
+
+	/*
+	 * A deadlock with a client's statement is broken here, not there: the sweeper checks for one 1 ms
+	 * into a wait, against a client's second, and the delete or write that gives way is tried again at
+	 * the next sweep. One the sweeper waited on first is broken by its lock_timeout, before the
+	 * client's check. A DROP TABLE of a table whose foreign key holds a lapsed proxy's connection met
+	 * the sweeper's check of that key, and the DROP was the one ended.
+	 */
+	SetConfigOption("deadlock_timeout", "1", PGC_SUSET, PGC_S_OVERRIDE);
 	sweep_cxt = AllocSetContextCreate(TopMemoryContext, "kyber sweeper", ALLOCSET_DEFAULT_SIZES);
 	/* A cancel ends the delete it meets and nothing else: outside one, it waits. */
 	HOLD_CANCEL_INTERRUPTS();

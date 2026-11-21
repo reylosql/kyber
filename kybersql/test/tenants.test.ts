@@ -376,7 +376,8 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
   });
 
   test("kyber.log_standby_snapshot writes nothing with no standby to hear it", async () => {
-    await fresh();
+    // The WAL measured is the server's: autovacuum, working through the databases the last test made, would write in it.
+    await fresh({ autovacuum: "off" });
     const bad = open("bad", "victim");
     const before = (await bad.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn"))[0]!.lsn;
     await bad.query("select count(kyber.log_standby_snapshot()) from generate_series(1, 2000)");
