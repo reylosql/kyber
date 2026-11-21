@@ -530,6 +530,13 @@ reset_xact(void)
 	xact_sets_sync = false;
 }
 
+/* Whether this transaction wrote a table with a loss window: if it commits without its flush, the flusher flushes it by the window's deadline. */
+bool
+kyber_tick_windowed(void)
+{
+	return xact_window > 0;
+}
+
 /*
  * Registered after the worker's commit callback, so that it runs first: the worker counts a commit
  * that did not wait for its flush by the setting this one leaves. The setting is local to the

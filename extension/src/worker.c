@@ -63,6 +63,7 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "access/xlog_internal.h"
 #include "access/xlogreader.h"
 #if PG_VERSION_NUM >= 150000
 #include "access/xlogrecovery.h"
@@ -326,7 +327,9 @@ typedef struct KyberDb
 	double		run_ms;			/* what the runs counted in `reruns` took, in milliseconds */
 	double		run_wait_ms;	/* and how long their charges put their queries off for */
 	pg_atomic_uint64 async_started;	/* transactions about to commit with synchronous_commit off, whose record can be visible before it is flushed */
-	pg_atomic_uint64 async_done;	/* those that have committed */
+	pg_atomic_uint64 async_done;	/* those that have committed, or failed after their pre-commit */
+	pg_atomic_uint64 unbounded_started;	/* of those, the ones that wrote no table with a loss window, whose flush only the WAL writer would bring */
+	pg_atomic_uint64 unbounded_done;	/* and those of them that have ended */
 	int32		ndelta;			/* queries on the delta path */
 	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
 	uint64		delta_checks;	/* runs that held a built result against a real one */
@@ -404,6 +407,8 @@ init_shared(KyberShared *s)
 		/* Counted for the server's life, whichever database holds the slot: a probe compares them, never reads them alone. */
 		pg_atomic_init_u64(&s->dbs[i].async_started, 0);
 		pg_atomic_init_u64(&s->dbs[i].async_done, 0);
+		pg_atomic_init_u64(&s->dbs[i].unbounded_started, 0);
+		pg_atomic_init_u64(&s->dbs[i].unbounded_done, 0);
 		pg_atomic_init_u64(&s->dbs[i].request_bytes, 0);
 	}
 }
@@ -2355,11 +2360,22 @@ wake_callback(XactEvent event, void *arg)
 {
 	static KyberDb *commit_db = NULL;
 	static uint64 commit_claims = 0;
+	static KyberDb *counted_db = NULL;
+	static bool counted_unbounded = false;
 	uint64		claims;
 	int			i;
 
 	if (shared == NULL || my_db != NULL)
 		return;
+	/* A transaction counted at its pre-commit is counted done however it ends, so that the worker waits on no commit that never comes. */
+	if ((event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT) && counted_db != NULL)
+	{
+		pg_atomic_fetch_add_u64(&counted_db->async_done, 1);
+		if (counted_unbounded)
+			pg_atomic_fetch_add_u64(&counted_db->unbounded_done, 1);
+		counted_db = NULL;
+		counted_unbounded = false;
+	}
 	if (event != XACT_EVENT_COMMIT && event != XACT_EVENT_PRE_COMMIT)
 		return;
 	if (!TransactionIdIsValid(GetTopTransactionIdIfAny()))
@@ -2378,9 +2394,20 @@ wake_callback(XactEvent event, void *arg)
 	{
 		Latch	   *latch = commit_db->latch;
 
-		/* A commit record a synchronous commit wrote is flushed before it is visible; one with this off is not. The counts tell the worker when it must flush for itself. */
-		if (synchronous_commit == SYNCHRONOUS_COMMIT_OFF)
-			pg_atomic_fetch_add_u64(event == XACT_EVENT_PRE_COMMIT ? &commit_db->async_started : &commit_db->async_done, 1);
+		/*
+		 * A commit record a synchronous commit wrote is flushed before it is visible; one with this off
+		 * is not. The counts tell the worker when it must flush for itself: before a batch's runs, for
+		 * every such commit, and at its next pass for one with no loss window, whose flusher would
+		 * otherwise be the WAL writer.
+		 */
+		if (event == XACT_EVENT_PRE_COMMIT && synchronous_commit == SYNCHRONOUS_COMMIT_OFF)
+		{
+			counted_db = commit_db;
+			counted_unbounded = !kyber_tick_windowed();
+			pg_atomic_fetch_add_u64(&commit_db->async_started, 1);
+			if (counted_unbounded)
+				pg_atomic_fetch_add_u64(&commit_db->unbounded_started, 1);
+		}
 		if (event == XACT_EVENT_COMMIT && latch)
 			SetLatch(latch);
 	}
@@ -2865,14 +2892,15 @@ snapshot_shows(LiveQuery *q, TransactionId xid)
 
 /* A 32-bit xid as pg_current_xact_id() prints it. */
 static void
-append_full_xid(StringInfo s, TransactionId xid)
+append_full_xid(StringInfo s, TransactionId xid, FullTransactionId next)
 {
-	FullTransactionId next = ReadNextFullTransactionId();
 	uint64		epoch = EpochFromFullTransactionId(next);
 
 	if (xid > XidFromFullTransactionId(next) && epoch > 0)
 		epoch--;
-	appendStringInfo(s, "\"" UINT64_FORMAT "\"", (epoch << 32) | xid);
+	appendStringInfoChar(s, '"');
+	kyber_append_uint(s, (epoch << 32) | xid);
+	appendStringInfoChar(s, '"');
 }
 
 /*
@@ -2992,6 +3020,35 @@ read_worker_page(XLogReaderState *state, XLogRecPtr targetPagePtr, int reqLen, X
 {
 	if (!in_recovery && targetPagePtr + reqLen > flush_ptr())
 		XLogFlush(Min(targetPagePtr + reqLen, GetXLogInsertEndRecPtr()));
+#if PG_VERSION_NUM >= 170000
+	/*
+	 * The page the flushed WAL ends in is read again at every pass, as it fills. From 17 Postgres
+	 * copies it from its WAL buffers, where it was just written, rather than from its file: up to
+	 * what is flushed, on the timeline the reader's earlier pages settled (none on a standby, where
+	 * WALReadFromBuffers declines), and only whole, the file being the answer otherwise.
+	 *
+	 * The reader takes a page it is given as one of the segment it names, and reads the next from
+	 * its file by the segment it keeps open, which only WALRead moves on. A page from the buffers in
+	 * another segment closes that file, or the next read from a file would take a page of the last
+	 * segment for one of this.
+	 */
+	if (!in_recovery)
+	{
+		XLogRecPtr	upto = flush_ptr();
+
+		if (targetPagePtr + reqLen <= upto && targetPagePtr + XLOG_BLCKSZ > upto)
+		{
+			Size		count = upto - targetPagePtr;
+
+			if (WALReadFromBuffers(cur_page, targetPagePtr, count, state->currTLI) == count)
+			{
+				if (state->seg.ws_file >= 0 && !XLByteInSeg(targetPagePtr, state->seg.ws_segno, state->segcxt.ws_segsize))
+					state->routine.segment_close(state);
+				return (int) count;
+			}
+		}
+	}
+#endif
 	return read_local_xlog_page(state, targetPagePtr, reqLen, targetRecPtr, cur_page);
 }
 
@@ -3201,13 +3258,38 @@ decode_to(XLogRecPtr end)
 	}
 }
 
+static uint64 unbounded_flushed = 0;
+
+/*
+ * Flushes an asynchronous commit with no loss window, which woke the worker when it committed:
+ * decoding reads only flushed WAL, and the WAL writer would bring it up to wal_writer_delay later.
+ * One flush covers every such commit done by then, so it comes once a pass, as a group commit, and
+ * kyber.pass_gap_ms trades its latency for fewer. A commit to a table with a loss window is the
+ * flusher's, by its deadline.
+ */
+static void
+flush_unbounded_commits(void)
+{
+	uint64		done;
+
+	if (in_recovery || pg_atomic_read_u64(&my_db->unbounded_started) == unbounded_flushed)
+		return;
+	done = pg_atomic_read_u64(&my_db->unbounded_done);
+	XLogFlush(GetXLogInsertEndRecPtr());
+	unbounded_flushed = done;
+}
+
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
 static void
 decode_available(void)
 {
-	XLogRecPtr	end = flush_ptr();
-	bool		reads = dctx->reader->EndRecPtr < end;
+	XLogRecPtr	end;
+	bool		reads;
 	bool		mixed;
+
+	flush_unbounded_commits();
+	end = flush_ptr();
+	reads = dctx->reader->EndRecPtr < end;
 
 	xid_near = U64FromFullTransactionId(ReadNextFullTransactionId());
 	if (catalog_moved)
@@ -4856,6 +4938,26 @@ read_role_settings(void)
 	return changed;
 }
 
+/*
+ * Whether a setting already reads as this value, which setting it would only repeat: a client sends the zone and DateStyle the server reported to it, which are most often the worker's own, and setting the zone looks it up and checks it each time. A value written otherwise than the setting shows it is set.
+ */
+static bool
+setting_reads(const char *name, const char *value)
+{
+#if PG_VERSION_NUM >= 160000
+	struct config_generic *g = find_option(name, false, true, DEBUG1);
+	const char *current;
+
+	/* A real number shows rounded, so one that shows as this value may hold another. Before Postgres 16 the type cannot be read, and every setting is set. */
+	if (g == NULL || g->vartype == PGC_REAL)
+		return false;
+	current = GetConfigOption(name, true, false);
+	return current != NULL && value[0] != '\0' && strcmp(current, value) == 0;
+#else
+	return false;
+#endif
+}
+
 /* As a login does: a value no longer valid is passed over, where a login warns, and the run goes on. */
 static void
 apply_role_settings(Oid role)
@@ -4866,7 +4968,8 @@ apply_role_settings(Oid role)
 	if (rs == NULL)
 		return;
 	for (lc = list_head(rs->settings); lc; lc = lnext(rs->settings, lnext(rs->settings, lc)))
-		(void) set_config_option(lfirst(lc), lfirst(lnext(rs->settings, lc)), PGC_SUSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, DEBUG1, false);
+		if (!setting_reads(lfirst(lc), lfirst(lnext(rs->settings, lc))))
+			(void) set_config_option(lfirst(lc), lfirst(lnext(rs->settings, lc)), PGC_SUSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, DEBUG1, false);
 }
 
 /*
@@ -4882,7 +4985,7 @@ apply_settings(LiveQuery *q)
 	apply_role_settings(InvalidOid);
 	apply_role_settings(q->role);
 	for (i = 0; i + 1 < q->nsettings; i += 2)
-		if (q->settings[i] && q->settings[i + 1] && !setting_stays_the_workers(q->settings[i]))
+		if (q->settings[i] && q->settings[i + 1] && !setting_stays_the_workers(q->settings[i]) && !setting_reads(q->settings[i], q->settings[i + 1]))
 			(void) set_config_option(q->settings[i], q->settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 	/*
 	 * As with a timeout, a subscriber's settings can only tighten: this one process is every subscriber's, and one run in progress is outside kyber.max_worker_memory.
@@ -5469,13 +5572,14 @@ txids_json(StringInfo s, List *txids)
 {
 	ListCell   *lc;
 	bool		first = true;
+	FullTransactionId next = ReadNextFullTransactionId();
 
 	appendStringInfoString(s, "\"txids\":[");
 	foreach(lc, txids)
 	{
 		if (!first)
 			appendStringInfoChar(s, ',');
-		append_full_xid(s, (TransactionId) lfirst_int(lc));
+		append_full_xid(s, (TransactionId) lfirst_int(lc), next);
 		first = false;
 	}
 	appendStringInfoChar(s, ']');
@@ -5541,10 +5645,21 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 
 		initStringInfo(&b);
 		appendStringInfoString(&b, body);
-		appendStringInfo(&b, ",\"n\":" INT64_FORMAT, n);
+		appendStringInfoString(&b, ",\"n\":");
+		kyber_append_int(&b, n);
 		if (result)
-			appendStringInfo(&b, ",\"digest\":\"%d:%016llx:%016llx:%016llx\"", result->nrows,
-							 (unsigned long long) result->xor, (unsigned long long) result->first, (unsigned long long) result->last);
+		{
+			/* "digest":"<rows>:<xor>:<first>:<last>", each hash in 16 hexadecimal digits */
+			appendStringInfoString(&b, ",\"digest\":\"");
+			kyber_append_int(&b, result->nrows);
+			appendStringInfoChar(&b, ':');
+			kyber_append_hex16(&b, result->xor);
+			appendStringInfoChar(&b, ':');
+			kyber_append_hex16(&b, result->first);
+			appendStringInfoChar(&b, ':');
+			kyber_append_hex16(&b, result->last);
+			appendStringInfoChar(&b, '"');
+		}
 		appendStringInfoChar(&b, '}');
 		queued = kyber_channel_queue(s->channel, s->owner, s->lease, seq, s->id, b.data, b.len, first, &one->text);
 		one->len = b.len;
@@ -7710,6 +7825,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		double		members_elapsed = 0;
 		double		batch_cpu = worker_cpu_us();
 		double		members_cpu = 0;
+		double		turn_ended = 0;
+		bool		alone = list_length(members) == 1;
 		uint64		offs = one_offs;
 
 		INSTR_TIME_SET_CURRENT(prepare_started);
@@ -7820,7 +7937,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		no_param = list_length(stmt->paramExecTypes);
 		initStringInfo(&others);
 		INSTR_TIME_SET_CURRENT(probes_started);
-		/* The probes: as many as what follows them can deliver before the batch's caps, the rest for their own turns. */
+		/*
+		 * The probes: as many as what follows them can deliver before the batch's caps, the rest for their own turns. What each turn cost is read off the worker's CPU clock, whose reading is a system call: a turn's end is the next one's start, and a batch of one turn reads only the batch's.
+		 */
 		foreach(lc, members)
 		{
 			LiveQuery  *m = lfirst(lc);
@@ -7831,9 +7950,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			bool		answered = true;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
-			double		member_cpu = worker_cpu_us();
+			double		member_cpu = alone ? 0 : turn_ended > 0 ? turn_ended : worker_cpu_us();
 			instr_time	member_started;
 			int			j;
+
+			turn_ended = 0;
 
 			INSTR_TIME_SET_CURRENT(member_started);
 			if (nturns >= KYBER_FAMILY_MAX_QUERIES)
@@ -7983,7 +8104,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			}
 			turns[nturns].q = m;
 			turns[nturns].nkeys = nprobed;
-			turns[nturns].cpu_us = worker_cpu_us() - member_cpu;
+			if (!alone)
+			{
+				turn_ended = worker_cpu_us();
+				turns[nturns].cpu_us = turn_ended - member_cpu;
+			}
 			members_cpu += turns[nturns].cpu_us;
 			{
 				instr_time	member_ended;
@@ -8298,7 +8423,18 @@ run_batch(void)
 			 */
 			if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
 			{
-				int			nkeys = kyber_delta_count_keys(q->kept->delta, q->delta->changes);
+				int			nkeys = 0;
+				ListCell   *cc;
+
+				/* Counting the keys makes each, as a probe does: where the most these changes can name, an old row's and a new row's each, cost no more than the last run, there is no need. */
+				foreach(cc, q->delta->changes)
+				{
+					KyberChange *c = lfirst(cc);
+
+					nkeys += (c->oldt != NULL) + (c->newt != NULL);
+				}
+				if (nkeys * q->delta->change_cost > q->delta->run_cost)
+					nkeys = kyber_delta_count_keys(q->kept->delta, q->delta->changes);
 
 				if (nkeys < 0)
 				{
@@ -9687,7 +9823,7 @@ kyber_worker_main(Datum arg)
 		sweep = my_db->sweep;
 		my_db->sweep = false;
 		SpinLockRelease(&shared->mutex);
-		if (sweep || TimestampDifferenceExceeds(last_expire, GetCurrentTimestamp(), 1000))
+		if (sweep || TimestampDifferenceExceeds(last_expire, pass_started, 1000))
 		{
 			expire_channels();
 			budget_walk();
@@ -9720,11 +9856,12 @@ kyber_worker_main(Datum arg)
 		}
 		/*
 		 * A pass that did something looks again at once: commits arrived while it ran. A backend
-		 * that commits wakes the worker by its latch. On a standby no backend commits, and an
-		 * asynchronous commit on a primary is not in what the worker may read when its backend wakes
-		 * it: there the WAL's reaching where it may be read wakes the worker, by the condition variable
-		 * it wakes a logical walsender with (from Postgres 16; before that, the timer), and by the
-		 * flusher's wake after it flushes for a loss window (tick.c). Without the
+		 * that commits wakes the worker by its latch, and the pass flushes an asynchronous commit
+		 * that wrote no table with a loss window (flush_unbounded_commits). On a standby no backend
+		 * commits, and a commit to a table with a loss window is not in what the worker may read when
+		 * its backend wakes it: there the WAL's reaching where it may be read wakes the worker, by the
+		 * condition variable it wakes a logical walsender with (from Postgres 16; before that, the
+		 * timer), and by the flusher's wake after it flushes for a loss window (tick.c). Without the
 		 * preload no backend wakes it, so that condition variable is the whole of it, which a flush
 		 * broadcasts only with max_wal_senders above 0: otherwise, and before 16, it looks every
 		 * POLL_WAIT_MS.

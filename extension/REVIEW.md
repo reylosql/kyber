@@ -284,8 +284,12 @@ Some Postgres functions assert that the process holds no replication slot, or ta
 
 Read only WAL that is known to be flushed, or flush it first. The page reader `read_local_xlog_page` sleeps until someone else flushes the rest of a record.
 
-- **Taught by:** decoding entered a record whose open transaction belonged to the very client waiting on the worker, and slept for up to 15 s (7be9d0b).
-- **Check:** each new read up to a position says who flushed the WAL up to it.
+- **Taught by:**
+  - Decoding entered a record whose open transaction belonged to the very client waiting on the worker, and slept for up to 15 s (7be9d0b).
+  - A page read from the WAL buffers (`WALReadFromBuffers`) in a new segment moved the reader's segment number but left the last segment's file open, so the next page read from a file came from the wrong segment, and decoding failed with "unexpected pageaddr" at every segment switch. A test that switches segments caught it before it shipped.
+- **Check:**
+  - Each new read up to a position says who flushed the WAL up to it.
+  - A page handed to the reader from anywhere but `WALRead` leaves its open file matching the segment that page is in.
 
 ### Executor rewinds
 

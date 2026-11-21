@@ -23,6 +23,8 @@ describe("loss windows", { skip }, () => {
     await admin.query("create unlogged table lw_unlogged (id int primary key, x int)");
     // A minute: no flusher's flush comes before these tests look.
     await admin.query("select kyber.loss_window('lw_ticked', '1 minute')");
+    await admin.query("create table lw_marks (id int primary key)");
+    await admin.query("select kyber.loss_window('lw_marks', '1 minute')");
   });
   after(async () => {
     await admin?.end();
@@ -52,11 +54,12 @@ describe("loss windows", { skip }, () => {
   /**
    * Waits for the WAL writer to flush on its own, which it then does not do again for its delay of 10 s, time enough for a test to commit and crash.
    * Until then it flushes at once a commit that fills a page. It checks each 10 s whether 10 s have passed since its last flush, so a check a hair early waits for the next: up to 20 s.
+   * The commit is to a table with a window of a minute, which the worker's pass leaves to the flusher, as it would not one to a table with none.
    */
   async function walWriterFlushed(id: number) {
     const off = new Postgres(server.url, { max: 1, connection: { synchronous_commit: "off" } });
     try {
-      const at = await commit(off, [`insert into lw_kept values (${id})`]);
+      const at = await commit(off, [`insert into lw_marks values (${id})`]);
       for (let i = 0; i < 2500 && !(await flushedTo(at)); i++) await sleep(10);
       assert.ok(await flushedTo(at), "the WAL writer flushed nothing in 25 s");
     } finally {
@@ -225,6 +228,37 @@ describe("loss windows", { skip }, () => {
     }
   });
 
+  test("an asynchronous commit reaches a live query at the worker's next pass, which flushes it, unless it wrote a table with a window", async () => {
+    await admin.query("create table lw_async (id int primary key)");
+    const db = new Postgres(server.url, { max: 2 });
+    const off = new Postgres(server.url, { max: 1, connection: { synchronous_commit: "off" } });
+    try {
+      const live = await db.watch<{ id: number }>("select id from lw_async order by id");
+      for (let i = 1; i <= 3; i++) {
+        const started = Date.now();
+        const at = await commit(off, [`insert into lw_async values (${i})`]);
+        while (live.data.length < i && Date.now() - started < 5000) await sleep(2);
+        const took = Date.now() - started;
+        assert.equal(live.data.length, i, `not shown within ${took} ms`);
+        assert.ok(await flushedTo(at), "shown before it was flushed");
+        // The WAL writer flushes every 10 s here.
+        assert.ok(took < 2000, `shown after ${took} ms`);
+      }
+      await live.close();
+      // Off the delta path, so that no check runs a batch, whose flush covers every asynchronous commit.
+      const ticked = await db.watch<{ id: number }>("select id from lw_marks where id >= 2000 order by id offset 0");
+      await walWriterFlushed(1);
+      const at = await commit(off, ["insert into lw_marks values (2000)"]);
+      await sleep(1000);
+      assert.equal(await flushedTo(at), false, "the worker flushed a commit its window covers");
+      assert.deepEqual(ticked.data, []);
+      await ticked.close();
+    } finally {
+      await off.end();
+      await db.end();
+    }
+  });
+
   test("a crash takes back commits within their window, keeps every other, and keeps every state a live query showed", async () => {
     await admin.query("create table lw_lost (id int primary key)");
     await admin.query("create table lw_kept (id int primary key)");
@@ -272,7 +306,7 @@ describe("loss windows", { skip }, () => {
       [],
       "rows a live query showed, lost",
     );
-    assert.equal((await admin.query<{ n: number }>("select count(*)::int as n from lw_kept"))[0]!.n, 203, "synchronous commits lost");
+    assert.equal((await admin.query<{ n: number }>("select count(*)::int as n from lw_kept"))[0]!.n, 202, "synchronous commits lost");
     // The synchronous commits after lw_lost's last flushed it with them.
     assert.deepEqual(await admin.query("select id from lw_lost order by id"), [{ id: 1 }, { id: 2 }, { id: 3 }]);
     // The window outlives the crash. The first commit under it waits for its flush while it starts a flusher, and those after it do not.

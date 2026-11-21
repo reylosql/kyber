@@ -131,6 +131,7 @@ extern void kyber_tick_json(StringInfo s);
 extern bool kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values);
 extern int64 kyber_table_coalesced(Oid relid);
 extern void kyber_tick_wait_for_flush(void);
+extern bool kyber_tick_windowed(void);
 extern bool kyber_any_coalesced(void);
 
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
@@ -324,5 +325,10 @@ extern bool kyber_delta_captures(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
+/* Numbers as text, as appendStringInfo's %lld, %llu, %X and %016llx write them, with no format to parse: the worker writes them for every key, commit and edit. */
+extern void kyber_append_int(StringInfo s, int64 value);
+extern void kyber_append_uint(StringInfo s, uint64 value);
+extern void kyber_append_hex(StringInfo s, uint32 value);
+extern void kyber_append_hex16(StringInfo s, uint64 value);
 
 #endif

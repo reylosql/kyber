@@ -2763,12 +2763,23 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 		return;
 	list_sort(st->hits, compare_subs);
 	OutputPluginPrepareWrite(ctx, true);
-	appendStringInfo(ctx->out, "H %u %X/%X ", txn->xid, LSN_FORMAT_ARGS(txn->end_lsn));
+	/* H <xid> <commit end, as %X/%X> <each id, d after one the delta path takes, comma-separated> */
+	appendStringInfoString(ctx->out, "H ");
+	kyber_append_uint(ctx->out, txn->xid);
+	appendStringInfoChar(ctx->out, ' ');
+	kyber_append_hex(ctx->out, (uint32) (txn->end_lsn >> 32));
+	appendStringInfoChar(ctx->out, '/');
+	kyber_append_hex(ctx->out, (uint32) txn->end_lsn);
+	appendStringInfoChar(ctx->out, ' ');
 	foreach(lc, st->hits)
 	{
 		DSub	   *sub = lfirst(lc);
 
-		appendStringInfo(ctx->out, first ? INT64_FORMAT "%s" : "," INT64_FORMAT "%s", sub->id, sub->delta && sub->hit_delta ? "d" : "");
+		if (!first)
+			appendStringInfoChar(ctx->out, ',');
+		kyber_append_int(ctx->out, sub->id);
+		if (sub->delta && sub->hit_delta)
+			appendStringInfoChar(ctx->out, 'd');
 		first = false;
 	}
 	OutputPluginWrite(ctx, true);

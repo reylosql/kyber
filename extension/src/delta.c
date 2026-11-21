@@ -1813,12 +1813,18 @@ kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberPro
 	appendStringInfoChar(edits, '[');
 	for (i = out->nremove - 1; i >= 0; i--)
 	{
-		appendStringInfo(edits, "%s[\"r\",%d]", first ? "" : ",", out->remove[i]);
+		appendStringInfoString(edits, first ? "[\"r\"," : ",[\"r\",");
+		kyber_append_int(edits, out->remove[i]);
+		appendStringInfoChar(edits, ']');
 		first = false;
 	}
 	for (i = 0; i < nadd; i++)
 	{
-		appendStringInfo(edits, "%s[\"a\",%d,%s]", first ? "" : ",", add[i].at, add[i].row);
+		appendStringInfoString(edits, first ? "[\"a\"," : ",[\"a\",");
+		kyber_append_int(edits, add[i].at);
+		appendStringInfoChar(edits, ',');
+		appendStringInfoString(edits, add[i].row);
+		appendStringInfoChar(edits, ']');
 		first = false;
 	}
 	appendStringInfoChar(edits, ']');

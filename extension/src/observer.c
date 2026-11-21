@@ -283,7 +283,61 @@ binary_hex(Oid send, Datum value)
 void
 kyber_append_key_part(StringInfo key, const char *hex)
 {
-	appendStringInfo(key, "%zu:%s", strlen(hex), hex);
+	size_t		len = strlen(hex);
+
+	kyber_append_uint(key, len);
+	appendStringInfoChar(key, ':');
+	appendBinaryStringInfo(key, hex, len);
+}
+
+/* The most digits a 64-bit integer takes, with its sign. */
+#define INT64_DIGITS 20
+
+void
+kyber_append_int(StringInfo s, int64 value)
+{
+	enlargeStringInfo(s, INT64_DIGITS);
+	s->len += pg_lltoa(value, s->data + s->len);
+}
+
+void
+kyber_append_uint(StringInfo s, uint64 value)
+{
+	enlargeStringInfo(s, INT64_DIGITS);
+	s->len += pg_ulltoa_n(value, s->data + s->len);
+	s->data[s->len] = '\0';
+}
+
+void
+kyber_append_hex(StringInfo s, uint32 value)
+{
+	char		digits[8];
+	int			n = 0;
+
+	do
+	{
+		digits[n++] = "0123456789ABCDEF"[value & 0xF];
+		value >>= 4;
+	} while (value != 0);
+	enlargeStringInfo(s, n);
+	while (n > 0)
+		s->data[s->len++] = digits[--n];
+	s->data[s->len] = '\0';
+}
+
+void
+kyber_append_hex16(StringInfo s, uint64 value)
+{
+	int			i;
+
+	enlargeStringInfo(s, 16);
+	for (i = 15; i >= 0; i--)
+	{
+		s->data[s->len + i] = "0123456789abcdef"[value & 0xF];
+		value >>= 4;
+	}
+	s->len += 16;
+	s->data[s->len] = '\0';
 }
 
 /* The dependency on a table, validated: a table the stream cannot report is refused. */
