@@ -22,8 +22,9 @@
  * changes: a date's text depends on DateStyle, a timestamptz's on TimeZone.
  *
  * What the stream cannot report is refused rather than missed: system catalogs, sequences,
- * unlogged and temporary tables, materialized views, foreign tables, sampled scans, writes,
- * parallel plans, and the clock and other values that change with no write.
+ * temporary tables, unlogged tables that kyber.track has not given a trigger (track.c),
+ * materialized views, foreign tables, sampled scans, writes, parallel plans, and the clock and
+ * other values that change with no write.
  */
 #include "postgres.h"
 
@@ -375,16 +376,18 @@ note_rel(Relation relation, bool coarse)
 		refuse("The query reads %s, a materialized view, whose refreshes logical decoding does not report", name);
 	else if (kind == RELKIND_FOREIGN_TABLE)
 		refuse("The query reads %s, a foreign table, whose changes logical decoding does not report", name);
-	else if (relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT)
-		refuse("The query reads %s, %s table, whose changes logical decoding does not report", name,
-			   relation->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED ? "an unlogged" : "a temporary");
+	else if (relation->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+		refuse("The query reads %s, a temporary table, whose changes logical decoding does not report", name);
+	else if (relation->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED && !kyber_track_captures(relation))
+		refuse("The query reads %s, an unlogged table, whose changes logical decoding does not report: select kyber.track(%s) tracks it", name, quote_literal_cstr(name));
 
 	rel = palloc0(sizeof(CapRel));
 	rel->relid = relid;
 	rel->nscans = 1;
 	rel->name = name;
 	rel->coarse = coarse;
-	if (relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL)
+	/* A tracked table's trigger copies the whole old row, whatever its replica identity. */
+	if (relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL || relation->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED)
 		rel->mode = 'F';
 	else
 	{

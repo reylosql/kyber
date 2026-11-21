@@ -541,6 +541,137 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
   q(`select kyber.unsubscribe(${l.id})`);
   q(`select kyber.loss_window('h_co', null); drop table if exists h_co, h_co_nokey, h_co_parted, h_co_unlogged, h_co_log, h_co_q cascade; drop view if exists h_co_view; drop owned by h_co_w; drop role if exists h_co_w`);
 }, { restarts: true });
+test("tracked unlogged tables: every relation, every statement's shape, DDL and savepoints in the writing transaction, the trigger misused, forged messages, a transaction past the memory limit, a full table of waiting transactions, and the worker stopped and killed", async () => {
+  type Tracked = { waiting: number; queued: number; whole: number };
+  const stat = (): Tracked => (JSON.parse(q(`select kyber.server()`).out || "{}") as { tracked: Tracked }).tracked;
+  const drained = async (ms = 20_000) => {
+    for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(100)) if (stat()?.waiting === 0) return true;
+    return false;
+  };
+  /** A fresh live query on the table follows a write to it, to the count a fresh read gives: true, or what it delivered instead. */
+  let probe = -7;
+  const counted = async (table: string): Promise<true | string> => {
+    const l = liveOn(`select count(*)::int4 as c from ${table}`);
+    // A row of its own each time, so that the count changes.
+    q(`insert into ${table} (id, v) values (${probe--}, 'probe')`);
+    const n = q(`select count(*) from ${table}`).out;
+    // A whole result names the column; an edit carries the row as its values.
+    const has = (x: string) => x.includes(`"c":${n}`) || x.includes(`["${n}"]`);
+    const after = read(l, 10_000, (b) => b.some(has));
+    q(`select kyber.unsubscribe(${l.id})`);
+    return after.some(has) || `wanted ${n}, got ${after.join(" ").slice(-300) || "nothing"}`;
+  };
+  const follows = async (table: string, what: string) => {
+    const r = await counted(table);
+    must(r === true, `${what}: ${r}`);
+  };
+  q(`do $$ begin create role h_t login; exception when duplicate_object then null; end $$`);
+  q(`drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade`);
+  q(`create unlogged table h_un (id int primary key, v text, big text, n int generated always as identity, g int generated always as (id * 2) stored)`);
+  q(`create unlogged table h_un_nokey (v text)`);
+  q(`create table h_un_parted (id int primary key) partition by range (id)`);
+  q(`create unlogged table h_un_part partition of h_un_parted for values from (0) to (1000)`);
+  q(`create table h_un_logged (id int primary key)`);
+  const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_un'::regclass`).out;
+  for (const rel of ["null", "0", "4294967295", "'pg_class'", "'h_un_pkey'", "'h_un_parted'", "'h_un_logged'", `'${toast}'`, "'kyber.loss_windows'", "'kyber.proxies'", "'h_un'", "'h_un'", "'h_un_nokey'", "'h_un_part'"])
+    q(`select kyber.track(${rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`})`);
+  q(`create temp table h_un_temp (id int); select kyber.track('h_un_temp')`);
+  must(!q(`select kyber.track('h_un')`, { user: "h_t" }).ok, "a role that does not own the table");
+  must(first(`select kyber.track('h_un')`).includes("cannot call kyber's own functions"), "inside a live query");
+  // The trigger called by hand, before a write, for a statement, and on a logged table.
+  for (const s of [
+    `select kyber.capture()`,
+    `create trigger h_un_before before insert on h_un for each row execute function kyber.capture(); insert into h_un (id) values (-1)`,
+    `drop trigger if exists h_un_before on h_un`,
+    `create trigger h_un_stmt after insert on h_un for each statement execute function kyber.capture(); insert into h_un (id) values (-2)`,
+    `drop trigger if exists h_un_stmt on h_un`,
+    `create trigger h_un_l after insert or update or delete on h_un_logged for each row execute function kyber.capture(); insert into h_un_logged values (1); delete from h_un_logged`,
+  ])
+    q(s);
+  const l = liveOn("select count(*)::int4 as c, coalesce(sum(length(v)), 0)::int8 as v from h_un");
+  const nk = liveOn("select count(*)::int4 as c from h_un_nokey where v like 'a%'");
+  const parted = liveOn("select count(*)::int4 as c from h_un_parted");
+  for (const s of [
+    `insert into h_un (id, v) values (1, 'a')`,
+    `insert into h_un (id, v) select g, 'x' from generate_series(2, 3000) g`,
+    `insert into h_un (id, v, big) values (3001, 'b', (select string_agg(md5(g::text), '') from generate_series(1, 100000) g))`,
+    `update h_un set v = 'y' where id = 3001`,
+    `update h_un set big = big || 'z' where id = 3001`,
+    `insert into h_un (id, v) values (6, repeat('x', 3000000))`,
+    `insert into h_un (id, v) values (5, 'f') on conflict (id) do update set v = excluded.v`,
+    `merge into h_un t using (select 1 as id) s on t.id = s.id when matched then delete when not matched then insert (id, v) values (s.id, 'm')`,
+    `with d as (delete from h_un where id < 100 returning id) select count(*) from d`,
+    `copy h_un (id) from program 'seq 5000 5100'`,
+    `insert into h_un_nokey select 'a' || g from generate_series(1, 500) g; delete from h_un_nokey where v like 'a1%'; update h_un_nokey set v = 'b' where v = 'a2'`,
+    `truncate h_un`,
+    `begin; insert into h_un (id, v) values (1, 'a'); savepoint s; insert into h_un (id, v) values (2, 'b'); update h_un set v = 'gone' where id = 1; rollback to s; insert into h_un_logged values (2); commit`,
+    `begin; savepoint a; insert into h_un (id, v) values (3, 'c'); savepoint b; insert into h_un (id, v) values (4, 'd'); release b; rollback to a; commit`,
+    `begin; insert into h_un (id, v) values (7, 'g'); alter table h_un add column w int; insert into h_un (id, v, w) values (8, 'h', 1); alter table h_un drop column w; insert into h_un (id, v) values (9, 'i'); commit`,
+    `begin; insert into h_un (id, v) values (10, 'j'); alter table h_un alter column v type varchar(4000000); insert into h_un (id, v) values (11, 'k'); commit`,
+    `begin; insert into h_un (id, v) values (12, 'l'); alter table h_un alter column v type text using v || '!'; update h_un set v = 'm' where id = 12; commit`,
+    `begin; insert into h_un (id, v) values (13, 'n'); prepare transaction 'h_un'; commit prepared 'h_un'`,
+    `begin; insert into h_un (id, v) values (14, 'o'); prepare transaction 'h_un2'; rollback prepared 'h_un2'`,
+    `begin; insert into h_un (id, v) values (15, 'p'); select 1/0; commit`,
+    `begin; insert into h_un_nokey values ('a'); drop table h_un_nokey; commit`,
+    `create unlogged table h_un_nokey (v text); select kyber.track('h_un_nokey')`,
+    `do $$ begin for i in 1..300 loop insert into h_un (id, v) values (10000 + i, 'loop'); if i % 2 = 0 then commit; else rollback; end if; end loop; end $$`,
+    `do $$ begin for i in 1..500 loop begin insert into h_un (id, v) values (20000 + i, 'x'); if i % 7 = 0 then raise exception 'x'; end if; exception when others then null; end; end loop; end $$`,
+    `begin isolation level serializable; insert into h_un (id, v) values (30000, 's'); commit`,
+    `set session_replication_role = replica; insert into h_un (id, v) values (30001, 'replica'); reset session_replication_role`,
+    `set synchronous_commit = remote_apply; insert into h_un (id, v) values (30004, 'sync'); reset synchronous_commit`,
+    `insert into h_un_part values (1), (2); update h_un_part set id = 3 where id = 1; insert into h_un_parted values (500)`,
+    `alter table h_un set logged; insert into h_un (id, v) values (30002, 'logged'); alter table h_un set unlogged`,
+    `alter table h_un disable trigger kyber_capture; insert into h_un (id, v) values (30003, 'missed'); select kyber.track('h_un')`,
+    `alter table h_un disable trigger all; alter table h_un enable trigger all; select kyber.track('h_un')`,
+    `drop trigger kyber_capture on h_un; insert into h_un (id, v) values (30005, 'missed'); select kyber.track('h_un')`,
+    `vacuum full h_un`,
+    `cluster h_un using h_un_pkey`,
+  ])
+    q(s);
+  must(await drained(), "tracked rows after every shape");
+  for (const x of [l, nk, parted]) q(`select kyber.unsubscribe(${x.id})`);
+  await follows("h_un", "a live query on a tracked table after every shape");
+  // Forged messages, with no MAC under the server's key: no version, the wrong size, more tables than it holds, rows claimed that are not there, and rows of another transaction's id.
+  const le = (...n: number[]) => n.map((x) => [x & 255, (x >>> 8) & 255, (x >>> 16) & 255, (x >>> 24) & 255].map((b) => b.toString(16).padStart(2, "0")).join("")).join("");
+  const relid = Number(q(`select 'h_un'::regclass::oid`).out);
+  const next = Number(q(`select txid_current() % 4294967296`).out);
+  for (const f of ["", "00", le(1), le(1, 1, 12345, 0), le(1, 1, 12345, 1, 1259, 3), le(1, 0, 1, 4294967295), le(2, 0, 0, 0), le(1, 3, 0, 2, 0, 0), le(1, 0, 0, 1, relid, 2), le(1, 1, next + 1, 1, relid, 0), le(1, 1, next + 2, 1, relid, 0)])
+    q(`select pg_logical_emit_message(true, 'kyber.track', '\\x${f}'::bytea); insert into h_un (id, v) values (${40000 + f.length}, 'f')`);
+  await follows("h_un", "a live query on a tracked table after forged messages");
+  // A transaction past the memory limit reaches every query on its tables instead.
+  const before = stat();
+  q(`alter system set kyber.tracked_memory = 1; select pg_reload_conf()`);
+  await sleep(300);
+  // Random hex, which does not compress: 2,000 rows of 1,280 bytes.
+  q(`insert into h_un (id, v) select g, (select string_agg(md5(random()::text || i || g), '') from generate_series(1, 40) i) from generate_series(50000, 51999) g`);
+  q(`alter system reset kyber.tracked_memory; select pg_reload_conf()`);
+  must(stat().whole > before.whole, "a transaction past the limit");
+  await follows("h_un", "a live query after a transaction past the limit");
+  // A full table of waiting transactions: the worker stopped while more commit than there is room for.
+  const w = workerPid();
+  if (w > 0) {
+    const whole = stat().whole;
+    spawnSync("kill", ["-STOP", String(w)]);
+    // Let it go on its own, should a commit wait on a lock it holds.
+    spawn("sh", ["-c", `sleep 20; kill -CONT ${w}`], { detached: true, stdio: "ignore" }).unref();
+    q(`do $$ begin for i in 1..5000 loop insert into h_un (id, v) values (60000 + i, 'q'); commit; end loop; end $$`, { timeout: 120_000 });
+    spawnSync("kill", ["-CONT", String(w)]);
+    must(stat().whole > whole, "a full table of waiting transactions");
+    must(await drained(60_000), "a full table drains");
+    await follows("h_un", "a live query after a full table");
+  }
+  // The worker killed with rows waiting: crash recovery empties every unlogged table.
+  const k = workerPid();
+  if (k > 0) {
+    spawnSync("kill", ["-STOP", String(k)]);
+    q(`do $$ begin for i in 1..100 loop insert into h_un (id, v) values (70000 + i, 'k'); commit; end loop; end $$`);
+    spawnSync("kill", ["-9", String(k)]);
+    await sleep(1500);
+    must(await up(), "the server came back");
+    await follows("h_un", "a live query after the worker was killed");
+  }
+  q(`drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade; drop role if exists h_t`);
+}, { restarts: true });
 test("client mode's functions are gone", () => {
   for (const s of ["select kyber.capture_begin()", "select kyber.capture_end(null, null)", "select kyber.capture_reset()", "select kyber.watch('s', '1', 'A')", "select kyber.unwatch('s', '1')"]) {
     const r = q(s);

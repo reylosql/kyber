@@ -558,6 +558,41 @@ kyber_refuse_in_worker(void)
 	refuse_in_worker();
 }
 
+/* Whether this process is a database's worker: what takes a tracked table's rows (track.c), which a session decoding by hand leaves for it. */
+bool
+kyber_is_worker(void)
+{
+	return my_db != NULL;
+}
+
+/*
+ * Whether this database has a worker running, for a tracked table's rows, which wait in shared
+ * memory only for it (track.c). Read without the lock: rows queued for a worker that has just ended
+ * wait for the next one's sweep, and none queued for one that has just started reach every query on
+ * their tables. Each backend remembers its database's slot until a slot changes hands.
+ */
+bool
+kyber_worker_running(void)
+{
+	static KyberDb *db = NULL;
+	static uint64 seen_claims = 0;
+	uint64		claims;
+	int			i;
+
+	if (shared == NULL)
+		return false;
+	claims = pg_atomic_read_u64(&shared->claims);
+	if (claims != seen_claims)
+	{
+		db = NULL;
+		for (i = 0; i < kyber_max_databases && db == NULL; i++)
+			if (shared->dbs[i].dboid == MyDatabaseId)
+				db = &shared->dbs[i];
+		seen_claims = claims;
+	}
+	return db != NULL && db->pid != 0;
+}
+
 /* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
 static KyberDb *
 claim_slot(KyberDb *db, Oid dboid)
@@ -1813,6 +1848,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	kyber_tick_json(&s);
 	kyber_sweep_json(&s);
 	kyber_coalesce_json(&s);
+	kyber_track_json(&s);
 	appendStringInfoChar(&s, '}');
 	PG_RETURN_TEXT_P(cstring_to_text(s.data));
 }
@@ -3279,6 +3315,22 @@ flush_unbounded_commits(void)
 	unbounded_flushed = done;
 }
 
+static TimestampTz tracked_swept = 0;
+
+/* Once a second, the rows of tracked tables (track.c) that no transaction decoding still holds open can take: their transaction ended, or decoding skipped it. */
+static void
+sweep_tracked(void)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	ReorderBufferTXN *oldest;
+
+	if (!TimestampDifferenceExceeds(tracked_swept, now, 1000))
+		return;
+	tracked_swept = now;
+	oldest = ReorderBufferGetOldestTXN(dctx->reorder);
+	kyber_track_sweep(oldest != NULL ? oldest->first_lsn : dctx->reader->EndRecPtr);
+}
+
 /* Decodes the WAL flushed so far: each commit reaches the queries it touches. */
 static void
 decode_available(void)
@@ -3303,6 +3355,7 @@ decode_available(void)
 	decode_to(end);
 	if (mixed || (reads && catalog_moved))
 		empty_caches();
+	sweep_tracked();
 	if (dctx->reader->EndRecPtr > confirmed)
 	{
 		LogicalConfirmReceivedLocation(dctx->reader->EndRecPtr);

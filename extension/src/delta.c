@@ -198,6 +198,14 @@ kyber_change_bytes(void)
  * Classification
  */
 
+/* A table whose every change reaches the decoder: a logged one, or an unlogged one with kyber.track's triggers (track.c), whose rows come whole. */
+static bool
+changes_decoded(Relation rel)
+{
+	return rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT ||
+		(rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED && kyber_track_captures(rel));
+}
+
 /* The index whose columns are the replica identity's: the identity index, or for FULL the primary key. */
 static Oid
 identity_index(Relation rel)
@@ -483,7 +491,7 @@ driving_relations(Relation rel, int nkeys, const AttrNumber *keyatts)
 			return NIL;
 		}
 		part = table_open(child, NoLock);
-		same = part->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && same_shape(RelationGetDescr(part), RelationGetDescr(rel));
+		same = changes_decoded(part) && same_shape(RelationGetDescr(part), RelationGetDescr(rel));
 		/* A partition's columns are its table's by name: the same names at the same numbers, or a change's columns are not where the classification reads them. */
 		for (i = 0; same && i < RelationGetDescr(rel)->natts; i++)
 			same = TupleDescAttr(RelationGetDescr(rel), i)->attisdropped ||
@@ -524,7 +532,7 @@ classify_driving(DeltaPlan *p, Query *q, int outer, Query *dq, int rtindex)
 	rel = table_open(rte->relid, AccessShareLock);
 	identity = identity_index(rel);
 	/* A partitioned table's rows are its partitions', each of its shape; an inheritance child's need not be its parent's. */
-	ok = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT && OidIsValid(identity) && !one_row(q, outer, dq, rtindex, rel) &&
+	ok = changes_decoded(rel) && OidIsValid(identity) && !one_row(q, outer, dq, rtindex, rel) &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
 	if (ok)
 	{
@@ -742,7 +750,7 @@ driving_unchanged(DeltaPlan *p)
 
 	if (rel == NULL)
 		return false;
-	same = rel->rd_rel->relpersistence == RELPERSISTENCE_PERMANENT &&
+	same = changes_decoded(rel) &&
 		(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || !(rte->inh && rel->rd_rel->relhassubclass)) &&
 		identity_index(rel) == p->keyindex && kyber_delta_desc_ok(p, RelationGetDescr(rel));
 	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */

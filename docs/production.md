@@ -218,6 +218,22 @@ SELECT kyber.expiry('sessions', 'expires_at');
 - **Locks and refusals:** a table locked for more than a second is passed over until the next sweep, and a row a foreign key or a trigger holds stays while the others go. Either is in the server's log, once a minute per table. DDL that needs the database to itself, such as `DROP DATABASE`, stops its sweeper first.
 - **A standby:** its rows go as the primary deletes them. Expiry is set on the primary.
 
+## Unlogged tables
+
+A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows, and a transaction that writes only such tables commits without waiting for the disk.
+
+```sql
+CREATE UNLOGGED TABLE presence (user_id int PRIMARY KEY, room int NOT NULL);
+SELECT kyber.track('presence');
+```
+
+- **What a crash takes back:** every row, as Postgres empties the table at recovery. Clients subscribe again and read it empty.
+- **What it writes to the WAL:** 136 bytes for a transaction that upserts one row, its commit and a message naming the table, against 190 bytes for the same row in a logged table, on Postgres 18.
+- **What the worker spends:** the matching of a logged table, and a flush of each commit's WAL, as the writer did not wait for it. At 1,000 one-row commits a second on Postgres 18, that came to 86 to 104 µs a row, against 71 to 76 µs for a logged table. Ticks of 1,000 rows cost 3.7 to 4.0 µs a row either way.
+- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table.
+- **A file in the data directory:** `kyber_track.key`, the key that signs each transaction's message, made by the first write to a tracked table.
+- **A standby:** Postgres reads no unlogged table there, so a live query that reads one can run only on the primary.
+
 ## On a standby
 
 From Postgres 16, live queries can run on a physical standby instead of the primary. The worker, its slot and its memory then live on the standby, and a crash of the worker restarts the standby rather than the primary.
@@ -316,6 +332,7 @@ The fields to watch:
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 | `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
 | `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |
+| `tracked` | When preloaded: the bytes of tracked tables' rows `waiting` across the server, and the transactions since it started whose rows waited in shared memory, `queued`, or reached every live query on their tables, `whole` |
 
 [The extension's README](../extension/README.md) lists every field. The view `pg_stat_activity` shows the statement the worker is running, under `backend_type = 'kyber worker'`, and `pg_cancel_backend` on the worker ends that run and its live query.
 

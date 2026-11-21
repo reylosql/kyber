@@ -87,6 +87,18 @@ CREATE FUNCTION kyber.expiry(rel regclass) RETURNS name
   RETURN (SELECT e.attname FROM kyber.expirations e WHERE e.relid = rel);
 COMMENT ON FUNCTION kyber.expiry(regclass) IS 'The column at whose time each row of this table is deleted: null for none';
 
+-- Tracked unlogged tables (track.c). An unlogged table writes no WAL for its rows, so a live query
+-- reads one only once kyber.track has given it kyber.capture(), triggers that copy each row a
+-- transaction writes and hand them to the worker at its commit. pg_dump keeps the triggers, as it
+-- keeps any table's.
+CREATE FUNCTION kyber.capture() RETURNS trigger
+  AS 'MODULE_PATHNAME', 'kyber_capture' LANGUAGE C;
+COMMENT ON FUNCTION kyber.capture() IS 'The trigger kyber.track installs on an unlogged table: it copies each row a write leaves, for live queries';
+
+CREATE FUNCTION kyber.track(rel regclass) RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_track' LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION kyber.track(regclass) IS 'Tracks an unlogged table, so that live queries read it: kyber.capture() as its triggers, enabled ALWAYS. Its owner may. Called again, it enables a trigger disabled since';
+
 -- Connections as rows (sweep.c). A proxy is a process that serves clients: it opens a row here,
 -- renews it within its lapse, and closes it as it ends; one that stops renewing lapses, and the
 -- sweeper deletes it. A connection is one of its clients, and ends with it. A row that references

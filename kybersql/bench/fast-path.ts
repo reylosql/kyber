@@ -11,7 +11,8 @@
 // worker's CPU by phase (kyber.server()'s `profile`); any build gives its total, from ps. Prints one
 // JSON line. --chunks (1000), --per-chunk rows (10), --subs per chunk (10), --procs subscriber processes (4),
 // --gap kyber.pass_gap_ms (0), --delta kyber.delta_path (on), --scrub kyber.delta_scrub_share (the server's),
-// --probe-ms between probe writes (20), --warmup seconds (8).
+// --probe-ms between probe writes (20), --warmup seconds (8), --table logged (the default) or tracked, an unlogged
+// table that kyber.track tracks.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
@@ -34,6 +35,7 @@ const { values: a } = parseArgs({
     gap: { type: "string", default: "0" },
     "probe-ms": { type: "string", default: "20" },
     delta: { type: "string", default: "on" },
+    table: { type: "string", default: "logged" },
     scrub: { type: "string" },
     clients: { type: "string", default: "16" },
     child: { type: "string" },
@@ -83,7 +85,9 @@ async function main() {
   const load = () => Number(execFileSync("sysctl", ["-n", "vm.loadavg"]).toString().trim().replace(/[{}]/g, "").trim().split(/\s+/)[0]);
 
   await sql.query("drop table if exists positions");
-  await sql.query("create table positions (id int primary key, chunk int not null, x float4 not null, y float4 not null, name text not null)");
+  if (a.table !== "logged" && a.table !== "tracked") throw new Error("--table is logged or tracked");
+  await sql.query(`create ${a.table === "tracked" ? "unlogged " : ""}table positions (id int primary key, chunk int not null, x float4 not null, y float4 not null, name text not null)`);
+  if (a.table === "tracked") await sql.query("select kyber.track('positions')");
   await sql.query(`insert into positions select g, (g - 1) / ${perChunk}, random() * 100, random() * 100, 'player ' || g from generate_series(1, ${chunks * perChunk}) g`);
   await sql.query(`insert into positions select ${probeBase} + g, ${chunks} + g % ${probeChunks}, 0, 0, 'probe ' || g from generate_series(0, ${probeChunks * 4 - 1}) g`);
   await sql.query("create index on positions (chunk)");
@@ -218,6 +222,7 @@ async function main() {
     subsPerChunk,
     gap: Number(a.gap),
     delta: a.delta,
+    table: a.table,
     scrub: a.scrub ?? null,
     seconds: Number(a.seconds),
     load: [load0, load1],

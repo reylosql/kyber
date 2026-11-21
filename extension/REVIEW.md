@@ -249,6 +249,15 @@ A value's text form depends on the session's settings and on its encoding. Anyth
   - No text form of a value crosses from one session's settings to another's.
   - A query's settings never change the worker's `client_encoding`.
 
+### Messages any role can log
+
+Any role can log a logical decoding message under any prefix, as `pg_logical_emit_message` is open to `PUBLIC`. Read only a message signed with the server's key, and hold what it names to the transaction that decoding replays.
+
+- **Taught by:** tracked tables' message named its transaction and its tables, unsigned. A role with no rights forged one that reran every live query on a table, and one naming another transaction's id could take that transaction's rows. A review caught it before tracked tables shipped.
+- **Check:**
+  - The plugin checks a message's MAC (`kyber_track_signed`) before it reads anything else in it, and a forged one changes nothing.
+  - A transaction id in a message is held to the one decoding replays (`txn->xid`).
+
 ## The worker's session
 
 The worker is one Postgres session shared by every subscriber, and it holds a replication slot. A subscriber's statement therefore runs in a process with powers and state that its own backend lacks.

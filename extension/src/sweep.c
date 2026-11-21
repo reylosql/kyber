@@ -422,11 +422,14 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	/* A database dropped has no sweeper to come back to, and its coalesced writes nowhere to go. */
+	/* A database dropped has no sweeper to come back to, its coalesced writes nowhere to go, and its tracked tables' rows no worker to read them. */
 	if (held != NULL)
 		release_sweeper(held, held_db, ran && !IsA(stmt, DropdbStmt));
 	if (OidIsValid(dropped) && !OidIsValid(get_database_oid(((DropdbStmt *) stmt)->dbname, true)))
+	{
 		kyber_coalesce_discard(dropped);
+		kyber_track_discard(dropped);
+	}
 	if (opened != NULL)
 	{
 		Oid			dboid = get_database_oid(opened, true);

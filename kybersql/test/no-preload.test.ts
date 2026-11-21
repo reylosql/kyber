@@ -304,6 +304,23 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     assert.deepEqual(await sql.query("select id, x from c"), [{ id: 1, x: 2 }]);
   });
 
+  test("a tracked unlogged table: live queries read it, each write reaching every query on the table", { timeout: 60_000 }, async () => {
+    const { sql } = await fresh();
+    await sql.query("create unlogged table u (id int primary key, room int)");
+    await sql.query("create index on u (room)");
+    await sql.query("select kyber.track('u')");
+    const text = "select id from u where room = 1 order by id";
+    const live = await sql.watch(text, []);
+    await live.sync();
+    for (const w of ["insert into u values (1, 1)", "insert into u values (2, 2)", "update u set room = 1 where id = 2", "delete from u where id = 1", "truncate u"]) {
+      await sql.query(w);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), `after ${w}`);
+    }
+    assert.equal((await server(sql)).tracked, undefined, "no rows wait in shared memory without the preload");
+    await live.close();
+  });
+
   test("max_worker_processes full: a live query is refused with what to raise, and starts once there is room", { timeout: 120_000 }, async (t) => {
     const { name, sql } = await fresh();
     const made: Postgres[] = [];

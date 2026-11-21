@@ -186,6 +186,8 @@ _PG_init(void)
 	kyber_tick_init();
 	kyber_sweep_init();
 	kyber_coalesce_init();
+	/* Last, so that its commit callback runs first: the worker's counts a commit by the setting this one leaves. */
+	kyber_track_init();
 }
 
 PG_FUNCTION_INFO_V1(kyber_version);

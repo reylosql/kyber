@@ -124,6 +124,8 @@ extern void kyber_worker_init(void);
 extern void kyber_worker_wake(Oid dboid, bool sweep);
 extern void kyber_worker_wake_all(void);
 extern void kyber_refuse_in_worker(void);
+extern bool kyber_is_worker(void);
+extern bool kyber_worker_running(void);
 
 /* tick.c: loss windows, and the flusher that keeps them */
 extern void kyber_tick_init(void);
@@ -149,6 +151,76 @@ extern bool kyber_coalesce_waiting(void);
 extern bool kyber_coalesce_apply(bool all);
 extern bool kyber_coalesce_recycle(void);
 extern void kyber_coalesce_discard(Oid dboid);
+
+/*
+ * track.c: tracked unlogged tables. A transaction that wrote one logs this message at its
+ * pre-commit, transactional, so that decoding replays it at the commit; decoder.c reads it.
+ *
+ *   KyberTrackMessage, then ntables KyberTrackTable, then KYBER_TRACK_MAC bytes
+ *
+ * The last bytes are the start of an HMAC-SHA256 of the rest, under the server's key (track.c,
+ * kyber_track_signed): any role may log a message under the prefix, and one without the MAC says
+ * nothing.
+ *
+ * With KYBER_TRACK_QUEUED, the rows wait in shared memory under the xid (kyber_track_take): records
+ * of KYBER_TRACK_HEADER bytes, each MAXALIGNed, a row's followed by its old and its new tuple's
+ * data (each MAXALIGNed, a length of 0 for none), a shape's by the type of each column of the table
+ * as its rows after it were copied (InvalidOid for a dropped one). A row names its shape by the
+ * shape record's offset.
+ */
+#define KYBER_TRACK_PREFIX "kyber.track"
+#define KYBER_TRACK_VERSION 1
+#define KYBER_TRACK_QUEUED 1		/* the message's: its rows wait in shared memory */
+#define KYBER_TRACK_TRUNCATED 1		/* a table's: it was truncated */
+#define KYBER_TRACK_WHOLE 2			/* a table's: its rows were not kept, so it reaches every query on it */
+#define KYBER_TRACK_MAC 16
+
+typedef struct KyberTrackMessage
+{
+	uint32		version;
+	uint32		flags;
+	TransactionId xid;
+	uint32		ntables;
+} KyberTrackMessage;
+
+typedef struct KyberTrackTable
+{
+	Oid			relid;
+	uint32		flags;
+} KyberTrackTable;
+
+typedef struct KyberTrackRecord
+{
+	uint32		len;			/* the whole record's */
+	uint8		kind;
+	Oid			relid;
+	uint32		shape;			/* a row's: its shape record's offset; a shape's: how many columns */
+	uint32		oldlen;
+	uint32		newlen;
+} KyberTrackRecord;
+
+#define KYBER_TRACK_HEADER MAXALIGN(sizeof(KyberTrackRecord))
+#define KYBER_TRACK_SHAPE 1
+#define KYBER_TRACK_INSERT 2
+#define KYBER_TRACK_UPDATE 3
+#define KYBER_TRACK_DELETE 4
+
+struct RelationData;
+extern void kyber_track_init(void);
+extern void kyber_track_json(StringInfo s);
+extern bool kyber_track_captures(struct RelationData *rel);
+extern char *kyber_track_take(TransactionId xid, Size *bytes);
+
+/* What kyber_track_signed found of a message under the prefix. */
+typedef enum KyberTrackSigned
+{
+	KYBER_TRACK_FORGED,			/* not logged by a session holding the key */
+	KYBER_TRACK_SIGNED,
+	KYBER_TRACK_UNCHECKED,		/* the key could not be read or the MAC made: its tables reach every query on them */
+} KyberTrackSigned;
+extern KyberTrackSigned kyber_track_signed(const char *message, Size size);
+extern void kyber_track_sweep(XLogRecPtr below);
+extern void kyber_track_discard(Oid dboid);
 
 /* delivery.c: each client's channel and what waits there, in shared memory */
 
