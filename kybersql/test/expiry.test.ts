@@ -240,15 +240,17 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.deepEqual((await reader.next()).value, [{ who: "alice" }]);
     assert.deepEqual(await admin.query("select kyber.close_connection($1) as closed", [bob.token]), [{ closed: false }]);
     // Renewed within its lapse, it stays.
+    let renewing = 0;
     for (let i = 0; i < 4; i++) {
       await sleep(400);
+      renewing = Date.now();
       assert.deepEqual(await admin.query("select kyber.renew_proxy($1) as renewed", [proxy]), [{ renewed: true }]);
     }
     assert.equal(await count(admin, "ex_presence"), 1);
-    // Left alone, it lapses within its lapse and a sweep.
-    const stopped = Date.now();
+    // Left alone, it lapses within its lapse and a sweep, counted from before the last renewal's transaction began.
     assert.deepEqual((await reader.next(3000)).value, []);
-    assert.ok(Date.now() - stopped >= 900, `lapsed after ${Date.now() - stopped} ms`);
+    const lapsed = Date.now() - renewing;
+    assert.ok(lapsed >= 1000, `lapsed ${lapsed} ms after its last renewal`);
     assert.equal(await count(admin, "kyber.connections"), 0);
     assert.equal(await count(admin, "kyber.proxies"), 0);
     // A lapse is final.
