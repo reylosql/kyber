@@ -330,7 +330,8 @@ describe("loss windows", { skip }, () => {
     await admin.end();
     server.crash(quiet);
     admin = new Postgres(server.url, { max: 2 });
-    assert.deepEqual(await admin.query("select id from lw_gone order by id"), []);
+    // Only the second commit was seen unflushed: the WAL writer may have reached the first.
+    assert.deepEqual(await admin.query("select id from lw_gone where id = 2"), []);
   });
 
   test("an install of 0.2.0 and an update to it from 0.1.0 make the same objects", async () => {

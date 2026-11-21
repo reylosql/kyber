@@ -746,25 +746,33 @@ check_coalescing(Oid relid)
 {
 	Relation	rel = table_open(relid, AccessShareLock);
 	const char *name = RelationGetRelationName(rel);
-	HeapTuple	index;
-	bool		immediate;
+	List	   *indexes = RelationGetIndexList(rel);
+	ListCell   *lc;
+	bool		deferrable = false;
 
-	list_free(RelationGetIndexList(rel));
+	/* From the indexes themselves: before Postgres 18, rd_pkindex leaves a deferrable primary key out. */
+	foreach(lc, indexes)
+	{
+		HeapTuple	index = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(lfirst_oid(lc)));
+		Form_pg_index form;
+
+		if (!HeapTupleIsValid(index))
+			elog(ERROR, "cache lookup failed for index %u", lfirst_oid(lc));
+		form = (Form_pg_index) GETSTRUCT(index);
+		deferrable |= form->indisprimary && !form->indimmediate;
+		ReleaseSysCache(index);
+	}
+	list_free(indexes);
+	if (deferrable)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("\"%s\"'s primary key is deferrable, which ON CONFLICT cannot take as its arbiter", name),
+				 errdetail("Kyber writes a coalesced table's rows with INSERT … ON CONFLICT on its primary key.")));
 	if (!OidIsValid(rel->rd_pkindex))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("\"%s\" has no primary key, which a coalesced table keeps its rows by", name),
 				 errhint("Add one first: ALTER TABLE %s ADD PRIMARY KEY (…).", quote_identifier(name))));
-	index = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(rel->rd_pkindex));
-	if (!HeapTupleIsValid(index))
-		elog(ERROR, "cache lookup failed for index %u", rel->rd_pkindex);
-	immediate = ((Form_pg_index) GETSTRUCT(index))->indimmediate;
-	ReleaseSysCache(index);
-	if (!immediate)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\"'s primary key is deferrable, which ON CONFLICT cannot take as its arbiter", name),
-				 errdetail("Kyber writes a coalesced table's rows with INSERT … ON CONFLICT on its primary key.")));
 	if (has_subclass(relid) || has_superclass(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),

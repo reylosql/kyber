@@ -147,7 +147,8 @@ describe("coalesced writes", { skip, concurrency: false }, () => {
     const update = await failure(admin, "update co_r set x = 1 where id = 1");
     assert.match(update.message, /"co_r" is coalesced, so it takes no UPDATE/);
     assert.match(update.hint!, /INSERT … ON CONFLICT/);
-    assert.match(await refusal(admin, "merge into co_r using (select 1 as id) s on co_r.id = s.id when matched then delete"), /it takes no MERGE/);
+    if ((await admin.query<{ v: number }>("select current_setting('server_version_num')::int as v"))[0]!.v >= 150000)
+      assert.match(await refusal(admin, "merge into co_r using (select 1 as id) s on co_r.id = s.id when matched then delete"), /it takes no MERGE/);
     for (const where of ["x = 1", "id > 1", "id = 1 and x = 2", "id = 1 and id = 2", "id = 1 or id = 2", "id = any(array[1, 2])", "id = (select 1)", "id = random()::int"])
       assert.match(await refusal(admin, `delete from co_r where ${where}`), /a DELETE names one row by every column of its primary key/, where);
     assert.match(await refusal(admin, "delete from co_r using co_other where co_r.id = co_other.id"), /a DELETE names one row/);

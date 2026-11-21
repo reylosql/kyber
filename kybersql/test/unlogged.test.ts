@@ -1,12 +1,12 @@
 // Tracked unlogged tables (kyber.track): after each write to one, alone or in a transaction that writes a logged table too, a live query's result is a fresh run's once sync() says it caught up, and with kyber preloaded a write to a row no query read reruns none of them. A database of its own. Without the preload, test/no-preload.test.ts.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { after, before, describe, test } from "node:test";
 import { LiveError, Postgres, type Transaction } from "../src/index.ts";
-import { bindir, dropWithWorker, liveSkip, Reader, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
+const ownSkip = await ownServerSkip(url);
 
 type Server = { preloaded: boolean; reruns: number; deltas: number; off_path: number; delta_mismatches: number; tracked?: { waiting: number; queued: number; whole: number } };
 /** A write: a statement, a transaction of several, or, as a function, whatever a transaction does. */
@@ -237,29 +237,36 @@ describe("tracked unlogged tables", { skip }, () => {
     }
   });
 
-  test("a prepared transaction's rows reach the query at its COMMIT PREPARED", async (t) => {
-    const [{ n }] = (await sql.query<{ n: string }>("select current_setting('max_prepared_transactions') as n")) as [{ n: string }];
-    if (Number(n) === 0) return t.skip("max_prepared_transactions is 0");
-    await sql.query("create unlogged table u7 (id int primary key)");
-    await sql.query("select kyber.track('u7')");
-    const live = await sql.watch("select id from u7 order by id", []);
-    await live.sync();
-    execFileSync(`${await bindir(url!)}/psql`, ["-XAtq", "-v", "ON_ERROR_STOP=1", db, "-c", "begin; insert into u7 values (1), (2); prepare transaction 'kyber_unlogged_7';"]);
-    await sleep(50);
-    await live.sync();
-    assert.deepEqual(live.data, []);
-    await sql.query("commit prepared 'kyber_unlogged_7'");
-    await live.sync();
-    assert.deepEqual(live.data, [{ id: 1 }, { id: 2 }]);
-    await live.close();
+  // A server of its own: the shared one takes no prepared transactions.
+  test("a prepared transaction's rows reach the query at its COMMIT PREPARED", { skip: ownSkip }, async () => {
+    const own = await ownServer(url!);
+    let client: Postgres | undefined;
+    try {
+      own.restart({ max_prepared_transactions: "2" });
+      client = new Postgres(own.url, { max: 2 });
+      await client.query("create unlogged table u7 (id int primary key)");
+      await client.query("select kyber.track('u7')");
+      const live = await client.watch("select id from u7 order by id", []);
+      await live.sync();
+      own.psql("begin; insert into u7 values (1), (2); prepare transaction 'kyber_unlogged_7';");
+      await sleep(50);
+      await live.sync();
+      assert.deepEqual(live.data, []);
+      await client.query("commit prepared 'kyber_unlogged_7'");
+      await live.sync();
+      assert.deepEqual(live.data, [{ id: 1 }, { id: 2 }]);
+      await live.close();
+    } finally {
+      await client?.end().catch(() => {});
+      own.stop();
+    }
   });
 
-  test("the delta path built some of these results from tracked rows, and none of them differed from a run", async (t) => {
-    if (!preloaded) return t.skip("without the preload, every write reaches its queries whole, and runs them");
+  test("the delta path built some of these results from tracked rows, and none of them differed from a run", async () => {
     const [{ streaming }] = (await sql.query<{ streaming: string | null }>("select current_setting('debug_logical_replication_streaming', true) as streaming")) as [{ streaming: string | null }];
-    if (streaming === "immediate") return t.skip("a streamed transaction reaches its queries at its commit, which run them");
     const s = await server();
-    assert.ok(s.deltas > 0);
+    // Without the preload a write reaches its queries whole, and a streamed transaction reaches them at its commit: runs answer both.
+    if (preloaded && streaming !== "immediate") assert.ok(s.deltas > 0);
     assert.equal(s.off_path + s.delta_mismatches, 0);
   });
 });
