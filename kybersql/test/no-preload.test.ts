@@ -348,4 +348,33 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     const again = await sql.watch("select 1 as one");
     await again.close();
   });
+
+  test("every worker slot taken a moment longer, as by workers ending after a run of recovery conflicts: a live query waits for one", { timeout: 120_000 }, async () => {
+    const { name, sql } = await fresh();
+    // The seven slots a default server has free, each taken by another database's worker.
+    const holders: Postgres[] = [];
+    const lives = [];
+    for (let i = 0; i < 7; i++) {
+      const db = `${name}_h${i}`;
+      await admin.query(`create database ${db}`);
+      databases.push(db);
+      const c = client(at(db), { max: 2 });
+      holders.push(c);
+      await c.query("create extension kyber");
+      lives.push(await c.watch("select 1 as one"));
+    }
+    const asked = Date.now();
+    const waiting = sql.watch<{ v: number }>("select v from t where id = 1", []);
+    await sleep(500);
+    await lives[0]!.close();
+    await holders[0]!.end();
+    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker' and datname = '${name}_h0'`);
+    const live = await waiting;
+    assert.ok(Date.now() - asked >= 500, "started with every slot taken");
+    await sql.query("update t set v = 1 where id = 1");
+    await live.sync({ timeout: 30_000 });
+    assert.deepEqual(live.data, [{ v: 1 }]);
+    await live.close();
+    await Promise.all(lives.slice(1).map((l) => l.close()));
+  });
 });

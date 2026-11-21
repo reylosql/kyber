@@ -748,6 +748,7 @@ ensure_worker(void)
 	bool		launch;
 	KyberDb    *db;
 	int			attempts = 0;
+	TimestampTz full_until = 0;
 
 	refuse_no_worker();
 again:
@@ -811,6 +812,22 @@ again:
 				SpinLockAcquire(&shared->mutex);
 				db->starting = false;
 				SpinLockRelease(&shared->mutex);
+
+				/*
+				 * A worker that has ended keeps its slot until the postmaster reaps it. On a standby a
+				 * run of recovery conflicts can end this database's worker several times in a moment,
+				 * each launched by a subscriber the conflict cancelled as it waited, and every slot is
+				 * then held for a moment by workers that are going. So the slots have 2 s to come back.
+				 */
+				if (full_until == 0)
+					full_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), 2000);
+				if (GetCurrentTimestamp() < full_until)
+				{
+					(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 50, PG_WAIT_EXTENSION);
+					ResetLatch(MyLatch);
+					CHECK_FOR_INTERRUPTS();
+					goto again;
+				}
 				ereport(ERROR,
 						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 						 errmsg("could not start kyber's worker: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
