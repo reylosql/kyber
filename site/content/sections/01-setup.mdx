@@ -1,0 +1,142 @@
+---
+title: "Setup"
+---
+
+## Setup
+
+Kyber has two parts: the `kyber` C extension inside Postgres and the `kybersql` Node driver. You need self-hosted Postgres 14 to 19, Node 24 or later to run TypeScript with `await using` directly (Node 18.18+ in the 18 line or 20.4+ when compiled), and a checkout of the [repository](https://github.com/colinhacks/kyber) while 0.1.0 is in preview.
+
+<AgentPrompt>
+
+```text
+Set up Kyber in this project. Kyber adds live queries to self-hosted Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.dev/llms.txt.
+
+1. Install the kyber Postgres extension (Docker image or make -C extension && sudo make -C extension install). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.dev/#setup
+2. Install kybersql (pack from a checkout of https://github.com/colinhacks/kyber until published on npm). If the project uses postgres.js, replace `import postgres from "postgres"` with `import postgres from "kybersql"`.
+3. Ensure every live query filters through an index (otherwise every write to the table reruns it) and ends its ORDER BY with a unique column so row indices are deterministic.
+4. Watch a query with `.watch({ key, onAdded, onChanged, onRemoved })` or `for await (const event of live)`. Use `await live.awaitTxId(txid)` or `await live.sync()` for read-your-writes: https://kybersql.dev/#live-queries
+5. For per-user RLS, use `sql.as({ role, settings })`. For many sockets watching the same room or feed, share one watch and fan out in app code: https://kybersql.dev/#fan-out
+6. Before production, review `kyber.rerun_timeout`, `kyber.max_worker_memory`, `max_slot_wal_keep_size`, and role lock-down (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): https://kybersql.dev/#production
+```
+
+</AgentPrompt>
+
+<div className="dk-steps">
+
+### Extension
+
+Pick Docker for a local cluster or build from source against an existing Postgres installation.
+
+<Tabs items={["Docker", "From source"]}>
+<Tab value="Docker" id="install-docker">
+
+The Docker image extends the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, and `wal_level = logical` configured for Postgres 14 to 18.
+
+```sh
+docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=18 -t kyber-postgres:18 .
+docker run -d --name kyber -p 5432:5432 -e POSTGRES_PASSWORD=postgres kyber-postgres:18
+docker exec kyber psql -U postgres -c "SELECT kyber.version()" -c "SHOW wal_level"
+```
+
+Verify the extension version and WAL level from the output.
+
+```text
+ version 
+---------
+ 0.1.0
+(1 row)
+
+ wal_level 
+-----------
+ logical
+(1 row)
+```
+
+Connect at `postgres://postgres:postgres@localhost:5432/postgres`. Substitute `docker exec kyber psql -U postgres` wherever the commands below show `sudo -u postgres psql`.
+
+</Tab>
+<Tab value="From source" id="install-from-source">
+
+Install the Postgres server development headers for your major version, then build and install from the repository root.
+
+```sh
+sudo apt-get install -y build-essential postgresql-server-dev-18
+make -C extension
+sudo make -C extension install
+```
+
+To target a specific installation such as Homebrew, pass `PG_CONFIG` explicitly.
+
+```sh
+make -C extension PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
+make -C extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
+```
+
+On Postgres 14 to 18, enable logical WAL and restart the server. Postgres 19 enables logical WAL automatically on the first live query, so skip this step on 19.
+
+```sh
+sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical"
+# restart Postgres, e.g.: sudo systemctl restart postgresql
+sudo -u postgres psql -c "SHOW wal_level"
+```
+
+Create the extension as a superuser in each database that will run live queries.
+
+```sh
+sudo -u postgres psql -c "CREATE EXTENSION kyber"
+sudo -u postgres psql -c "SELECT kyber.version()"
+```
+
+No `shared_preload_libraries` entry and no further restart are required. A database with no active live queries runs no worker and holds no replication slot.
+
+</Tab>
+</Tabs>
+
+### Driver
+
+Pack `kybersql` from the checkout and install the tarball until the package is published to npm.
+
+```sh
+(cd /path/to/kyber/kybersql && npm install && npm pack)
+mkdir todo-live && cd todo-live
+npm init -y && npm pkg set type=module
+npm install /path/to/kyber/kybersql/kybersql-0.1.0.tgz
+```
+
+### First live query
+
+Create a table with an index on the filtered column and seed one row.
+
+```sh
+sudo -u postgres psql \
+  -c "create table todos (id int primary key, owner text not null, title text not null)" \
+  -c "create index on todos (owner)" \
+  -c "insert into todos values (1, 'ada', 'Write the docs')"
+```
+
+The index is what makes waking selective. Without an index on `owner`, Postgres performs a sequential scan, and every write to `todos` reruns the query.
+
+Save the `live.ts` example from the top of the page, keep the process open until `SIGINT`, and run it with Node 24.
+
+```sh
+DATABASE_URL=postgres://postgres@localhost:5432/postgres node live.ts
+```
+
+Run the `insert`, `update`, and `delete` statements from the top of the page in a second terminal to see events stream as commits land. Commits that reach the worker together arrive as one batch, so line order can differ across runs.
+
+### Startup errors
+
+A live query that cannot start rejects with a `LiveError` naming the cause.
+
+| Message | Fix |
+| --- | --- |
+| `Live queries need the kyber extension, which this database does not have: …` | Install the extension files and run `CREATE EXTENSION kyber` in that database |
+| `Live queries need wal_level = logical, and this server has wal_level = replica: set it, and restart.` | Set `wal_level = logical` and restart Postgres (14 to 18) |
+
+The first live query in a database waits for any open transactions to finish before creating its replication slot. Pass `onWaiting` to observe the wait; without it, `kybersql` emits a `KyberWarning` naming the blocking sessions.
+
+```text
+(node:316) KyberWarning: A live query has waited 5 s for its worker's slot, which waits for the transactions running now to end: session 133 (kybersql), its transaction open 5 s.
+```
+
+</div>

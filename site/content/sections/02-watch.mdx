@@ -1,0 +1,84 @@
+---
+title: "Live queries"
+---
+
+## Live queries
+
+Calling `.watch()` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Subsequent commits that change the result arrive in commit order through callbacks, `live.data`, and async iterators.
+
+```ts
+await using live = await sql<{ id: number; title: string }[]>`
+  select id, title from todos where owner = ${owner} order by id
+`.watch({
+  key: (todo) => todo.id,
+  onAdded(e) {}, // { row, newIndex, key, txids }
+  onChanged(e) {}, // { row, previous, oldIndex, newIndex, key, txids }
+  onRemoved(e) {}, // { row, oldIndex, key, txids }
+  onValue(rows) {}, // full result after each change (never called for initialData)
+  onError(err) {}, // called if the query fails after resolving
+  signal, // optional AbortSignal to close the watch
+  onWaiting(wait) {}, // called while waiting for the worker slot
+  share: true, // default: share one subscription across identical watches on this client
+});
+```
+
+### Events and `key`
+
+List results emit row events whose indices are applied sequentially within each batch. Moving one row past a thousand others emits a single `changed` event.
+
+- **Key resolution.** Rows match by the `key` function first, then a Standard Query's inferred unique key (such as a Reylo import), and finally by full row content. Without a key, an in-place update emits `removed` followed by `added`.
+- **Transaction IDs.** Every event and batch includes `txids` (`pg_current_xact_id()::text`) for the commits it is the first to reflect.
+- **Total order.** Always end a watched `ORDER BY` with a unique column so row indices are deterministic. Plain SQL is not checked statically; Standard Queries require `ordered: true`.
+
+### Handle and iterators
+
+Nothing is delivered before `.watch()` resolves, so handlers can reference `live` and loops started right after `.watch()` miss no events.
+
+```ts
+live.initialData; // frozen initial snapshot
+live.data; // current rows, updated in place on each batch
+live.status; // "connecting" | "live" | "closed" | "error"
+live.runCount; // total worker runs
+live.repairCount; // times the client's rebuilt result differed from the worker's and was resynced
+
+for await (const event of live) {
+  // individual added / changed / removed events from when iteration begins
+}
+
+for await (const batch of live.batches()) {
+  // { events, value, txids, resynced } per committed batch
+}
+
+await live.close(); // or `await using`, or an AbortSignal
+```
+
+A live query reconnects across dropped connections and terminates on SQL or permission errors.
+
+<Details summary="Failures, reconnects, and slow readers">
+
+- **Disconnects.** A dropped connection is not a failure. The client reconnects, sets `status` to `connecting`, and delivers a resync batch once caught up.
+- **Terminal errors.** A runtime SQL error, a revoked role grant, a dropped extension, or a handler that throws ends the query: `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`. Without `onError` or an active reader, the client emits a process warning.
+- **Slow readers.** Unread async iterators buffer up to ~256 MB, after which their unread changes drop and the next iteration throws `LiveError`. The watch itself and `live.data` keep running.
+- **Warnings.** Slow reruns and share-throttled queries emit `KyberWarning` at most once per minute while the query continues.
+
+</Details>
+
+### Read-your-writes
+
+After committing a write, wait for a live query to catch up to that transaction or to the current WAL position.
+
+```ts
+const [{ txid }] = await sql`
+  insert into todos values (${4}, ${"ada"}, ${"Read your writes"})
+  returning pg_current_xact_id()::text as txid
+`;
+
+await live.awaitTxId(txid); // resolves once live.data reflects txid
+await live.sync(); // resolves once live.data reflects every commit before this call
+```
+
+Both resolve even when the transaction did not change the query's result or touched unrelated tables. Both reject after `timeout` (10 seconds by default); `awaitTxId()` also rejects if the transaction rolled back.
+
+### Shared subscriptions
+
+Identical `.watch()` calls on the same client (same SQL text, parameters, `sql.as()` identity, and decoder) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.

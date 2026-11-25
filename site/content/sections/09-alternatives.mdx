@@ -1,0 +1,36 @@
+---
+title: "Alternatives"
+---
+
+## Alternatives
+
+Most applications do not need live SQL queries. Pick a simpler or better-matched tool when your constraints fit one of the cases below.
+
+### Cases for other tools
+
+Choose an existing tool over Kyber when any of these constraints apply.
+
+| Situation | Better fit |
+| --- | --- |
+| Managed Postgres (RDS, Aurora, Cloud SQL, Supabase, Neon, Heroku) | A hosted feature or external service — managed hosts only load allowlisted extensions |
+| A few seconds of staleness is acceptable | Polling or refetching after writes |
+| Offline reads, optimistic UI, or local-first browser store | A sync engine such as Zero or Electric |
+| Reactivity built into the platform, not tied to Postgres | Convex |
+| Large aggregates under heavy write volume | An incremental view engine such as Materialize or `pg_ivm` (Kyber reruns aggregates whole) |
+| Zero third-party C code allowed on the primary | Run Kyber on a [PG 16+ physical standby](#live-queries-on-a-standby), or use an external service |
+
+### Side-by-side comparison
+
+How Kyber compares to polling, built-in Postgres notifications, managed realtime features, and sync engines.
+
+| Tool | Delivers | Query language | Runs in | Browser client | Access control |
+| --- | --- | --- | --- | --- | --- |
+| Polling | Full result on timer | Any | Your app | Yours | Yours |
+| `LISTEN`/`NOTIFY` | Signal (8,000-byte cap); app refetches | Any | Any Postgres | Yours | Yours |
+| Supabase Realtime | Single-table row changes | Column filters | Supabase | Yes | RLS per change (single-threaded) |
+| Neon Realtime | Query results | Deterministic SQL | Neon | Yes | Sealed capability tokens (no RLS) |
+| Electric | Single-table shapes | `WHERE` + subqueries | External service | Yes | Auth proxy |
+| Zero | Client-side store | ZQL | External service + SQLite replica | Yes | Query/mutation endpoints |
+| Convex | Query results | TypeScript | Convex DB | Yes | In functions |
+| Hasura | Polled query results | GraphQL | External service | Yes | Hasura permissions |
+| **Kyber** | **Row events** | **Any `SELECT`** | **Self-hosted Postgres extension** | **No** | **Postgres roles + RLS** |

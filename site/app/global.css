@@ -1,0 +1,818 @@
+/* Shared stylesheet from docs-kit (synced from ~/Documents/docs-kit). Below it, only Kyber's
+   palette, brand, hero and interactive homepage demo. */
+@import 'docs-kit/style.css';
+
+:root {
+  --font-text: 'Geist', 'Geist Fallback';
+  --font-code: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --font-hand: 'Caveat', 'Caveat Fallback';
+}
+
+/* ── Kyber: neutral greys and one crystal blue ────────────────────────────────
+   Sister palette to Reylo: colourless greys (white by day, near-black by night)
+   so the single accent colour carries links, active navigation, and the mark.
+   In light mode --color-fd-primary darkens to deep sapphire (>6:1 on white);
+   in dark mode #38bdf8 gives ~10.5:1 on near-black with a subtle crystal glow. */
+
+:root {
+  --dk-accent: hsl(199, 92%, 46%);
+  --dk-column: 42rem;
+
+  --color-fd-background: hsl(0, 0%, 100%);
+  --color-fd-foreground: hsl(0, 0%, 16%);
+  --color-fd-headings: hsl(0, 0%, 5%);
+  --color-fd-muted: hsl(0, 0%, 96%);
+  --color-fd-muted-foreground: hsl(0, 0%, 40%);
+  --color-fd-popover: hsl(0, 0%, 100%);
+  --color-fd-popover-foreground: hsl(0, 0%, 16%);
+  --color-fd-card: hsl(0, 0%, 98%);
+  --color-fd-card-foreground: hsl(0, 0%, 16%);
+  --color-fd-border: hsl(0, 0%, 89%);
+  --color-fd-primary: hsl(201, 90%, 31%);
+  --color-fd-primary-foreground: hsl(0, 0%, 100%);
+  --color-fd-secondary: hsl(0, 0%, 97%);
+  --color-fd-secondary-foreground: hsl(0, 0%, 16%);
+  --color-fd-accent: hsl(0, 0%, 94%);
+  --color-fd-accent-foreground: hsl(0, 0%, 5%);
+  --color-fd-ring: hsl(199, 92%, 46%);
+
+  --color-fd-info: hsl(201, 78%, 36%);
+  --color-fd-warning: hsl(38, 92%, 35%);
+  --color-fd-success: hsl(152, 56%, 28%);
+  --color-fd-error: hsl(2, 66%, 44%);
+}
+
+.dark {
+  --dk-accent: #38bdf8;
+
+  --color-fd-background: hsl(0, 0%, 5.5%);
+  --color-fd-foreground: hsl(0, 0%, 86%);
+  --color-fd-headings: hsl(0, 0%, 98%);
+  --color-fd-muted: hsl(0, 0%, 10%);
+  --color-fd-muted-foreground: hsl(0, 0%, 63%);
+  --color-fd-popover: hsl(0, 0%, 8%);
+  --color-fd-popover-foreground: hsl(0, 0%, 86%);
+  --color-fd-card: hsl(0, 0%, 8.5%);
+  --color-fd-card-foreground: hsl(0, 0%, 86%);
+  --color-fd-border: hsl(0, 0%, 17%);
+  --color-fd-primary: #38bdf8;
+  --color-fd-primary-foreground: hsl(0, 0%, 5.5%);
+  --color-fd-secondary: hsl(0, 0%, 9%);
+  --color-fd-secondary-foreground: hsl(0, 0%, 98%);
+  --color-fd-accent: hsl(0, 0%, 14%);
+  --color-fd-accent-foreground: hsl(0, 0%, 98%);
+  --color-fd-ring: #38bdf8;
+
+  --color-fd-info: #38bdf8;
+  --color-fd-warning: hsl(44, 90%, 60%);
+  --color-fd-success: hsl(152, 54%, 56%);
+  --color-fd-error: hsl(2, 74%, 68%);
+}
+
+/* ── Sidebar & top-row wordmark ─────────────────────────────────────────────── */
+.kyber-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--color-fd-headings);
+  text-decoration: none;
+  line-height: 1.5rem;
+}
+
+.kyber-brand-mark {
+  height: 1.1875rem;
+  width: auto;
+  color: var(--color-fd-headings);
+  transform: translateY(-0.5px);
+}
+
+.kyber-brand-word {
+  font-family: 'Orbitron', var(--font-text);
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.25rem;
+  letter-spacing: 0.01em;
+}
+
+/* ── Hero (matching Reylo's centred hero layout) ────────────────────────────── */
+#nd-page h1:has(.hero-title) {
+  padding-top: 1rem;
+  padding-bottom: 0;
+  border-bottom: 0;
+  text-align: center;
+}
+
+#nd-page .hero-title {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.25rem;
+  font-family: 'Orbitron', var(--font-text);
+  font-size: 3rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+}
+
+#nd-page .hero-mark {
+  width: auto;
+  height: 4.5rem;
+  color: var(--dk-accent);
+  overflow: visible;
+}
+
+.hero-bloom-near {
+  flood-color: #38bdf8;
+  flood-opacity: 0.34;
+}
+
+.hero-bloom-far {
+  flood-color: #0284c7;
+  flood-opacity: 0.16;
+}
+
+.dark .hero-bloom-near {
+  flood-opacity: 0.68;
+}
+
+.dark .hero-bloom-far {
+  flood-opacity: 0.48;
+}
+
+#nd-page .prose .dk-subheader.hero {
+  max-width: 38rem;
+  margin: 1.25rem auto 0;
+  text-align: center;
+  text-wrap: balance;
+}
+
+#nd-page .hero-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.5rem;
+  margin: 1.5rem 0 2.75rem;
+}
+
+#nd-page .hero-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+  margin: 0;
+}
+
+#nd-page .hero-pill {
+  display: inline-flex;
+  align-items: stretch;
+  height: 22px;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 6px;
+  overflow: hidden;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 20px;
+  text-decoration: none;
+  box-shadow: none;
+  transition: border-color 120ms;
+}
+
+#nd-page .hero-pill:hover {
+  border-color: color-mix(in srgb, var(--dk-accent) 60%, var(--color-fd-border));
+}
+
+#nd-page .hero-pill-k {
+  padding: 0 0.4375rem;
+  background: var(--color-fd-muted);
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-page .hero-pill-v {
+  padding: 0 0.4375rem;
+  background: var(--color-fd-background);
+  color: var(--color-fd-headings);
+  font-weight: 500;
+}
+
+#nd-page .hero-pill-accent {
+  background: color-mix(in srgb, var(--dk-accent) 16%, var(--color-fd-background));
+  color: var(--color-fd-primary);
+}
+
+#nd-page .hero-actions .dk-cta {
+  margin: 0;
+}
+
+@media (max-width: 767px) {
+  #nd-page .hero-title {
+    font-size: 2.5rem;
+  }
+
+  #nd-page .hero-mark {
+    height: 3.5rem;
+  }
+
+  #nd-page .hero-actions {
+    margin-bottom: 2rem;
+  }
+}
+
+/* ── Crystal light (dark mode only, parallel to Reylo's Saber light) ────────── */
+.dark .prose a:not(.not-prose a, .dk-anchor) {
+  box-shadow: 0 7px 9px -8px rgb(56 189 248 / 0.85);
+}
+
+.dark #nd-page .prose .dk-steps > h3::before {
+  box-shadow: 0 0 12px rgb(56 189 248 / 0.45);
+}
+
+.dark #nd-page .dk-callout-head svg {
+  filter: drop-shadow(0 0 4px rgb(56 189 248 / 0.55));
+}
+
+.dark .dk-star svg {
+  filter: drop-shadow(0 0 4px rgb(56 189 248 / 0.6));
+}
+
+.dark .dk-star span {
+  text-shadow: 0 0 10px rgb(56 189 248 / 0.55);
+}
+
+/* ── Interactive homepage demo (.kdemo) ─────────────────────────────────────── */
+#nd-page .kdemo {
+  margin: 0 0 3.25rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 12px;
+  background: var(--color-fd-secondary);
+  overflow: hidden;
+  font-family: var(--font-text);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.kdemo-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+}
+
+.kdemo-tabs {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+#nd-page .kdemo .kdemo-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 0.625rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+#nd-page .kdemo .kdemo-tab:hover {
+  color: var(--color-fd-headings);
+}
+
+#nd-page .kdemo .kdemo-tab[aria-pressed='true'] {
+  background: var(--color-fd-background);
+  border-color: var(--color-fd-border);
+  color: var(--color-fd-headings);
+}
+
+@media (max-width: 479px) {
+  #nd-page .kdemo .kdemo-tab {
+    padding: 0 0.5rem;
+    font-size: 11.5px;
+  }
+}
+
+.kdemo-telemetry {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-stat b {
+  font-weight: 600;
+  color: var(--color-fd-headings);
+}
+
+.kdemo-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 6px;
+  background: var(--color-fd-background);
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, border-color 120ms;
+}
+
+.kdemo-reset:hover {
+  color: var(--color-fd-headings);
+  border-color: color-mix(in srgb, var(--dk-accent) 55%, var(--color-fd-border));
+}
+
+.kdemo-query {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.625rem 0.875rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+}
+
+.kdemo-sql {
+  font-family: var(--font-code);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--color-fd-headings);
+  background: transparent;
+  padding: 0;
+  word-break: break-word;
+}
+
+.kdemo-readset {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 0.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 999px;
+  background: var(--color-fd-muted);
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+  transition: border-color 150ms, color 150ms, background-color 150ms;
+}
+
+.kdemo-readset[data-outcome='matched'] {
+  border-color: color-mix(in srgb, var(--dk-accent) 60%, var(--color-fd-border));
+  background: color-mix(in srgb, var(--dk-accent) 12%, var(--color-fd-background));
+  color: var(--color-fd-primary);
+}
+
+.kdemo-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+@media (max-width: 639px) {
+  .kdemo-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.kdemo-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.kdemo-pane-live {
+  border-left: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+}
+
+@media (max-width: 639px) {
+  .kdemo-pane-live {
+    border-left: 0;
+    border-top: 1px solid var(--color-fd-border);
+  }
+}
+
+.kdemo-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.5rem 0.875rem;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.kdemo-pane-title {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--color-fd-headings);
+}
+
+.kdemo-pane-sub {
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-rows {
+  display: flex;
+  flex-direction: column;
+  padding: 0.375rem 0.625rem;
+  min-height: 140px;
+}
+
+.kdemo-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.3125rem 0.25rem;
+  border-radius: 6px;
+}
+
+.kdemo-row:hover {
+  background: color-mix(in srgb, var(--color-fd-foreground) 4%, transparent);
+}
+
+.kdemo-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 4px;
+  background: var(--color-fd-background);
+  color: var(--color-fd-primary-foreground);
+  cursor: pointer;
+}
+
+.kdemo-check[data-checked='true'] {
+  background: var(--color-fd-primary);
+  border-color: var(--color-fd-primary);
+}
+
+.kdemo-id {
+  flex: none;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-owner {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 0.375rem;
+  border-radius: 4px;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+.kdemo-owner[data-owner='ada'] {
+  background: color-mix(in srgb, var(--dk-accent) 16%, transparent);
+  color: var(--color-fd-primary);
+}
+
+.kdemo-owner[data-owner='bob'] {
+  background: color-mix(in srgb, var(--color-fd-foreground) 8%, transparent);
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-fd-foreground);
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.kdemo-title[data-done='true'] {
+  text-decoration: line-through;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  opacity: 0.65;
+}
+
+.kdemo-del:hover {
+  opacity: 1;
+  color: var(--color-fd-error);
+  background: color-mix(in srgb, var(--color-fd-error) 12%, transparent);
+}
+
+.kdemo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  padding: 0.5rem 0.75rem;
+  border-top: 1px solid var(--color-fd-border);
+}
+
+.kdemo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  height: 26px;
+  padding: 0 0.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 6px;
+  background: var(--color-fd-background);
+  color: var(--color-fd-headings);
+  font-family: var(--font-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 16px;
+  cursor: pointer;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.kdemo-btn svg {
+  flex: none;
+  transform: translateY(-0.5px);
+}
+
+.kdemo-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--dk-accent) 60%, var(--color-fd-border));
+}
+
+.kdemo-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.kdemo-btn-quiet {
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-btn-quiet:hover:not(:disabled) {
+  color: var(--color-fd-headings);
+}
+
+.kdemo-commit {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  margin-top: auto;
+  padding: 0.5rem 0.75rem;
+  border-top: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  overflow: hidden;
+}
+
+.kdemo-prompt {
+  flex: none;
+  color: var(--color-fd-primary);
+  font-weight: 600;
+}
+
+.kdemo-commit-sql {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-fd-muted-foreground);
+  background: transparent;
+  padding: 0;
+}
+
+.kdemo-live-data {
+  padding: 0.375rem 0.625rem;
+  min-height: 112px;
+}
+
+.kdemo-result-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.kdemo-result-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.375rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  transition: background-color 180ms, border-color 180ms;
+}
+
+.kdemo-result-row[data-flash='added'] {
+  background: color-mix(in srgb, var(--color-fd-success) 12%, transparent);
+  border-color: color-mix(in srgb, var(--color-fd-success) 35%, transparent);
+}
+
+.kdemo-result-row[data-flash='changed'] {
+  background: color-mix(in srgb, var(--dk-accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--dk-accent) 40%, transparent);
+}
+
+.kdemo-idx {
+  flex: none;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-bool {
+  flex: none;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-count {
+  flex: none;
+  min-width: 1.5rem;
+  text-align: right;
+  font-family: var(--font-code);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--color-fd-headings);
+}
+
+.kdemo-rls-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-block: 0.125rem;
+}
+
+.kdemo-rls-box {
+  border: 1px solid var(--color-fd-border);
+  border-radius: 8px;
+  padding: 0.375rem 0.5rem;
+  background: var(--color-fd-secondary);
+}
+
+.kdemo-rls-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.25rem;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-fd-headings);
+}
+
+.kdemo-rls-head code {
+  background: transparent;
+  padding: 0;
+}
+
+.kdemo-rls-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 0.375rem;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  font-weight: 600;
+}
+
+.kdemo-rls-badge[data-state='matched'] {
+  background: color-mix(in srgb, var(--dk-accent) 16%, transparent);
+  color: var(--color-fd-primary);
+}
+
+.kdemo-rls-badge[data-state='skipped'] {
+  background: color-mix(in srgb, var(--color-fd-foreground) 8%, transparent);
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-empty {
+  padding: 0.5rem 0.375rem;
+  font-family: var(--font-code);
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-events {
+  margin-top: auto;
+  border-top: 1px solid var(--color-fd-border);
+  background: var(--color-fd-muted);
+  padding: 0.5rem 0.75rem;
+}
+
+.kdemo-events-head {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 14px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  margin-bottom: 0.375rem;
+}
+
+.kdemo-events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-height: 76px;
+}
+
+.kdemo-event {
+  display: flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  font-family: var(--font-code);
+  font-size: 11px;
+  line-height: 16px;
+  min-width: 0;
+}
+
+.kdemo-ev-badge {
+  flex: none;
+  font-weight: 600;
+}
+
+.kdemo-ev-badge[data-kind='added'] {
+  color: var(--color-fd-success);
+}
+
+.kdemo-ev-badge[data-kind='changed'] {
+  color: var(--color-fd-primary);
+}
+
+.kdemo-ev-badge[data-kind='removed'] {
+  color: var(--color-fd-error);
+}
+
+.kdemo-ev-badge[data-kind='skipped'] {
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-ev-idx {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-ev-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-fd-foreground);
+}
+
+.kdemo-event[data-kind='skipped'] .kdemo-ev-detail {
+  color: var(--color-fd-muted-foreground);
+}
+
+.kdemo-foot {
+  padding: 0.4375rem 0.875rem;
+  border-top: 1px solid var(--color-fd-border);
+  background: var(--color-fd-secondary);
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--color-fd-muted-foreground);
+}
