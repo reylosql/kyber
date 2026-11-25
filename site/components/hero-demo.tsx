@@ -1,602 +1,662 @@
-import { Check, Plus, RotateCcw, X } from 'lucide-react';
-import { useMemo, useReducer } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 
-type Owner = 'ada' | 'bob';
+type ScenarioId = 'index' | 'group' | 'rls';
 
-type Todo = {
+interface TodoRow {
   id: number;
-  owner: Owner;
+  owner: 'ada' | 'bob';
   title: string;
   done: boolean;
-};
+}
 
-type ScenarioId = 'filter' | 'aggregate' | 'rls';
-
-type LogEntry = {
+interface DemoEvent {
   seq: number;
-  kind: 'added' | 'changed' | 'removed' | 'skipped';
-  badge: string;
-  index?: string;
-  detail: string;
-  subscriber?: Owner;
-};
-
-type RlsStatus = {
-  ada: 'matched' | 'skipped' | null;
-  bob: 'matched' | 'skipped' | null;
-};
-
-type DemoState = {
   scenario: ScenarioId;
-  todos: Todo[];
-  nextId: number;
-  adaCursor: number;
-  bobCursor: number;
-  renameCursor: number;
-  xid: number;
-  lsn: number;
-  reruns: number;
+  kind: 'added' | 'changed' | 'removed' | 'skipped';
+  txids: string[];
+  newIndex?: number;
+  oldIndex?: number;
+  row?: Record<string, unknown>;
+  previous?: Record<string, unknown>;
+  reason?: string;
+  actor?: string;
+  at: number;
+}
+
+interface ScenarioState {
+  data: Record<string, unknown>[];
+  runCount: number;
   skipped: number;
-  lastSql: string;
-  lastOutcome: 'matched' | 'skipped' | null;
-  rlsStatus: RlsStatus;
-  flashes: Record<string, 'added' | 'changed'>;
-  logs: LogEntry[];
-  seq: number;
+  events: DemoEvent[];
+}
+
+interface DemoState {
+  mode: 'live' | 'local';
+  visitors: number;
+  table: TodoRow[];
+  nextId: number;
+  nextTxid: number;
+  nextSeq: number;
+  scenarios: Record<ScenarioId, ScenarioState>;
+}
+
+const SCENARIO_META: Record<
+  ScenarioId,
+  {
+    label: string;
+    sql: string;
+    detail: string;
+    note: string;
+  }
+> = {
+  index: {
+    label: 'Index filter',
+    sql: `select id, title, done from demo_todos where owner = 'ada' order by id`,
+    detail: `create index on demo_todos (owner)`,
+    note: "B-tree scan records owner = 'ada'. Commits for 'bob' never rerun the query.",
+  },
+  group: {
+    label: 'Group + count',
+    sql: `select owner, count(*)::int as open from demo_todos where not done group by owner order by owner`,
+    detail: `key: (row) => row.owner`,
+    note: 'Aggregates work like any other SELECT. Toggling done updates only the affected owner row.',
+  },
+  rls: {
+    label: 'Per-user RLS',
+    sql: `sql.as({ role: 'kyber_demo_viewer', settings: { 'app.user': 'ada' } })\`select id, title, done from demo_todos order by id\``,
+    detail: `using (owner = current_setting('app.user', true))`,
+    note: 'Postgres evaluates the RLS policy inside the worker on every rerun.',
+  },
 };
 
-type DemoAction =
-  | { type: 'reset'; scenario: ScenarioId }
-  | { type: 'toggle'; id: number }
-  | { type: 'delete'; id: number }
-  | { type: 'insert'; owner: Owner }
-  | { type: 'rename' };
-
-const INITIAL_TODOS: Todo[] = [
-  { id: 1, owner: 'ada', title: 'Write docs', done: false },
-  { id: 2, owner: 'ada', title: 'Ship 0.1.0', done: false },
-  { id: 3, owner: 'bob', title: 'Fix CI flake', done: false },
+const SEED_TABLE: TodoRow[] = [
+  { id: 1, owner: 'ada', title: 'Write the docs', done: false },
+  { id: 2, owner: 'ada', title: 'Index owner column', done: true },
+  { id: 3, owner: 'bob', title: 'Tune shared_buffers', done: false },
 ];
 
-const ADA_TITLES = ['Add standby guide', 'Benchmark fan-out', 'Tag release', 'Check slot lag'];
-const BOB_TITLES = ['Not for ada', 'Audit WAL size', 'Tune work_mem', 'Test failover'];
-const RENAME_TITLES = ['Write the quickstart', 'Review delta path', 'Verify PG 19 slot', 'Write docs'];
-
-const SCENARIOS: {
-  id: ScenarioId;
-  label: string;
-  sql: string;
-  readSet: string;
-}[] = [
-  {
-    id: 'filter',
-    label: 'Index filter',
-    sql: "select id, title, done from todos where owner = 'ada' order by id",
-    readSet: "idx_todos_owner ['ada']",
-  },
-  {
-    id: 'aggregate',
-    label: 'Join + count',
-    sql: 'select u.name, count(t.id)::int as open from users u left join todos t on t.owner = u.id and not t.done group by u.id order by open desc, u.id',
-    readSet: 'users (full), idx_todos_owner',
-  },
-  {
-    id: 'rls',
-    label: 'Per-user RLS',
-    sql: 'select id, title, done from todos order by id  -- RLS: owner = current_user',
-    readSet: "as('ada') + as('bob')",
-  },
+const ADA_PRESETS = [
+  'Add replica routing',
+  'Verify delta probe',
+  'Enable RLS policy',
+  'Benchmark fan-out',
+  'Check WAL slot',
 ];
 
-type AggRow = { id: Owner; name: string; open: number };
+const BOB_PRESETS = [
+  'Vacuum orders table',
+  'Check pg_stat_io',
+  'Rotate backup key',
+];
 
-function computeAggregate(todos: Todo[]): AggRow[] {
-  const counts: Record<Owner, number> = { ada: 0, bob: 0 };
-  for (const t of todos) {
-    if (!t.done) counts[t.owner] += 1;
+function computeView(scenario: ScenarioId, table: TodoRow[]): Record<string, unknown>[] {
+  if (scenario === 'group') {
+    const counts = new Map<string, number>();
+    for (const r of table) {
+      if (!r.done) counts.set(r.owner, (counts.get(r.owner) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([owner, open]) => ({ owner, open }));
   }
-  const rows: AggRow[] = [
-    { id: 'ada', name: 'Ada', open: counts.ada },
-    { id: 'bob', name: 'Bob', open: counts.bob },
-  ];
-  rows.sort((a, b) => b.open - a.open || a.id.localeCompare(b.id));
-  return rows;
+  return table
+    .filter((r) => r.owner === 'ada')
+    .map(({ id, title, done }) => ({ id, title, done }));
 }
 
-function diffByKey<T>(
-  prev: T[],
-  next: T[],
-  keyOf: (row: T) => string,
-  equal: (a: T, b: T) => boolean,
-  format: (row: T) => string,
+function diffRows(
+  prev: Record<string, unknown>[],
+  next: Record<string, unknown>[],
+  keyOf: (r: Record<string, unknown>) => string,
+  scenario: ScenarioId,
+  txid: string,
+  actor: string,
   seqStart: number,
-  subscriber?: Owner,
-): { entries: LogEntry[]; flashes: Record<string, 'added' | 'changed'>; nextSeq: number } {
-  const entries: LogEntry[] = [];
-  const flashes: Record<string, 'added' | 'changed'> = {};
+): { events: DemoEvent[]; nextSeq: number } {
+  const events: DemoEvent[] = [];
   let seq = seqStart;
+  const prevByKey = new Map(prev.map((r, i) => [keyOf(r), { r, i }]));
+  const nextByKey = new Map(next.map((r, i) => [keyOf(r), { r, i }]));
 
-  const prevMap = new Map(prev.map((row, idx) => [keyOf(row), { row, idx }]));
-  const nextMap = new Map(next.map((row, idx) => [keyOf(row), { row, idx }]));
-
-  for (const [k, { row, idx }] of prevMap) {
-    if (!nextMap.has(k)) {
-      entries.push({
-        seq: seq++,
+  for (const [k, { r, i }] of prevByKey) {
+    if (!nextByKey.has(k)) {
+      events.push({
+        seq: ++seq,
+        scenario,
         kind: 'removed',
-        badge: 'removed',
-        index: `[${idx}]`,
-        detail: format(row),
-        subscriber,
+        oldIndex: i,
+        row: r,
+        txids: [txid],
+        actor,
+        at: Date.now(),
       });
     }
   }
-
-  for (const [k, { row, idx }] of nextMap) {
-    const before = prevMap.get(k);
-    if (!before) {
-      entries.push({
-        seq: seq++,
+  for (const [k, { r, i }] of nextByKey) {
+    const old = prevByKey.get(k);
+    if (!old) {
+      events.push({
+        seq: ++seq,
+        scenario,
         kind: 'added',
-        badge: 'added',
-        index: `[${idx}]`,
-        detail: format(row),
-        subscriber,
+        newIndex: i,
+        row: r,
+        txids: [txid],
+        actor,
+        at: Date.now(),
       });
-      flashes[subscriber ? `${subscriber}:${k}` : k] = 'added';
-    } else if (!equal(before.row, row) || before.idx !== idx) {
-      entries.push({
-        seq: seq++,
+    } else if (JSON.stringify(old.r) !== JSON.stringify(r) || old.i !== i) {
+      events.push({
+        seq: ++seq,
+        scenario,
         kind: 'changed',
-        badge: 'changed',
-        index: `${before.idx}→${idx}`,
-        detail: format(row),
-        subscriber,
+        oldIndex: old.i,
+        newIndex: i,
+        row: r,
+        previous: old.r,
+        txids: [txid],
+        actor,
+        at: Date.now(),
       });
-      flashes[subscriber ? `${subscriber}:${k}` : k] = 'changed';
     }
   }
-
-  return { entries, flashes, nextSeq: seq };
+  return { events, nextSeq: seq };
 }
 
-function makeInitialState(scenario: ScenarioId, seqBase = 1): DemoState {
+function makeInitialState(): DemoState {
   return {
-    scenario,
-    todos: INITIAL_TODOS,
+    mode: 'local',
+    visitors: 1,
+    table: SEED_TABLE,
     nextId: 4,
-    adaCursor: 0,
-    bobCursor: 0,
-    renameCursor: 0,
-    xid: 841,
-    lsn: 0x1c7ea40,
-    reruns: scenario === 'rls' ? 2 : 1,
-    skipped: 0,
-    lastSql: 'Click a row or button to commit a write',
-    lastOutcome: null,
-    rlsStatus: { ada: null, bob: null },
-    flashes: {},
-    logs: [
-      {
-        seq: seqBase,
-        kind: 'added',
-        badge: 'initial',
-        detail: scenario === 'rls' ? 'ada: 2 rows · bob: 1 row' : '2 rows delivered · watching WAL',
-      },
-    ],
-    seq: seqBase + 1,
+    nextTxid: 1041,
+    nextSeq: 0,
+    scenarios: {
+      index: { data: computeView('index', SEED_TABLE), runCount: 1, skipped: 0, events: [] },
+      group: { data: computeView('group', SEED_TABLE), runCount: 1, skipped: 0, events: [] },
+      rls: { data: computeView('rls', SEED_TABLE), runCount: 1, skipped: 0, events: [] },
+    },
   };
 }
 
-function applyCommit(state: DemoState, sql: string, touchedOwners: Owner[], nextTodos: Todo[], extra?: Partial<DemoState>): DemoState {
-  const nextXid = state.xid + 1;
-  const nextLsn = state.lsn + 0x88;
-  const base: DemoState = {
-    ...state,
-    ...extra,
-    todos: nextTodos,
-    xid: nextXid,
-    lsn: nextLsn,
-    lastSql: sql,
-  };
+type MutationInput =
+  | { action: 'toggle'; id: number }
+  | { action: 'add'; owner: 'ada' | 'bob'; title: string }
+  | { action: 'delete'; id: number }
+  | { action: 'reset' };
 
-  if (state.scenario === 'filter') {
-    if (!touchedOwners.includes('ada')) {
-      return {
-        ...base,
-        skipped: state.skipped + 1,
-        lastOutcome: 'skipped',
-        flashes: {},
-        logs: [
-          {
-            seq: state.seq,
-            kind: 'skipped' as const,
-            badge: 'skipped',
-            detail: `xid ${nextXid} touched owner='bob' · 0 reruns`,
-          },
-          ...state.logs,
-        ].slice(0, 5),
-        seq: state.seq + 1,
+type LocalMutation = MutationInput & { actor: string };
+
+type Action =
+  | { type: 'server-snapshot'; visitors: number; table: TodoRow[]; scenarios: Record<ScenarioId, ScenarioState> }
+  | {
+      type: 'server-event';
+      scenario: ScenarioId;
+      event: DemoEvent;
+      data: Record<string, unknown>[];
+      runCount: number;
+      skipped: number;
+      table: TodoRow[];
+    }
+  | { type: 'server-visitors'; visitors: number }
+  | { type: 'local-mutate'; mutation: LocalMutation }
+  | { type: 'clear-events'; scenario: ScenarioId };
+
+function applyLocalMutation(state: DemoState, m: LocalMutation): DemoState {
+  let nextTable = state.table;
+  let nextId = state.nextId;
+  let mutatedOwner: 'ada' | 'bob' | undefined;
+
+  if (m.action === 'toggle') {
+    const target = state.table.find((r) => r.id === m.id);
+    if (!target) return state;
+    mutatedOwner = target.owner;
+    nextTable = state.table.map((r) => (r.id === m.id ? { ...r, done: !r.done } : r));
+  } else if (m.action === 'add') {
+    mutatedOwner = m.owner;
+    const trimmed = state.table.length >= 10 ? state.table.slice(1) : state.table;
+    nextTable = [...trimmed, { id: nextId++, owner: m.owner, title: m.title, done: false }];
+  } else if (m.action === 'delete') {
+    const target = state.table.find((r) => r.id === m.id);
+    if (!target) return state;
+    mutatedOwner = target.owner;
+    nextTable = state.table.filter((r) => r.id !== m.id);
+  } else if (m.action === 'reset') {
+    nextTable = SEED_TABLE;
+    nextId = 4;
+  }
+
+  const txid = String(state.nextTxid + 1);
+  let seq = state.nextSeq;
+  const nextScenarios = { ...state.scenarios };
+
+  for (const scenario of ['index', 'group', 'rls'] as ScenarioId[]) {
+    const prevS = state.scenarios[scenario];
+    const nextData = computeView(scenario, nextTable);
+    const keyOf = (r: Record<string, unknown>) => String(scenario === 'group' ? r.owner : r.id);
+
+    if (mutatedOwner === 'bob' && scenario !== 'group') {
+      const skippedEv: DemoEvent = {
+        seq: ++seq,
+        scenario,
+        kind: 'skipped',
+        txids: [txid],
+        reason:
+          scenario === 'index'
+            ? "owner = 'bob' outside B-tree scan range (owner = 'ada')"
+            : "owner = 'bob' excluded by RLS policy (app.user = 'ada')",
+        actor: m.actor,
+        at: Date.now(),
+      };
+      nextScenarios[scenario] = {
+        ...prevS,
+        skipped: prevS.skipped + 1,
+        events: [skippedEv, ...prevS.events].slice(0, 30),
+      };
+    } else {
+      const { events, nextSeq } = diffRows(prevS.data, nextData, keyOf, scenario, txid, m.actor, seq);
+      seq = nextSeq;
+      nextScenarios[scenario] = {
+        data: nextData,
+        runCount: prevS.runCount + (events.length > 0 || m.action === 'reset' ? 1 : 0),
+        skipped: prevS.skipped,
+        events: [...events.reverse(), ...prevS.events].slice(0, 30),
       };
     }
-
-    const prevAda = state.todos.filter((t) => t.owner === 'ada');
-    const nextAda = nextTodos.filter((t) => t.owner === 'ada');
-    const { entries, flashes, nextSeq } = diffByKey(
-      prevAda,
-      nextAda,
-      (r) => String(r.id),
-      (a, b) => a.title === b.title && a.done === b.done,
-      (r) => `{ id: ${r.id}, title: '${r.title}', done: ${r.done} }`,
-      state.seq,
-    );
-    return {
-      ...base,
-      reruns: state.reruns + 1,
-      lastOutcome: 'matched',
-      flashes,
-      logs: [...entries.reverse(), ...state.logs].slice(0, 5),
-      seq: nextSeq,
-    };
-  }
-
-  if (state.scenario === 'aggregate') {
-    const prevAgg = computeAggregate(state.todos);
-    const nextAgg = computeAggregate(nextTodos);
-    const { entries, flashes, nextSeq } = diffByKey(
-      prevAgg,
-      nextAgg,
-      (r) => r.id,
-      (a, b) => a.open === b.open,
-      (r) => `{ name: '${r.name}', open: ${r.open} }`,
-      state.seq,
-    );
-    const nextLogs = entries.length
-      ? [...entries.reverse(), ...state.logs].slice(0, 5)
-      : [
-          {
-            seq: state.seq,
-            kind: 'skipped' as const,
-            badge: 'no diff',
-            detail: `xid ${nextXid} reran · open counts unchanged`,
-          },
-          ...state.logs,
-        ].slice(0, 5);
-    return {
-      ...base,
-      reruns: state.reruns + 1,
-      lastOutcome: 'matched',
-      flashes,
-      logs: nextLogs,
-      seq: entries.length ? nextSeq : state.seq + 1,
-    };
-  }
-
-  // Per-user RLS: two isolated watches (ada and bob)
-  const adaHit = touchedOwners.includes('ada');
-  const bobHit = touchedOwners.includes('bob');
-  let cursor = state.seq;
-  const newEntries: LogEntry[] = [];
-  const newFlashes: Record<string, 'added' | 'changed'> = {};
-
-  for (const who of ['ada', 'bob'] as const) {
-    if (!(who === 'ada' ? adaHit : bobHit)) continue;
-    const prevRows = state.todos.filter((t) => t.owner === who);
-    const nextRows = nextTodos.filter((t) => t.owner === who);
-    const { entries, flashes, nextSeq } = diffByKey(
-      prevRows,
-      nextRows,
-      (r) => String(r.id),
-      (a, b) => a.title === b.title && a.done === b.done,
-      (r) => `{ id: ${r.id}, title: '${r.title}', done: ${r.done} }`,
-      cursor,
-      who,
-    );
-    cursor = nextSeq;
-    newEntries.push(...entries);
-    Object.assign(newFlashes, flashes);
   }
 
   return {
-    ...base,
-    reruns: state.reruns + (adaHit ? 1 : 0) + (bobHit ? 1 : 0),
-    skipped: state.skipped + (adaHit ? 0 : 1) + (bobHit ? 0 : 1),
-    lastOutcome: 'matched',
-    rlsStatus: {
-      ada: adaHit ? 'matched' : 'skipped',
-      bob: bobHit ? 'matched' : 'skipped',
-    },
-    flashes: newFlashes,
-    logs: [...newEntries.reverse(), ...state.logs].slice(0, 5),
-    seq: cursor,
+    ...state,
+    table: nextTable,
+    nextId,
+    nextTxid: state.nextTxid + 1,
+    nextSeq: seq,
+    scenarios: nextScenarios,
   };
 }
 
-function demoReducer(state: DemoState, action: DemoAction): DemoState {
-  if (action.type === 'reset') {
-    return makeInitialState(action.scenario, state.seq + 1);
+function reducer(state: DemoState, action: Action): DemoState {
+  switch (action.type) {
+    case 'server-snapshot':
+      return {
+        ...state,
+        mode: 'live',
+        visitors: action.visitors,
+        table: action.table,
+        scenarios: action.scenarios,
+      };
+    case 'server-event': {
+      const prev = state.scenarios[action.scenario];
+      const exists = prev.events.some((e) => e.seq === action.event.seq);
+      return {
+        ...state,
+        mode: 'live',
+        table: action.table,
+        scenarios: {
+          ...state.scenarios,
+          [action.scenario]: {
+            data: action.data,
+            runCount: action.runCount,
+            skipped: action.skipped,
+            events: exists ? prev.events : [action.event, ...prev.events].slice(0, 30),
+          },
+        },
+      };
+    }
+    case 'server-visitors':
+      return { ...state, visitors: action.visitors };
+    case 'local-mutate':
+      return applyLocalMutation(state, action.mutation);
+    case 'clear-events':
+      return {
+        ...state,
+        scenarios: {
+          ...state.scenarios,
+          [action.scenario]: {
+            ...state.scenarios[action.scenario],
+            events: [],
+          },
+        },
+      };
   }
-  if (action.type === 'toggle') {
-    const todo = state.todos.find((t) => t.id === action.id);
-    if (!todo) return state;
-    const nextDone = !todo.done;
-    const nextTodos = state.todos.map((t) => (t.id === todo.id ? { ...t, done: nextDone } : t));
-    return applyCommit(state, `update todos set done = ${nextDone} where id = ${todo.id};`, [todo.owner], nextTodos);
-  }
-  if (action.type === 'delete') {
-    const todo = state.todos.find((t) => t.id === action.id);
-    if (!todo) return state;
-    const nextTodos = state.todos.filter((t) => t.id !== todo.id);
-    return applyCommit(state, `delete from todos where id = ${todo.id};`, [todo.owner], nextTodos);
-  }
-  if (action.type === 'insert') {
-    const pool = action.owner === 'ada' ? ADA_TITLES : BOB_TITLES;
-    const idx = action.owner === 'ada' ? state.adaCursor : state.bobCursor;
-    const title = pool[idx % pool.length];
-    const id = state.nextId;
-    const nextTodos = [...state.todos, { id, owner: action.owner, title, done: false }];
-    return applyCommit(
-      state,
-      `insert into todos values (${id}, '${action.owner}', '${title}', false);`,
-      [action.owner],
-      nextTodos,
-      {
-        nextId: id + 1,
-        adaCursor: action.owner === 'ada' ? state.adaCursor + 1 : state.adaCursor,
-        bobCursor: action.owner === 'bob' ? state.bobCursor + 1 : state.bobCursor,
-      },
-    );
-  }
-  const target = state.todos.find((t) => t.owner === 'ada') ?? state.todos[0];
-  if (!target) return state;
-  const title = RENAME_TITLES[state.renameCursor % RENAME_TITLES.length];
-  const nextTodos = state.todos.map((t) => (t.id === target.id ? { ...t, title } : t));
-  return applyCommit(state, `update todos set title = '${title}' where id = ${target.id};`, [target.owner], nextTodos, {
-    renameCursor: state.renameCursor + 1,
-  });
 }
 
-function formatLsn(offset: number): string {
-  return `0/${offset.toString(16).toUpperCase()}`;
+function formatRowInline(row: Record<string, unknown>): string {
+  const parts = Object.entries(row).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
+  return `{ ${parts.join(', ')} }`;
 }
 
 export function HeroDemo() {
-  const [state, dispatch] = useReducer(demoReducer, undefined, () => makeInitialState('filter', 1));
-  const activeScenario = SCENARIOS.find((s) => s.id === state.scenario)!;
+  const [scenario, setScenario] = useState<ScenarioId>('index');
+  const [state, dispatch] = useReducer(reducer, undefined, makeInitialState);
+  const [draft, setDraft] = useState('');
+  const [busy, setBusy] = useState(false);
+  const presetIndex = useRef(0);
+  const bobIndex = useRef(0);
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const actorId = useMemo(() => `v-${Math.random().toString(36).slice(2, 8)}`, []);
+  const demoBase = (import.meta.env.VITE_DEMO_URL as string | undefined) ?? '/api/demo';
 
-  const adaRows = useMemo(() => state.todos.filter((t) => t.owner === 'ada'), [state.todos]);
-  const bobRows = useMemo(() => state.todos.filter((t) => t.owner === 'bob'), [state.todos]);
-  const aggRows = useMemo(() => computeAggregate(state.todos), [state.todos]);
+  useEffect(() => {
+    let closed = false;
+    let es: EventSource | null = null;
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      const bc = new BroadcastChannel('kyber-live-demo-v2');
+      channelRef.current = bc;
+      bc.onmessage = (msg) => {
+        const data = msg.data as { kind?: string; mutation?: LocalMutation };
+        if (data?.kind === 'mutate' && data.mutation) {
+          dispatch({ type: 'local-mutate', mutation: data.mutation });
+        }
+      };
+    }
+
+    // Probe real shared Postgres + kyber backend; stays quietly in local multi-tab mode on static builds.
+    void fetch(`${demoBase}/health`, { method: 'GET' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((info) => {
+        if (closed || !info?.ok) return;
+        es = new EventSource(`${demoBase}/stream`);
+        es.onmessage = (ev) => {
+          const msg = JSON.parse(ev.data) as Record<string, unknown>;
+          if (msg.type === 'snapshot') {
+            dispatch({
+              type: 'server-snapshot',
+              visitors: Number(msg.visitors ?? 1),
+              table: msg.table as TodoRow[],
+              scenarios: msg.scenarios as Record<ScenarioId, ScenarioState>,
+            });
+          } else if (msg.type === 'event') {
+            dispatch({
+              type: 'server-event',
+              scenario: msg.scenario as ScenarioId,
+              event: msg.event as DemoEvent,
+              data: msg.data as Record<string, unknown>[],
+              runCount: Number(msg.runCount ?? 1),
+              skipped: Number(msg.skipped ?? 0),
+              table: msg.table as TodoRow[],
+            });
+          } else if (msg.type === 'visitors') {
+            dispatch({ type: 'server-visitors', visitors: Number(msg.visitors ?? 1) });
+          }
+        };
+      })
+      .catch(() => {
+        // No live backend reachable; stay in local multi-tab mode without console noise.
+      });
+
+    return () => {
+      closed = true;
+      es?.close();
+      channelRef.current?.close();
+    };
+  }, [demoBase]);
+
+  async function mutate(mutation: MutationInput) {
+    const full: LocalMutation = { ...mutation, actor: actorId };
+    if (state.mode === 'live') {
+      setBusy(true);
+      try {
+        await fetch(`${demoBase}/mutate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(full),
+        });
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    dispatch({ type: 'local-mutate', mutation: full });
+    channelRef.current?.postMessage({ kind: 'mutate', mutation: full });
+  }
+
+  function handleAddAda(customTitle?: string) {
+    const title = (customTitle ?? '').trim() || ADA_PRESETS[presetIndex.current++ % ADA_PRESETS.length]!;
+    setDraft('');
+    void mutate({ action: 'add', owner: 'ada', title });
+  }
+
+  function handleAddBob() {
+    const title = BOB_PRESETS[bobIndex.current++ % BOB_PRESETS.length]!;
+    void mutate({ action: 'add', owner: 'bob', title });
+  }
+
+  const active = state.scenarios[scenario];
+  const meta = SCENARIO_META[scenario];
+  const lastEvent = active.events[0];
 
   return (
-    <div className="kdemo not-prose" aria-label="Interactive Kyber live query demo">
-      <div className="kdemo-bar">
-        <div className="kdemo-tabs" role="group" aria-label="Live query scenario">
-          {SCENARIOS.map((s) => (
+    <div className="kd-shell" data-mode={state.mode}>
+      {/* Top toolbar: scenario switch + live visitor status */}
+      <div className="kd-top">
+        <div className="kd-tabs" role="group" aria-label="Live query scenario">
+          {(['index', 'group', 'rls'] as ScenarioId[]).map((id) => (
             <button
-              key={s.id}
+              key={id}
               type="button"
-              aria-pressed={state.scenario === s.id}
-              className="kdemo-tab"
-              onClick={() => dispatch({ type: 'reset', scenario: s.id })}
+              className="kd-tab"
+              aria-pressed={scenario === id}
+              onClick={() => setScenario(id)}
             >
-              {s.label}
+              {SCENARIO_META[id].label}
             </button>
           ))}
         </div>
-        <div className="kdemo-telemetry">
-          <span className="kdemo-stat" title="Last decoded WAL LSN">
-            lsn <b>{formatLsn(state.lsn)}</b>
-          </span>
-          <span className="kdemo-stat" title="Total query reruns">
-            reruns <b>{state.reruns}</b>
-          </span>
-          <span className="kdemo-stat" title="Commits skipped by read-set matching">
-            skipped <b>{state.skipped}</b>
+
+        <div className="kd-status">
+          <span className="kd-status-pill" data-live={state.mode === 'live' || undefined}>
+            <span className="kd-dot" aria-hidden="true" />
+            {state.mode === 'live'
+              ? `Live Postgres · ${state.visitors} ${state.visitors === 1 ? 'visitor' : 'visitors'} watching`
+              : 'Multi-tab sync · open a second tab to share events'}
           </span>
           <button
             type="button"
-            className="kdemo-reset"
-            onClick={() => dispatch({ type: 'reset', scenario: state.scenario })}
-            title="Reset demo state"
-            aria-label="Reset demo state"
+            className="kd-reset"
+            disabled={busy}
+            onClick={() => void mutate({ action: 'reset' })}
           >
-            <RotateCcw size={12} strokeWidth={2} />
+            Reset
           </button>
         </div>
       </div>
 
-      <div className="kdemo-query">
-        <code className="kdemo-sql">{activeScenario.sql}</code>
-        <span
-          className="kdemo-readset"
-          data-outcome={state.lastOutcome ?? 'idle'}
-          title="Index ranges and tables recorded by the observer"
-        >
-          read set: {activeScenario.readSet}
-        </span>
+      {/* Active SQL statement bar */}
+      <div className="kd-sqlbar">
+        <div className="kd-sqlbar-code">
+          <span className="kd-sqlbar-tag">SQL</span>
+          <code>{meta.sql}</code>
+        </div>
+        <span className="kd-sqlbar-meta">{meta.detail}</span>
       </div>
 
-      <div className="kdemo-grid">
-        <section className="kdemo-pane" aria-label="Write to Postgres">
-          <div className="kdemo-pane-head">
-            <span className="kdemo-pane-title">Postgres</span>
-            <span className="kdemo-pane-sub">todos table</span>
-          </div>
+      {/* 3-pane wide workspace: Postgres table | live.data | Events (the star pane) */}
+      <div className="kd-grid">
+        {/* Pane 1: Postgres writes */}
+        <section className="kd-pane" aria-label="Postgres table">
+          <header className="kd-pane-head">
+            <span className="kd-pane-title">Postgres</span>
+            <span className="kd-pane-sub">table demo_todos</span>
+          </header>
 
-          <div className="kdemo-rows">
-            {state.todos.length === 0 ? (
-              <div className="kdemo-empty">No rows in todos. Insert one below.</div>
-            ) : (
-              state.todos.map((todo) => (
-                <div key={todo.id} className="kdemo-row">
-                  <button
-                    type="button"
-                    className="kdemo-check"
-                    data-checked={todo.done ? 'true' : 'false'}
-                    onClick={() => dispatch({ type: 'toggle', id: todo.id })}
-                    aria-label={`Toggle todo ${todo.id}`}
-                    title={`UPDATE todos SET done = ${!todo.done} WHERE id = ${todo.id}`}
-                  >
-                    {todo.done ? <Check size={10} strokeWidth={3} /> : null}
-                  </button>
-                  <span className="kdemo-id">#{todo.id}</span>
-                  <span className="kdemo-owner" data-owner={todo.owner}>
-                    {todo.owner}
-                  </span>
-                  <span className="kdemo-title" data-done={todo.done ? 'true' : 'false'}>
-                    {todo.title}
-                  </span>
-                  <button
-                    type="button"
-                    className="kdemo-del"
-                    onClick={() => dispatch({ type: 'delete', id: todo.id })}
-                    aria-label={`Delete todo ${todo.id}`}
-                    title={`DELETE FROM todos WHERE id = ${todo.id}`}
-                  >
-                    <X size={12} strokeWidth={2} />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="kdemo-actions">
-            <button type="button" className="kdemo-btn" onClick={() => dispatch({ type: 'insert', owner: 'ada' })}>
-              <Plus size={11} strokeWidth={2.25} />
-              <span>Insert for ada</span>
-            </button>
-            <button type="button" className="kdemo-btn" onClick={() => dispatch({ type: 'insert', owner: 'bob' })}>
-              <Plus size={11} strokeWidth={2.25} />
-              <span>Insert for bob</span>
-            </button>
-            <button
-              type="button"
-              className="kdemo-btn kdemo-btn-quiet"
-              onClick={() => dispatch({ type: 'rename' })}
-              disabled={state.todos.length === 0}
-            >
-              <span>Rename row</span>
-            </button>
-          </div>
-
-          <div className="kdemo-commit" title={state.lastSql}>
-            <span className="kdemo-prompt">psql&gt;</span>
-            <code className="kdemo-commit-sql">{state.lastSql}</code>
-          </div>
-        </section>
-
-        <section className="kdemo-pane kdemo-pane-live" aria-label="Live query output">
-          <div className="kdemo-pane-head">
-            <span className="kdemo-pane-title">kybersql</span>
-            <span className="kdemo-pane-sub">
-              {state.scenario === 'rls' ? '2 watches · isolated by RLS' : 'live.data'}
-            </span>
-          </div>
-
-          <div className="kdemo-live-data">
-            {state.scenario === 'filter' && (
-              <div className="kdemo-result-list">
-                {adaRows.length === 0 ? (
-                  <div className="kdemo-empty">[]</div>
-                ) : (
-                  adaRows.map((row, idx) => (
-                    <div
-                      key={row.id}
-                      className="kdemo-result-row"
-                      data-flash={state.flashes[String(row.id)] ?? ''}
-                    >
-                      <span className="kdemo-idx">[{idx}]</span>
-                      <span className="kdemo-id">#{row.id}</span>
-                      <span className="kdemo-title" data-done={row.done ? 'true' : 'false'}>
-                        {row.title}
-                      </span>
-                      <span className="kdemo-bool">{row.done ? 'done' : 'open'}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-
-            {state.scenario === 'aggregate' && (
-              <div className="kdemo-result-list">
-                {aggRows.map((row, idx) => (
-                  <div
-                    key={row.id}
-                    className="kdemo-result-row"
-                    data-flash={state.flashes[row.id] ?? ''}
-                  >
-                    <span className="kdemo-idx">[{idx}]</span>
-                    <span className="kdemo-owner" data-owner={row.id}>
-                      {row.name}
+          <div className="kd-pane-body">
+            <ul className="kd-rows">
+              {state.table.map((row) => {
+                const isAda = row.owner === 'ada';
+                return (
+                  <li key={row.id} className="kd-row" data-owner={row.owner}>
+                    <label className="kd-check">
+                      <input
+                        type="checkbox"
+                        checked={row.done}
+                        disabled={busy}
+                        onChange={() => void mutate({ action: 'toggle', id: row.id })}
+                        aria-label={`Toggle ${row.title}`}
+                      />
+                      <span className={row.done ? 'kd-row-title is-done' : 'kd-row-title'}>{row.title}</span>
+                    </label>
+                    <span className="kd-owner" data-match={isAda || scenario === 'group' || undefined}>
+                      {row.owner}
                     </span>
-                    <span className="kdemo-title">open todos</span>
-                    <span className="kdemo-count">{row.open}</span>
-                  </div>
-                ))}
-              </div>
-            )}
+                    <button
+                      type="button"
+                      className="kd-del"
+                      disabled={busy}
+                      aria-label={`Delete ${row.title}`}
+                      onClick={() => void mutate({ action: 'delete', id: row.id })}
+                    >
+                      ×
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
 
-            {state.scenario === 'rls' && (
-              <div className="kdemo-rls-stack">
-                {(['ada', 'bob'] as const).map((who) => {
-                  const rows = who === 'ada' ? adaRows : bobRows;
-                  const st = state.rlsStatus[who];
-                  return (
-                    <div key={who} className="kdemo-rls-box">
-                      <div className="kdemo-rls-head">
-                        <code>sql.as({`{ role: '${who}' }`})</code>
-                        {st ? (
-                          <span className="kdemo-rls-badge" data-state={st}>
-                            {st === 'matched' ? 'rerun' : 'skipped'}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="kdemo-result-list">
-                        {rows.length === 0 ? (
-                          <div className="kdemo-empty">[]</div>
-                        ) : (
-                          rows.map((row, idx) => (
-                            <div
-                              key={row.id}
-                              className="kdemo-result-row"
-                              data-flash={state.flashes[`${who}:${row.id}`] ?? ''}
-                            >
-                              <span className="kdemo-idx">[{idx}]</span>
-                              <span className="kdemo-id">#{row.id}</span>
-                              <span className="kdemo-title" data-done={row.done ? 'true' : 'false'}>
-                                {row.title}
-                              </span>
-                            </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+            <form
+              className="kd-add-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleAddAda(draft);
+              }}
+            >
+              <input
+                type="text"
+                className="kd-input"
+                value={draft}
+                maxLength={44}
+                placeholder="New todo for ada…"
+                aria-label="New todo for ada"
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <button type="submit" className="kd-btn kd-btn-accent" disabled={busy}>
+                Insert
+              </button>
+            </form>
 
-          <div className="kdemo-events" aria-label="Event log">
-            <div className="kdemo-events-head">events</div>
-            <div className="kdemo-events-list">
-              {state.logs.map((entry) => (
-                <div key={entry.seq} className="kdemo-event" data-kind={entry.kind}>
-                  <span className="kdemo-ev-badge" data-kind={entry.kind}>
-                    {entry.subscriber ? `${entry.subscriber}:${entry.badge}` : entry.badge}
-                  </span>
-                  {entry.index ? <span className="kdemo-ev-idx">{entry.index}</span> : null}
-                  <span className="kdemo-ev-detail">{entry.detail}</span>
-                </div>
-              ))}
+            <div className="kd-quick">
+              <button type="button" className="kd-btn" disabled={busy} onClick={() => handleAddAda()}>
+                + Insert for ada
+              </button>
+              <button type="button" className="kd-btn kd-btn-skip" disabled={busy} onClick={handleAddBob}>
+                + Insert for bob {scenario !== 'group' ? '(0 reruns)' : ''}
+              </button>
             </div>
           </div>
-        </section>
-      </div>
 
-      <div className="kdemo-foot">
-        Simulated in-browser with the same read-set matching and row diffing as the Postgres extension.
+          <footer className="kd-pane-foot">{meta.note}</footer>
+        </section>
+
+        {/* Pane 2: live.data current result */}
+        <section className="kd-pane" aria-label="live.data current result">
+          <header className="kd-pane-head">
+            <span className="kd-pane-title">live.data</span>
+            <span className="kd-pane-sub">{active.data.length} {active.data.length === 1 ? 'row' : 'rows'}</span>
+          </header>
+
+          <div className="kd-pane-body">
+            {active.data.length === 0 ? (
+              <div className="kd-empty">[] — empty result set</div>
+            ) : (
+              <ol className="kd-result">
+                {active.data.map((row, idx) => {
+                  const rowKey = String(scenario === 'group' ? row.owner : row.id);
+                  const isFresh =
+                    lastEvent &&
+                    (lastEvent.kind === 'added' || lastEvent.kind === 'changed') &&
+                    lastEvent.row &&
+                    String(scenario === 'group' ? lastEvent.row.owner : lastEvent.row.id) === rowKey;
+                  return (
+                    <li key={rowKey} className="kd-result-row" data-fresh={isFresh || undefined}>
+                      <span className="kd-idx">[{idx}]</span>
+                      <code className="kd-result-json">{formatRowInline(row)}</code>
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </div>
+
+          <footer className="kd-pane-foot kd-metrics">
+            <span>
+              runCount <strong>{active.runCount}</strong>
+            </span>
+            <span>
+              skipped <strong>{active.skipped}</strong>
+            </span>
+            <span>
+              status <strong className="kd-live-word">&quot;live&quot;</strong>
+            </span>
+          </footer>
+        </section>
+
+        {/* Pane 3: Dedicated Events stream (the star pane) */}
+        <section className="kd-pane kd-pane-events" aria-label="Events stream">
+          <header className="kd-pane-head">
+            <span className="kd-pane-title">Events</span>
+            <span className="kd-pane-sub kd-pane-iter">for await (const event of live)</span>
+            {active.events.length > 0 && (
+              <button
+                type="button"
+                className="kd-clear"
+                onClick={() => dispatch({ type: 'clear-events', scenario })}
+              >
+                Clear
+              </button>
+            )}
+          </header>
+
+          <div className="kd-pane-body kd-events-body">
+            {active.events.length === 0 ? (
+              <div className="kd-empty kd-events-empty">
+                <p>No events yet.</p>
+                <p>Toggle, insert, or delete a row in Postgres to watch typed <code>RowEvent</code> objects stream in.</p>
+              </div>
+            ) : (
+              <ol className="kd-events">
+                {active.events.map((ev) => {
+                  const fromOther = ev.actor && ev.actor !== actorId;
+                  return (
+                    <li key={ev.seq} className="kd-ev" data-kind={ev.kind}>
+                      <div className="kd-ev-head">
+                        <span className="kd-ev-badge" data-kind={ev.kind}>
+                          {ev.kind === 'skipped' ? '0 reruns' : ev.kind}
+                        </span>
+                        <span className="kd-ev-xid">txid {ev.txids[ev.txids.length - 1]}</span>
+                        {ev.kind === 'added' && ev.newIndex !== undefined && (
+                          <span className="kd-ev-pos">newIndex: {ev.newIndex}</span>
+                        )}
+                        {ev.kind === 'changed' && ev.oldIndex !== undefined && ev.newIndex !== undefined && (
+                          <span className="kd-ev-pos">
+                            {ev.oldIndex === ev.newIndex ? `index: ${ev.newIndex}` : `${ev.oldIndex} → ${ev.newIndex}`}
+                          </span>
+                        )}
+                        {ev.kind === 'removed' && ev.oldIndex !== undefined && (
+                          <span className="kd-ev-pos">oldIndex: {ev.oldIndex}</span>
+                        )}
+                        {fromOther && <span className="kd-ev-visitor">other visitor</span>}
+                      </div>
+
+                      {ev.kind === 'skipped' ? (
+                        <div className="kd-ev-skip">{ev.reason}</div>
+                      ) : (
+                        <pre className="kd-ev-code">
+                          {ev.kind === 'added' &&
+                            `{\n  kind: "added",\n  newIndex: ${ev.newIndex},\n  row: ${formatRowInline(ev.row!)},\n  txids: ${JSON.stringify(ev.txids)}\n}`}
+                          {ev.kind === 'changed' &&
+                            `{\n  kind: "changed",\n  oldIndex: ${ev.oldIndex}, newIndex: ${ev.newIndex},\n  row: ${formatRowInline(ev.row!)},\n  previous: ${formatRowInline(ev.previous!)},\n  txids: ${JSON.stringify(ev.txids)}\n}`}
+                          {ev.kind === 'removed' &&
+                            `{\n  kind: "removed",\n  oldIndex: ${ev.oldIndex},\n  row: ${formatRowInline(ev.row!)},\n  txids: ${JSON.stringify(ev.txids)}\n}`}
+                        </pre>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+            )}
+          </div>
+        </section>
       </div>
     </div>
   );

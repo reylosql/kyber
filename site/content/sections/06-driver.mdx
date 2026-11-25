@@ -14,14 +14,17 @@ Any Standard Query — such as a [Reylo](https://reylo.dev) `.sql` import — ru
 import postgres from "kybersql";
 import listTodos from "../queries/list_todos.sql";
 
-const sql = postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL!);
 
 // inferred return type from your live Postgres schema
 const todos = await sql.query(listTodos, { owner: "ada" });
 
-await using live = await sql.watch(listTodos, { owner: "ada" }, {
-  onAdded: (e) => console.log(e.newIndex, e.row.title), // e.row is typed; key inferred from primary key
-});
+// row types and primary key are inferred from the .sql query
+await using live = await sql.watch(listTodos, { owner: "ada" });
+
+for await (const event of live) {
+  if (event.kind === "added") console.log(event.newIndex, event.row.title);
+}
 ```
 
 ```sql tab="queries/list_todos.sql"

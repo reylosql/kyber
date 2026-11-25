@@ -1,9 +1,9 @@
 import { useId } from 'react';
 
 /**
- * Kyber's logo mark: a horizontal overline shaped as both a sideways 3-segment database cylinder
- * (the hilt, left) and an ignited blue lightsaber blade (right) with lightsaber proportions.
- * Locked to the exact width of the Orbitron "Kyber" wordmark directly beneath it via CSS grid.
+ * Kyber's logo mark: a horizontal overline shaped strictly as a lightsaber handle (hilt only,
+ * no blade) with the curved stacked segments of a classic sideways database icon and ~10:1 hilt
+ * proportions. Locked to the exact width of Orbitron "Kyber" below it via CSS grid.
  */
 export function KyberSaber({
   className,
@@ -13,23 +13,22 @@ export function KyberSaber({
   glow?: boolean;
 }) {
   const uid = useId().replace(/:/g, '');
-  const glowId = `ksaber-glow-${uid}`;
-  const coreId = `ksaber-core-${uid}`;
+  const glowId = `khilt-glow-${uid}`;
 
   return (
     <svg
-      viewBox="0 0 240 16"
+      viewBox="0 0 240 24"
       fill="none"
       aria-hidden="true"
       className={className}
     >
       {glow ? (
         <defs>
-          <filter id={glowId} x="-10%" y="-220%" width="120%" height="540%" colorInterpolationFilters="sRGB">
-            <feGaussianBlur in="SourceAlpha" stdDeviation="3" result="near" />
+          <filter id={glowId} x="-40%" y="-160%" width="180%" height="420%" colorInterpolationFilters="sRGB">
+            <feGaussianBlur in="SourceAlpha" stdDeviation="2.6" result="near" />
             <feFlood className="saber-bloom-near" />
             <feComposite in2="near" operator="in" result="nearLight" />
-            <feGaussianBlur in="SourceAlpha" stdDeviation="8.5" result="far" />
+            <feGaussianBlur in="SourceAlpha" stdDeviation="6.5" result="far" />
             <feFlood className="saber-bloom-far" />
             <feComposite in2="far" operator="in" result="farLight" />
             <feMerge>
@@ -38,44 +37,54 @@ export function KyberSaber({
               <feMergeNode in="SourceGraphic" />
             </feMerge>
           </filter>
-          <filter id={coreId} x="-5%" y="-100%" width="110%" height="300%">
-            <feGaussianBlur stdDeviation="0.55" />
-          </filter>
         </defs>
       ) : null}
 
-      {/* Hilt: classic 3-tier database cylinder turned sideways */}
+      {/* Lightsaber hilt shaped as a sideways 3-segment database cylinder (handle only, no blade) */}
       <g className="saber-hilt">
-        {/* Left cylinder end-face oval */}
-        <ellipse cx="5.5" cy="8" rx="3.8" ry="5.5" fill="currentColor" opacity="0.92" />
-        {/* Middle curved database segment */}
+        {/* Left pommel cap: the database cylinder's curved elliptical end-face */}
+        <ellipse cx="10" cy="12" rx="7.5" ry="9.5" fill="currentColor" opacity="0.92" />
+
+        {/* Segment 1 (grip barrel): curved sideways-database slice */}
         <path
-          d="M11 2.5H25.5C28 2.5 29.7 4.95 29.7 8C29.7 11.05 28 13.5 25.5 13.5H11C13.3 12.1 14.4 10.2 14.4 8C14.4 5.8 13.3 3.9 11 2.5Z"
+          d="M22 2.5H62C68 2.5 71.5 6.7 71.5 12C71.5 17.3 68 21.5 62 21.5H22C27.2 19.2 30 15.8 30 12C30 8.2 27.2 4.8 22 2.5Z"
           fill="currentColor"
         />
-        {/* Front curved database segment */}
+
+        {/* Segment 2 (mid barrel): second sideways-database slice */}
         <path
-          d="M31.2 2.5H44.8C47.2 2.5 48.8 4.95 48.8 8C48.8 11.05 47.2 13.5 44.8 13.5H31.2C33.4 12.1 34.4 10.2 34.4 8C34.4 5.8 33.4 3.9 31.2 2.5Z"
+          d="M76.5 2.5H116C122 2.5 125.5 6.7 125.5 12C125.5 17.3 122 21.5 116 21.5H76.5C81.7 19.2 84.5 15.8 84.5 12C84.5 8.2 81.7 4.8 76.5 2.5Z"
           fill="currentColor"
         />
-        {/* Emitter collar */}
-        <rect x="51" y="3.5" width="4.8" height="9" rx="1.25" fill="currentColor" />
+
+        {/* Segment 3 (kyber crystal chamber): third sideways-database slice with top/bottom rails framing the crystal slot */}
+        <path
+          d="M130.5 2.5H170C176 2.5 179.5 6.7 179.5 12C179.5 17.3 176 21.5 170 21.5H130.5C135.7 19.2 138.5 15.8 138.5 12C138.5 8.2 135.7 4.8 130.5 2.5ZM144.5 8.2C142.8 8.2 141.5 9.9 141.5 12C141.5 14.1 142.8 15.8 144.5 15.8H167C168.7 15.8 170 14.1 170 12C170 9.9 168.7 8.2 167 8.2H144.5Z"
+          fill="currentColor"
+          fillRule="evenodd"
+        />
+
+        {/* Stepped choke neck */}
+        <rect x="184" y="5.5" width="13" height="13" rx="2" fill="currentColor" />
+
+        {/* Emitter guard flange */}
+        <rect x="200.5" y="2.5" width="7.5" height="19" rx="2" fill="currentColor" />
+
+        {/* Beveled emitter shroud (classic angled Graflex muzzle, no blade) */}
+        <path
+          d="M211.5 2.5H238L231.5 7.5H217V16.5H228.5L224 21.5H211.5V2.5Z"
+          fill="currentColor"
+        />
       </g>
 
-      {/* Ignited lightsaber blade */}
+      {/* Glowing lightsaber-blue kyber crystal inside the hilt chamber (no external blade) */}
       <g filter={glow ? `url(#${glowId})` : undefined}>
-        <rect x="58.5" y="4.6" width="180" height="6.8" rx="3.4" className="saber-blade" />
+        <rect x="143" y="9" width="25.5" height="6" rx="3" className="saber-blade" />
+        <rect x="145" y="10.8" width="21.5" height="2.4" rx="1.2" className="saber-core" />
+        {/* Recessed emitter lens inside the shroud muzzle */}
+        <rect x="219" y="9.5" width="7.5" height="5" rx="2" className="saber-blade" />
+        <rect x="220.5" y="11" width="4.5" height="2" rx="1" className="saber-core" />
       </g>
-      {/* Hot plasma core */}
-      <rect
-        x="60"
-        y="6.7"
-        width="176.5"
-        height="2.6"
-        rx="1.3"
-        className="saber-core"
-        filter={glow ? `url(#${coreId})` : undefined}
-      />
     </svg>
   );
 }
