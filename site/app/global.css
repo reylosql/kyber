@@ -1,5 +1,5 @@
 /* Shared stylesheet from docs-kit (synced from ~/Documents/docs-kit). Below it, only Kyber's
-   palette, brand, hero and interactive homepage demo. */
+   lightsaber-blue palette, brand, hero and interactive homepage demo. */
 @import 'docs-kit/style.css';
 
 :root {
@@ -8,14 +8,15 @@
   --font-hand: 'Caveat', 'Caveat Fallback';
 }
 
-/* ── Kyber: neutral greys and one crystal blue ────────────────────────────────
+/* ── Kyber: neutral greys and true lightsaber blue ────────────────────────────
    Sister palette to Reylo: colourless greys (white by day, near-black by night)
-   so the single accent colour carries links, active navigation, and the mark.
-   In light mode --color-fd-primary darkens to deep sapphire (>6:1 on white);
-   in dark mode #38bdf8 gives ~10.5:1 on near-black with a subtle crystal glow. */
+   with electric cobalt-azure lightsaber blue (~212–216 deg, not sky/cyan).
+   In dark mode, the blade burns with a white-hot core and royal-blue plasma
+   corona (#1a7cff -> #0044ff). In light mode, primary deepens to #0057cc for
+   6.5:1 WCAG AA+ text contrast on white. */
 
 :root {
-  --dk-accent: hsl(199, 92%, 46%);
+  --dk-accent: #0070f3;
   --dk-column: 42rem;
 
   --color-fd-background: hsl(0, 0%, 100%);
@@ -28,22 +29,22 @@
   --color-fd-card: hsl(0, 0%, 98%);
   --color-fd-card-foreground: hsl(0, 0%, 16%);
   --color-fd-border: hsl(0, 0%, 89%);
-  --color-fd-primary: hsl(201, 90%, 31%);
+  --color-fd-primary: #0057cc;
   --color-fd-primary-foreground: hsl(0, 0%, 100%);
   --color-fd-secondary: hsl(0, 0%, 97%);
   --color-fd-secondary-foreground: hsl(0, 0%, 16%);
   --color-fd-accent: hsl(0, 0%, 94%);
   --color-fd-accent-foreground: hsl(0, 0%, 5%);
-  --color-fd-ring: hsl(199, 92%, 46%);
+  --color-fd-ring: #0070f3;
 
-  --color-fd-info: hsl(201, 78%, 36%);
+  --color-fd-info: #0057cc;
   --color-fd-warning: hsl(38, 92%, 35%);
   --color-fd-success: hsl(152, 56%, 28%);
   --color-fd-error: hsl(2, 66%, 44%);
 }
 
 .dark {
-  --dk-accent: #38bdf8;
+  --dk-accent: #2b8cff;
 
   --color-fd-background: hsl(0, 0%, 5.5%);
   --color-fd-foreground: hsl(0, 0%, 86%);
@@ -55,93 +56,125 @@
   --color-fd-card: hsl(0, 0%, 8.5%);
   --color-fd-card-foreground: hsl(0, 0%, 86%);
   --color-fd-border: hsl(0, 0%, 17%);
-  --color-fd-primary: #38bdf8;
-  --color-fd-primary-foreground: hsl(0, 0%, 5.5%);
+  --color-fd-primary: #4da3ff;
+  --color-fd-primary-foreground: hsl(220, 30%, 6%);
   --color-fd-secondary: hsl(0, 0%, 9%);
   --color-fd-secondary-foreground: hsl(0, 0%, 98%);
   --color-fd-accent: hsl(0, 0%, 14%);
   --color-fd-accent-foreground: hsl(0, 0%, 98%);
-  --color-fd-ring: #38bdf8;
+  --color-fd-ring: #2b8cff;
 
-  --color-fd-info: #38bdf8;
+  --color-fd-info: #4da3ff;
   --color-fd-warning: hsl(44, 90%, 60%);
   --color-fd-success: hsl(152, 54%, 56%);
   --color-fd-error: hsl(2, 74%, 68%);
 }
 
-/* ── Sidebar & top-row wordmark ─────────────────────────────────────────────── */
-.kyber-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
+/* ── Lightsaber-database overline colors ────────────────────────────────────── */
+.saber-hilt {
   color: var(--color-fd-headings);
-  text-decoration: none;
-  line-height: 1.5rem;
 }
 
-.kyber-brand-mark {
-  height: 1.1875rem;
-  width: auto;
+.saber-blade {
+  fill: #0062eb;
+}
+
+.saber-core {
+  fill: #8cc8ff;
+}
+
+.saber-bloom-near {
+  flood-color: #1b82ff;
+  flood-opacity: 0.24;
+}
+
+.saber-bloom-far {
+  flood-color: #0048ff;
+  flood-opacity: 0.12;
+}
+
+.dark .saber-hilt {
+  color: hsl(0, 0%, 82%);
+}
+
+.dark .saber-blade {
+  fill: #2284ff;
+}
+
+.dark .saber-core {
+  fill: #f4faff;
+}
+
+.dark .saber-bloom-near {
+  flood-color: #1d84ff;
+  flood-opacity: 0.94;
+}
+
+.dark .saber-bloom-far {
+  flood-color: #0048ff;
+  flood-opacity: 0.74;
+}
+
+/* ── Sidebar & top-row wordmark ─────────────────────────────────────────────── */
+.kyber-brand {
+  display: inline-grid;
+  grid-template-columns: max-content;
+  gap: 2px;
   color: var(--color-fd-headings);
-  transform: translateY(-0.5px);
+  text-decoration: none;
+}
+
+.kyber-brand-saber {
+  display: block;
+  width: 0;
+  min-width: 100%;
+  aspect-ratio: 240 / 16;
+  height: auto;
+  overflow: visible;
 }
 
 .kyber-brand-word {
   font-family: 'Orbitron', var(--font-text);
   font-size: 1.125rem;
   font-weight: 600;
-  line-height: 1.25rem;
-  letter-spacing: 0.01em;
+  line-height: 1.1;
+  letter-spacing: 0.02em;
 }
 
-/* ── Hero (matching Reylo's centred hero layout) ────────────────────────────── */
+/* ── Landing hero ───────────────────────────────────────────────────────────── */
 #nd-page h1:has(.hero-title) {
-  padding-top: 1rem;
+  padding-top: 1.75rem;
   padding-bottom: 0;
   border-bottom: 0;
   text-align: center;
 }
 
 #nd-page .hero-title {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1.25rem;
-  font-family: 'Orbitron', var(--font-text);
-  font-size: 3rem;
-  font-weight: 600;
-  line-height: 1;
-  letter-spacing: 0;
+  display: inline-grid;
+  grid-template-columns: max-content;
+  gap: 0.5rem;
 }
 
-#nd-page .hero-mark {
-  width: auto;
-  height: 4.5rem;
-  color: var(--dk-accent);
+#nd-page .hero-saber {
+  display: block;
+  width: 0;
+  min-width: 100%;
+  aspect-ratio: 240 / 16;
+  height: auto;
   overflow: visible;
 }
 
-.hero-bloom-near {
-  flood-color: #38bdf8;
-  flood-opacity: 0.34;
-}
-
-.hero-bloom-far {
-  flood-color: #0284c7;
-  flood-opacity: 0.16;
-}
-
-.dark .hero-bloom-near {
-  flood-opacity: 0.68;
-}
-
-.dark .hero-bloom-far {
-  flood-opacity: 0.48;
+#nd-page .hero-word {
+  font-family: 'Orbitron', var(--font-text);
+  font-size: 3.375rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.02em;
 }
 
 #nd-page .prose .dk-subheader.hero {
   max-width: 38rem;
-  margin: 1.25rem auto 0;
+  margin: 1.125rem auto 0;
   text-align: center;
   text-wrap: balance;
 }
@@ -150,8 +183,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1.5rem;
-  margin: 1.5rem 0 2.75rem;
+  gap: 1.25rem;
+  margin: 1.375rem 0 2.5rem;
 }
 
 #nd-page .hero-badges {
@@ -195,21 +228,131 @@
 }
 
 #nd-page .hero-pill-accent {
-  background: color-mix(in srgb, var(--dk-accent) 16%, var(--color-fd-background));
+  background: color-mix(in srgb, var(--dk-accent) 14%, var(--color-fd-background));
   color: var(--color-fd-primary);
 }
 
-#nd-page .hero-actions .dk-cta {
-  margin: 0;
+#nd-page .hero-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.625rem;
+}
+
+#nd-page .hero-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  height: 36px;
+  padding: 0 1rem;
+  border-radius: 999px;
+  border: 1px solid #0062e6;
+  background: #0066f0;
+  color: #ffffff;
+  font-family: var(--font-text);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 20px;
+  text-decoration: none;
+  box-shadow: none;
+  transition: background-color 120ms, border-color 120ms, box-shadow 120ms;
+}
+
+#nd-page .hero-btn-primary svg {
+  flex: none;
+  transform: translateY(-0.5px);
+}
+
+#nd-page .hero-btn-primary:hover {
+  background: #0057cc;
+  border-color: #0052c2;
+}
+
+.dark #nd-page .hero-btn-primary {
+  background: #1a7aff;
+  border-color: #4aa0ff;
+  color: #ffffff;
+  box-shadow: 0 0 22px rgb(0 102 255 / 0.45), inset 0 1px 0 rgb(255 255 255 / 0.25);
+}
+
+.dark #nd-page .hero-btn-primary:hover {
+  background: #2b86ff;
+  box-shadow: 0 0 28px rgb(24 126 255 / 0.62), inset 0 1px 0 rgb(255 255 255 / 0.3);
+}
+
+#nd-page .hero-btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 36px;
+  padding: 0 0.9375rem;
+  border-radius: 999px;
+  border: 1px solid var(--color-fd-border);
+  background: var(--color-fd-secondary);
+  color: var(--color-fd-headings);
+  font-family: var(--font-text);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 20px;
+  text-decoration: none;
+  box-shadow: none;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+#nd-page .hero-btn-secondary:hover {
+  border-color: color-mix(in srgb, var(--dk-accent) 60%, var(--color-fd-border));
+  background: var(--color-fd-accent);
+}
+
+/* Bottom docs link card on landing page */
+#nd-page .kyber-docs-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-block: 2rem 1rem;
+  padding: 0.875rem 1.125rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 12px;
+  background: var(--color-fd-secondary);
+  text-decoration: none;
+  box-shadow: none;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+#nd-page .kyber-docs-cta:hover {
+  border-color: color-mix(in srgb, var(--dk-accent) 65%, var(--color-fd-border));
+  background: var(--color-fd-muted);
+}
+
+#nd-page .kyber-docs-cta-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1875rem;
+}
+
+#nd-page .kyber-docs-cta-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--color-fd-headings);
+}
+
+#nd-page .kyber-docs-cta-sub {
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-page .kyber-docs-cta-arrow {
+  flex: none;
+  color: var(--color-fd-primary);
 }
 
 @media (max-width: 767px) {
-  #nd-page .hero-title {
-    font-size: 2.5rem;
-  }
-
-  #nd-page .hero-mark {
-    height: 3.5rem;
+  #nd-page .hero-word {
+    font-size: 2.625rem;
   }
 
   #nd-page .hero-actions {
@@ -217,30 +360,30 @@
   }
 }
 
-/* ── Crystal light (dark mode only, parallel to Reylo's Saber light) ────────── */
+/* ── Saber light (dark mode only, parallel to Reylo's Saber light) ──────────── */
 .dark .prose a:not(.not-prose a, .dk-anchor) {
-  box-shadow: 0 7px 9px -8px rgb(56 189 248 / 0.85);
+  box-shadow: 0 7px 10px -8px rgb(24 126 255 / 0.95);
 }
 
 .dark #nd-page .prose .dk-steps > h3::before {
-  box-shadow: 0 0 12px rgb(56 189 248 / 0.45);
+  box-shadow: 0 0 14px rgb(24 126 255 / 0.58);
 }
 
 .dark #nd-page .dk-callout-head svg {
-  filter: drop-shadow(0 0 4px rgb(56 189 248 / 0.55));
+  filter: drop-shadow(0 0 5px rgb(43 140 255 / 0.7));
 }
 
 .dark .dk-star svg {
-  filter: drop-shadow(0 0 4px rgb(56 189 248 / 0.6));
+  filter: drop-shadow(0 0 5px rgb(43 140 255 / 0.7));
 }
 
 .dark .dk-star span {
-  text-shadow: 0 0 10px rgb(56 189 248 / 0.55);
+  text-shadow: 0 0 12px rgb(0 96 255 / 0.72);
 }
 
 /* ── Interactive homepage demo (.kdemo) ─────────────────────────────────────── */
 #nd-page .kdemo {
-  margin: 0 0 3.25rem;
+  margin: 0 0 3rem;
   border: 1px solid var(--color-fd-border);
   border-radius: 12px;
   background: var(--color-fd-secondary);
@@ -469,8 +612,9 @@
 }
 
 .kdemo-check[data-checked='true'] {
-  background: var(--color-fd-primary);
-  border-color: var(--color-fd-primary);
+  background: var(--dk-accent);
+  border-color: var(--dk-accent);
+  color: #ffffff;
 }
 
 .kdemo-id {
@@ -646,8 +790,8 @@
 }
 
 .kdemo-result-row[data-flash='changed'] {
-  background: color-mix(in srgb, var(--dk-accent) 12%, transparent);
-  border-color: color-mix(in srgb, var(--dk-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--dk-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--dk-accent) 44%, transparent);
 }
 
 .kdemo-idx {

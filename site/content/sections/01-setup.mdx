@@ -11,12 +11,12 @@ Kyber has two parts: the `kyber` C extension inside Postgres and the `kybersql` 
 ```text
 Set up Kyber in this project. Kyber adds live queries to self-hosted Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.dev/llms.txt.
 
-1. Install the kyber Postgres extension (Docker image or make -C extension && sudo make -C extension install). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.dev/#setup
+1. Install the kyber Postgres extension (Docker image or make -C extension && sudo make -C extension install). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.dev/docs#setup
 2. Install kybersql (pack from a checkout of https://github.com/colinhacks/kyber until published on npm). If the project uses postgres.js, replace `import postgres from "postgres"` with `import postgres from "kybersql"`.
 3. Ensure every live query filters through an index (otherwise every write to the table reruns it) and ends its ORDER BY with a unique column so row indices are deterministic.
-4. Watch a query with `.watch({ key, onAdded, onChanged, onRemoved })` or `for await (const event of live)`. Use `await live.awaitTxId(txid)` or `await live.sync()` for read-your-writes: https://kybersql.dev/#live-queries
-5. For per-user RLS, use `sql.as({ role, settings })`. For many sockets watching the same room or feed, share one watch and fan out in app code: https://kybersql.dev/#fan-out
-6. Before production, review `kyber.rerun_timeout`, `kyber.max_worker_memory`, `max_slot_wal_keep_size`, and role lock-down (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): https://kybersql.dev/#production
+4. Watch a query with `.watch({ key, onAdded, onChanged, onRemoved })` or `for await (const event of live)`. Use `await live.awaitTxId(txid)` or `await live.sync()` for read-your-writes: https://kybersql.dev/docs#live-queries
+5. For per-user RLS, use `sql.as({ role, settings })`. For many sockets watching the same room or feed, share one watch and fan out in app code: https://kybersql.dev/docs#fan-out
+6. Before production, review `kyber.rerun_timeout`, `kyber.max_worker_memory`, `max_slot_wal_keep_size`, and role lock-down (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): https://kybersql.dev/docs#production
 ```
 
 </AgentPrompt>
@@ -116,13 +116,53 @@ sudo -u postgres psql \
 
 The index is what makes waking selective. Without an index on `owner`, Postgres performs a sequential scan, and every write to `todos` reruns the query.
 
-Save the `live.ts` example from the top of the page, keep the process open until `SIGINT`, and run it with Node 24.
+Save the watcher below as `live.ts`.
+
+```ts title="live.ts"
+import postgres from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL);
+const owner = "ada";
+
+await using live = await sql<{ id: number; title: string }[]>`
+  select id, title from todos where owner = ${owner} order by id
+`.watch({
+  key: (todo) => todo.id,
+  onAdded: (e) => console.log("added", e.newIndex, e.row),
+  onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
+  onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
+});
+
+console.log("first result", live.data);
+
+await new Promise((resolve) => process.once("SIGINT", resolve));
+await sql.end();
+```
+
+Run it with Node 24.
 
 ```sh
 DATABASE_URL=postgres://postgres@localhost:5432/postgres node live.ts
 ```
 
-Run the `insert`, `update`, and `delete` statements from the top of the page in a second terminal to see events stream as commits land. Commits that reach the worker together arrive as one batch, so line order can differ across runs.
+In a second terminal, commit four changes to `todos`.
+
+```sh
+sudo -u postgres psql \
+  -c "insert into todos values (2, 'ada', 'Ship it')" \
+  -c "update todos set title = 'Write the quickstart' where id = 1" \
+  -c "insert into todos values (3, 'bob', 'Not for ada')" \
+  -c "delete from todos where id = 2"
+```
+
+Only commits touching Ada's index range wake the query and print events. Commits that reach the worker together arrive as one batch, so line order can differ across runs.
+
+```text
+first result [ { id: 1, title: 'Write the docs' } ]
+added 1 { id: 2, title: 'Ship it' }
+changed 0 0 { id: 1, title: 'Write the quickstart' }
+removed 1 { id: 2, title: 'Ship it' }
+```
 
 ### Startup errors
 

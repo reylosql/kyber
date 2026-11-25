@@ -1,7 +1,9 @@
-import { route, type RouteConfig } from '@react-router/dev/routes';
+import { index, route, type RouteConfig } from '@react-router/dev/routes';
 import { docsRoutes } from 'docs-kit/routes';
 
 export default [
-  ...docsRoutes({ manifest: false }),
+  index('routes/home.tsx'),
+  route('docs', 'routes/docs.tsx'),
+  ...docsRoutes({ page: false, sitemap: 'routes/sitemap.ts', manifest: false }),
   route('opengraph-image.png', 'routes/opengraph-image.tsx'),
 ] satisfies RouteConfig;

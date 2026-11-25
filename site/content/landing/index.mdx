@@ -1,0 +1,71 @@
+---
+title: Kyber
+description: Live queries for self-hosted Postgres 14 to 19. Watch any SELECT and receive typed row events on every commit that changes its result.
+---
+
+<p className="dk-subheader hero">Live queries for Postgres</p>
+
+<HeroActions />
+
+<HeroDemo />
+
+A live query delivers its initial result once, then pushes typed row events (`added`, `changed`, `removed`) after every commit that changes it. The `kybersql` driver is postgres.js 4.1 with `.watch()`, so an existing postgres.js codebase changes one import.
+
+```ts title="live.ts"
+import postgres from "kybersql"; // drop-in replacement for "postgres"
+
+const sql = postgres(process.env.DATABASE_URL);
+const owner = "ada";
+
+await using live = await sql<{ id: number; title: string }[]>`
+  select id, title from todos where owner = ${owner} order by id
+`.watch({
+  key: (todo) => todo.id, // identifies rows so updates emit changed instead of removed + added
+  onAdded: (e) => console.log("added", e.newIndex, e.row),
+  onChanged: (e) => console.log("changed", e.oldIndex, e.newIndex, e.row),
+  onRemoved: (e) => console.log("removed", e.oldIndex, e.row),
+});
+
+console.log("first result", live.data); // live.data stays current in place
+```
+
+With that process running, execute four writes in `psql`.
+
+```sql
+insert into todos values (2, 'ada', 'Ship it');
+update todos set title = 'Write the quickstart' where id = 1;
+insert into todos values (3, 'bob', 'Not for ada'); -- outside index range: 0 reruns
+delete from todos where id = 2;
+```
+
+Only the commits that touch Ada's index range wake the query and emit events.
+
+```text
+first result [ { id: 1, title: 'Write the docs' } ]
+added 1 { id: 2, title: 'Ship it' }
+changed 0 0 { id: 1, title: 'Write the quickstart' }
+removed 1 { id: 2, title: 'Ship it' }
+```
+
+Live queries require the `kyber` extension in the database; ordinary queries run on any Postgres.
+
+<Callout title="Preview" type="warn">
+
+Kyber runs on self-hosted Postgres 14 to 19 as a C extension you install yourself. It is server-side only: your backend holds each live query and forwards changes to browsers over your existing WebSocket or SSE layer.
+
+</Callout>
+
+Kyber keeps change tracking and diffing inside Postgres while preserving your driver and access rules.
+
+<div className="dk-features">
+
+- **Any `SELECT`** — joins, CTEs, aggregates, window functions, and row-level security policies, executed by Postgres itself
+- **Index-range waking** — a background worker decodes the WAL and reruns only queries whose scanned ranges or returned rows a commit touched
+- **Minimal row diffs** — only changed rows leave Postgres, delivered as `added`, `changed`, and `removed` events with indices
+- **Postgres access control** — `sql.as()` runs each query under a subscriber's role and settings, enforcing RLS per user
+- **Drop-in postgres.js 4.1** — passes the postgres.js 4.1.1 test suite; ordinary queries run on any Postgres
+- **Read replicas with read-your-writes** — route reads to streaming standbys without stale reads, and offload live queries to a physical standby from Postgres 16
+
+</div>
+
+<DocsCta />

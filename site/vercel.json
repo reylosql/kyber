@@ -3,7 +3,7 @@
   "outputDirectory": "build/client",
   "routes": [
     {
-      "src": "^/$",
+      "src": "^/(docs)?$",
       "has": [
         {
           "type": "header",
@@ -20,12 +20,12 @@
   ],
   "headers": [
     {
-      "source": "/",
+      "source": "/:page(|docs)",
       "headers": [{ "key": "Vary", "value": "Accept" }]
     },
     {
       "source": "/(llms\\.txt|.*\\.md)",
-      "headers": [{ "key": "Content-Type", "value": "text/markdown; charset=utf-8" }]
+      "headers": [{ "key": "Content-Type": "text/markdown; charset=utf-8" }]
     }
   ]
 }

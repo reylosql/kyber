@@ -1,20 +1,20 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ReactNode } from 'react';
-import { kyberMark } from '@/components/wordmark';
 
 const color = {
   page: '#0e0e0e',
-  glow: 'radial-gradient(1000px 620px at 10% -10%, rgba(56, 189, 248, 0.16), rgba(56, 189, 248, 0) 70%)',
+  glow: 'radial-gradient(960px 580px at 14% -8%, rgba(26, 122, 255, 0.22), rgba(0, 72, 255, 0) 70%)',
   surface: '#161616',
   border: '#2b2b2b',
   headings: '#fafafa',
   muted: '#a1a1a1',
-  accent: '#38bdf8',
-  keyword: '#79c0ff',
+  accent: '#4da3ff',
+  blade: '#2486ff',
+  core: '#eef7ff',
+  keyword: '#79b8ff',
   plain: '#e6edf3',
-  string: '#a5d6ff',
-  comment: '#8b949e',
+  string: '#b6d8ff',
 };
 
 const codeLines: [string, keyof typeof color][][] = [
@@ -66,11 +66,22 @@ function Card(): ReactNode {
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-          <svg viewBox={kyberMark.viewBox} width={52} height={38} fill={color.accent}>
-            <path d={kyberMark.d} />
+        <div style={{ display: 'flex', flexDirection: 'column', width: 112 }}>
+          <svg viewBox="0 0 240 16" width={112} height={8} fill="none">
+            <ellipse cx="5.5" cy="8" rx="3.8" ry="5.5" fill="#d4d4d8" />
+            <path
+              d="M11 2.5H25.5C28 2.5 29.7 4.95 29.7 8C29.7 11.05 28 13.5 25.5 13.5H11C13.3 12.1 14.4 10.2 14.4 8C14.4 5.8 13.3 3.9 11 2.5Z"
+              fill="#d4d4d8"
+            />
+            <path
+              d="M31.2 2.5H44.8C47.2 2.5 48.8 4.95 48.8 8C48.8 11.05 47.2 13.5 44.8 13.5H31.2C33.4 12.1 34.4 10.2 34.4 8C34.4 5.8 33.4 3.9 31.2 2.5Z"
+              fill="#d4d4d8"
+            />
+            <rect x="51" y="3.5" width="4.8" height="9" rx="1.25" fill="#d4d4d8" />
+            <rect x="58.5" y="4.6" width="180" height="6.8" rx="3.4" fill={color.blade} />
+            <rect x="60" y="6.7" width="176.5" height="2.6" rx="1.3" fill={color.core} />
           </svg>
-          <div style={{ display: 'flex', fontSize: 38, fontWeight: 600, color: color.headings, letterSpacing: '-0.02em' }}>
+          <div style={{ display: 'flex', fontSize: 40, fontWeight: 600, color: color.headings, letterSpacing: '-0.02em', marginTop: 4 }}>
             Kyber
           </div>
         </div>

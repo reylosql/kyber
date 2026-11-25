@@ -1,16 +1,81 @@
-// Kyber's mark: a faceted crystal framed by two chevrons, matching Reylo's stroke weight and
-// corner radius (geometry from marks.mjs B1). Ready to swap if a final mark is chosen.
-export const kyberMark = {
-  viewBox: '0 0 443.29 319.81',
-  width: 443.29,
-  height: 319.81,
-  d: 'M137.585 0A11.2 11.2 0 0 1 147.284 16.8L67.896 154.304A11.2 11.2 0 0 0 67.896 165.504L147.284 303.008A11.2 11.2 0 0 1 137.585 319.808L98.787 319.808A11.2 11.2 0 0 1 89.087 314.208L3.233 165.504A11.2 11.2 0 0 1 3.233 154.304L89.087 5.6A11.2 11.2 0 0 1 98.787 0ZM211.947 16.8A11.2 11.2 0 0 1 231.346 16.8L295.146 127.305A11.2 11.2 0 0 1 296.647 132.905L296.647 186.903A11.2 11.2 0 0 1 295.146 192.503L231.346 303.008A11.2 11.2 0 0 1 211.947 303.008L148.147 192.503A11.2 11.2 0 0 1 146.647 186.903L146.647 132.905A11.2 11.2 0 0 1 148.147 127.305ZM344.507 0A11.2 11.2 0 0 1 354.207 5.6L440.061 154.304A11.2 11.2 0 0 1 440.061 165.504L354.207 314.208A11.2 11.2 0 0 1 344.507 319.808L305.709 319.808A11.2 11.2 0 0 1 296.01 303.008L375.398 165.504A11.2 11.2 0 0 0 375.398 154.304L296.01 16.8A11.2 11.2 0 0 1 305.709 0Z',
-};
+import { useId } from 'react';
 
-export function Mark({ className }: { className?: string }) {
+/**
+ * Kyber's logo mark: a horizontal overline shaped as both a sideways 3-segment database cylinder
+ * (the hilt, left) and an ignited blue lightsaber blade (right) with lightsaber proportions.
+ * Locked to the exact width of the Orbitron "Kyber" wordmark directly beneath it via CSS grid.
+ */
+export function KyberSaber({
+  className,
+  glow = false,
+}: {
+  className?: string;
+  glow?: boolean;
+}) {
+  const uid = useId().replace(/:/g, '');
+  const glowId = `ksaber-glow-${uid}`;
+  const coreId = `ksaber-core-${uid}`;
+
   return (
-    <svg viewBox={kyberMark.viewBox} fill="currentColor" aria-hidden="true" className={className}>
-      <path d={kyberMark.d} />
+    <svg
+      viewBox="0 0 240 16"
+      fill="none"
+      aria-hidden="true"
+      className={className}
+    >
+      {glow ? (
+        <defs>
+          <filter id={glowId} x="-10%" y="-220%" width="120%" height="540%" colorInterpolationFilters="sRGB">
+            <feGaussianBlur in="SourceAlpha" stdDeviation="3" result="near" />
+            <feFlood className="saber-bloom-near" />
+            <feComposite in2="near" operator="in" result="nearLight" />
+            <feGaussianBlur in="SourceAlpha" stdDeviation="8.5" result="far" />
+            <feFlood className="saber-bloom-far" />
+            <feComposite in2="far" operator="in" result="farLight" />
+            <feMerge>
+              <feMergeNode in="farLight" />
+              <feMergeNode in="nearLight" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+          <filter id={coreId} x="-5%" y="-100%" width="110%" height="300%">
+            <feGaussianBlur stdDeviation="0.55" />
+          </filter>
+        </defs>
+      ) : null}
+
+      {/* Hilt: classic 3-tier database cylinder turned sideways */}
+      <g className="saber-hilt">
+        {/* Left cylinder end-face oval */}
+        <ellipse cx="5.5" cy="8" rx="3.8" ry="5.5" fill="currentColor" opacity="0.92" />
+        {/* Middle curved database segment */}
+        <path
+          d="M11 2.5H25.5C28 2.5 29.7 4.95 29.7 8C29.7 11.05 28 13.5 25.5 13.5H11C13.3 12.1 14.4 10.2 14.4 8C14.4 5.8 13.3 3.9 11 2.5Z"
+          fill="currentColor"
+        />
+        {/* Front curved database segment */}
+        <path
+          d="M31.2 2.5H44.8C47.2 2.5 48.8 4.95 48.8 8C48.8 11.05 47.2 13.5 44.8 13.5H31.2C33.4 12.1 34.4 10.2 34.4 8C34.4 5.8 33.4 3.9 31.2 2.5Z"
+          fill="currentColor"
+        />
+        {/* Emitter collar */}
+        <rect x="51" y="3.5" width="4.8" height="9" rx="1.25" fill="currentColor" />
+      </g>
+
+      {/* Ignited lightsaber blade */}
+      <g filter={glow ? `url(#${glowId})` : undefined}>
+        <rect x="58.5" y="4.6" width="180" height="6.8" rx="3.4" className="saber-blade" />
+      </g>
+      {/* Hot plasma core */}
+      <rect
+        x="60"
+        y="6.7"
+        width="176.5"
+        height="2.6"
+        rx="1.3"
+        className="saber-core"
+        filter={glow ? `url(#${coreId})` : undefined}
+      />
     </svg>
   );
 }
