@@ -246,8 +246,17 @@ const run = (name: string, path: string, cwd: string, env: NodeJS.ProcessEnv): P
     mkdirSync(join(out, "sql"), { recursive: true });
     writeFileSync(file, sql);
     const started = Date.now();
-    const child = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", db, "-X", "-q", "-a", "-f", file], { cwd, env, stdio: ["ignore", "ignore", "ignore"] });
-    const timer = setTimeout(() => child.kill("SIGTERM"), Number(args["file-timeout"]) * 1000);
+    // Its own name, so that a file past its time takes its backend with it: a backend whose psql is gone runs its statement on until it next writes to psql, holding its snapshot, and a later file's CREATE INDEX CONCURRENTLY waits on that snapshot for as long.
+    const app = `kc_file_${name.replace(/\W/g, "_")}`.slice(0, 63);
+    const child = spawn(join(bin, "psql"), ["-h", "/tmp", "-p", port, "-U", "postgres", "-d", db, "-X", "-q", "-a", "-f", file], { cwd, env: { ...env, PGAPPNAME: app }, stdio: ["ignore", "ignore", "ignore"] });
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      try {
+        psql(`select pg_terminate_backend(pid) from pg_stat_activity where application_name = '${app}'`);
+      } catch {
+        // A server that does not answer has ended the backend too.
+      }
+    }, Number(args["file-timeout"]) * 1000);
     child.on("exit", (exit) => {
       clearTimeout(timer);
       resolve({ name, probes, exit, seconds: Math.round((Date.now() - started) / 1000) });
