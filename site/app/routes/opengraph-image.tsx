@@ -4,17 +4,15 @@ import type { ReactNode } from 'react';
 
 const color = {
   page: '#0e0e0e',
-  glow: 'radial-gradient(960px 580px at 14% -8%, rgba(26, 122, 255, 0.22), rgba(0, 72, 255, 0) 70%)',
+  glow: 'radial-gradient(960px 580px at 14% -8%, rgba(46, 191, 255, 0.16), rgba(46, 191, 255, 0) 70%)',
   surface: '#161616',
   border: '#2b2b2b',
   headings: '#fafafa',
   muted: '#a1a1a1',
-  accent: '#4da3ff',
-  blade: '#2486ff',
-  core: '#eef7ff',
-  keyword: '#79b8ff',
+  accent: '#2ebfff',
+  keyword: '#f97583',
   plain: '#e6edf3',
-  string: '#b6d8ff',
+  string: '#9ecbff',
 };
 
 const codeLines: [string, keyof typeof color][][] = [
@@ -69,26 +67,17 @@ function Card(): ReactNode {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', flexDirection: 'column', width: 120 }}>
           <svg viewBox="0 0 240 24" width={120} height={12} fill="none">
-            <ellipse cx="10" cy="12" rx="7.5" ry="9.5" fill="#d4d4d8" />
+            <ellipse cx="11" cy="12" rx="8.5" ry="9.5" fill="#d4d4d8" />
             <path
-              d="M22 2.5H62C68 2.5 71.5 6.7 71.5 12C71.5 17.3 68 21.5 62 21.5H22C27.2 19.2 30 15.8 30 12C30 8.2 27.2 4.8 22 2.5Z"
+              d="M25 2.5H98C104.5 2.5 108 6.8 108 12C108 17.2 104.5 21.5 98 21.5H25C30.8 19.2 33.8 15.8 33.8 12C33.8 8.2 30.8 4.8 25 2.5Z"
               fill="#d4d4d8"
             />
             <path
-              d="M76.5 2.5H116C122 2.5 125.5 6.7 125.5 12C125.5 17.3 122 21.5 116 21.5H76.5C81.7 19.2 84.5 15.8 84.5 12C84.5 8.2 81.7 4.8 76.5 2.5Z"
+              d="M114.5 2.5H178C184.5 2.5 188 6.8 188 12C188 17.2 184.5 21.5 178 21.5H114.5C120.3 19.2 123.3 15.8 123.3 12C123.3 8.2 120.3 4.8 114.5 2.5Z"
               fill="#d4d4d8"
             />
-            <path
-              d="M130.5 2.5H170C176 2.5 179.5 6.7 179.5 12C179.5 17.3 176 21.5 170 21.5H130.5C135.7 19.2 138.5 15.8 138.5 12C138.5 8.2 135.7 4.8 130.5 2.5ZM144.5 8.2C142.8 8.2 141.5 9.9 141.5 12C141.5 14.1 142.8 15.8 144.5 15.8H167C168.7 15.8 170 14.1 170 12C170 9.9 168.7 8.2 167 8.2H144.5Z"
-              fill="#d4d4d8"
-              fillRule="evenodd"
-            />
-            <rect x="184" y="5.5" width="13" height="13" rx="2" fill="#d4d4d8" />
-            <rect x="200.5" y="2.5" width="7.5" height="19" rx="2" fill="#d4d4d8" />
-            <path d="M211.5 2.5H238L231.5 7.5H217V16.5H228.5L224 21.5H211.5V2.5Z" fill="#d4d4d8" />
-            <rect x="143" y="9" width="25.5" height="6" rx="3" fill={color.blade} />
-            <rect x="145" y="10.8" width="21.5" height="2.4" rx="1.2" fill={color.core} />
-            <rect x="219" y="9.5" width="7.5" height="5" rx="2" fill={color.blade} />
+            <path d="M196 5H210V2.5H238L230.5 7.5H214.5V16.5H226L221.5 21.5H210V19H196V5Z" fill="#d4d4d8" />
+            <rect x="198" y="8.5" width="9" height="7" rx="2.5" fill={color.accent} />
           </svg>
           <div style={{ display: 'flex', fontSize: 40, fontWeight: 600, color: color.headings, letterSpacing: '-0.02em', marginTop: 4 }}>
             Kyber
@@ -113,7 +102,7 @@ function Card(): ReactNode {
           }}
         >
           <span>Live queries</span>
-          <span>for Postgres.</span>
+          <span style={{ color: color.accent }}>for Postgres.</span>
           <span style={{ fontSize: 24, fontWeight: 400, color: color.muted, marginTop: 20, lineHeight: 1.4, letterSpacing: 0 }}>
             Typed row events on every commit. Self-hosted Postgres 14–19.
           </span>

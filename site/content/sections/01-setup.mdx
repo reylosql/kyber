@@ -119,6 +119,7 @@ The index is what makes waking selective. Without an index on `owner`, Postgres 
 Save the watcher below as `live.ts`.
 
 ```ts twoslash title="live.ts"
+// @hover: live, event
 import postgres from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL!);
@@ -129,7 +130,6 @@ await using live = await sql<{ id: number; title: string }[]>`
 `.watch({ key: (todo) => todo.id });
 
 console.log("first result", live.data);
-//                               ^?
 
 for await (const event of live) {
   //             ^?

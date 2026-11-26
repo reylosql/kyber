@@ -7,6 +7,7 @@ title: "Live queries"
 Calling `.watch()` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Iterate the handle with `for await` to receive typed row events in commit order, or read `live.data` for the current result.
 
 ```ts twoslash
+// @hover: live, event
 import postgres from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const owner = "ada";
@@ -48,6 +49,7 @@ List results emit `RowEvent` values whose indices are applied sequentially withi
 Nothing is delivered before `.watch()` resolves, so a `for await` loop started right after `.watch()` misses no events.
 
 ```ts twoslash
+// @hover: live, batch
 import postgres from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const owner = "ada";
@@ -93,6 +95,7 @@ A live query reconnects across dropped connections and terminates on SQL or perm
 After committing a write, wait for a live query to catch up to that transaction or to the current WAL position.
 
 ```ts twoslash
+// @hover: txid, awaitTxId, sync
 import postgres from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const live = await sql<{ id: number; title: string }[]>`select id, title from todos order by id`.watch({ key: (t) => t.id });

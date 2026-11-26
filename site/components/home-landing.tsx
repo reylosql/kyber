@@ -11,7 +11,6 @@ const Fn = ({ children }: { children: ReactNode }) => <span className="tk-fn">{c
 const Str = ({ children }: { children: ReactNode }) => <span className="tk-str">{children}</span>;
 const Ty = ({ children }: { children: ReactNode }) => <span className="tk-ty">{children}</span>;
 const Cm = ({ children }: { children: ReactNode }) => <span className="tk-cm">{children}</span>;
-const Num = ({ children }: { children: ReactNode }) => <span className="tk-num">{children}</span>;
 
 function FileIcon() {
   return (
@@ -95,24 +94,16 @@ function ThemeToggle() {
   );
 }
 
+/** Shown only in the outer right margin on wide viewports (≥1480px) so it never touches the hero code blocks. */
 function StarNote() {
   return (
-    <>
-      <svg className="kh-star-note kh-star-note-left" viewBox="0 0 170 84" fill="none" aria-hidden="true">
-        <text x="62" y="62" textAnchor="end" transform="rotate(-4 62 62)">
-          Leave a star!
-        </text>
-        <path d="M 72 57 C 110 63, 144 36, 150 3" />
-        <path d="M 142 15 L 150 3 L 158 14" />
-      </svg>
-      <svg className="kh-star-note kh-star-note-right" viewBox="0 0 170 84" fill="none" aria-hidden="true">
-        <text x="66" y="62" transform="rotate(-4 66 62)">
-          Leave a star!
-        </text>
-        <path d="M 58 57 C 34 60, 20 36, 20 3" />
-        <path d="M 12 14 L 20 3 L 28 15" />
-      </svg>
-    </>
+    <svg className="kh-star-note" viewBox="0 0 170 84" fill="none" aria-hidden="true">
+      <text x="66" y="62" transform="rotate(-4 66 62)">
+        Leave a star!
+      </text>
+      <path d="M 58 57 C 34 60, 20 36, 20 3" />
+      <path d="M 12 14 L 20 3 L 28 15" />
+    </svg>
   );
 }
 
@@ -123,8 +114,8 @@ function Nav() {
       <div className="ml-links kh-links">
         <a href="/docs">Docs</a>
         <a href="#demo">Live demo</a>
-        <a href="/docs#how-it-works" className="kh-nav-hide-sm">
-          How it works
+        <a href="#compare" className="kh-nav-hide-sm">
+          Compare
         </a>
         <ThemeToggle />
         <span className="kh-star-wrap">
@@ -200,23 +191,16 @@ function Hero() {
   return (
     <header className="ml-hero kh-hero-split">
       <div className="ml-hero-words">
-        <a className="kh-news" href="/docs#setup">
-          <span className="kh-news-badge">0.1.0 Preview</span>
-          <span className="kh-news-title">Self-hosted Postgres 14–19 · C extension + Node driver</span>
-          <span className="kh-news-arrow" aria-hidden="true">
-            →
-          </span>
-        </a>
-        <h1 className="ml-h1 kh-h1">
+        <h1 className="ml-h1">
           <span>Live queries</span> <em>for Postgres</em>
         </h1>
         <p className="ml-lede">
-          Watch any <code>SELECT</code>. Postgres tracks each query&apos;s index ranges and pushes typed row events on every commit.
+          Watch any <code>SELECT</code> on self-hosted Postgres 14–19. Commits push typed row events as they land.
         </p>
         <InstallRow />
       </div>
 
-      {/* Twin overlapping dark windows: SQL schema on top, `for await` TypeScript + Twoslash type hover underneath */}
+      {/* Twin overlapping dark windows matching Reylo's hero geometry and neutral hover card */}
       <div className="ml-hero-visual kh-hero-pair">
         <div className="ml-pair">
           <div className="ml-win ml-editor">
@@ -235,7 +219,7 @@ function Hero() {
             </pre>
           </div>
 
-          <div className="ml-win ml-under kh-hero-ts">
+          <div className="ml-win ml-under kh-hero-ts" aria-hidden="true">
             <div className="ml-bar">
               <FileIcon />
               live.ts
@@ -248,18 +232,16 @@ function Hero() {
               <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
               <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (t) =&gt; t.id {'}'});{'\n'}
               {'\n'}
-              <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-twoslash-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
+              <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
               {'  '}<Kw>if</Kw> (event.kind === <Str>&quot;changed&quot;</Str>) {'{'}{'\n'}
               {'    '}<Fn>broadcast</Fn>(event.row, event.newIndex);{'\n'}
               {'  '}{'}'}{'\n'}
               {'}'}
             </pre>
-            <div className="kh-hover" aria-label="Inferred TypeScript type of event">
+            <div className="kh-hover">
               <pre className="kh-code">
                 <Kw>const</Kw> event: <Ty>RowEvent</Ty>&lt;<Ty>Todo</Ty>&gt;{'\n'}
-                <Cm>  | {'{'} kind: &quot;added&quot;; row: Todo; newIndex: number; txids: string[] {'}'}</Cm>{'\n'}
-                <Cm>  | {'{'} kind: &quot;changed&quot;; row: Todo; previous: Todo; oldIndex: number; newIndex: number {'}'}</Cm>{'\n'}
-                <Cm>  | {'{'} kind: &quot;removed&quot;; row: Todo; oldIndex: number; txids: string[] {'}'}</Cm>
+                <Cm>{'// added | changed | removed, with row, index, txids'}</Cm>
               </pre>
             </div>
           </div>
@@ -294,133 +276,62 @@ function Row({
   );
 }
 
-/* ── Row 01 Visual: Typed `for await` with discriminated narrowing ── */
+/* ── Row 01: Clean `for await` narrowing without synthetic badges ── */
 function TypedEventsVisual() {
-  const [branch, setBranch] = useState<'added' | 'changed' | 'removed'>('changed');
-
   return (
-    <div className="ml-win kh-win-tabs">
+    <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
         stream.ts
       </div>
-      <div className="ml-tabs" role="group" aria-label="Event kind">
-        {(['added', 'changed', 'removed'] as const).map((k) => (
-          <button
-            key={k}
-            type="button"
-            className={branch === k ? 'on' : undefined}
-            aria-pressed={branch === k}
-            onClick={() => setBranch(k)}
-          >
-            event.kind === &quot;{k}&quot;
-          </button>
-        ))}
-      </div>
       <pre className="kh-code kh-pad">
         <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) {'{'}{'\n'}
-        {'  '}<Kw>if</Kw> (event.kind === <Str>&quot;{branch}&quot;</Str>) {'{'}{'\n'}
-        {branch === 'added' && (
-          <>
-            {'    '}<Cm>{'// narrowed to added row + insertion index'}</Cm>{'\n'}
-            {'    '}<Fn>insertAt</Fn>(event.newIndex, <span className="kh-twoslash-sym">event.row</span>);{'\n'}
-          </>
-        )}
-        {branch === 'changed' && (
-          <>
-            {'    '}<Cm>{'// narrowed to updated row, previous snapshot, and move indices'}</Cm>{'\n'}
-            {'    '}<Fn>patch</Fn>(event.oldIndex, event.newIndex, <span className="kh-twoslash-sym">event.row</span>, event.previous);{'\n'}
-          </>
-        )}
-        {branch === 'removed' && (
-          <>
-            {'    '}<Cm>{'// narrowed to deleted row + prior index'}</Cm>{'\n'}
-            {'    '}<Fn>removeAt</Fn>(event.oldIndex, <span className="kh-twoslash-sym">event.row</span>);{'\n'}
-          </>
-        )}
+        {'  '}<Kw>switch</Kw> (event.kind) {'{'}{'\n'}
+        {'    '}<Kw>case</Kw> <Str>&quot;added&quot;</Str>:{'\n'}
+        {'      '}<Fn>insertAt</Fn>(event.newIndex, event.row);{'\n'}
+        {'      '}<Kw>break</Kw>;{'\n'}
+        {'    '}<Kw>case</Kw> <Str>&quot;changed&quot;</Str>:{'\n'}
+        {'      '}<Fn>patch</Fn>(event.oldIndex, event.newIndex, event.row, event.previous);{'\n'}
+        {'      '}<Kw>break</Kw>;{'\n'}
+        {'    '}<Kw>case</Kw> <Str>&quot;removed&quot;</Str>:{'\n'}
+        {'      '}<Fn>removeAt</Fn>(event.oldIndex, event.row);{'\n'}
+        {'      '}<Kw>break</Kw>;{'\n'}
         {'  '}{'}'}{'\n'}
         {'}'}
       </pre>
-      <div className="kh-typebar">
-        <span className="kh-typebar-tag">Twoslash</span>
-        <code>
-          {branch === 'added' && '{ kind: "added"; row: Todo; newIndex: number; key?: unknown; txids: string[] }'}
-          {branch === 'changed' && '{ kind: "changed"; row: Todo; previous: Todo; oldIndex: number; newIndex: number; txids: string[] }'}
-          {branch === 'removed' && '{ kind: "removed"; row: Todo; oldIndex: number; key?: unknown; txids: string[] }'}
-        </code>
-      </div>
     </div>
   );
 }
 
-/* ── Row 02 Visual: Index-range WAL matcher inside Postgres ── */
+/* ── Row 02: Clean WAL matcher terminal trace ── */
 function WalMatcherVisual() {
-  const [sample, setSample] = useState<'ada' | 'bob'>('bob');
-
   return (
-    <div className="ml-win kh-matcher">
+    <div className="ml-win">
       <div className="ml-bar">
         <span className="ml-dots" aria-hidden="true">
           <i />
           <i />
           <i />
         </span>
-        postgres · kyber worker (logical WAL)
+        postgres · kyber worker
       </div>
-      <div className="ml-tabs" role="group" aria-label="Committed WAL tuple">
-        <button
-          type="button"
-          className={sample === 'bob' ? 'on' : undefined}
-          aria-pressed={sample === 'bob'}
-          onClick={() => setSample('bob')}
-        >
-          Commit for bob (skipped)
-        </button>
-        <button
-          type="button"
-          className={sample === 'ada' ? 'on' : undefined}
-          aria-pressed={sample === 'ada'}
-          onClick={() => setSample('ada')}
-        >
-          Commit for ada (matched)
-        </button>
-      </div>
-
-      <div className="kh-pipe">
-        <div className="kh-stage">
-          <span className="kh-stage-k">1. WAL commit</span>
-          <code className="kh-stage-v">
-            {sample === 'bob'
-              ? `INSERT todos (id=9, owner='bob', title='Vacuum')`
-              : `UPDATE todos SET done=true WHERE id=1 (owner='ada')`}
-          </code>
-        </div>
-        <div className="kh-stage-arrow" aria-hidden="true">
-          ↓
-        </div>
-        <div className="kh-stage">
-          <span className="kh-stage-k">2. Recorded B-tree read set</span>
-          <code className="kh-stage-v">
-            todos_owner_idx: owner ∈ [&apos;ada&apos;, &apos;ada&apos;]
-          </code>
-        </div>
-        <div className="kh-stage-arrow" aria-hidden="true">
-          ↓
-        </div>
-        <div className="kh-stage" data-outcome={sample === 'bob' ? 'skip' : 'match'}>
-          <span className="kh-stage-k">3. Worker decision</span>
-          <code className="kh-stage-v">
-            {sample === 'bob'
-              ? `MISS · owner='bob' outside range → 0 reruns, 0 bytes sent`
-              : `HIT · key id=1 probed via delta path → changed event queued`}
-          </code>
-        </div>
-      </div>
+      <pre className="kh-code kh-pad kh-term">
+        <Cm># recorded read set for sub #1</Cm>{'\n'}
+        <span className="tk-dim">plan   </span>index scan todos_owner_idx  owner ∈ [<Str>&apos;ada&apos;</Str>, <Str>&apos;ada&apos;</Str>]{'\n'}
+        {'\n'}
+        <Cm># commit xid 742 — unrelated owner</Cm>{'\n'}
+        <span className="tk-dim">wal    </span>INSERT todos (id=9, owner=<Str>&apos;bob&apos;</Str>){'\n'}
+        <span className="tk-dim">match  </span>0 subscriptions touched → <span className="tk-ok">0 reruns</span>{'\n'}
+        {'\n'}
+        <Cm># commit xid 743 — inside scan range</Cm>{'\n'}
+        <span className="tk-dim">wal    </span>UPDATE todos SET done=true WHERE id=1 (owner=<Str>&apos;ada&apos;</Str>){'\n'}
+        <span className="tk-dim">match  </span>sub #1 → delta probe key=1 → <span className="tk-ty">changed [0]</span>
+      </pre>
     </div>
   );
 }
 
-/* ── Row 03 Visual: Postgres roles and RLS via sql.as() ── */
+/* ── Row 03: Postgres roles and RLS ── */
 function RlsVisual() {
   return (
     <div className="ml-pair kh-rls-pair">
@@ -458,24 +369,27 @@ function RlsVisual() {
   );
 }
 
-/* ── Row 04 Visual: Drop-in postgres.js 4.1 + Reylo .sql Standard Query ── */
+/* ── Row 04: Drop-in postgres.js 4.1, Reylo .sql, and Replicas ── */
 function DriverVisual() {
-  const [tab, setTab] = useState<'swap' | 'reylo'>('swap');
+  const [tab, setTab] = useState<'swap' | 'reylo' | 'replicas'>('swap');
   return (
-    <div className="ml-win kh-win-tabs">
+    <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
-        {tab === 'swap' ? 'db.ts' : 'queries/list_todos.sql → app.ts'}
+        {tab === 'swap' ? 'db.ts' : tab === 'reylo' ? 'app.ts' : 'client.ts'}
       </div>
-      <div className="ml-tabs" role="group" aria-label="Driver mode">
+      <div className="ml-tabs" role="group" aria-label="Driver usage">
         <button type="button" className={tab === 'swap' ? 'on' : undefined} aria-pressed={tab === 'swap'} onClick={() => setTab('swap')}>
-          1-line postgres.js swap
+          postgres.js swap
         </button>
         <button type="button" className={tab === 'reylo' ? 'on' : undefined} aria-pressed={tab === 'reylo'} onClick={() => setTab('reylo')}>
-          Reylo .sql import
+          Reylo .sql
+        </button>
+        <button type="button" className={tab === 'replicas' ? 'on' : undefined} aria-pressed={tab === 'replicas'} onClick={() => setTab('replicas')}>
+          Replicas &amp; standby
         </button>
       </div>
-      {tab === 'swap' ? (
+      {tab === 'swap' && (
         <pre className="ml-code kh-diff">
           <span className="ml-l ml-del" data-g="-">
             <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;postgres&quot;</Str>;
@@ -490,9 +404,6 @@ function DriverVisual() {
             <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);
           </span>
           <span className="ml-l" data-g=" ">
-            <Cm>{'// existing queries, transactions, and helpers stay unchanged'}</Cm>
-          </span>
-          <span className="ml-l" data-g=" ">
             <Kw>const</Kw> rows = <Kw>await</Kw> <Fn>sql</Fn><Str>`select * from todos where id = ${'{'}id{'}'}`</Str>;
           </span>
           <span className="ml-l ml-add" data-g="+">
@@ -505,7 +416,8 @@ function DriverVisual() {
             <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (t) =&gt; t.id {'}'});
           </span>
         </pre>
-      ) : (
+      )}
+      {tab === 'reylo' && (
         <pre className="kh-code kh-pad">
           <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
           <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./queries/list_todos.sql&quot;</Str>;{'\n'}
@@ -518,104 +430,66 @@ function DriverVisual() {
           {'}'}
         </pre>
       )}
+      {tab === 'replicas' && (
+        <pre className="kh-code kh-pad">
+          <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.PRIMARY_URL!, {'{'}{'\n'}
+          {'  '}<Cm>{'// reads wait for primary LSN (WAIT FOR LSN on Postgres 19)'}</Cm>{'\n'}
+          {'  '}replicas: [process.env.REPLICA_1!, process.env.REPLICA_2!],{'\n'}
+          {'  '}<Cm>{'// offload live-query reruns to a PG 16+ physical standby'}</Cm>{'\n'}
+          {'  '}watchUrl: process.env.STANDBY_URL!,{'\n'}
+          {'}'});
+        </pre>
+      )}
     </div>
   );
 }
 
-/* ── Row 05 Visual: Read replicas + standby offload ── */
-function ReplicasVisual() {
-  return (
-    <div className="ml-win kh-replicas">
-      <div className="ml-bar">
-        <FileIcon />
-        client.ts
-      </div>
-      <pre className="kh-code kh-pad">
-        <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.PRIMARY_URL!, {'{'}{'\n'}
-        {'  '}replicas: [process.env.REPLICA_1!, process.env.REPLICA_2!],{'\n'}
-        {'  '}watchUrl: process.env.STANDBY_URL!, <Cm>{'// PG 16+ physical standby'}</Cm>{'\n'}
-        {'}'});
-      </pre>
-      <div className="kh-routes">
-        <div className="kh-route">
-          <span className="kh-route-k">Writes &amp; tx</span>
-          <span className="kh-route-v">Primary</span>
-        </div>
-        <div className="kh-route">
-          <span className="kh-route-k">Reads</span>
-          <span className="kh-route-v">Replicas · WAIT FOR LSN</span>
-        </div>
-        <div className="kh-route kh-route-accent">
-          <span className="kh-route-k">.watch()</span>
-          <span className="kh-route-v">Standby · 0 primary rerun load</span>
-        </div>
-      </div>
-    </div>
-  );
-}
+/* ── Honest comparison table verbatim from docs/should-i-use-this.md ── */
+const COMPARE_ROWS = [
+  { tool: 'Kyber', updates: 'Query results, as row events', lang: 'Any SELECT', where: 'Extension in self-hosted Postgres', browser: 'No', auth: 'Postgres roles and RLS', self: true },
+  { tool: 'Polling', updates: 'Whole result, on a timer', lang: 'Any', where: 'Your app', browser: 'Yours', auth: 'Yours' },
+  { tool: 'LISTEN/NOTIFY', updates: 'Signal; your app queries again', lang: 'Any, rerun by app', where: 'Any Postgres', browser: 'Yours', auth: 'Yours' },
+  { tool: 'Supabase Realtime', updates: 'Row changes on one table', lang: 'Column filters', where: 'Supabase', browser: 'Yes', auth: 'RLS per subscriber per change' },
+  { tool: 'Neon Realtime', updates: 'Query results', lang: 'Deterministic SQL', where: 'Neon', browser: 'Yes', auth: 'Sealed query capability' },
+  { tool: 'Electric', updates: 'Rows of a shape', lang: 'Single table + WHERE', where: 'Service beside Postgres', browser: 'Yes', auth: 'Auth proxy you run' },
+  { tool: 'Zero', updates: 'Query results, client store', lang: 'ZQL', where: 'Service with SQLite replica', browser: 'Yes', auth: 'Backend endpoints' },
+  { tool: 'Convex', updates: 'Query results', lang: 'TypeScript functions', where: 'Convex database', browser: 'Yes', auth: 'In your functions' },
+  { tool: 'Hasura', updates: 'Query results, polled', lang: 'GraphQL', where: 'Service beside Postgres', browser: 'Yes', auth: 'Hasura rules' },
+];
 
-/* ── Row 06 Visual: Visual bar chart of measured 10,000-socket fan-out ── */
-function FanoutChartVisual() {
-  const bars = [
-    { label: '10,000 separate watches', ms: 220, cpu: '263 ms CPU', pct: 100, accent: false },
-    { label: '10,000 shared watches (default)', ms: 15, cpu: '19 ms CPU', pct: 12, accent: false },
-    { label: '1 watch + app broadcast', ms: 0.6, cpu: '1.2 ms CPU', pct: 3.5, accent: true },
-  ];
-
+function CompareSection() {
   return (
-    <div className="ml-win kh-chart">
-      <div className="ml-bar">
-        <span className="ml-dots" aria-hidden="true">
-          <i />
-          <i />
-          <i />
-        </span>
-        kybersql/bench/fanout.ts · 10,000 sockets, 20-row room
-      </div>
-      <div className="kh-bars">
-        {bars.map((b) => (
-          <div key={b.label} className="kh-bar-row" data-accent={b.accent || undefined}>
-            <div className="kh-bar-meta">
-              <span className="kh-bar-label">{b.label}</span>
-              <span className="kh-bar-val">
-                <strong>{b.ms} ms</strong> median · {b.cpu}
-              </span>
-            </div>
-            <div className="kh-bar-track">
-              <div className="kh-bar-fill" style={{ width: `${b.pct}%` }} />
-            </div>
-          </div>
-        ))}
-      </div>
-      <div className="kh-chart-foot">Postgres 18.6, M1 Max, single inserts measured to last subscriber.</div>
-    </div>
-  );
-}
-
-function Tradeoffs() {
-  const items = [
-    {
-      label: 'Self-hosted Postgres 14–19',
-      body: 'Install one C extension via Docker or PGXS. No managed cloud required, no proprietary wire protocol, and no shadow database to keep in sync.',
-    },
-    {
-      label: 'Server-side Node driver',
-      body: 'Your backend holds every live query and fans changes out to browsers over your existing WebSocket or SSE layer.',
-    },
-    {
-      label: 'Verified delta path',
-      body: 'Eligible single-table queries probe only changed keys and continuously cross-check against full runs, falling back automatically on any mismatch.',
-    },
-  ];
-  return (
-    <section className="kh-facts" aria-label="Architecture summary">
-      <div className="kh-facts-grid">
-        {items.map((item) => (
-          <div key={item.label} className="kh-fact">
-            <h3>{item.label}</h3>
-            <p>{item.body}</p>
-          </div>
-        ))}
+    <section id="compare" className="ml-table">
+      <h2>Compared with other approaches</h2>
+      <p>
+        Kyber runs as a C extension inside self-hosted Postgres 14–19 with a server-side Node driver. See{' '}
+        <a href="/docs#alternatives">Alternatives</a> for when another tool fits better.
+      </p>
+      <div className="kh-compare-wrap">
+        <table className="kh-compare">
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>What updates</th>
+              <th>Query language</th>
+              <th>Where it runs</th>
+              <th>Browser client</th>
+              <th>Access control</th>
+            </tr>
+          </thead>
+          <tbody>
+            {COMPARE_ROWS.map((r) => (
+              <tr key={r.tool} data-self={r.self || undefined}>
+                <td className="kh-compare-name">{r.tool}</td>
+                <td>{r.updates}</td>
+                <td>{r.lang}</td>
+                <td>{r.where}</td>
+                <td>{r.browser}</td>
+                <td>{r.auth}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </section>
   );
@@ -647,58 +521,43 @@ export function HomeLanding() {
       <Nav />
       <Hero />
 
-      {/* Centerpiece wide 3-pane shared interactive demo */}
       <section id="demo" className="kh-demo-section" aria-labelledby="demo-heading">
-        <header className="kh-section-head">
-          <span className="kh-chip">Interactive demo</span>
-          <h2 id="demo-heading">Watch commits become typed events</h2>
+        <header className="kh-demo-head">
+          <h2 id="demo-heading">Try it live</h2>
           <p>
-            Every write in the left pane commits to Postgres. Unrelated rows outside the watched index range trigger zero reruns; matching commits stream into the Events pane.
+            Edit rows on the left to commit to Postgres. Open a second tab to watch events stream across connections.
           </p>
         </header>
         <HeroDemo />
       </section>
 
-      {/* Alternating visual feature rows */}
       <div className="kh-rows">
-        <Row n={1} title="Typed events over any SELECT" visual={<TypedEventsVisual />}>
+        <Row n={1} title="Any SELECT, typed events" visual={<TypedEventsVisual />}>
           <p>
-            Watch joins, aggregates, CTEs, and window functions using standard <code>for await</code> iteration. Narrow on <code>event.kind</code> for typed rows, prior snapshots, indices, and transaction IDs.
+            Watch joins, aggregates, CTEs, and window functions with standard <code>for await</code> iteration. Narrow on <code>event.kind</code> for typed rows, prior snapshots, indices, and transaction IDs.
           </p>
         </Row>
 
         <Row n={2} title="Index-range invalidation" visual={<WalMatcherVisual />} flip>
           <p>
-            The <code>kyber</code> C extension records every B-tree scan range a query touches and matches committed WAL tuples directly inside Postgres. Commits outside the range never rerun the query.
+            The <code>kyber</code> C extension records every B-tree scan range a query reads and matches committed WAL tuples inside Postgres. Commits outside the range never rerun the query.
           </p>
         </Row>
 
         <Row n={3} title="Postgres roles and RLS" visual={<RlsVisual />}>
           <p>
-            Run live queries through <code>sql.as()</code> with any role and session settings. Row-level security policies evaluate inside Postgres on every rerun, and identical identities share one worker run.
+            Pass any role and session settings to <code>sql.as()</code>. Row-level security policies run inside Postgres on every rerun, and subscribers sharing an identity share one worker run.
           </p>
         </Row>
 
         <Row n={4} title="Drop-in postgres.js 4.1" visual={<DriverVisual />} flip>
           <p>
-            Change one import line to keep every existing query, transaction, and helper. Pass any <a href="https://reylo.dev">Reylo</a> <code>.sql</code> Standard Query to infer row types and keys straight from your schema.
-          </p>
-        </Row>
-
-        <Row n={5} title="Read replicas and standby offload" visual={<ReplicasVisual />}>
-          <p>
-            Route reads across physical standbys with read-your-writes consistency (<code>WAIT FOR LSN</code> on Postgres 19), or point <code>watchUrl</code> at a Postgres 16+ standby to move live reruns off your primary.
-          </p>
-        </Row>
-
-        <Row n={6} title="One watch, ten thousand sockets" visual={<FanoutChartVisual />} flip>
-          <p>
-            Share one live query per room or feed and broadcast serialized events in your app process. Postgres runs the query once per commit regardless of connected client count.
+            Swap one import to keep existing queries and transactions, run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, route reads to LSN-synced replicas, or offload live reruns to a physical standby.
           </p>
         </Row>
       </div>
 
-      <Tradeoffs />
+      <CompareSection />
 
       <span className="kh-blade" aria-hidden="true" />
 

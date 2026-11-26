@@ -11,6 +11,7 @@ One distinct live query costs one rerun per commit regardless of how many client
 When every socket watches the same query, `kybersql` shares one subscription automatically. Serializing once per change in app code removes per-socket JSON overhead at high fan-out.
 
 ```ts twoslash
+// @hover: live, event
 import postgres from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const room = "general";

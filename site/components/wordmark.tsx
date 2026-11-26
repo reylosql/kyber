@@ -1,9 +1,9 @@
 import { useId } from 'react';
 
 /**
- * Kyber's logo mark: a horizontal overline shaped strictly as a lightsaber handle (hilt only,
- * no blade) with the curved stacked segments of a classic sideways database icon and ~10:1 hilt
- * proportions. Locked to the exact width of Orbitron "Kyber" below it via CSS grid.
+ * Kyber's logo mark: a clean, minimal horizontal overline shaped as a lightsaber handle (hilt
+ * only, no blade) whose stacked curved cylinder segments echo a classic sideways database icon.
+ * Four bold geometric pieces so the silhouette reads cleanly from 16px nav height to 160px hero.
  */
 export function KyberSaber({
   className,
@@ -24,15 +24,11 @@ export function KyberSaber({
     >
       {glow ? (
         <defs>
-          <filter id={glowId} x="-40%" y="-160%" width="180%" height="420%" colorInterpolationFilters="sRGB">
-            <feGaussianBlur in="SourceAlpha" stdDeviation="2.6" result="near" />
+          <filter id={glowId} x="-25%" y="-140%" width="150%" height="380%" colorInterpolationFilters="sRGB">
+            <feGaussianBlur in="SourceAlpha" stdDeviation="2.4" result="near" />
             <feFlood className="saber-bloom-near" />
             <feComposite in2="near" operator="in" result="nearLight" />
-            <feGaussianBlur in="SourceAlpha" stdDeviation="6.5" result="far" />
-            <feFlood className="saber-bloom-far" />
-            <feComposite in2="far" operator="in" result="farLight" />
             <feMerge>
-              <feMergeNode in="farLight" />
               <feMergeNode in="nearLight" />
               <feMergeNode in="SourceGraphic" />
             </feMerge>
@@ -40,50 +36,30 @@ export function KyberSaber({
         </defs>
       ) : null}
 
-      {/* Lightsaber hilt shaped as a sideways 3-segment database cylinder (handle only, no blade) */}
+      {/* Minimal 4-piece sideways-database lightsaber hilt (no blade) */}
       <g className="saber-hilt">
-        {/* Left pommel cap: the database cylinder's curved elliptical end-face */}
-        <ellipse cx="10" cy="12" rx="7.5" ry="9.5" fill="currentColor" opacity="0.92" />
-
-        {/* Segment 1 (grip barrel): curved sideways-database slice */}
+        {/* Pommel end-cap (curved sideways-database face) */}
+        <ellipse cx="11" cy="12" rx="8.5" ry="9.5" fill="currentColor" />
+        {/* Grip segment (sideways database band 1) */}
         <path
-          d="M22 2.5H62C68 2.5 71.5 6.7 71.5 12C71.5 17.3 68 21.5 62 21.5H22C27.2 19.2 30 15.8 30 12C30 8.2 27.2 4.8 22 2.5Z"
+          d="M25 2.5H98C104.5 2.5 108 6.8 108 12C108 17.2 104.5 21.5 98 21.5H25C30.8 19.2 33.8 15.8 33.8 12C33.8 8.2 30.8 4.8 25 2.5Z"
           fill="currentColor"
         />
-
-        {/* Segment 2 (mid barrel): second sideways-database slice */}
+        {/* Mid barrel (sideways database band 2) */}
         <path
-          d="M76.5 2.5H116C122 2.5 125.5 6.7 125.5 12C125.5 17.3 122 21.5 116 21.5H76.5C81.7 19.2 84.5 15.8 84.5 12C84.5 8.2 81.7 4.8 76.5 2.5Z"
+          d="M114.5 2.5H178C184.5 2.5 188 6.8 188 12C188 17.2 184.5 21.5 178 21.5H114.5C120.3 19.2 123.3 15.8 123.3 12C123.3 8.2 120.3 4.8 114.5 2.5Z"
           fill="currentColor"
         />
-
-        {/* Segment 3 (kyber crystal chamber): third sideways-database slice with top/bottom rails framing the crystal slot */}
+        {/* Stepped emitter collar + angled Graflex lip */}
         <path
-          d="M130.5 2.5H170C176 2.5 179.5 6.7 179.5 12C179.5 17.3 176 21.5 170 21.5H130.5C135.7 19.2 138.5 15.8 138.5 12C138.5 8.2 135.7 4.8 130.5 2.5ZM144.5 8.2C142.8 8.2 141.5 9.9 141.5 12C141.5 14.1 142.8 15.8 144.5 15.8H167C168.7 15.8 170 14.1 170 12C170 9.9 168.7 8.2 167 8.2H144.5Z"
-          fill="currentColor"
-          fillRule="evenodd"
-        />
-
-        {/* Stepped choke neck */}
-        <rect x="184" y="5.5" width="13" height="13" rx="2" fill="currentColor" />
-
-        {/* Emitter guard flange */}
-        <rect x="200.5" y="2.5" width="7.5" height="19" rx="2" fill="currentColor" />
-
-        {/* Beveled emitter shroud (classic angled Graflex muzzle, no blade) */}
-        <path
-          d="M211.5 2.5H238L231.5 7.5H217V16.5H228.5L224 21.5H211.5V2.5Z"
+          d="M196 5H210V2.5H238L230.5 7.5H214.5V16.5H226L221.5 21.5H210V19H196V5Z"
           fill="currentColor"
         />
       </g>
 
-      {/* Glowing lightsaber-blue kyber crystal inside the hilt chamber (no external blade) */}
+      {/* Subtle kyber accent band inside the emitter collar (no external blade) */}
       <g filter={glow ? `url(#${glowId})` : undefined}>
-        <rect x="143" y="9" width="25.5" height="6" rx="3" className="saber-blade" />
-        <rect x="145" y="10.8" width="21.5" height="2.4" rx="1.2" className="saber-core" />
-        {/* Recessed emitter lens inside the shroud muzzle */}
-        <rect x="219" y="9.5" width="7.5" height="5" rx="2" className="saber-blade" />
-        <rect x="220.5" y="11" width="4.5" height="2" rx="1" className="saber-core" />
+        <rect x="198" y="8.5" width="9" height="7" rx="2.5" className="saber-blade" />
       </g>
     </svg>
   );
