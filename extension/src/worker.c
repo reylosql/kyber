@@ -332,6 +332,8 @@ typedef struct KyberDb
 	pg_atomic_uint64 unbounded_done;	/* and those of them that have ended */
 	int32		ndelta;			/* queries on the delta path */
 	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
+	uint64		delta_rests;	/* times a statement's queries left the path because its commits kept changing whole results */
+	uint64		delta_returns;	/* and came back to it */
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
 	uint64		delta_revalidations;	/* runs a cache invalidation cost queries on the path: a classification made stale, a catalog change on its way through decoding, a probe, run or check it met */
@@ -636,6 +638,8 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->run_wait_ms = 0;
 	db->ndelta = 0;
 	db->delta_breaks = 0;
+	db->delta_rests = 0;
+	db->delta_returns = 0;
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
@@ -1859,11 +1863,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
-					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
+					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
 					 copy.probes, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
@@ -2021,6 +2025,7 @@ typedef struct DeltaQuery
 	struct DeltaOutcome *outcome;	/* the result with the commits this batch's snapshot shows applied */
 	float8		change_cost;	/* what probing one key has cost it, in microseconds of the worker's CPU, at its least of late */
 	float8		run_cost;		/* what its last run cost, likewise */
+	bool		run_cold;		/* that run planned, which the next will not: it is the first */
 	int			cost_runs;		/* the turns in a row its probes' cost sent to runs */
 	int			cost_probes;	/* the probes change_cost has taken in */
 	bool		weighed;		/* the rule has counted the turn it waits for, which has not come yet */
@@ -2065,6 +2070,11 @@ typedef struct KeptPlan
 	uint64		runs_alone;		/* the invalidations counted when its plan was found to need a run per query; 0 for never */
 	uint64		family_batch;	/* the batch `family` was made for */
 	List	   *family;			/* that batch's queries on this plan, in the order they run */
+	/* Resting off the delta path while its commits change whole results (weigh_whole_turn) */
+	int			whole_turns;	/* its queries' turns in a row on the path whose commits changed every row they held, where a run cost little more than probing them */
+	bool		resting;		/* off the path for now: its queries run, and their runs seed nothing */
+	int			partial_runs;	/* resting, its runs in a row whose commits left a row of the result as it was */
+	TimestampTz rest_since;		/* when it went to rest */
 } KeptPlan;
 
 /* The kept plans whose keys share a hash. */
@@ -2159,6 +2169,8 @@ static double run_wait_ms = 0;
 static int	on_path = 0;
 static MemoryContext delta_cxt = NULL;
 static uint64 delta_breaks = 0;
+static uint64 delta_rests = 0;
+static uint64 delta_returns = 0;
 static uint64 delta_checks = 0;
 static uint64 delta_mismatches = 0;
 static uint64 delta_revalidations = 0;
@@ -5326,7 +5338,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.max_bytes = (Size) q->max_bytes;
 			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
 			dest.plan = plan;
-			dest.want_seed = kyber_delta_path && !in_recovery && !off_the_path(q);
+			dest.want_seed = kyber_delta_path && !in_recovery && !off_the_path(q) && !(q->kept && q->kept->resting);
 			dest.candidate = q->kept ? q->kept->delta : NULL;
 			memset(&eo, 0, sizeof(eo));
 			eo.params = params;
@@ -5556,8 +5568,10 @@ fenwick_remove(int *tree, int size, int k)
  * Rows are matched through a hash table of their contents, and the rows kept wait in one queue
  * per content, so each new position finds its row at once: linear in the rows, but for a moved
  * row's index, the rows not placed yet before it, which a Fenwick tree counts in log n.
+ *
+ * Returns the rows removed: the old rows whose content no new row has.
  */
-static void
+static int
 edits_json(StringInfo s, KeptResult *before, LiveResult *after)
 {
 	int			nb = before->nrows;
@@ -5659,6 +5673,7 @@ edits_json(StringInfo s, KeptResult *before, LiveResult *after)
 	pfree(tree);
 	pfree(t.slots);
 	pfree(t.groups);
+	return nb - nkept;
 }
 
 static bool
@@ -6396,6 +6411,12 @@ fail_query(LiveQuery *q, const char *message, int code)
 #define DELTA_MAX_CHANGES 64
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
+/* The turns in a row that put a kept plan's queries to rest off the path, and the runs in a row that bring them back (weigh_whole_turn). */
+#define REST_TURNS 16
+/* What a run on the path may cost, at most, against probing every row it held, for a whole turn to count toward a rest: the run seeds the path as well, which a run off it does not. */
+#define REST_RUN_PROBES 4
+/* The longest a rest lasts before its queries come back to be weighed again, in ms. */
+#define REST_MAX_MS (10 * 60 * 1000)
 
 /*
  * This process's CPU time, in microseconds. The delta path's breaker weighs a change against a run by this: what it weighs is the worker's work, and a process descheduled mid-run, or waiting for a lock, says nothing of that.
@@ -6503,7 +6524,7 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 
 	if (q == NULL || q->dead)
 		return true;
-	if (q->delta == NULL || q->delta->rerun)
+	if (q->delta == NULL || q->delta->rerun || (q->kept && q->kept->resting))
 		return false;
 	if (q->result != NULL && snapshot_shows(q, change->xid))
 		return true;
@@ -6527,9 +6548,74 @@ delta_usable(LiveQuery *q)
 {
 	KeptPlan   *k = q->kept;
 
-	if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || k == NULL || k->delta == NULL || q->result == NULL || q->result->keys == NULL || has_fresh(q))
+	if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || k == NULL || k->delta == NULL || k->resting || q->result == NULL || q->result->keys == NULL || has_fresh(q))
 		return false;
 	return q->result->delta_gen == kyber_delta_gen(k->delta);
+}
+
+/*
+ * Where every commit that reaches a statement's queries changes every row they hold (a tick that moves every position, one row read alone), the path probes a key for each row, which a run reads about as cheaply, and pays besides for each change handed over, each merge, and the seeds each run keeps: a quarter to a third of the worker's time, measured on ticks of 1,000 rows. So after REST_TURNS turns in a row like that among the queries of one kept plan, they rest: off the path, each query's next turn is a run that seeds nothing, and from then on they run as any other, in families. A run's result is what Postgres returned, so a rest risks nothing.
+ *
+ * A turn counts once three of its query's probes are measured, and only where its last run on the path cost at most REST_RUN_PROBES times what probing its rows did: a run that reads far more than it returns ends the count. A run that planned costs more than the next will, so it stands for one that did not only where it is cheap enough itself; dearer, it ends nothing.
+ *
+ * One turn on the path: its commits changed `gone` of the `had` rows the query held.
+ */
+static void
+weigh_whole_turn(LiveQuery *q, int had, int gone)
+{
+	KeptPlan   *k = q->kept;
+	DeltaQuery *d = q->delta;
+
+	if (k == NULL || d == NULL || k->resting)
+		return;
+	if (had == 0 || gone < had)
+	{
+		k->whole_turns = 0;
+		return;
+	}
+	if (d->cost_probes < 3 || d->change_cost <= 0)
+		return;
+	if (d->run_cost > REST_RUN_PROBES * had * d->change_cost)
+	{
+		if (!d->run_cold)
+			k->whole_turns = 0;
+		return;
+	}
+	if (++k->whole_turns < REST_TURNS)
+		return;
+	k->resting = true;
+	k->whole_turns = 0;
+	k->partial_runs = 0;
+	k->rest_since = GetCurrentTimestamp();
+	delta_rests++;
+}
+
+/*
+ * A resting plan's query ran for commits that changed `gone` of the `had` rows it held. Its queries come back to the path after REST_TURNS such runs in a row that left a row as it was, or once the rest is REST_MAX_MS old, to be weighed again: a table that grew under a run that reads all of it makes the run dear, which probes are not. They come back as a new classification does, through probation: the next kyber.delta_probation changes are run as well as worked out, and a difference keeps the statement on runs.
+ */
+static void
+weigh_rest(LiveQuery *q, int had, int gone)
+{
+	KeptPlan   *k = q->kept;
+	int			most = REST_MAX_MS;
+
+	if (k == NULL || !k->resting)
+		return;
+#ifdef KYBER_FAULTS
+	if (kyber_rest_ms > 0)
+		most = kyber_rest_ms;
+#endif
+	if (had == 0 || gone < had)
+		k->partial_runs++;
+	else
+		k->partial_runs = 0;
+	if (k->partial_runs < REST_TURNS && !TimestampDifferenceExceeds(k->rest_since, GetCurrentTimestamp(), most))
+		return;
+	k->resting = false;
+	k->whole_turns = 0;
+	if (k->delta)
+		kyber_delta_reprobe(k->delta);
+	delta_returns++;
 }
 
 static DeltaRows
@@ -6589,6 +6675,7 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	r->xor = held.xor;
 	r->first = held.first;
 	r->last = held.last;
+	weigh_whole_turn(q, had, o->merge.nremove);
 
 	/* What the changes added is counted as a run's rows are: a query that grows past the budget ends, here as at a run. */
 	budget_charge(q);
@@ -7063,6 +7150,9 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	bool		grew;
 	bool		take_cost;
 	double		own_started = worker_cpu_us();
+	bool		was_on = q->delta != NULL;
+	int			had = -1;		/* the rows it held, when the run answered commits with the same columns */
+	int			gone = 0;		/* of them, those whose content the run no longer returns */
 
 	/*
 	 * It met a lock (a migration waits for one, and the table's queries queue behind it). That is no failure, and no rerun: the query stays dirty, with its commits, and its subscribers see nothing until it runs. Its turn let go of the changes it held for the path, which this run was to answer, and those commits may have reached what no probe applies (a table it reads beside its driving table): a run is still what they need, though a change to its driving table comes first.
@@ -7174,7 +7264,9 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 		StringInfoData list;
 
 		initStringInfo(&list);
-		edits_json(&list, q->result, result);
+		gone = edits_json(&list, q->result, result);
+		if (txids != NIL)
+			had = q->result->nrows;
 		changed = strcmp(list.data, "[]") != 0;
 		appendStringInfo(&edits, "{\"edits\":%s,", list.data);
 		txids_json(&edits, txids);
@@ -7233,7 +7325,15 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	release_body(&one_edit);
 	list_free(txids);
 	if (take_cost && q->delta)
+	{
 		q->delta->run_cost = cpu_us + (worker_cpu_us() - own_started);
+		q->delta->run_cold = result->cold;
+	}
+	/* What the commits it answered did to the rows it held: a statement whose commits keep changing whole results rests off the path, and comes back once they do not. */
+	if (had >= 0 && q->kept && q->kept->resting)
+		weigh_rest(q, had, gone);
+	else if (had >= 0 && was_on && q->delta)
+		weigh_whole_turn(q, had, gone);
 	warn_if_slow(q, elapsed_us / 1000.0);
 	/* A first result that found no room: the query waits, and when there is room runs again. */
 	if (has_fresh(q))
@@ -7704,7 +7804,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 			dest.keep = results;
 			dest.row = row_cxt;
 			dest.plan = k->plan;
-			dest.want_seed = kyber_delta_path;
+			dest.want_seed = kyber_delta_path && !k->resting;
 			dest.candidate = k->delta;
 			qd = CreateQueryDesc(stmt, ps->query_string, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 			ExecutorStart(qd, EXEC_FLAG_REWIND);
@@ -8337,7 +8437,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 }
 
 /*
- * Whether a dirty query can take its turn as one of a family's in this pass: its time has come, a commit of its is visible, a client has room for what it would send, and nothing but a run of its plan is owed. A query on the delta path that is not sent to a run applies changes in its own turn; one that ended a worker, whose role changed, or that has run past the time that marks it expensive, runs alone.
+ * Whether a dirty query can take its turn as one of a family's in this pass: its time has come, a commit of its is visible, a client has room for what it would send, and nothing but a run of its plan is owed. A query on the delta path that is not sent to a run applies changes in its own turn, unless its plan rests (weigh_whole_turn); one that ended a worker, whose role changed, or that has run past the time that marks it expensive, runs alone.
  */
 static bool
 family_ready(LiveQuery *m, KeptPlan *k, Snapshot snap)
@@ -8346,7 +8446,7 @@ family_ready(LiveQuery *m, KeptPlan *k, Snapshot snap)
 		return false;
 	if (m->recheck || m->last_ms <= 0 || m->last_ms >= EXPENSIVE_RERUN_MS)
 		return false;
-	if (m->delta != NULL && !m->delta->rerun)
+	if (m->delta != NULL && !m->delta->rerun && !k->resting)
 		return false;
 	if (refused_key != 0 && key_hash(m->key, m->keylen) == refused_key)
 		return false;
@@ -8526,7 +8626,7 @@ run_batch(void)
 				}
 				q->kept->family = lappend(q->kept->family, q);
 			}
-			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL)
+			if (q->delta == NULL || q->delta->rerun || q->delta->changes == NIL || q->kept == NULL || q->kept->delta == NULL || q->kept->resting)
 				continue;
 			/*
 			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
@@ -9201,6 +9301,8 @@ publish_progress(XLogRecPtr decoded)
 	my_db->run_wait_ms = run_wait_ms;
 	my_db->ndelta = on_path;
 	my_db->delta_breaks = delta_breaks;
+	my_db->delta_rests = delta_rests;
+	my_db->delta_returns = delta_returns;
 	my_db->delta_checks = delta_checks;
 	my_db->delta_mismatches = delta_mismatches;
 	my_db->delta_revalidations = delta_revalidations;

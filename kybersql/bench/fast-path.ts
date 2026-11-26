@@ -240,6 +240,10 @@ async function main() {
     families: s1.families - s0.families,
     batches: s1.batches - s0.batches,
     deltaBreaks: s1.delta_breaks - s0.delta_breaks,
+    // What the worker has done since it started: a statement rests off the path in the warmup.
+    deltaQueries: s1.delta_queries,
+    deltaRests: s1.delta_rests,
+    deltaReturns: s1.delta_returns,
     checks: s1.delta_checks - s0.delta_checks,
     scrubs: s1.scrubs - s0.scrubs,
     eventsDelivered: events1 - events0,

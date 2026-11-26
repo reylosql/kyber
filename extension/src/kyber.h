@@ -77,6 +77,8 @@ extern int kyber_probe_pause;
 extern int kyber_probe_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
 extern int kyber_check_pause;
+/* How long a statement rests off the delta path before it is weighed again, from kyber.rest_ms, so that a test sees a rest end by its age. */
+extern int kyber_rest_ms;
 #endif
 
 /* observer.c */
@@ -393,6 +395,7 @@ extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRow
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes, int *from);
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
+extern void kyber_delta_reprobe(DeltaPlan *plan);
 extern void kyber_delta_must_capture(DeltaPlan *plan);
 extern bool kyber_delta_captures(DeltaPlan *plan);
 

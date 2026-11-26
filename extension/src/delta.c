@@ -893,6 +893,13 @@ kyber_delta_passed(DeltaPlan *plan)
 		plan->probation--;
 }
 
+/* Its queries come back to the path after a rest: their next changes are on probation again, as a new classification's are. */
+void
+kyber_delta_reprobe(DeltaPlan *plan)
+{
+	plan->probation = kyber_delta_probation;
+}
+
 void
 kyber_delta_free(DeltaPlan *plan)
 {
