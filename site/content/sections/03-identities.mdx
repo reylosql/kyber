@@ -17,9 +17,9 @@ await user.begin(async (tx) => {
   await tx`insert into todos (owner, title) values (${claims.sub}, ${"Ship"})`;
 });
 
-await using live = await user`
+await using live = await user.watch<{ id: number; title: string }[]>`
   select id, title from todos order by id
-`.watch({ key: (t) => t.id });
+`;
 ```
 
 Queries with identical SQL, parameters, role, and settings share a single rerun in the worker. A shared role without per-user settings reruns once for all subscribers; a role filtered by per-user JWT claims reruns once per distinct user whose read set was touched.

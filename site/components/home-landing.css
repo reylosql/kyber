@@ -446,6 +446,57 @@
   border-bottom: 1px dotted hsl(0 0% 58%);
 }
 
+.kh-bar-split {
+  justify-content: space-between;
+}
+
+.kh-bar-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.kh-mode-switch {
+  display: inline-flex;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid hsl(0 0% 21%);
+  border-radius: 6px;
+}
+
+.kh-mode-switch button {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font: 500 0.6875rem/1 var(--font-code);
+  color: hsl(0 0% 56%);
+  cursor: pointer;
+}
+
+.kh-mode-switch button:hover {
+  color: hsl(0 0% 88%);
+}
+
+.kh-mode-switch button[data-state='active'] {
+  background: hsl(0 0% 17%);
+  color: #ffffff;
+}
+
+.kh-ref {
+  cursor: help;
+  text-decoration: underline dotted color-mix(in oklab, currentColor 65%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.25em;
+  border-radius: 0.1875rem;
+}
+
+.kh-ref:hover,
+.kh-ref:focus-visible {
+  text-decoration-color: var(--dk-accent);
+  outline: none;
+}
+
 /* Neutral dark hover popup matching Reylo's .rh-hover (zero blue SaaS border) */
 .kh-hover {
   position: absolute;

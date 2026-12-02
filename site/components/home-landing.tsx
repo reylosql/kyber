@@ -188,6 +188,9 @@ function InstallRow({ centered = false }: { centered?: boolean }) {
 }
 
 function Hero() {
+  const [heroTab, setHeroTab] = useState<'sql' | 'reylo'>('sql');
+  const [showQueryPop, setShowQueryPop] = useState(false);
+
   return (
     <header className="ml-hero kh-hero-split">
       <div className="ml-hero-words">
@@ -200,7 +203,7 @@ function Hero() {
         <InstallRow />
       </div>
 
-      {/* Twin overlapping dark windows matching Reylo's hero geometry and neutral hover card */}
+      {/* Twin overlapping dark windows with subtle SQL / Reylo switcher; hovering `listTodos` previews its SQL */}
       <div className="ml-hero-visual kh-hero-pair">
         <div className="ml-pair">
           <div className="ml-win ml-editor">
@@ -219,32 +222,91 @@ function Hero() {
             </pre>
           </div>
 
-          <div className="ml-win ml-under kh-hero-ts" aria-hidden="true">
-            <div className="ml-bar">
-              <FileIcon />
-              live.ts
+          <div className="ml-win ml-under kh-hero-ts">
+            <div className="ml-bar kh-bar-split">
+              <span className="kh-bar-file">
+                <FileIcon />
+                live.ts
+              </span>
+              <span className="kh-mode-switch" role="group" aria-label="Query style">
+                <button
+                  type="button"
+                  aria-pressed={heroTab === 'sql'}
+                  data-state={heroTab === 'sql' ? 'active' : undefined}
+                  onClick={() => {
+                    setHeroTab('sql');
+                    setShowQueryPop(false);
+                  }}
+                >
+                  SQL
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={heroTab === 'reylo'}
+                  data-state={heroTab === 'reylo' ? 'active' : undefined}
+                  onClick={() => setHeroTab('reylo')}
+                >
+                  Reylo
+                </button>
+              </span>
             </div>
-            <pre className="kh-code">
-              <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
-              <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
-              {'\n'}
-              <Kw>await using</Kw> live = <Kw>await</Kw> <Fn>sql</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
-              <Str>  select id, title, done from todos</Str>{'\n'}
-              <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
-              <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (t) =&gt; t.id {'}'});{'\n'}
-              {'\n'}
-              <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
-              {'  '}<Kw>if</Kw> (event.kind === <Str>&quot;changed&quot;</Str>) {'{'}{'\n'}
-              {'    '}<Fn>broadcast</Fn>(event.row, event.newIndex);{'\n'}
-              {'  '}{'}'}{'\n'}
-              {'}'}
-            </pre>
-            <div className="kh-hover">
+
+            {heroTab === 'sql' ? (
               <pre className="kh-code">
-                <Kw>const</Kw> event: <Ty>RowEvent</Ty>&lt;<Ty>Todo</Ty>&gt;{'\n'}
-                <Cm>{'// added | changed | removed, with row, index, txids'}</Cm>
+                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+                <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
+                {'\n'}
+                <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
+                <Str>  select id, title, done from todos</Str>{'\n'}
+                <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
+                <Str>`</Str>;{'\n'}
+                {'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
+                {'  '}<Fn>broadcast</Fn>(event);{'\n'}
+                {'}'}
               </pre>
-            </div>
+            ) : (
+              <pre className="kh-code">
+                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+                <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./list_todos.sql&quot;</Str>;{'\n'}
+                <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
+                {'\n'}
+                <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>(
+                <span
+                  className="kh-ref"
+                  tabIndex={0}
+                  aria-label="listTodos: preview imported SQL"
+                  onMouseEnter={() => setShowQueryPop(true)}
+                  onMouseLeave={() => setShowQueryPop(false)}
+                  onFocus={() => setShowQueryPop(true)}
+                  onBlur={() => setShowQueryPop(false)}
+                >
+                  listTodos
+                </span>
+                , {'{'} owner {'}'});{'\n'}
+                {'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
+                {'  '}<Fn>broadcast</Fn>(event);{'\n'}
+                {'}'}
+              </pre>
+            )}
+
+            {heroTab === 'reylo' && showQueryPop ? (
+              <div className="kh-hover kh-sql-pop" role="tooltip">
+                <pre className="kh-code">
+                  <Cm>-- list_todos.sql</Cm>{'\n'}
+                  <Kw>select</Kw> id, title, done <Kw>from</Kw> todos{'\n'}
+                  <Kw>where</Kw> owner = :owner <Kw>order by</Kw> id
+                </pre>
+              </div>
+            ) : (
+              <div className="kh-hover" aria-hidden="true">
+                <pre className="kh-code">
+                  <Kw>const</Kw> event: <Ty>RowEvent</Ty>&lt;<Ty>Todo</Ty>&gt;{'\n'}
+                  <Cm>{heroTab === 'reylo' ? '// row type and key inferred from list_todos.sql' : '// added | changed | removed, with row, index, txids'}</Cm>
+                </pre>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -359,9 +421,9 @@ function RlsVisual() {
           {'  '}settings: {'{'} <Str>&quot;app.user&quot;</Str>: session.sub {'}'},{'\n'}
           {'}'});{'\n'}
           {'\n'}
-          <Kw>await using</Kw> live = <Kw>await</Kw> <Fn>user</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
+          <Kw>await using</Kw> live = <Kw>await</Kw> user.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
           <Str>  select id, title from todos order by id</Str>{'\n'}
-          <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (t) =&gt; t.id {'}'});{'\n'}
+          <Str>`</Str>;{'\n'}
           {'\n'}
           <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) <Fn>send</Fn>(socket, event);
         </pre>
@@ -408,13 +470,13 @@ function DriverVisual() {
             <Kw>const</Kw> rows = <Kw>await</Kw> <Fn>sql</Fn><Str>`select * from todos where id = ${'{'}id{'}'}`</Str>;
           </span>
           <span className="ml-l ml-add" data-g="+">
-            <Kw>await using</Kw> live = <Kw>await</Kw> <Fn>sql</Fn><Str>`</Str>
+            <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>
           </span>
           <span className="ml-l ml-add" data-g="+">
             <Str>  select * from todos where owner = </Str>${'{'}me{'}'}<Str> order by id</Str>
           </span>
           <span className="ml-l ml-add" data-g="+">
-            <Str>`</Str>.<Fn>watch</Fn>({'{'} key: (t) =&gt; t.id {'}'});
+            <Str>`</Str>;
           </span>
         </pre>
       )}

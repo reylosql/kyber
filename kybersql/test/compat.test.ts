@@ -232,6 +232,22 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       assert.deepEqual(live.data.map((r) => r.id), [1, 3, 6]);
     });
 
+    test("sql.watch works as a tagged template literal and with a plain SQL string", { skip: noLive }, async () => {
+      await using tagged = await sql.watch<{ id: number; title: string }[]>`select id, title from compat_todos where owner = ${"ada"} order by id`;
+      await using plain = await sql.watch<{ id: number; title: string }[]>("select id, title from compat_todos where owner = $1 order by id", ["ada"]);
+      await using keyed = await sql.watch<{ id: number; title: string }[]>("select id, title from compat_todos where owner = 'ada' order by id", { key: (r) => r.id });
+      await using asTagged = await sql.as(ada).watch<{ id: number; title: string }[]>`select id, title from compat_todos order by id`;
+      assert.deepEqual(tagged.initialData, plain.initialData);
+      assert.deepEqual(tagged.initialData, keyed.initialData);
+      assert.deepEqual(tagged.initialData, asTagged.initialData);
+      const { txid } = (await sql`insert into compat_todos values (8, 'ada', 'Tagged') returning pg_current_xact_id()::text as txid`)[0]!;
+      await Promise.all([tagged.awaitTxId(txid), plain.awaitTxId(txid), keyed.awaitTxId(txid), asTagged.awaitTxId(txid)]);
+      assert.ok(tagged.data.some((r) => r.id === 8));
+      assert.ok(plain.data.some((r) => r.id === 8));
+      assert.ok(keyed.data.some((r) => r.id === 8));
+      assert.ok(asTagged.data.some((r) => r.id === 8));
+    });
+
     test("a cancel reaches a batch on the server, and one that comes before a query runs keeps it from running", async () => {
       const as = one.as(ada);
       /** A batch as postgres.js makes one, a query that can be cancelled, which its types leave out. */

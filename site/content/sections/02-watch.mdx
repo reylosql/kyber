@@ -4,7 +4,7 @@ title: "Live queries"
 
 ## Live queries
 
-Calling `.watch()` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Iterate the handle with `for await` to receive typed row events in commit order, or read `live.data` for the current result.
+Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Iterate the handle with `for await` to receive typed row events in commit order, or read `live.data` for the current result.
 
 ```ts twoslash
 // @hover: live, event
@@ -14,9 +14,9 @@ const owner = "ada";
 // ---cut---
 type Todo = { id: number; title: string; done: boolean };
 
-await using live = await sql<Todo[]>`
+await using live = await sql.watch<Todo[]>`
   select id, title, done from todos where owner = ${owner} order by id
-`.watch({ key: (todo) => todo.id });
+`;
 
 for await (const event of live) {
   switch (event.kind) {
@@ -36,17 +36,19 @@ for await (const event of live) {
 }
 ```
 
-### Events and `key`
+You can also pass a plain SQL string with `$1` parameters (`sql.watch<Todo[]>("select id, title from todos where owner = $1 order by id", [owner])`), a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`), or chain `.watch(options)` onto a lazy `sql\`...\`` query.
+
+### Row identity and `key`
 
 List results emit `RowEvent` values whose indices are applied sequentially within each batch. Moving one row past a thousand others emits a single `changed` event.
 
-- **Key resolution.** Rows match by the `key` function first, then a Standard Query's inferred unique key (such as a Reylo import), and finally by full row content. Without a key, an in-place update emits `removed` followed by `added`.
-- **Transaction IDs.** Every event and batch includes `txids` (`pg_current_xact_id()::text`) for the commits it is the first to reflect.
-- **Total order.** Always end a watched `ORDER BY` with a unique column so row indices are deterministic. Plain SQL is not checked statically; Standard Queries require `ordered: true`.
+- **Default matching.** Without a `key`, rows match by full row content, so updating a row in place emits `removed` followed by `added`. Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
+- **Explicit `key` option.** When watching plain SQL and you specifically want in-place updates to emit `changed` (with `previous`, `oldIndex`, and `newIndex`), pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })`.
+- **Transaction IDs and total order.** Every event and batch includes `txids` (`pg_current_xact_id()::text`). Always end a watched `ORDER BY` with a unique column so row indices are deterministic.
 
 ### Handle, batches, and options
 
-Nothing is delivered before `.watch()` resolves, so a `for await` loop started right after `.watch()` misses no events.
+Nothing is delivered before `watch` resolves, so a `for await` loop started right after `watch` misses no events.
 
 ```ts twoslash
 // @hover: live, batch
@@ -55,15 +57,17 @@ const sql = postgres(process.env.DATABASE_URL!);
 const owner = "ada";
 const signal = new AbortController().signal;
 // ---cut---
-await using live = await sql<{ id: number; title: string }[]>`
-  select id, title from todos where owner = ${owner} order by id
-`.watch({
-  key: (todo) => todo.id,
-  signal, // optional AbortSignal to close the watch
-  onError(err) {}, // called if the query fails after resolving
-  onWaiting(wait) {}, // called while waiting for the worker slot
-  share: true, // default: share one subscription across identical watches on this client
-});
+await using live = await sql.watch<{ id: number; title: string }[]>(
+  "select id, title from todos where owner = $1 order by id",
+  [owner],
+  {
+    key: (todo) => todo.id, // optional: emit `changed` on in-place updates
+    signal, // optional AbortSignal to close the watch
+    onError(err) {}, // called if the query fails after resolving
+    onWaiting(wait) {}, // called while waiting for the worker slot
+    share: true, // default: share one subscription across identical watches on this client
+  },
+);
 
 live.initialData; // frozen initial snapshot
 live.data; // current rows, updated in place on each batch
@@ -79,7 +83,7 @@ for await (const batch of live.batches()) {
 await live.close(); // or `await using`, or an AbortSignal
 ```
 
-A live query reconnects across dropped connections and terminates on SQL or permission errors. Event callbacks (`onAdded`, `onChanged`, `onRemoved`, `onValue`) are also accepted on `.watch()` when a push style is preferred over `for await`.
+A live query reconnects across dropped connections and terminates on SQL or permission errors. Event callbacks (`onAdded`, `onChanged`, `onRemoved`, `onValue`) are also accepted in the options object when a push style is preferred over `for await`.
 
 <Details summary="Failures, reconnects, and slow readers">
 
@@ -98,7 +102,7 @@ After committing a write, wait for a live query to catch up to that transaction 
 // @hover: txid, awaitTxId, sync
 import postgres from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
-const live = await sql<{ id: number; title: string }[]>`select id, title from todos order by id`.watch({ key: (t) => t.id });
+const live = await sql.watch<{ id: number; title: string }[]>`select id, title from todos order by id`;
 // ---cut---
 const [{ txid }] = await sql<{ txid: string }[]>`
   insert into todos values (${4}, ${"ada"}, ${"Read your writes"})
@@ -113,4 +117,4 @@ Both resolve even when the transaction did not change the query's result or touc
 
 ### Shared subscriptions
 
-Identical `.watch()` calls on the same client (same SQL text, parameters, `sql.as()` identity, and decoder) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.
+Identical `watch` calls on the same client (same SQL text, parameters, `sql.as()` identity, and decoder) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.

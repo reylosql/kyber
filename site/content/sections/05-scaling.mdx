@@ -18,9 +18,9 @@ const room = "general";
 // ---cut---
 const sockets = new Set<WebSocket>(); // sockets subscribed to this room
 
-await using live = await sql<{ id: number; body: string }[]>`
+await using live = await sql.watch<{ id: number; body: string }[]>`
   select id, body from messages where room = ${room} order by id desc limit 50
-`.watch({ key: (m) => m.id });
+`;
 
 for await (const event of live) {
   const payload = JSON.stringify(event); // serialize once
