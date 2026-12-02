@@ -23,6 +23,12 @@ const codeLines: [string, keyof typeof color][][] = [
     [' "kybersql"', 'string'],
     [';', 'plain'],
   ],
+  [
+    ['const', 'keyword'],
+    [' sql = ', 'plain'],
+    ['postgres', 'accent'],
+    ['(process.env.DATABASE_URL!);', 'plain'],
+  ],
   [['', 'plain']],
   [
     ['await using', 'keyword'],

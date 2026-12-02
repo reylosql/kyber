@@ -226,6 +226,7 @@ function Hero() {
             </div>
             <pre className="kh-code">
               <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+              <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
               {'\n'}
               <Kw>await using</Kw> live = <Kw>await</Kw> <Fn>sql</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
               <Str>  select id, title, done from todos</Str>{'\n'}
