@@ -124,6 +124,33 @@ typedef struct KeySource
 	bool		seen;
 } KeySource;
 
+/* Per-hook state owned by cap_cxt so it remains valid after ExecutorEnd frees es_query_cxt and removes NodeHook from node_hooks. */
+typedef struct CapHookState
+{
+	CapRel	   *rel;
+	/* Plan-independent SeqScan qpqual extraction */
+	bool		use_qual;
+	bool		qual_recorded;
+	/* ORDER BY ... LIMIT N watermark tracking */
+	bool		wm_active;
+	AttrNumber	wm_att;
+	Oid			wm_coltype;
+	Oid			wm_opfn;
+	Oid			wm_coll;
+	Oid			wm_send;
+	int16		wm_typlen;
+	bool		wm_typbyval;
+	bool		wm_limit_seen;
+	bool		wm_no_count;
+	LimitOption wm_limit_opt;
+	int64		wm_count;
+	int64		wm_position;
+	int64		wm_rows_seen;
+	bool		wm_has_last;
+	bool		wm_last_null;
+	Datum		wm_last;
+} CapHookState;
+
 typedef struct NodeHook
 {
 	PlanState  *node;			/* the hash key */
@@ -132,21 +159,8 @@ typedef struct NodeHook
 	CapRel	   *rel;
 	int			nsources;
 	KeySource  *sources;
-	/* Plan-independent SeqScan qpqual extraction */
-	bool		use_qual;
-	bool		qual_recorded;
-	/* ORDER BY ... LIMIT N watermark tracking */
-	LimitState *wm_limit;
-	AttrNumber	wm_att;
-	Oid			wm_coltype;
-	Oid			wm_opfn;
-	Oid			wm_coll;
-	Oid			wm_send;
-	int16		wm_typlen;
-	bool		wm_typbyval;
-	bool		wm_has_last;
-	bool		wm_last_null;
-	Datum		wm_last;
+	LimitState *wm_limit;		/* only read while es_query_cxt is alive */
+	CapHookState *state;		/* owned by cap_cxt */
 } NodeHook;
 
 /* The nodes one executor state hooked, removed when its memory goes. */
@@ -823,12 +837,13 @@ observe(PlanState *node)
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
 		Relation	heap = ((ScanState *) node)->ss_currentRelation;
+		CapHookState *st = h->state;
 		int			i;
 
-		if (h->use_qual && !h->qual_recorded)
+		if (st != NULL && st->use_qual && !st->qual_recorded)
 		{
 			record_qual_range(h->rel, (ScanState *) node, heap);
-			h->qual_recorded = true;
+			st->qual_recorded = true;
 		}
 		for (i = 0; i < h->nsources && !h->rel->coarse; i++)
 		{
@@ -840,7 +855,7 @@ observe(PlanState *node)
 			source_keys(&h->sources[i], &keys, &index, &ready);
 			if (ready && keys_changed(&h->sources[i]))
 			{
-				if (h->sources[i].nkeys > 0 || h->wm_limit == NULL)
+				if (h->sources[i].nkeys > 0 || st == NULL || !st->wm_active)
 					record_range(h->rel, &h->sources[i], heap);
 			}
 		}
@@ -849,15 +864,21 @@ observe(PlanState *node)
 			TupleTableSlot *scanslot = ((ScanState *) node)->ss_ScanTupleSlot;
 
 			record_key(h->rel, scanslot);
-			if (h->wm_limit != NULL && h->wm_att > 0 && scanslot != NULL && !TupIsNull(scanslot))
+			if (h->wm_limit != NULL && st != NULL && st->wm_active && st->wm_att > 0 &&
+				scanslot != NULL && !TupIsNull(scanslot))
 			{
 				bool		isnull;
-				Datum		d = slot_getattr(scanslot, h->wm_att, &isnull);
+				Datum		d = slot_getattr(scanslot, st->wm_att, &isnull);
 
-				h->wm_has_last = true;
-				h->wm_last_null = isnull;
+				st->wm_rows_seen++;
+				st->wm_no_count = h->wm_limit->noCount;
+				st->wm_limit_opt = h->wm_limit->limitOption;
+				st->wm_count = h->wm_limit->count;
+				st->wm_limit_seen = true;
+				st->wm_has_last = true;
+				st->wm_last_null = isnull;
 				if (!isnull)
-					h->wm_last = h->wm_typbyval ? d : datumCopy(d, false, h->wm_typlen);
+					st->wm_last = st->wm_typbyval ? d : datumCopy(d, false, st->wm_typlen);
 			}
 		}
 		MemoryContextSwitchTo(old);
@@ -876,7 +897,20 @@ forget_hooks(void *arg)
 	foreach(lc, eh->nodes)
 	{
 		PlanState  *node = lfirst(lc);
+		NodeHook   *h = hash_search(node_hooks, &node, HASH_FIND, NULL);
 
+		if (h != NULL && h->wm_limit != NULL && h->state != NULL &&
+			capturing && h->generation == generation)
+		{
+			CapHookState *st = h->state;
+
+			st->wm_no_count = h->wm_limit->noCount;
+			st->wm_limit_opt = h->wm_limit->limitOption;
+			st->wm_count = h->wm_limit->count;
+			st->wm_position = h->wm_limit->position;
+			st->wm_limit_seen = true;
+			h->wm_limit = NULL;
+		}
 		hash_search(node_hooks, &node, HASH_REMOVE, NULL);
 	}
 }
@@ -945,8 +979,10 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	h->sources = MemoryContextAllocZero(cap_cxt, sizeof(KeySource) * (h->nsources + 1));
 	foreach(lc, sources)
 		key_source(&h->sources[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
+	h->state = MemoryContextAllocZero(cap_cxt, sizeof(CapHookState));
+	h->state->rel = rel;
 	cap_sources = lappend(cap_sources, h->sources);
-	cap_hooks = lappend(cap_hooks, h);
+	cap_hooks = lappend(cap_hooks, h->state);
 	ExecSetExecProcNode(node, observe);
 	{
 		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
@@ -985,8 +1021,8 @@ instrument(PlanState *ps, void *context)
 
 							hook_node(ps, rel, NIL, eh);
 							h = hash_search(node_hooks, &ps, HASH_FIND, NULL);
-							if (h)
-								h->use_qual = true;
+							if (h && h->state)
+								h->state->use_qual = true;
 						}
 						break;
 					}
@@ -1073,15 +1109,18 @@ instrument(PlanState *ps, void *context)
 
 							hook_node((PlanState *) iss, rel, list_make1(iss), eh);
 							h = hash_search(node_hooks, &iss, HASH_FIND, NULL);
-							if (h != NULL)
+							if (h != NULL && h->state != NULL)
 							{
+								CapHookState *st = h->state;
+
 								h->wm_limit = (LimitState *) ps;
-								h->wm_att = att;
-								h->wm_coltype = coltype;
-								h->wm_opfn = opfn;
-								h->wm_coll = index->rd_indcollation[0];
-								h->wm_send = send;
-								get_typlenbyval(coltype, &h->wm_typlen, &h->wm_typbyval);
+								st->wm_active = true;
+								st->wm_att = att;
+								st->wm_coltype = coltype;
+								st->wm_opfn = opfn;
+								st->wm_coll = index->rd_indcollation[0];
+								st->wm_send = send;
+								get_typlenbyval(coltype, &st->wm_typlen, &st->wm_typbyval);
 							}
 						}
 					}
@@ -2872,11 +2911,14 @@ kyber_capture_next_run(void)
 	}
 	foreach(lc, cap_hooks)
 	{
-		NodeHook   *h = lfirst(lc);
+		CapHookState *st = lfirst(lc);
 
-		h->qual_recorded = false;
-		h->wm_has_last = false;
-		h->wm_last_null = false;
+		st->qual_recorded = false;
+		st->wm_limit_seen = false;
+		st->wm_rows_seen = 0;
+		st->wm_position = 0;
+		st->wm_has_last = false;
+		st->wm_last_null = false;
 	}
 }
 
@@ -2929,38 +2971,38 @@ kyber_capture_end(StringInfo readset)
 
 		foreach(lc, cap_hooks)
 		{
-			NodeHook   *h = lfirst(lc);
+			CapHookState *st = lfirst(lc);
 
-			if (h->wm_limit == NULL || h->rel->coarse)
+			if (!st->wm_active || st->rel->coarse)
 				continue;
-			if (!h->wm_limit->noCount && h->wm_limit->limitOption == LIMIT_OPTION_COUNT &&
-				h->wm_limit->count > 0 && h->wm_limit->position >= h->wm_limit->count &&
-				h->wm_has_last && !h->wm_last_null)
+			if (st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT &&
+				st->wm_count > 0 && Max(st->wm_position, st->wm_rows_seen) >= st->wm_count &&
+				st->wm_has_last && !st->wm_last_null)
 			{
 				Term		wt;
 
 				memset(&wt, 0, sizeof(wt));
-				wt.att = h->wm_att;
-				wt.coltype = h->wm_coltype;
-				wt.fn = h->wm_opfn;
-				wt.coll = h->wm_coll;
-				wt.type = h->wm_coltype;
+				wt.att = st->wm_att;
+				wt.coltype = st->wm_coltype;
+				wt.fn = st->wm_opfn;
+				wt.coll = st->wm_coll;
+				wt.type = st->wm_coltype;
 				wt.kind = 'v';
-				wt.value = binary_hex(h->wm_send, h->wm_last);
+				wt.value = binary_hex(st->wm_send, st->wm_last);
 
-				if (h->rel->ranges == NIL)
+				if (st->rel->ranges == NIL)
 				{
 					Range	   *r = palloc(sizeof(Range));
 
 					r->nterms = 1;
 					r->terms = palloc(sizeof(Term));
 					r->terms[0] = wt;
-					h->rel->ranges = lappend(h->rel->ranges, r);
+					st->rel->ranges = lappend(st->rel->ranges, r);
 				}
 			}
-			else if (h->rel->ranges == NIL)
+			else if (st->rel->ranges == NIL)
 			{
-				coarsen(h->rel);
+				coarsen(st->rel);
 			}
 		}
 		MemoryContextSwitchTo(old);
