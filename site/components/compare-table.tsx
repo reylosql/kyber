@@ -5,6 +5,7 @@ type Cell = true | { ok: true; note: string } | { ok: false; note: string };
 interface ToolCol {
   id: string;
   name: string;
+  lines?: [string, string];
   self?: boolean;
 }
 
@@ -16,7 +17,7 @@ interface FeatureRow {
 const TOOLS: ToolCol[] = [
   { id: 'kyber', name: 'Kyber', self: true },
   { id: 'polling', name: 'Polling' },
-  { id: 'notify', name: 'LISTEN / NOTIFY' },
+  { id: 'notify', name: 'LISTEN / NOTIFY', lines: ['LISTEN /', 'NOTIFY'] },
   { id: 'supabase', name: 'Supabase' },
   { id: 'neon', name: 'Neon' },
   { id: 'electric', name: 'Electric' },
@@ -163,12 +164,26 @@ export function CompareTable() {
     <div className="kh-cmp">
       <div className="kh-cmp-scroll">
         <table className="kh-cmp-tbl">
+          <colgroup>
+            <col className="kh-cmp-col-feature" />
+            {TOOLS.map((tool) => (
+              <col key={tool.id} className="kh-cmp-col-tool" />
+            ))}
+          </colgroup>
           <thead>
             <tr>
               <th className="kh-cmp-feature-col" aria-label="Capability" />
               {TOOLS.map((tool) => (
                 <th key={tool.id} scope="col" data-self={tool.self || undefined}>
-                  {tool.name}
+                  {tool.lines ? (
+                    <>
+                      {tool.lines[0]}
+                      <br />
+                      {tool.lines[1]}
+                    </>
+                  ) : (
+                    tool.name
+                  )}
                 </th>
               ))}
             </tr>
