@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <style>
     .hilt { fill: #18181b; }
-    .crystal { fill: #007ce0; }
+    .crystal { fill: #7c3aed; }
     @media (prefers-color-scheme: dark) {
       .hilt { fill: #e4e4e7; }
-      .crystal { fill: #2ebfff; }
+      .crystal { fill: #9933ff; }
     }
   </style>
   <g transform="translate(32 32) rotate(-35) translate(-32 -32)">

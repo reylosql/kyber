@@ -4,12 +4,12 @@ import type { ReactNode } from 'react';
 
 const color = {
   page: '#0e0e0e',
-  glow: 'radial-gradient(960px 580px at 14% -8%, rgba(46, 191, 255, 0.16), rgba(46, 191, 255, 0) 70%)',
+  glow: 'radial-gradient(960px 580px at 14% -8%, rgba(153, 51, 255, 0.20), rgba(153, 51, 255, 0) 70%)',
   surface: '#161616',
   border: '#2b2b2b',
   headings: '#fafafa',
   muted: '#a1a1a1',
-  accent: '#2ebfff',
+  accent: '#9933ff',
   keyword: '#f97583',
   plain: '#e6edf3',
   string: '#9ecbff',

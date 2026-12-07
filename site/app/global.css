@@ -1,5 +1,5 @@
 /* Shared stylesheet from docs-kit (synced from ~/Documents/docs-kit). Below it, only Kyber's
-   restrained neutral palette, luminous kyber-blue accent, and brand wordmark overline. */
+   restrained neutral palette, deep Mace Windu violet accent, and brand wordmark overline. */
 @import 'docs-kit/style.css';
 
 :root {
@@ -8,13 +8,13 @@
   --font-hand: 'Caveat', 'Caveat Fallback';
 }
 
-/* ── Kyber: neutral greys and one luminous kyber blue ─────────────────────────
+/* ── Kyber: neutral greys and deep Mace Windu purple ──────────────────────────
    Sister palette to Reylo: colourless greys (white by day, near-black by night)
-   with a single bright skywalker/kyber plasma blue (#2ebfff dark, #007ce0 light)
-   used with restraint — never fuzzy SaaS button glows or blue chrome everywhere. */
+   with a rich, non-lavendery Mace Windu violet (#9933ff dark, #7c3aed light)
+   complementary to Reylo's gold yellow (#fbc40e). */
 
 :root {
-  --dk-accent: #007ce0;
+  --dk-accent: #7c3aed;
   --dk-column: 42rem;
 
   --color-fd-background: hsl(0, 0%, 100%);
@@ -27,22 +27,22 @@
   --color-fd-card: hsl(0, 0%, 98%);
   --color-fd-card-foreground: hsl(0, 0%, 16%);
   --color-fd-border: hsl(0, 0%, 89%);
-  --color-fd-primary: #0066bd;
+  --color-fd-primary: #6d28d9;
   --color-fd-primary-foreground: hsl(0, 0%, 100%);
   --color-fd-secondary: hsl(0, 0%, 97%);
   --color-fd-secondary-foreground: hsl(0, 0%, 16%);
   --color-fd-accent: hsl(0, 0%, 94%);
   --color-fd-accent-foreground: hsl(0, 0%, 5%);
-  --color-fd-ring: #007ce0;
+  --color-fd-ring: #7c3aed;
 
-  --color-fd-info: #0066bd;
+  --color-fd-info: #6d28d9;
   --color-fd-warning: hsl(38, 92%, 35%);
   --color-fd-success: hsl(152, 56%, 28%);
   --color-fd-error: hsl(2, 66%, 44%);
 }
 
 .dark {
-  --dk-accent: #2ebfff;
+  --dk-accent: #9933ff;
 
   --color-fd-background: hsl(0, 0%, 5.5%);
   --color-fd-foreground: hsl(0, 0%, 86%);
@@ -54,15 +54,15 @@
   --color-fd-card: hsl(0, 0%, 8.5%);
   --color-fd-card-foreground: hsl(0, 0%, 86%);
   --color-fd-border: hsl(0, 0%, 17%);
-  --color-fd-primary: #3cc8ff;
-  --color-fd-primary-foreground: hsl(204, 55%, 7%);
+  --color-fd-primary: #a84dff;
+  --color-fd-primary-foreground: hsl(0, 0%, 100%);
   --color-fd-secondary: hsl(0, 0%, 9%);
   --color-fd-secondary-foreground: hsl(0, 0%, 98%);
   --color-fd-accent: hsl(0, 0%, 14%);
   --color-fd-accent-foreground: hsl(0, 0%, 98%);
-  --color-fd-ring: #2ebfff;
+  --color-fd-ring: #9933ff;
 
-  --color-fd-info: #3cc8ff;
+  --color-fd-info: #a84dff;
   --color-fd-warning: hsl(44, 90%, 60%);
   --color-fd-success: hsl(152, 54%, 56%);
   --color-fd-error: hsl(2, 74%, 68%);
@@ -74,11 +74,11 @@
 }
 
 .saber-blade {
-  fill: #007ce0;
+  fill: #7c3aed;
 }
 
 .saber-bloom-near {
-  flood-color: #2ebfff;
+  flood-color: #9933ff;
   flood-opacity: 0.25;
 }
 
@@ -87,11 +87,11 @@
 }
 
 .dark .saber-blade {
-  fill: #2ebfff;
+  fill: #9933ff;
 }
 
 .dark .saber-bloom-near {
-  flood-color: #2ebfff;
+  flood-color: #9933ff;
   flood-opacity: 0.85;
 }
 

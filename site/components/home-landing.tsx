@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Brand } from './brand';
+import { CompareTable } from './compare-table';
 import { HeroDemo } from './hero-demo';
 import site from '@/docs.config';
 import { KYBER_AGENT_PROMPT } from '@/lib/agent-prompt';
@@ -507,53 +508,14 @@ function DriverVisual() {
   );
 }
 
-/* ── Honest comparison table verbatim from docs/should-i-use-this.md ── */
-const COMPARE_ROWS = [
-  { tool: 'Kyber', updates: 'Query results, as row events', lang: 'Any SELECT', where: 'Extension in self-hosted Postgres', browser: 'No', auth: 'Postgres roles and RLS', self: true },
-  { tool: 'Polling', updates: 'Whole result, on a timer', lang: 'Any', where: 'Your app', browser: 'Yours', auth: 'Yours' },
-  { tool: 'LISTEN/NOTIFY', updates: 'Signal; your app queries again', lang: 'Any, rerun by app', where: 'Any Postgres', browser: 'Yours', auth: 'Yours' },
-  { tool: 'Supabase Realtime', updates: 'Row changes on one table', lang: 'Column filters', where: 'Supabase', browser: 'Yes', auth: 'RLS per subscriber per change' },
-  { tool: 'Neon Realtime', updates: 'Query results', lang: 'Deterministic SQL', where: 'Neon', browser: 'Yes', auth: 'Sealed query capability' },
-  { tool: 'Electric', updates: 'Rows of a shape', lang: 'Single table + WHERE', where: 'Service beside Postgres', browser: 'Yes', auth: 'Auth proxy you run' },
-  { tool: 'Zero', updates: 'Query results, client store', lang: 'ZQL', where: 'Service with SQLite replica', browser: 'Yes', auth: 'Backend endpoints' },
-  { tool: 'Convex', updates: 'Query results', lang: 'TypeScript functions', where: 'Convex database', browser: 'Yes', auth: 'In your functions' },
-  { tool: 'Hasura', updates: 'Query results, polled', lang: 'GraphQL', where: 'Service beside Postgres', browser: 'Yes', auth: 'Hasura rules' },
-];
-
 function CompareSection() {
   return (
     <section id="compare" className="ml-table">
       <h2>Compared with other approaches</h2>
       <p>
-        Kyber runs as a C extension inside self-hosted Postgres 14–19 with a server-side Node driver. See{' '}
-        <a href="/docs#alternatives">Alternatives</a> for when another tool fits better.
+        Hover a cross to see why. See <a href="/docs#alternatives">Alternatives</a> for when another tool fits better.
       </p>
-      <div className="kh-compare-wrap">
-        <table className="kh-compare">
-          <thead>
-            <tr>
-              <th>Tool</th>
-              <th>What updates</th>
-              <th>Query language</th>
-              <th>Where it runs</th>
-              <th>Browser client</th>
-              <th>Access control</th>
-            </tr>
-          </thead>
-          <tbody>
-            {COMPARE_ROWS.map((r) => (
-              <tr key={r.tool} data-self={r.self || undefined}>
-                <td className="kh-compare-name">{r.tool}</td>
-                <td>{r.updates}</td>
-                <td>{r.lang}</td>
-                <td>{r.where}</td>
-                <td>{r.browser}</td>
-                <td>{r.auth}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <CompareTable />
     </section>
   );
 }

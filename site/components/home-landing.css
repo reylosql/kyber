@@ -311,7 +311,7 @@
 }
 
 .dark .ml-docs-primary {
-  color: hsl(204 55% 7%);
+  color: #ffffff;
 }
 
 .ml-docs-primary:hover {
@@ -465,7 +465,7 @@
 }
 
 .kh-mode-switch button {
-  padding: 3px 8px;
+  padding: 4px 8px 2px;
   border: 0;
   border-radius: 4px;
   background: transparent;
@@ -911,7 +911,7 @@
 }
 
 .kd-kind[data-kind='changed'] {
-  color: #3cc8ff;
+  color: var(--color-fd-primary);
 }
 
 .kd-kind[data-kind='removed'] {
@@ -1079,7 +1079,7 @@
   color: #ff7b72;
 }
 
-/* ── Honest Comparison Table (.ml-table) ── */
+/* ── Flipped Check/X Comparison Table (.kh-cmp) ── */
 .ml-table {
   padding-top: 5.5rem;
   padding-bottom: 2rem;
@@ -1094,54 +1094,153 @@
   color: var(--color-fd-muted-foreground);
 }
 
-.kh-compare-wrap {
-  overflow-x: auto;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0.875rem;
-  background: var(--color-fd-card);
+.kh-cmp {
   text-align: left;
 }
 
-.kh-compare {
+.kh-cmp-scroll {
+  overflow-x: auto;
+  padding-top: 0.75rem;
+  padding-bottom: 0.75rem;
+}
+
+.kh-cmp-tbl {
   width: 100%;
-  border-collapse: collapse;
+  min-width: 820px;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 0.875rem;
 }
 
-.kh-compare th {
-  padding: 0.875rem 1rem;
+.kh-cmp-tbl thead th {
+  padding: 0.875rem 0.625rem;
   border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
-  font: 600 0.75rem/1 var(--font-code);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font: 600 0.8125rem/1.2 var(--font-text);
   color: var(--color-fd-muted-foreground);
+  text-align: center;
   white-space: nowrap;
 }
 
-.kh-compare td {
-  padding: 0.8125rem 1rem;
-  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 60%, transparent);
-  color: var(--color-fd-muted-foreground);
+.kh-cmp-tbl thead th[data-self] {
+  color: var(--color-fd-primary);
+  border-top: 2px solid var(--dk-accent);
+  border-left: 2px solid var(--dk-accent);
+  border-right: 2px solid var(--dk-accent);
+  border-top-left-radius: 0.625rem;
+  border-top-right-radius: 0.625rem;
+  background: color-mix(in oklab, var(--dk-accent) 7%, transparent);
 }
 
-.kh-compare tbody tr:last-child td {
+.kh-cmp-rowhead {
+  padding: 0.875rem 1rem 0.875rem 0.25rem;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.kh-cmp-tbl tbody td {
+  padding: 0.75rem 0.5rem;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
+  text-align: center;
+  vertical-align: middle;
+}
+
+.kh-cmp-tbl tbody td[data-self] {
+  border-left: 2px solid var(--dk-accent);
+  border-right: 2px solid var(--dk-accent);
+  background: color-mix(in oklab, var(--dk-accent) 7%, transparent);
+}
+
+.kh-cmp-tbl tbody tr:last-child th,
+.kh-cmp-tbl tbody tr:last-child td {
   border-bottom: 0;
 }
 
-.kh-compare-name {
-  font-weight: 600;
-  color: var(--color-fd-headings);
-  white-space: nowrap;
+.kh-cmp-tbl tbody tr:last-child td[data-self] {
+  border-bottom: 2px solid var(--dk-accent);
+  border-bottom-left-radius: 0.625rem;
+  border-bottom-right-radius: 0.625rem;
 }
 
-.kh-compare tr[data-self] td {
-  background: color-mix(in oklab, var(--dk-accent) 7%, transparent);
-  color: var(--color-fd-headings);
+.kh-cmp-mark {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.4375rem;
+  background: transparent;
 }
 
-.kh-compare tr[data-self] .kh-compare-name {
-  color: var(--color-fd-primary);
+.kh-cmp-mark svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.kh-cmp-mark.is-ok {
+  color: var(--color-fd-success);
+}
+
+.kh-cmp-mark.is-no {
+  color: color-mix(in oklab, var(--color-fd-muted-foreground) 60%, transparent);
+}
+
+.kh-cmp-mark.has-note {
+  cursor: help;
+}
+
+.kh-cmp-mark.has-note:hover,
+.kh-cmp-mark.has-note:focus-visible {
+  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
+  outline: none;
+}
+
+.kh-cmp-mark.is-no.has-note:hover,
+.kh-cmp-mark.is-no.has-note:focus-visible {
+  color: var(--color-fd-error);
+}
+
+.kh-cmp-tip {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  width: max-content;
+  max-width: 15.5rem;
+  padding: 0.5rem 0.6875rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.5rem;
+  background: var(--color-fd-popover);
+  color: var(--color-fd-popover-foreground);
+  font: 400 0.75rem/1.4 var(--font-text);
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 12px 28px -8px rgb(0 0 0 / 0.45);
+  pointer-events: none;
+}
+
+.kh-cmp-mark.has-note:hover .kh-cmp-tip,
+.kh-cmp-mark.has-note:focus-visible .kh-cmp-tip {
+  display: block;
+}
+
+.kh-cmp-tbl tbody tr:first-child .kh-cmp-tip {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.kh-cmp-caption {
+  margin-top: 0.625rem;
+  min-height: 1.25rem;
+  text-align: center;
+  font-size: 0.8125rem;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* ── Divider, End CTA, Footer ── */
