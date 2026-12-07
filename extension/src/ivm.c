@@ -83,6 +83,9 @@ make_subs_enr(ArrayType *sub_ids_arr, ArrayType *sub_params_arr)
 	td = CreateTemplateTupleDesc(2);
 	TupleDescInitEntry(td, (AttrNumber) 1, "sub_id", INT8OID, -1, 0);
 	TupleDescInitEntry(td, (AttrNumber) 2, "param", TEXTOID, -1, 0);
+#if PG_VERSION_NUM >= 190000
+	TupleDescFinalize(td);
+#endif
 	BlessTupleDesc(td);
 
 	ts = tuplestore_begin_heap(false, false, work_mem);
@@ -119,6 +122,9 @@ make_delta_enr(ArrayType *delta_keys_arr)
 
 	td = CreateTemplateTupleDesc(1);
 	TupleDescInitEntry(td, (AttrNumber) 1, "key", TEXTOID, -1, 0);
+#if PG_VERSION_NUM >= 190000
+	TupleDescFinalize(td);
+#endif
 	BlessTupleDesc(td);
 
 	ts = tuplestore_begin_heap(false, false, work_mem);
