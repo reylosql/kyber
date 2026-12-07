@@ -481,7 +481,11 @@ compile_where_expr(Relation rel, const char *where_sql, EState *estate, MemoryCo
 #else
 	query = parse_analyze(raw, sql.data, NULL, 0, NULL);
 #endif
+#if PG_VERSION_NUM >= 190000
+	plan = planner(query, sql.data, CURSOR_OPT_PARALLEL_OK, NULL, NULL);
+#else
 	plan = planner(query, sql.data, CURSOR_OPT_PARALLEL_OK, NULL);
+#endif
 
 	/* Extract the scan node's qual list (or top plan's qual list) and compile via ExecInitQual */
 	oldcxt = MemoryContextSwitchTo(cxt);
@@ -611,7 +615,11 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 
 	/* Initial full hydration scan using active snapshot */
 	scan_slot = table_slot_create(rel, NULL);
+#if PG_VERSION_NUM >= 190000
+	scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL, 0);
+#else
 	scan = table_beginscan(rel, GetActiveSnapshot(), 0, NULL);
+#endif
 	while (table_scan_getnextslot(scan, ForwardScanDirection, scan_slot))
 	{
 		bool		shouldFree = false;
