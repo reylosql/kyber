@@ -25,6 +25,7 @@ Any physical streaming standby whose role can call Postgres's WAL and control fu
 
 - **Default grants.** Postgres grants those functions to `PUBLIC`, so most streaming standbys work out of the box.
 - **Blocked functions.** Where a host or role blocks any check (such as Aurora), reads stay on the primary and `kybersql` logs a warning naming the function.
+- **One standby per URL.** Each replica URL must reach one server for each connection. A pooler in front of a single standby is fine, since replay position belongs to the whole server, but a transaction pooler or load balancer spreading one connection across several standbys can run the check on one and the statement on another, returning a stale read.
 
 Routing and primary fallback follow the rules below.
 
