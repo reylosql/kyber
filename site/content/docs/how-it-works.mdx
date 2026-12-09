@@ -8,23 +8,23 @@ description: How Kyber turns any Postgres SELECT into a live query by tracking r
 Kyber turns any Postgres `SELECT` into a live query by tracking the exact index ranges and row keys each query reads inside Postgres:
 
 ```ts
-import { Postgres } from 'kybersql';
+import postgres from "kybersql";
 
-const db = new Postgres(process.env.DATABASE_URL);
+const sql = postgres(process.env.DATABASE_URL!);
+const owner = "ada";
 
-await using live = await db.watch<{ id: number; title: string }>(
-  'select id, title from todos where owner = $1 order by id',
-  ['ada'],
-  {
-    key: (todo) => todo.id,
-    onAdded: (e) => console.log('added', e.newIndex, e.row),
-    onChanged: (e) => console.log('changed', e.oldIndex, e.newIndex, e.row),
-    onRemoved: (e) => console.log('removed', e.oldIndex, e.row),
-  },
-);
+await using live = await sql.watch<{ id: number; title: string }[]>`
+  select id, title from todos where owner = ${owner} order by id
+`;
+
+for await (const event of live) {
+  if (event.kind === "added") console.log("added", event.newIndex, event.row);
+  if (event.kind === "changed") console.log("changed", event.oldIndex, event.newIndex, event.row);
+  if (event.kind === "removed") console.log("removed", event.oldIndex, event.row);
+}
 ```
 
-When another session inserts a todo for `'ada'`, `onAdded` fires within a millisecond. When it inserts a todo for `'bob'`, Kyber ignores the commit and runs nothing.
+When another session inserts a todo for `'ada'`, the `for await` loop receives an `added` event within a millisecond. When it inserts a todo for `'bob'`, Kyber ignores the commit and runs nothing.
 
 Every result Kyber delivers comes from Postgres's own executor, under each subscriber's real Postgres role, session settings, and Row-Level Security (RLS) policies. Right now Kyber is a server-side driver feature backed by a Postgres C extension: your backend holds each live query and pushes updates to browsers over whatever transport you already run (Server-Sent Events, WebSockets, or RPC).
 
@@ -146,12 +146,12 @@ If a query depends on state that no Postgres commit reports, Kyber refuses it wi
 
 ```ts
 // ❌ Refused: clock values change with no write
-await db.watch('select id from sessions where expires_at > now()');
+await sql.watch`select id from sessions where expires_at > now()`;
 // LiveError: The query calls now(), whose value changes with no write,
 // so no commit can say when its result changes
 
 // ❌ Refused: unlogged tables write no WAL
-await db.watch('select * from scratch_cache');
+await sql.watch`select * from scratch_cache`;
 // LiveError: The query reads public.scratch_cache, an unlogged table,
 // whose changes logical decoding does not report
 ```
@@ -235,7 +235,7 @@ To harden the C code, Kyber runs a dedicated crash hunt (`extension/test/hunt/`)
 </Accordion>
 <Accordion title="Can I keep live-query load off my primary database?" id="faq-standby">
 
-Yes. On Postgres 16 or later, you can run the entire Kyber worker and its logical slot on a **physical standby** (`new Postgres(primaryUrl, { watchUrl: standbyUrl })`). That moves worker CPU, memory, WAL retention, and any extension crash risk off the primary, while `sync()` and `awaitTxId()` still read the target WAL position from the primary so clients wait for the standby to catch up.
+Yes. On Postgres 16 or later, you can run the entire Kyber worker and its logical slot on a **physical standby** (`postgres(primaryUrl, { watchUrl: standbyUrl })`). That moves worker CPU, memory, WAL retention, and any extension crash risk off the primary, while `sync()` and `awaitTxId()` still read the target WAL position from the primary so clients wait for the standby to catch up.
 
 </Accordion>
 <Accordion title="What are the main limitations today?" id="faq-limitations">

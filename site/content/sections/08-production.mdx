@@ -4,11 +4,7 @@ title: "Production"
 
 ## Production
 
-Kyber runs inside your Postgres server. Review these settings, permissions, and failure modes before pointing production traffic at live queries.
-
-### Settings to configure
-
-Only a superuser can change `kyber.*` settings, via `ALTER SYSTEM` plus `SELECT pg_reload_conf()` (run `LOAD 'kyber'` first in the session on Postgres 14 to 16 if not preloaded). Per-database worker settings can also be set with `ALTER DATABASE … SET`; server-wide `kyber.delivery_memory` is configured at the server level only.
+Kyber runs inside your Postgres server. Only a superuser can change `kyber.*` settings, via `ALTER SYSTEM` plus `SELECT pg_reload_conf()` (run `LOAD 'kyber'` first on Postgres 14 to 16 if not preloaded):
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -19,11 +15,11 @@ Only a superuser can change `kyber.*` settings, via `ALTER SYSTEM` plus `SELECT 
 | `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query (a 100 ms query waits 900 ms before rerunning) |
 | `kyber.delta_path` | `on` | Toggle single-table key probing; set `off` to always run queries whole |
 
-Also check Postgres's own limits: `max_worker_processes` and `max_replication_slots` need one extra worker and one slot per database with active live queries, and `max_slot_wal_keep_size` bounds WAL retention if a worker falls behind.
+Per-database worker settings can also be set with `ALTER DATABASE … SET`; server-wide `kyber.delivery_memory` is configured at the server level only. Also check Postgres's own limits: `max_worker_processes` and `max_replication_slots` need one extra worker and one slot per database with active live queries, and `max_slot_wal_keep_size` bounds WAL retention if a worker falls behind.
 
 ### Access control and per-role bounds
 
-By default, any role that can log in can start live queries. Lock down access to specific roles and tighten per-role rerun caps as needed.
+By default, any role that can log in can start live queries. Lock down access to specific roles and tighten per-role rerun caps as needed:
 
 ```sql
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC;
@@ -35,6 +31,22 @@ ALTER ROLE app SET kyber.rerun_max_share = 5;
 ```
 
 Revoking a role's grant terminates its active live queries on the next worker pass with a `LiveError`.
+
+### Post-quantum TLS
+
+All Kyber traffic runs over the client's Postgres connections. On Postgres 18 or later built with OpenSSL 3.5+, enable hybrid ML-KEM key exchange in `ssl_groups` (already enabled in the Postgres 18+ Docker image):
+
+```sh
+sudo -u postgres psql -c "ALTER SYSTEM SET ssl_groups = 'X25519MLKEM768:X25519:prime256v1'" -c "SELECT pg_reload_conf()"
+```
+
+On Node 22.20, 24.5, or later, `kybersql` negotiates ML-KEM automatically. To require ML-KEM and reject servers that cannot agree keys with it:
+
+```ts
+const sql = postgres(url, { ssl: { ecdhCurve: "X25519MLKEM768" } });
+```
+
+Certificates signed with ML-DSA verify normally, and `kybersql` drops SCRAM channel binding under the default `channel_binding=prefer` because ML-DSA names no hash function (refusing under `require`; libpq clients need `channel_binding=disable`).
 
 ### Sizing and monitoring
 

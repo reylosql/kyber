@@ -4,11 +4,7 @@ title: "Alternatives"
 
 ## Alternatives
 
-Most applications do not need live SQL queries. Pick a simpler or better-matched tool when your constraints fit one of the cases below.
-
-### Cases for other tools
-
-Choose an existing tool over Kyber when any of these constraints apply.
+Pick an existing tool over Kyber when your constraints fit one of the cases below:
 
 | Situation | Better fit |
 | --- | --- |
@@ -19,18 +15,16 @@ Choose an existing tool over Kyber when any of these constraints apply.
 | Large aggregates under heavy write volume | An incremental view engine such as Materialize or `pg_ivm` (Kyber reruns aggregates whole) |
 | Zero third-party C code allowed on the primary | Run Kyber on a [PG 16+ physical standby](#live-queries-on-a-standby), or use an external service |
 
-### Side-by-side comparison
+Here is how Kyber compares with polling, built-in notifications, managed realtime features, and sync engines:
 
-How Kyber compares to polling, built-in Postgres notifications, managed realtime features, and sync engines.
-
-| Tool | Delivers | Query language | Runs in | Browser client | Access control |
+| Tool | Trigger | Delivers | Query language | Runs in | Access control |
 | --- | --- | --- | --- | --- | --- |
-| Polling | Full result on timer | Any | Your app | Yours | Yours |
-| `LISTEN`/`NOTIFY` | Signal (8,000-byte cap); app refetches | Any | Any Postgres | Yours | Yours |
-| Supabase Realtime | Single-table row changes | Column filters | Supabase | Yes | RLS per change (single-threaded) |
-| Neon Realtime | Query results | Deterministic SQL | Neon | Yes | Sealed capability tokens (no RLS) |
-| Electric | Single-table shapes | `WHERE` + subqueries | External service | Yes | Auth proxy |
-| Zero | Client-side store | ZQL | External service + SQLite replica | Yes | Query/mutation endpoints |
-| Convex | Query results | TypeScript | Convex DB | Yes | In functions |
-| Hasura | Polled query results | GraphQL | External service | Yes | Hasura permissions |
-| **Kyber** | **Row events** | **Any `SELECT`** | **Self-hosted Postgres extension** | **No** | **Postgres roles + RLS** |
+| Polling | Timer (polls) | Full result | Any | Your app | Postgres roles/RLS or app auth |
+| `LISTEN`/`NOTIFY` | Push | Signal (8,000-byte cap); app refetches | Any | Any Postgres | Postgres roles/RLS or app auth |
+| Supabase Realtime | Push | Single-table row changes | Column filters | Supabase | Supabase JWTs + RLS |
+| Neon Realtime | Push | Query results | Deterministic SQL | Neon | Sealed capability tokens (no RLS) |
+| Electric | Push | Single-table shapes | `WHERE` + subqueries | External service | Auth proxy |
+| Zero | Push | Client-side store | ZQL | External service + SQLite replica | Query/mutation endpoints |
+| Convex | Push | Query results | TypeScript | Convex DB | In functions |
+| Hasura | Timer (polls) | Query results | GraphQL | External service | Hasura permissions |
+| **Kyber** | **Push (WAL)** | **Row events** | **Any `SELECT`** | **Self-hosted Postgres extension** | **Postgres roles/RLS or app auth** |

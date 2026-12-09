@@ -30,7 +30,7 @@ Pick Docker for a local cluster or build from source against an existing Postgre
 <Tabs items={["Docker", "From source"]}>
 <Tab value="Docker" id="install-docker">
 
-The Docker image extends the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, and `wal_level = logical` configured for Postgres 14 to 18.
+The Docker image extends the official `postgres` image with `kyber` installed, `CREATE EXTENSION kyber` applied on first start, `wal_level = logical` configured for Postgres 14 to 18, and hybrid ML-KEM TLS (`X25519MLKEM768`) enabled from Postgres 18.
 
 ```sh
 docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=18 -t kyber-postgres:18 .
@@ -162,7 +162,8 @@ Only commits touching Ada's index range wake the query and print events. Commits
 ```text
 first result [ { id: 1, title: 'Write the docs' } ]
 added 1 { id: 2, title: 'Ship it' }
-changed 0 0 { id: 1, title: 'Write the quickstart' }
+removed 0 { id: 1, title: 'Write the docs' }
+added 0 { id: 1, title: 'Write the quickstart' }
 removed 1 { id: 2, title: 'Ship it' }
 ```
 

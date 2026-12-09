@@ -4,7 +4,18 @@ title: "Driver"
 
 ## Driver
 
-Everything outside Kyber's live-query, identity, Standard Query, and replica additions is postgres.js 4.1 running unmodified. Its helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.1.1 test suite all work as documented.
+Everything outside Kyber's live-query, identity, Standard Query, and replica additions is postgres.js 4.1 running unmodified:
+
+```ts
+import postgres from "kybersql"; // drop-in swap for "postgres"
+
+const sql = postgres(process.env.DATABASE_URL!);
+await sql.begin(async (tx) => {
+  await tx`insert into todos (owner, title) values (${"ada"}, ${"Ship"})`;
+});
+```
+
+Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.1.1 test suite all work as documented.
 
 ### Typed `.sql` imports
 

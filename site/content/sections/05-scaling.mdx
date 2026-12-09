@@ -4,11 +4,7 @@ title: "Fan-out"
 
 ## Fan-out
 
-One distinct live query costs one rerun per commit regardless of how many clients are connected. Your app process fans changes out to its sockets.
-
-### Shared rooms and feeds
-
-When every socket watches the same query, `kybersql` shares one subscription automatically. Serializing once per change in app code removes per-socket JSON overhead at high fan-out.
+One distinct live query costs one rerun per commit regardless of how many sockets are connected. Share one `watch()` and serialize each event once in app code:
 
 ```ts twoslash
 // @hover: live, event
@@ -28,7 +24,9 @@ for await (const event of live) {
 }
 ```
 
-Measured with 10,000 subscribers watching a 20-row room in one Node process on single inserts (`kybersql/bench/fanout.ts`, Postgres 18.6, M1 Max):
+### Shared rooms and feeds
+
+When multiple callers watch the same query, `kybersql` shares one subscription automatically. Measured with 10,000 subscribers watching a 20-row room in one Node process on single inserts (`kybersql/bench/fanout.ts`, Postgres 18.6, M1 Max):
 
 | Pattern | Median to last subscriber | App CPU per message |
 | --- | --- | --- |
