@@ -114,6 +114,9 @@ function Nav() {
       <Brand />
       <div className="ml-links kh-links">
         <a href="/docs">Docs</a>
+        <a href="/how-it-works" className="kh-nav-hide-sm">
+          How it works
+        </a>
         <a href="#demo">Live demo</a>
         <a href="#compare" className="kh-nav-hide-sm">
           Compare

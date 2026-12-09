@@ -4,7 +4,7 @@ title: "How it works"
 
 ## How it works
 
-The `kyber` extension keeps all tracking and rerun logic inside Postgres. No external sidecar, proxy, or shadow database is required.
+The `kyber` extension keeps all tracking and rerun logic inside Postgres. No external sidecar, proxy, or shadow database is required. For the full technical write-up with architecture diagrams and benchmarks, read [How Kyber works](/how-it-works).
 
 1. **Observer.** During each run, the extension walks the executed plan (including views, SQL/PLpgSQL functions, and RLS policies). Index and bitmap heap scans record their scan key ranges and returned replica-identity keys; sequential scans record the whole table.
 2. **WAL worker.** One background worker per active database holds a temporary logical replication slot, decodes committed WAL records in-process, and matches each change against indexed read sets. Commits outside a query's read set trigger zero reruns.
