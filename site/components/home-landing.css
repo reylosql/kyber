@@ -365,7 +365,7 @@
   flex: none;
   width: 0.9375rem;
   height: 0.9375rem;
-  color: var(--dk-accent);
+  color: var(--color-fd-primary);
 }
 
 .ml-agent-label {
@@ -522,7 +522,7 @@
 
 .kh-ref:hover,
 .kh-ref:focus-visible {
-  text-decoration-color: var(--dk-accent);
+  text-decoration-color: var(--color-fd-primary);
   outline: none;
 }
 
@@ -1201,6 +1201,21 @@
   border-bottom: 2px solid var(--dk-accent);
   border-bottom-left-radius: 0.625rem;
   border-bottom-right-radius: 0.625rem;
+}
+
+.dark .kh-cmp-tbl thead th[data-self] {
+  border-top-color: color-mix(in oklab, var(--color-fd-primary) 75%, var(--dk-accent));
+  border-left-color: color-mix(in oklab, var(--color-fd-primary) 75%, var(--dk-accent));
+  border-right-color: color-mix(in oklab, var(--color-fd-primary) 75%, var(--dk-accent));
+}
+
+.dark .kh-cmp-tbl tbody td[data-self] {
+  border-left-color: color-mix(in oklab, var(--color-fd-primary) 75%, var(--dk-accent));
+  border-right-color: color-mix(in oklab, var(--color-fd-primary) 75%, var(--dk-accent));
+}
+
+.dark .kh-cmp-tbl tbody tr:last-child td[data-self] {
+  border-bottom-color: color-mix(in oklab, var(--color-fd-primary) 75%, var(--dk-accent));
 }
 
 .kh-cmp-mark {

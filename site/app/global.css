@@ -8,10 +8,11 @@
   --font-hand: 'Caveat', 'Caveat Fallback';
 }
 
-/* ── Kyber: neutral greys and deep Mace Windu purple ──────────────────────────
+/* ── Kyber: neutral greys and two-shade Mace Windu purple ─────────────────────
    Sister palette to Reylo: colourless greys (white by day, near-black by night)
-   with a rich, non-lavendery Mace Windu violet (#9933ff dark, #7c3aed light)
-   complementary to Reylo's gold yellow (#fbc40e). */
+   with deep Mace Windu purple (#9933ff dark, #7c3aed light) for brand fills and
+   plasma glow, paired with a higher-contrast luminous violet (#c490ff dark,
+   #6d28d9 light) so inline links, icons, and hairline accents pop cleanly. */
 
 :root {
   --dk-accent: #7c3aed;
@@ -54,15 +55,15 @@
   --color-fd-card: hsl(0, 0%, 8.5%);
   --color-fd-card-foreground: hsl(0, 0%, 86%);
   --color-fd-border: hsl(0, 0%, 17%);
-  --color-fd-primary: #a84dff;
+  --color-fd-primary: #c490ff;
   --color-fd-primary-foreground: hsl(0, 0%, 100%);
   --color-fd-secondary: hsl(0, 0%, 9%);
   --color-fd-secondary-foreground: hsl(0, 0%, 98%);
   --color-fd-accent: hsl(0, 0%, 14%);
   --color-fd-accent-foreground: hsl(0, 0%, 98%);
-  --color-fd-ring: #9933ff;
+  --color-fd-ring: #c490ff;
 
-  --color-fd-info: #a84dff;
+  --color-fd-info: #c490ff;
   --color-fd-warning: hsl(44, 90%, 60%);
   --color-fd-success: hsl(152, 54%, 56%);
   --color-fd-error: hsl(2, 74%, 68%);
