@@ -6,8 +6,9 @@ import type { Route } from './+types/docs';
 import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
 import site from '@/docs.config';
+import { docsPages } from '@/lib/docs-pages';
 
-// Keep the left table of contents inside one 900px viewport: every top-level section shows, plus
+// Keep the right table of contents inside one 900px viewport: every top-level section shows, plus
 // the key subheadings under Setup and Live queries; the rest stay on the page with their anchors.
 const FOLD = ['#identities-and-rls', '#read-replicas', '#fan-out', '#driver', '#how-it-works', '#production', '#alternatives', '#faq'];
 
@@ -34,6 +35,8 @@ export default function Docs({ loaderData }: Route.ComponentProps) {
       brand={<Brand />}
       title="Documentation"
       titleAside={<CopyAgentPrompt />}
+      pages={docsPages('/docs')}
+      pageTitle="Documentation"
       components={getMDXComponents()}
       fold={FOLD}
     />

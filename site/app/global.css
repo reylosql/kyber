@@ -95,6 +95,18 @@
   display: inline;
 }
 
+/* ── Subtle purple plasma glow on "Leave a star!" & active TOC indicator ────── */
+.dk-star {
+  filter: drop-shadow(0 1px 6px rgb(124 58 237 / 0.22));
+}
+
+.dark .dk-star {
+  color: #d2a6ff;
+  filter:
+    drop-shadow(0 0 8px rgb(153 51 255 / 0.68))
+    drop-shadow(0 0 20px rgb(153 51 255 / 0.34));
+}
+
 /* ── Inline code never breaks across lines in docs prose & TOC ──────────────── */
 html #nd-page .prose :where(code):not(:where(pre code, [class~='not-prose'], [class~='not-prose'] *)),
 #nd-toc code,

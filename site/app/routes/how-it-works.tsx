@@ -5,6 +5,7 @@ import type { Route } from './+types/how-it-works';
 import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
 import site from '@/docs.config';
+import { docsPages } from '@/lib/docs-pages';
 
 export async function loader() {
   return pageLoader({ params: { slug: 'how-it-works' } });
@@ -28,6 +29,8 @@ export default function HowItWorks({ loaderData }: Route.ComponentProps) {
       data={loaderData}
       brand={<Brand />}
       title="How Kyber makes any Postgres query live"
+      pages={docsPages('/how-it-works')}
+      pageTitle="How Kyber works"
       components={getMDXComponents()}
     />
   );
