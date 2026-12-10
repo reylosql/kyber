@@ -18,6 +18,7 @@
 #endif
 
 #include "access/htup_details.h"
+#include "access/subtrans.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
@@ -447,13 +448,27 @@ ensure_ivm_registry(void)
 }
 
 #if HAVE_KYBER_CORE
-/* Whether the hydration scan's snapshot showed the commit of `xid`, a 32-bit xid as the ring reports it. */
+/* Map a committed/in-progress xid to its top-level xid only when safe for pg_subtrans (xid >= TransactionXmin). */
+static inline TransactionId
+ivm_top_xid(TransactionId xid)
+{
+	if (TransactionIdIsNormal(xid) && TransactionIdIsValid(TransactionXmin) &&
+		TransactionIdFollowsOrEquals(xid, TransactionXmin))
+		return SubTransGetTopmostTransaction(xid);
+	return xid;
+}
+
+/* Whether the hydration scan's snapshot showed the commit of `xid` (mapping subxids to their top-level xid when >= TransactionXmin). */
 static bool
 ivm_scan_showed(IvmAggView *v, TransactionId xid)
 {
-	uint64		fx = kyber_full_xid_near(xid, v->horizon_xmax);
+	uint64		fx;
 	int			i;
 
+	if (!TransactionIdIsNormal(xid))
+		return false;
+	xid = ivm_top_xid(xid);
+	fx = kyber_full_xid_near(xid, v->horizon_xmax);
 	if (fx >= v->horizon_xmax)
 		return false;
 	for (i = 0; i < v->horizon_nxip; i++)
@@ -487,6 +502,9 @@ ivm_unseen(IvmAggView *v, TransactionId xid)
 {
 	int			i;
 
+	if (!TransactionIdIsNormal(xid))
+		return false;
+	xid = ivm_top_xid(xid);
 	for (i = 0; i < v->nunseen; i++)
 		if ((TransactionId) v->unseen[i] == xid)
 			return true;
@@ -529,9 +547,14 @@ ivm_append_state(StringInfo out, IvmAggView *v)
 			{
 				char	   *ns = DatumGetCString(DirectFunctionCall1(numeric_out, ge->sum_num));
 
-				appendStringInfoString(out, ns);
+				if (pg_strcasecmp(ns, "NaN") == 0 || pg_strcasecmp(ns, "Infinity") == 0 || pg_strcasecmp(ns, "-Infinity") == 0)
+					escape_json(out, ns);
+				else
+					appendStringInfoString(out, ns);
 				pfree(ns);
 			}
+			else if (isnan(ge->sum_f64) || isinf(ge->sum_f64))
+				appendStringInfoString(out, isnan(ge->sum_f64) ? "\"NaN\"" : (ge->sum_f64 > 0 ? "\"Infinity\"" : "\"-Infinity\""));
 			else
 				appendStringInfo(out, "%.17g", ge->sum_f64);
 		}
@@ -562,11 +585,21 @@ ivm_append_state(StringInfo out, IvmAggView *v)
 				Datum		avg_num = DirectFunctionCall2(numeric_div, ge->sum_num, num_cnt);
 				char	   *ns = DatumGetCString(DirectFunctionCall1(numeric_out, avg_num));
 
-				appendStringInfoString(out, ns);
+				if (pg_strcasecmp(ns, "NaN") == 0 || pg_strcasecmp(ns, "Infinity") == 0 || pg_strcasecmp(ns, "-Infinity") == 0)
+					escape_json(out, ns);
+				else
+					appendStringInfoString(out, ns);
 				pfree(ns);
 			}
 			else
-				appendStringInfo(out, "%.17g", ge->sum_f64 / (double) ge->nonnull_count);
+			{
+				double		avg = ge->sum_f64 / (double) ge->nonnull_count;
+
+				if (isnan(avg) || isinf(avg))
+					appendStringInfoString(out, isnan(avg) ? "\"NaN\"" : (avg > 0 ? "\"Infinity\"" : "\"-Infinity\""));
+				else
+					appendStringInfo(out, "%.17g", avg);
+			}
 		}
 	}
 	appendStringInfo(out, "},\"csn\":" UINT64_FORMAT, v->csn);
@@ -664,31 +697,73 @@ ivm_apply_tuple(IvmAggView *v, HeapTuple tup, int weight,
 		}
 		else if (v->store == IVM_STORE_NUMERIC)
 		{
-			MemoryContext oldc = MemoryContextSwitchTo(v->cxt);
-			Datum		nv = (v->val_type == NUMERICOID) ? val_datum :
-			DirectFunctionCall3(numeric_in, CStringGetDatum(OidOutputFunctionCall(v->val_outfn, val_datum)), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-			Datum		next;
+			/* Compute in caller's temp context so detoasted/intermediate Numeric values never leak into v->cxt. */
+			char	   *tmp_s = NULL;
+			Datum		nv;
+			Datum		tmp_next;
+			Datum		copied;
+			MemoryContext oldc;
 
+			if (v->val_type == NUMERICOID)
+				nv = val_datum;
+			else
+			{
+				tmp_s = OidOutputFunctionCall(v->val_outfn, val_datum);
+				nv = DirectFunctionCall3(numeric_in, CStringGetDatum(tmp_s), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+			}
+			if (weight < 0 && (numeric_is_nan(DatumGetNumeric(nv)) || numeric_is_inf(DatumGetNumeric(nv))))
+			{
+				if (tmp_s)
+					pfree(tmp_s);
+				if (gkey_alloc)
+					pfree(gkey_alloc);
+				return false;
+			}
 			if (!ge->sum_num_set)
 			{
-				next = (weight > 0) ? datumCopy(nv, false, -1) : DirectFunctionCall1(numeric_uminus, nv);
-				ge->sum_num = next;
+				tmp_next = (weight > 0) ? nv : DirectFunctionCall1(numeric_uminus, nv);
+				oldc = MemoryContextSwitchTo(v->cxt);
+				copied = datumCopy(PointerGetDatum(PG_DETOAST_DATUM_PACKED(tmp_next)), false, -1);
+				MemoryContextSwitchTo(oldc);
+				ge->sum_num = copied;
 				ge->sum_num_set = true;
 			}
 			else
 			{
 				Datum		prev = ge->sum_num;
 
-				next = (weight > 0) ? DirectFunctionCall2(numeric_add, prev, nv) : DirectFunctionCall2(numeric_sub, prev, nv);
-				ge->sum_num = next;
+				if (weight < 0 && (numeric_is_nan(DatumGetNumeric(prev)) || numeric_is_inf(DatumGetNumeric(prev))))
+				{
+					if (tmp_s)
+						pfree(tmp_s);
+					if (gkey_alloc)
+						pfree(gkey_alloc);
+					return false;
+				}
+				tmp_next = (weight > 0) ? DirectFunctionCall2(numeric_add, prev, nv) : DirectFunctionCall2(numeric_sub, prev, nv);
+				oldc = MemoryContextSwitchTo(v->cxt);
+				copied = datumCopy(tmp_next, false, -1);
+				MemoryContextSwitchTo(oldc);
+				ge->sum_num = copied;
 				pfree(DatumGetPointer(prev));
+				pfree(DatumGetPointer(tmp_next));
 			}
-			MemoryContextSwitchTo(oldc);
+			if (tmp_s)
+			{
+				pfree(DatumGetPointer(nv));
+				pfree(tmp_s);
+			}
 		}
 		else if (v->store == IVM_STORE_FLOAT)
 		{
 			double		fv = (v->val_type == FLOAT4OID) ? (double) DatumGetFloat4(val_datum) : DatumGetFloat8(val_datum);
 
+			if (weight < 0 && (isnan(fv) || isinf(fv) || isnan(ge->sum_f64) || isinf(ge->sum_f64)))
+			{
+				if (gkey_alloc)
+					pfree(gkey_alloc);
+				return false;
+			}
 			ge->sum_f64 += (double) weight * fv;
 		}
 	}
@@ -778,10 +853,14 @@ compile_where_expr(Relation rel, const char *where_sql, EState *estate, MemoryCo
 	if (refused != NULL)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("kyber.ivm_agg_register: refused function %s in WHERE clause", refused)));
+	if (emits)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("kyber.ivm_agg_register: WHERE clause calls pg_logical_emit_message")));
+	if (unobs != NULL)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("kyber.ivm_agg_register: %s", unobs)));
 
-	/* Collect WHERE quals + any RLS securityQuals directly from the rewritten Query AST. */
-	if (query->jointree && query->jointree->quals != NULL)
-		quals = list_concat(quals, make_ands_implicit((Expr *) expression_planner((Expr *) copyObject(query->jointree->quals))));
+	/* Collect RLS securityQuals FIRST (security barrier) before user WHERE quals so untrusted predicates cannot probe forbidden rows. */
 	if (list_length(query->rtable) >= 1)
 	{
 		rte = rt_fetch(1, query->rtable);
@@ -792,7 +871,6 @@ compile_where_expr(Relation rel, const char *where_sql, EState *estate, MemoryCo
 			if (contain_subplans((Node *) rte->securityQuals))
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 								errmsg("kyber.ivm_agg_register: RLS policy with subquery is not supported")));
-			/* securityQuals is a list of sublists (one per security barrier level) */
 			foreach(slc, rte->securityQuals)
 			{
 				Node	   *level = (Node *) lfirst(slc);
@@ -809,6 +887,8 @@ compile_where_expr(Relation rel, const char *where_sql, EState *estate, MemoryCo
 			}
 		}
 	}
+	if (query->jointree && query->jointree->quals != NULL)
+		quals = list_concat(quals, make_ands_implicit((Expr *) expression_planner((Expr *) copyObject(query->jointree->quals))));
 
 	if (quals != NIL)
 	{
@@ -828,12 +908,12 @@ PG_FUNCTION_INFO_V1(kyber_ivm_agg_register);
 Datum
 kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 {
-	int64		view_id = PG_GETARG_INT64(0);
-	Oid			relid = PG_GETARG_OID(1);
-	char	   *agg_kind_str = text_to_cstring(PG_GETARG_TEXT_PP(2));
-	char	   *agg_col = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? text_to_cstring(PG_GETARG_TEXT_PP(3)) : NULL;
-	char	   *group_col = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? text_to_cstring(PG_GETARG_TEXT_PP(4)) : NULL;
-	char	   *where_sql = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? text_to_cstring(PG_GETARG_TEXT_PP(5)) : NULL;
+	int64		view_id;
+	Oid			relid;
+	char	   *agg_kind_str;
+	char	   *agg_col;
+	char	   *group_col;
+	char	   *where_sql;
 	IvmAggKind	kind;
 	Relation	rel;
 	MemoryContext vcxt;
@@ -846,6 +926,19 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	TupleTableSlot *scan_slot;
 	StringInfoData out;
 	int			round;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("kyber.ivm_agg_register: view_id, tbl, and agg_kind must not be NULL")));
+	view_id = PG_GETARG_INT64(0);
+	relid = PG_GETARG_OID(1);
+	if (!OidIsValid(relid))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("kyber.ivm_agg_register: invalid table OID")));
+	agg_kind_str = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	agg_col = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? text_to_cstring(PG_GETARG_TEXT_PP(3)) : NULL;
+	group_col = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? text_to_cstring(PG_GETARG_TEXT_PP(4)) : NULL;
+	where_sql = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? text_to_cstring(PG_GETARG_TEXT_PP(5)) : NULL;
 
 	if (pg_strcasecmp(agg_kind_str, "count") == 0)
 		kind = IVM_AGG_COUNT;
@@ -869,7 +962,8 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	}
 
 	rel = table_open(relid, AccessShareLock);
-	vcxt = AllocSetContextCreate(ivm_top_cxt, "kyber ivm view", ALLOCSET_DEFAULT_SIZES);
+	/* Keep vcxt under CurrentMemoryContext until registration succeeds so errors never leak into TopMemoryContext. */
+	vcxt = AllocSetContextCreate(CurrentMemoryContext, "kyber ivm view", ALLOCSET_DEFAULT_SIZES);
 	oldcxt = MemoryContextSwitchTo(vcxt);
 
 	v = (IvmAggView *) palloc0(sizeof(IvmAggView));
@@ -882,7 +976,7 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	v->relnumber = rel->rd_node.relNode;
 #endif
 	v->kind = kind;
-	v->tupdesc = CreateTupleDescCopy(RelationGetDescr(rel));
+	v->tupdesc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 	v->group_att = InvalidAttrNumber;
 	v->val_att = InvalidAttrNumber;
 
@@ -1065,9 +1159,10 @@ kyber_ivm_agg_register(PG_FUNCTION_ARGS)
 	}
 	table_close(rel, AccessShareLock);
 
-	/* Reset deltas_applied to 0 after initial hydration */
+	/* Reset deltas_applied to 0 after initial hydration and promote vcxt into session-persistent ivm_top_cxt */
 	v->deltas_applied = 0;
 
+	MemoryContextSetParent(vcxt, ivm_top_cxt);
 	slot = (IvmViewSlot *) hash_search(ivm_views, &view_id, HASH_ENTER, &found);
 	slot->view = v;
 

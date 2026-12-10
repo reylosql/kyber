@@ -31,14 +31,21 @@
 #endif
 
 #include "access/htup_details.h"
+#include "access/relation.h"
+#include "access/subtrans.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "access/xlog.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_aggregate.h"
+#include "catalog/pg_authid.h"
+#include "catalog/pg_collation.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
 #include "executor/executor.h"
@@ -57,6 +64,7 @@
 #include "parser/parser.h"
 #include "parser/parsetree.h"
 #include "port/atomics.h"
+#include "utils/syscache.h"
 #include "rewrite/rewriteHandler.h"
 #include "storage/lmgr.h"
 #include "storage/procarray.h"
@@ -289,8 +297,11 @@ typedef struct IvmSqlView
 	Oid		   *sort_types;
 	int16	   *sort_lens;
 	bool	   *sort_byvals;
+	FmgrInfo   *sort_outfns;	/* text output for JOIN_LIST sort-key hashing */
 	ExprState **sort_states;	/* [nsort] compiled against out_in_slot (AGG modes) */
 	SortSupportData *sort_ss;	/* [nsort] */
+
+	bool		poisoned;		/* set if a sync errored mid-batch; forces overrun */
 
 	/* LIMIT / OFFSET */
 	bool		has_limit;
@@ -385,6 +396,71 @@ ivm_var_param_setup(ParseState *pstate, void *arg)
 #endif
 }
 
+#define IVM_MAX_TRACKED_GUCS 64
+static char *ivm_tracked_tz[IVM_MAX_TRACKED_GUCS];
+static int	ivm_ntracked_tz = 0;
+static char *ivm_tracked_custom[IVM_MAX_TRACKED_GUCS];
+static int	ivm_ntracked_custom = 0;
+
+static bool
+ivm_setting_skipped(const char *name)
+{
+	return pg_strncasecmp(name, "kyber.", 6) == 0 ||
+		pg_strcasecmp(name, "role") == 0 ||
+		pg_strcasecmp(name, "session_authorization") == 0 ||
+		pg_strcasecmp(name, "client_encoding") == 0 ||
+		pg_strcasecmp(name, "transaction_timeout") == 0 ||
+		pg_strcasecmp(name, "exit_on_error") == 0;
+}
+
+static bool
+ivm_check_settings_bound(int nsettings, char **settings)
+{
+	int			i,
+				j;
+
+	for (i = 0; i < nsettings; i += 2)
+	{
+		if (settings[i] == NULL || ivm_setting_skipped(settings[i]))
+			continue;
+		if (pg_strcasecmp(settings[i], "TimeZone") == 0 && settings[i + 1] != NULL)
+		{
+			bool		seen = false;
+
+			for (j = 0; j < ivm_ntracked_tz; j++)
+				if (pg_strcasecmp(ivm_tracked_tz[j], settings[i + 1]) == 0)
+				{
+					seen = true;
+					break;
+				}
+			if (!seen)
+			{
+				if (ivm_ntracked_tz >= IVM_MAX_TRACKED_GUCS)
+					return false;
+				ivm_tracked_tz[ivm_ntracked_tz++] = MemoryContextStrdup(TopMemoryContext, settings[i + 1]);
+			}
+		}
+		else if (strchr(settings[i], '.') != NULL)
+		{
+			bool		seen = false;
+
+			for (j = 0; j < ivm_ntracked_custom; j++)
+				if (pg_strcasecmp(ivm_tracked_custom[j], settings[i]) == 0)
+				{
+					seen = true;
+					break;
+				}
+			if (!seen)
+			{
+				if (ivm_ntracked_custom >= IVM_MAX_TRACKED_GUCS)
+					return false;
+				ivm_tracked_custom[ivm_ntracked_custom++] = MemoryContextStrdup(TopMemoryContext, settings[i]);
+			}
+		}
+	}
+	return true;
+}
+
 static void
 ivm_apply_settings(int nsettings, char **settings)
 {
@@ -392,11 +468,7 @@ ivm_apply_settings(int nsettings, char **settings)
 
 	for (i = 0; i < nsettings; i += 2)
 	{
-		if (settings[i] == NULL)
-			continue;
-		if (pg_strncasecmp(settings[i], "kyber.", 6) == 0 ||
-			pg_strcasecmp(settings[i], "role") == 0 ||
-			pg_strcasecmp(settings[i], "session_authorization") == 0)
+		if (settings[i] == NULL || ivm_setting_skipped(settings[i]))
 			continue;
 		(void) set_config_option(settings[i], settings[i + 1],
 								 PGC_USERSET, PGC_S_SESSION,
@@ -410,7 +482,15 @@ ivm_copy_datum(Datum d, bool byval, int16 len)
 	if (byval)
 		return d;
 	if (len == -1)
-		d = PointerGetDatum(PG_DETOAST_DATUM_PACKED(d));
+	{
+		struct varlena *orig = (struct varlena *) DatumGetPointer(d);
+		struct varlena *det = pg_detoast_datum_packed(orig);
+
+		/* If detoasting already allocated a fresh copy in CurrentMemoryContext, return it directly without leaking a duplicate. */
+		if (det != orig)
+			return PointerGetDatum(det);
+		return datumCopy(PointerGetDatum(det), false, -1);
+	}
 	return datumCopy(d, false, len);
 }
 
@@ -444,9 +524,47 @@ ivm_append_int128(StringInfo out, __int128 v)
 	appendStringInfoString(out, &buf[pos]);
 }
 
-/* Serialize one Datum (or NULL) into a length-prefixed binary-safe key fragment. */
+/* Whether type + collation has canonical text equality (after -0.0 and numeric trim_scale normalization). */
+static bool
+ivm_type_has_canonical_text(Oid typid, Oid collid)
+{
+	Oid			base = getBaseType(typid);
+
+	if (OidIsValid(collid) && !get_collation_isdeterministic(collid))
+		return false;
+	switch (base)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case OIDOID:
+		case UUIDOID:
+		case DATEOID:
+		case TIMEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+		case TEXTOID:
+		case VARCHAROID:
+		case NAMEOID:
+		case CHAROID:
+		case BYTEAOID:
+		case INETOID:
+		case CIDROID:
+		case MACADDROID:
+		case MACADDR8OID:
+		case FLOAT4OID:
+		case FLOAT8OID:
+		case NUMERICOID:
+			return true;
+		default:
+			return type_is_enum(base);
+	}
+}
+
+/* Serialize one Datum (or NULL) into a canonical length-prefixed binary-safe key fragment. */
 static void
-ivm_append_key_datum(StringInfo buf, Datum val, bool isnull, FmgrInfo *outfn)
+ivm_append_key_datum(StringInfo buf, Datum val, bool isnull, Oid typid, FmgrInfo *outfn)
 {
 	if (isnull)
 	{
@@ -455,17 +573,43 @@ ivm_append_key_datum(StringInfo buf, Datum val, bool isnull, FmgrInfo *outfn)
 	}
 	else
 	{
-		char	   *s = OutputFunctionCall(outfn, val);
-		size_t		slen = strlen(s);
+		Oid			base = getBaseType(typid);
+		Datum		norm = val;
+		bool		free_norm = false;
+		char	   *s;
+		size_t		slen;
 
+		if (base == FLOAT4OID)
+		{
+			float4		f = DatumGetFloat4(val);
+
+			if (f == 0.0f)
+				norm = Float4GetDatum(0.0f);
+		}
+		else if (base == FLOAT8OID)
+		{
+			double		f = DatumGetFloat8(val);
+
+			if (f == 0.0)
+				norm = Float8GetDatum(0.0);
+		}
+		else if (base == NUMERICOID)
+		{
+			norm = DirectFunctionCall1(numeric_trim_scale, val);
+			free_norm = (DatumGetPointer(norm) != DatumGetPointer(val));
+		}
+		s = OutputFunctionCall(outfn, norm);
+		slen = strlen(s);
 		appendStringInfo(buf, "V%zu:", slen);
 		appendBinaryStringInfo(buf, s, (int) slen);
 		appendStringInfoChar(buf, ';');
 		pfree(s);
+		if (free_norm)
+			pfree(DatumGetPointer(norm));
 	}
 }
 
-/* Check whether a TupleDesc matches parent's live column layout (attnums & types). */
+/* Check whether a TupleDesc matches parent's live column layout (attnums, names, types, typmods, collations). */
 static bool
 tupdesc_layout_compatible(TupleDesc a, TupleDesc b)
 {
@@ -480,8 +624,14 @@ tupdesc_layout_compatible(TupleDesc a, TupleDesc b)
 
 		if (aa->attisdropped != ba->attisdropped)
 			return false;
-		if (!aa->attisdropped && aa->atttypid != ba->atttypid)
-			return false;
+		if (!aa->attisdropped)
+		{
+			if (aa->atttypid != ba->atttypid ||
+				aa->atttypmod != ba->atttypmod ||
+				aa->attcollation != ba->attcollation ||
+				strcmp(NameStr(aa->attname), NameStr(ba->attname)) != 0)
+				return false;
+		}
 	}
 	return true;
 }
@@ -622,30 +772,46 @@ ivm_agg_update_val(IvmSqlView *v, IvmAggState *as, IvmSqlAggMeta *am, Datum val,
 			}
 			else if (am->num_store == IVM_SNUM_NUMERIC)
 			{
-				MemoryContext oldc = MemoryContextSwitchTo(v->cxt);
+				/* Compute in caller's temp context so detoasted/intermediate Numerics never leak into v->cxt. */
 				Datum		nv = val;
-				Datum		next;
+				Datum		tmp_next;
+				Datum		copied;
+				MemoryContext oldc;
 
+				if (weight < 0 && (numeric_is_nan(DatumGetNumeric(nv)) || numeric_is_inf(DatumGetNumeric(nv))))
+					return false;
 				if (!as->sum_num_set)
 				{
-					next = (weight > 0) ? datumCopy(nv, false, -1) : DirectFunctionCall1(numeric_uminus, nv);
-					as->sum_num = next;
+					tmp_next = (weight > 0) ? nv : DirectFunctionCall1(numeric_uminus, nv);
+					oldc = MemoryContextSwitchTo(v->cxt);
+					copied = ivm_copy_datum(tmp_next, false, -1);
+					MemoryContextSwitchTo(oldc);
+					if (weight < 0 && DatumGetPointer(tmp_next) != DatumGetPointer(nv))
+						pfree(DatumGetPointer(tmp_next));
+					as->sum_num = copied;
 					as->sum_num_set = true;
 				}
 				else
 				{
 					Datum		prev = as->sum_num;
 
-					next = (weight > 0) ? DirectFunctionCall2(numeric_add, prev, nv) : DirectFunctionCall2(numeric_sub, prev, nv);
-					as->sum_num = next;
+					if (weight < 0 && (numeric_is_nan(DatumGetNumeric(prev)) || numeric_is_inf(DatumGetNumeric(prev))))
+						return false;
+					tmp_next = (weight > 0) ? DirectFunctionCall2(numeric_add, prev, nv) : DirectFunctionCall2(numeric_sub, prev, nv);
+					oldc = MemoryContextSwitchTo(v->cxt);
+					copied = datumCopy(tmp_next, false, -1);
+					MemoryContextSwitchTo(oldc);
+					as->sum_num = copied;
 					pfree(DatumGetPointer(prev));
+					pfree(DatumGetPointer(tmp_next));
 				}
-				MemoryContextSwitchTo(oldc);
 			}
 			else if (am->num_store == IVM_SNUM_FLOAT)
 			{
 				double		fv = (am->arg_type == FLOAT4OID) ? (double) DatumGetFloat4(val) : DatumGetFloat8(val);
 
+				if (weight < 0 && (isnan(fv) || isinf(fv) || isnan(as->sum_f64) || isinf(as->sum_f64)))
+					return false;
 				as->sum_f64 += (double) weight * fv;
 			}
 			return true;
@@ -738,7 +904,7 @@ ivm_agg_update_val(IvmSqlView *v, IvmAggState *as, IvmSqlAggMeta *am, Datum val,
 					bool		found;
 
 					initStringInfo(&kbuf);
-					ivm_append_key_datum(&kbuf, val, false, &am->arg_outfn);
+					ivm_append_key_datum(&kbuf, val, false, am->arg_type, &am->arg_outfn);
 					lk.data = kbuf.data;
 					lk.len = (uint32) kbuf.len;
 
@@ -860,7 +1026,7 @@ ivm_agg_finalize(const IvmSqlGroup *g, const IvmAggState *as, const IvmSqlAggMet
 	{
 		case IVM_SAGG_COUNT_STAR:
 			*isnull = false;
-			return Int64GetDatum(g ? g->count : 0);
+			return Int64GetDatum(as ? as->nonnull_count : 0);
 
 		case IVM_SAGG_COUNT:
 			*isnull = false;
@@ -1158,6 +1324,12 @@ init_watched_rel(IvmWatchedRel *wr, Oid relid, bool inh, MemoryContext vcxt, con
 		*reason = "not an ordinary or partitioned table";
 		return false;
 	}
+	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && !inh)
+	{
+		table_close(rel, AccessShareLock);
+		*reason = "ONLY on partitioned table";
+		return false;
+	}
 	if (rel->rd_rel->relkind == RELKIND_RELATION && inh && rel->rd_rel->relhassubclass)
 	{
 		table_close(rel, AccessShareLock);
@@ -1167,7 +1339,7 @@ init_watched_rel(IvmWatchedRel *wr, Oid relid, bool inh, MemoryContext vcxt, con
 
 	oldc = MemoryContextSwitchTo(vcxt);
 	wr->root_relid = relid;
-	wr->tupdesc = CreateTupleDescCopy(RelationGetDescr(rel));
+	wr->tupdesc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 	MemoryContextSwitchTo(oldc);
 
 	if (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
@@ -1195,6 +1367,15 @@ init_watched_rel(IvmWatchedRel *wr, Oid relid, bool inh, MemoryContext vcxt, con
 					return false;
 				}
 				parts = lappend_oid(parts, poid);
+			}
+			else if (prel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+			{
+				table_close(prel, AccessShareLock);
+				list_free(all);
+				list_free(parts);
+				table_close(rel, AccessShareLock);
+				*reason = "non-ordinary partition (e.g. foreign table)";
+				return false;
 			}
 			table_close(prel, AccessShareLock);
 		}
@@ -1458,7 +1639,7 @@ ivm_sql_apply_agg_values(IvmSqlView *v,
 
 	initStringInfo(&kbuf);
 	for (i = 0; i < v->ngroups; i++)
-		ivm_append_key_datum(&kbuf, gvals[i], gnulls[i], &v->group_outfns[i]);
+		ivm_append_key_datum(&kbuf, gvals[i], gnulls[i], v->group_types[i], &v->group_outfns[i]);
 	lk.data = kbuf.data;
 	lk.len = (uint32) kbuf.len;
 
@@ -1680,7 +1861,7 @@ ivm_sql_apply_single_tuple(IvmSqlView *v, HeapTuple tup, int weight, bool *match
 		gvals = (Datum *) palloc(sizeof(Datum) * v->ngroups);
 		gnulls = (bool *) palloc(sizeof(bool) * v->ngroups);
 		for (i = 0; i < v->ngroups; i++)
-			gvals[i] = ExecEvalExpr(v->group_states[i], v->scan_econtext, &gnulls[i]);
+			gvals[i] = ExecEvalExprSwitchContext(v->group_states[i], v->scan_econtext, &gnulls[i]);
 	}
 	if (v->naggs > 0)
 	{
@@ -1693,7 +1874,7 @@ ivm_sql_apply_single_tuple(IvmSqlView *v, HeapTuple tup, int weight, bool *match
 
 			apass[i] = (am->filter_state == NULL) ? true : ExecQual(am->filter_state, v->scan_econtext);
 			if (apass[i] && am->arg_state != NULL)
-				avals[i] = ExecEvalExpr(am->arg_state, v->scan_econtext, &anulls[i]);
+				avals[i] = ExecEvalExprSwitchContext(am->arg_state, v->scan_econtext, &anulls[i]);
 			else
 				anulls[i] = true;
 		}
@@ -1778,10 +1959,13 @@ ivm_sql_apply_joined_slot(IvmSqlView *v, TupleTableSlot *slot, int col_offset, i
 		for (i = 0; i < v->ncols; i++)
 		{
 			vals[i] = slot_getattr(slot, col_offset + i + 1, &nulls[i]);
-			ivm_append_key_datum(&kbuf, vals[i], nulls[i], &v->col_outfns[i]);
+			ivm_append_key_datum(&kbuf, vals[i], nulls[i], v->col_orig_types[i], &v->col_outfns[i]);
 		}
 		for (i = 0; i < v->nsort; i++)
+		{
 			vals[v->ncols + i] = slot_getattr(slot, col_offset + v->ncols + i + 1, &nulls[v->ncols + i]);
+			ivm_append_key_datum(&kbuf, vals[v->ncols + i], nulls[v->ncols + i], v->sort_types[i], &v->sort_outfns[i]);
+		}
 		lk.data = kbuf.data;
 		lk.len = (uint32) kbuf.len;
 
@@ -2190,6 +2374,7 @@ ivm_sql_apply_join_deltas(IvmSqlView *v, DeltaTup *da, int nda, DeltaTup *db, in
 typedef struct MatRow
 {
 	char	   *json;			/* pre-formatted JSON array "[...]" */
+	int64		rep_count;		/* Z-set multiplicity (1 for AGG, lr->count for JOIN_LIST) */
 	Datum	   *sort_vals;		/* [nsort] */
 	bool	   *sort_nulls;		/* [nsort] */
 } MatRow;
@@ -2274,7 +2459,7 @@ materialize_one_group(IvmSqlView *v, const IvmSqlGroup *g,
 		return;
 
 	for (i = 0; i < v->ncols; i++)
-		proj_vals[i] = ExecEvalExpr(v->proj_states[i], v->out_econtext, &proj_nulls[i]);
+		proj_vals[i] = ExecEvalExprSwitchContext(v->proj_states[i], v->out_econtext, &proj_nulls[i]);
 
 	format_row_json(rbuf, v, proj_vals, proj_nulls);
 
@@ -2287,13 +2472,14 @@ materialize_one_group(IvmSqlView *v, const IvmSqlGroup *g,
 		MatRow	   *mr = &(*rows_arr)[*nrows];
 
 		mr->json = pnstrdup(rbuf->data, rbuf->len);
+		mr->rep_count = 1;
 		if (v->nsort > 0)
 		{
 			mr->sort_vals = palloc(sizeof(Datum) * v->nsort);
 			mr->sort_nulls = palloc(sizeof(bool) * v->nsort);
 			for (i = 0; i < v->nsort; i++)
 			{
-				Datum		sv = ExecEvalExpr(v->sort_states[i], v->out_econtext, &mr->sort_nulls[i]);
+				Datum		sv = ExecEvalExprSwitchContext(v->sort_states[i], v->out_econtext, &mr->sort_nulls[i]);
 
 				mr->sort_vals[i] = mr->sort_nulls[i] ? (Datum) 0 :
 					ivm_copy_datum(sv, v->sort_byvals[i], v->sort_lens[i]);
@@ -2332,31 +2518,27 @@ ivm_sql_append_result(StringInfo out, IvmSqlView *v)
 		hash_seq_init(&st, v->list_rows);
 		while ((lr = (IvmSqlListRow *) hash_seq_search(&st)) != NULL)
 		{
-			int64		rep;
-
 			if (lr->count <= 0)
 				continue;
 			format_row_json(&rbuf, v, lr->vals, lr->nulls);
-			for (rep = 0; rep < lr->count; rep++)
+			if (nrows >= cap)
 			{
-				if (nrows >= cap)
-				{
-					cap *= 2;
-					rows = (MatRow *) repalloc(rows, sizeof(MatRow) * cap);
-				}
-				rows[nrows].json = pnstrdup(rbuf.data, rbuf.len);
-				if (v->nsort > 0)
-				{
-					rows[nrows].sort_vals = &lr->vals[v->ncols];
-					rows[nrows].sort_nulls = &lr->nulls[v->ncols];
-				}
-				else
-				{
-					rows[nrows].sort_vals = NULL;
-					rows[nrows].sort_nulls = NULL;
-				}
-				nrows++;
+				cap *= 2;
+				rows = (MatRow *) repalloc(rows, sizeof(MatRow) * cap);
 			}
+			rows[nrows].json = pnstrdup(rbuf.data, rbuf.len);
+			rows[nrows].rep_count = lr->count;
+			if (v->nsort > 0)
+			{
+				rows[nrows].sort_vals = &lr->vals[v->ncols];
+				rows[nrows].sort_nulls = &lr->nulls[v->ncols];
+			}
+			else
+			{
+				rows[nrows].sort_vals = NULL;
+				rows[nrows].sort_nulls = NULL;
+			}
+			nrows++;
 		}
 	}
 	else
@@ -2397,10 +2579,24 @@ ivm_sql_append_result(StringInfo out, IvmSqlView *v)
 		qsort_arg(rows, nrows, sizeof(MatRow), mat_row_cmp, &sctx);
 	}
 
-	start = v->limit_offset > 0 ? Min(v->limit_offset, (int64) nrows) : 0;
-	end = (int64) nrows;
-	if (v->has_limit && v->limit_count >= 0)
-		end = Min(end, start + v->limit_count);
+	{
+		int64		total_rows = 0;
+
+		for (i = 0; i < nrows; i++)
+			total_rows += rows[i].rep_count;
+		start = v->limit_offset > 0 ? Min(v->limit_offset, total_rows) : 0;
+		end = total_rows;
+		if (v->has_limit && v->limit_count >= 0)
+			end = Min(end, start + v->limit_count);
+		if (kyber_max_result_rows > 0 && (end - start) > (int64) kyber_max_result_rows)
+		{
+			MemoryContextSwitchTo(oldc);
+			MemoryContextDelete(mat_cxt);
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("the live query's result has more than %d rows, the most kyber.max_result_rows allows", kyber_max_result_rows)));
+		}
+	}
 
 	MemoryContextSwitchTo(oldc);
 
@@ -2415,11 +2611,36 @@ ivm_sql_append_result(StringInfo out, IvmSqlView *v)
 		appendStringInfo(out, ",%u]", v->col_types[i]);
 	}
 	appendStringInfoString(out, "],\"rows\":[");
-	for (i = (int) start; i < (int) end; i++)
 	{
-		if (i > (int) start)
-			appendStringInfoChar(out, ',');
-		appendStringInfoString(out, rows[i].json);
+		int64		pos = 0;
+		int64		emitted = 0;
+		Size		row_bytes = 0;
+
+		for (i = 0; i < nrows && pos < end; i++)
+		{
+			int64		cnt = rows[i].rep_count;
+			int64		lo = Max(pos, start);
+			int64		hi = Min(pos + cnt, end);
+			int64		r;
+			Size		jlen = strlen(rows[i].json);
+
+			for (r = lo; r < hi; r++)
+			{
+				if (kyber_max_result_bytes > 0 && row_bytes + jlen > (Size) kyber_max_result_bytes)
+				{
+					MemoryContextDelete(mat_cxt);
+					ereport(ERROR,
+							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							 errmsg("the live query's result has more than %d bytes of rows, the most kyber.max_result_bytes allows", kyber_max_result_bytes)));
+				}
+				if (emitted > 0)
+					appendStringInfoChar(out, ',');
+				appendBinaryStringInfo(out, rows[i].json, (int) jlen);
+				row_bytes += jlen;
+				emitted++;
+			}
+			pos += cnt;
+		}
 	}
 	appendStringInfo(out, "],\"csn\":" UINT64_FORMAT, v->csn);
 	if (v->nunseen > 0)
@@ -2439,12 +2660,25 @@ ivm_sql_append_result(StringInfo out, IvmSqlView *v)
  */
 
 #if HAVE_KYBER_CORE
+static inline TransactionId
+ivm_sql_top_xid(TransactionId xid)
+{
+	if (TransactionIdIsNormal(xid) && TransactionIdIsValid(TransactionXmin) &&
+		TransactionIdFollowsOrEquals(xid, TransactionXmin))
+		return SubTransGetTopmostTransaction(xid);
+	return xid;
+}
+
 static bool
 ivm_sql_scan_showed(IvmSqlView *v, TransactionId xid)
 {
-	uint64		fx = kyber_full_xid_near(xid, v->horizon_xmax);
+	uint64		fx;
 	int			i;
 
+	if (!TransactionIdIsNormal(xid))
+		return false;
+	xid = ivm_sql_top_xid(xid);
+	fx = kyber_full_xid_near(xid, v->horizon_xmax);
 	if (fx >= v->horizon_xmax)
 		return false;
 	for (i = 0; i < v->horizon_nxip; i++)
@@ -2473,10 +2707,208 @@ ivm_sql_is_unseen(IvmSqlView *v, TransactionId xid)
 {
 	int			i;
 
+	if (!TransactionIdIsNormal(xid))
+		return false;
+	xid = ivm_sql_top_xid(xid);
 	for (i = 0; i < v->nunseen; i++)
 		if ((TransactionId) v->unseen[i] == xid)
 			return true;
 	return false;
+}
+
+/* Walks a Query AST to reject system columns / whole-row Vars (varattno <= 0) and non-built-in or unsafe STABLE functions. */
+typedef struct IvmSafetyCtx
+{
+	const char *reason;
+} IvmSafetyCtx;
+
+static bool
+ivm_fn_is_safe(Oid fnoid)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fnoid));
+	Form_pg_proc p;
+	bool		ok = false;
+
+	if (!HeapTupleIsValid(tp))
+		return false;
+	p = (Form_pg_proc) GETSTRUCT(tp);
+	if (p->provolatile == PROVOLATILE_VOLATILE)
+		ok = false;
+	else if (p->prolang == INTERNALlanguageId)
+	{
+		if (p->provolatile == PROVOLATILE_IMMUTABLE)
+			ok = true;
+		else
+		{
+			const char *name = NameStr(p->proname);
+
+			/* Allow standard STABLE built-ins (RLS current_setting/current_user, date/tz ops) while rejecting pg_, txid_, has_ system-info calls. */
+			if (strncmp(name, "pg_", 3) != 0 &&
+				strncmp(name, "txid_", 5) != 0 &&
+				strncmp(name, "has_", 4) != 0 &&
+				strcmp(name, "version") != 0)
+				ok = true;
+		}
+	}
+	ReleaseSysCache(tp);
+	return ok;
+}
+
+static bool
+ivm_safety_walker(Node *node, void *ctx)
+{
+	IvmSafetyCtx *sc = (IvmSafetyCtx *) ctx;
+
+	if (node == NULL || sc->reason != NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if (v->varattno <= 0)
+		{
+			sc->reason = "system column or whole-row reference";
+			return true;
+		}
+		return false;
+	}
+	if (IsA(node, FuncExpr))
+	{
+		if (!ivm_fn_is_safe(((FuncExpr *) node)->funcid))
+		{
+			sc->reason = "non-builtin or unsafe STABLE/VOLATILE function";
+			return true;
+		}
+	}
+	else if (IsA(node, OpExpr))
+	{
+		Oid			opfn = ((OpExpr *) node)->opfuncid;
+
+		if (!OidIsValid(opfn))
+			opfn = get_opcode(((OpExpr *) node)->opno);
+		if (OidIsValid(opfn) && !ivm_fn_is_safe(opfn))
+		{
+			sc->reason = "unsafe operator function";
+			return true;
+		}
+	}
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, ivm_safety_walker, ctx, 0);
+	return expression_tree_walker(node, ivm_safety_walker, ctx);
+}
+
+/* Acquire AccessShareLock on all watched relations & partitions and verify relNumber + TupleDesc + partition set still match. */
+static bool
+ivm_sql_lock_and_verify_rels(IvmSqlView *v)
+{
+	int			i,
+				p;
+
+	for (i = 0; i < v->nrels; i++)
+	{
+		IvmWatchedRel *wr = &v->rels[i];
+		Relation	root = try_relation_open(wr->root_relid, AccessShareLock);
+
+		if (root == NULL)
+			return false;
+		if (root->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
+			!tupdesc_layout_compatible(wr->tupdesc, RelationGetDescr(root)))
+		{
+			relation_close(root, NoLock);
+			return false;
+		}
+		if (root->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		{
+			List	   *all = find_all_inheritors(wr->root_relid, AccessShareLock, NULL);
+			ListCell   *lc;
+			int			leaf_count = 0;
+
+			foreach(lc, all)
+			{
+				Oid			poid = lfirst_oid(lc);
+				Relation	prel;
+				bool		found = false;
+
+				if (poid == wr->root_relid)
+					continue;
+				prel = try_relation_open(poid, AccessShareLock);
+				if (prel == NULL)
+				{
+					list_free(all);
+					relation_close(root, NoLock);
+					return false;
+				}
+				if (prel->rd_rel->relkind == RELKIND_RELATION)
+				{
+					leaf_count++;
+					for (p = 0; p < wr->nparts; p++)
+					{
+						if (wr->relids[p] == poid)
+						{
+							if (
+#if PG_VERSION_NUM >= 160000
+								prel->rd_locator.relNumber != wr->relnumbers[p]
+#else
+								prel->rd_node.relNode != wr->relnumbers[p]
+#endif
+								|| !tupdesc_layout_compatible(wr->tupdesc, RelationGetDescr(prel)))
+							{
+								relation_close(prel, NoLock);
+								list_free(all);
+								relation_close(root, NoLock);
+								return false;
+							}
+							found = true;
+							break;
+						}
+					}
+					if (!found)
+					{
+						relation_close(prel, NoLock);
+						list_free(all);
+						relation_close(root, NoLock);
+						return false;
+					}
+				}
+				else if (prel->rd_rel->relkind != RELKIND_PARTITIONED_TABLE)
+				{
+					relation_close(prel, NoLock);
+					list_free(all);
+					relation_close(root, NoLock);
+					return false;
+				}
+				relation_close(prel, NoLock);
+			}
+			list_free(all);
+			if (leaf_count != wr->nparts)
+			{
+				relation_close(root, NoLock);
+				return false;
+			}
+		}
+		else if (root->rd_rel->relkind == RELKIND_RELATION)
+		{
+			if (wr->nparts != 1 || wr->relids[0] != wr->root_relid ||
+#if PG_VERSION_NUM >= 160000
+				root->rd_locator.relNumber != wr->relnumbers[0]
+#else
+				root->rd_node.relNode != wr->relnumbers[0]
+#endif
+				)
+			{
+				relation_close(root, NoLock);
+				return false;
+			}
+		}
+		else
+		{
+			relation_close(root, NoLock);
+			return false;
+		}
+		/* Keep AccessShareLock until transaction end (NoLock on close) so TRUNCATE/ALTER cannot race with snapshot/sync! */
+		relation_close(root, NoLock);
+	}
+	return true;
 }
 #endif
 
@@ -2584,6 +3016,9 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 						errmsg("kyber.ivm_sql_register requires view_id and sql")));
 
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("kyber.ivm_sql_register: view_id and sql must not be NULL")));
 	view_id = PG_GETARG_INT64(0);
 	sql = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	if (PG_NARGS() > 2 && !PG_ARGISNULL(2))
@@ -2598,13 +3033,20 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 	if (PG_NARGS() > 4 && !PG_ARGISNULL(4))
 	{
 		as_role = PG_GETARG_OID(4);
-		if (OidIsValid(as_role) && !has_privs_of_role(GetUserId(), as_role))
+		if (!OidIsValid(as_role) || !SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(as_role)))
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+							errmsg("role %u does not exist", as_role)));
+		if (!has_privs_of_role(GetUserId(), as_role))
 			ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 							errmsg("permission denied to watch as role %u", as_role)));
 	}
 	else
 		as_role = GetUserId();
 
+	if (RecoveryInProgress())
+		PG_RETURN_TEXT_P(unsupported_json("physical standby is not supported by IVM SQL engine"));
+	if (!ivm_check_settings_bound(nsettings, settings))
+		PG_RETURN_TEXT_P(unsupported_json("too many distinct session settings for IVM"));
 	if (IsolationUsesXactSnapshot())
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("kyber.ivm_sql_register runs at READ COMMITTED")));
@@ -2718,29 +3160,38 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("A live query must be a SELECT statement")));
 
-		/* Check permissions using Postgres's own executor permission checker via a dry plan */
+		/* Check permissions & observer refusal parity via a dry plan */
 		(void) query_tree_walker(query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
 		check_plan = ivm_plan_query(copyObject(query), sql, paramLI);
 		refused = kyber_plan_refused_call(check_plan, &emits, &unobs);
 		if (refused != NULL)
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 							errmsg("The query calls %s, which cannot be made live", refused)));
+		if (emits)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("The query calls pg_logical_emit_message, which cannot be made live")));
+		if (unobs != NULL)
+			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							errmsg("%s", unobs)));
+		/* Enforce Postgres table/column/view permissions (respecting column grants & security-definer views). */
+#if PG_VERSION_NUM >= 160000
+		ExecCheckPermissions(query->rtable, query->rteperminfos, true);
+#else
+		ExecCheckRTPerms(query->rtable, true);
+#endif
 		if (contain_volatile_functions((Node *) query))
 		{
-			/* Check if volatile function is refused by observer; otherwise decline IVM */
 			unsup_reason = "volatile function";
 			goto done_classify;
 		}
-		/* Enforce SELECT privileges on all referenced relations right now */
-		foreach(lc, query->rtable)
 		{
-			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+			IvmSafetyCtx sctx = {NULL};
 
-			if (rte->rtekind == RTE_RELATION && OidIsValid(rte->relid))
+			(void) query_tree_walker(query, ivm_safety_walker, &sctx, 0);
+			if (sctx.reason != NULL)
 			{
-				if (pg_class_aclcheck(rte->relid, as_role, ACL_SELECT) != ACLCHECK_OK)
-					aclcheck_error(ACLCHECK_NO_PRIV, get_relkind_objtype(rte->relkind),
-								   get_rel_name(rte->relid));
+				unsup_reason = sctx.reason;
+				goto done_classify;
 			}
 		}
 
@@ -2889,6 +3340,42 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 					unsup_reason = wreason;
 					goto done_classify;
 				}
+				/* Reject joining a partitioned table with one of its own partitions (overlapping leaves). */
+				{
+					int			p1,
+								p2;
+
+					for (p1 = 0; p1 < v->rels[0].nparts; p1++)
+						for (p2 = 0; p2 < v->rels[1].nparts; p2++)
+							if (v->rels[0].relids[p1] == v->rels[1].relids[p2])
+							{
+								unsup_reason = "join sides share a leaf partition";
+								goto done_classify;
+							}
+				}
+			}
+			/* Ensure check_plan reads no table outside v->rels (catches inlined SQL functions or rules reading extra tables). */
+			foreach(lc, check_plan->relationOids)
+			{
+				Oid			roid = lfirst_oid(lc);
+				char		rk = get_rel_relkind(roid);
+				bool		ok_rel = (rk == RELKIND_VIEW || rk == RELKIND_PARTITIONED_TABLE);
+				int			ri,
+							pi;
+
+				for (ri = 0; !ok_rel && ri < v->nrels; ri++)
+				{
+					if (v->rels[ri].root_relid == roid)
+						ok_rel = true;
+					for (pi = 0; !ok_rel && pi < v->rels[ri].nparts; pi++)
+						if (v->rels[ri].relids[pi] == roid)
+							ok_rel = true;
+				}
+				if (!ok_rel)
+				{
+					unsup_reason = "plan reads an untracked relation";
+					goto done_classify;
+				}
 			}
 		}
 
@@ -2946,6 +3433,11 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 				if (tle->resjunk)
 					continue;
 				typid = exprType((Node *) tle->expr);
+				if (v->mode == IVM_SQL_JOIN_LIST && !ivm_type_has_canonical_text(typid, exprCollation((Node *) tle->expr)))
+				{
+					unsup_reason = "SELECT column type or collation has non-canonical text equality";
+					goto done_classify;
+				}
 				get_typlenbyval(typid, &v->col_lens[i], &v->col_byvals[i]);
 				getTypeOutputInfo(typid, &outfn, &varlena);
 				oldc = MemoryContextSwitchTo(vcxt);
@@ -2968,6 +3460,7 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 			v->sort_types = palloc(sizeof(Oid) * ns);
 			v->sort_lens = palloc(sizeof(int16) * ns);
 			v->sort_byvals = palloc(sizeof(bool) * ns);
+			v->sort_outfns = palloc(sizeof(FmgrInfo) * ns);
 			v->sort_ss = palloc0(sizeof(SortSupportData) * ns);
 			MemoryContextSwitchTo(oldc);
 
@@ -2977,12 +3470,22 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 				SortGroupClause *sc = lfirst_node(SortGroupClause, lc);
 				TargetEntry *tle = get_sortgroupclause_tle(sc, query->targetList);
 				Oid			styp = exprType((Node *) tle->expr);
+				Oid			scoll = exprCollation((Node *) tle->expr);
+				Oid			soutfn;
+				bool		svarlena;
 
+				if (v->mode == IVM_SQL_JOIN_LIST && !ivm_type_has_canonical_text(styp, scoll))
+				{
+					unsup_reason = "ORDER BY column type or collation has non-canonical text equality";
+					goto done_classify;
+				}
 				v->sort_types[i] = styp;
 				get_typlenbyval(styp, &v->sort_lens[i], &v->sort_byvals[i]);
+				getTypeOutputInfo(styp, &soutfn, &svarlena);
 				oldc = MemoryContextSwitchTo(vcxt);
+				fmgr_info_cxt(soutfn, &v->sort_outfns[i], vcxt);
 				v->sort_ss[i].ssup_cxt = vcxt;
-				v->sort_ss[i].ssup_collation = exprCollation((Node *) tle->expr);
+				v->sort_ss[i].ssup_collation = scoll;
 				v->sort_ss[i].ssup_nulls_first = sc->nulls_first;
 				PrepareSortSupportFromOrderingOp(sc->sortop, &v->sort_ss[i]);
 				MemoryContextSwitchTo(oldc);
@@ -3132,16 +3635,22 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 			{
 				Expr	   *ge = (Expr *) lfirst(lc);
 				Oid			gtyp = exprType((Node *) ge);
+				Oid			gcoll = exprCollation((Node *) ge);
 				Oid			outfn;
 				bool		varlena;
 
+				if (!ivm_type_has_canonical_text(gtyp, gcoll))
+				{
+					unsup_reason = "GROUP BY / DISTINCT type or collation has non-canonical text equality";
+					goto done_classify;
+				}
 				get_typlenbyval(gtyp, &v->group_lens[gidx], &v->group_byvals[gidx]);
 				getTypeOutputInfo(gtyp, &outfn, &varlena);
 				oldc = MemoryContextSwitchTo(vcxt);
 				v->group_exprs[gidx] = copyObject(ge);
 				v->group_types[gidx] = gtyp;
 				v->group_typmods[gidx] = exprTypmod((Node *) ge);
-				v->group_colls[gidx] = exprCollation((Node *) ge);
+				v->group_colls[gidx] = gcoll;
 				fmgr_info_cxt(outfn, &v->group_outfns[gidx], vcxt);
 				MemoryContextSwitchTo(oldc);
 				gidx++;
@@ -3163,6 +3672,12 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 				if (!classify_aggref(a, &v->aggs[i], vcxt, &areason))
 				{
 					unsup_reason = areason;
+					goto done_classify;
+				}
+				if (v->aggs[i].kind == IVM_SAGG_COUNT_DISTINCT &&
+					!ivm_type_has_canonical_text(v->aggs[i].arg_type, v->aggs[i].arg_coll))
+				{
+					unsup_reason = "COUNT(DISTINCT) type or collation has non-canonical text equality";
 					goto done_classify;
 				}
 				i++;
@@ -3188,7 +3703,6 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 #if PG_VERSION_NUM >= 190000
 				TupleDescFinalize(td);
 #endif
-				BlessTupleDesc(td);
 				v->out_in_desc = td;
 				v->out_in_slot = MakeSingleTupleTableSlot(td, &TTSOpsVirtual);
 				v->out_econtext = CreateStandaloneExprContext();
@@ -3271,17 +3785,7 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 					v->group_states = palloc(sizeof(ExprState *) * v->ngroups);
 				MemoryContextSwitchTo(oldc);
 
-				if (query->jointree->quals != NULL)
-				{
-					Node	   *qnode = remap_varno_mutator(copyObject(query->jointree->quals), &mctx);
-
-					if (mctx.foreign_var)
-					{
-						unsup_reason = "WHERE references non-target RTE";
-						goto done_classify;
-					}
-					wquals = list_concat(wquals, make_ands_implicit((Expr *) expression_planner((Expr *) qnode)));
-				}
+				/* RLS securityQuals MUST evaluate BEFORE untrusted user WHERE quals (security barrier). */
 				if (rA->securityQuals != NIL)
 				{
 					List	   *squals = flatten_security_quals(rA->securityQuals, &mctx);
@@ -3292,6 +3796,17 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 						goto done_classify;
 					}
 					wquals = list_concat(wquals, squals);
+				}
+				if (query->jointree->quals != NULL)
+				{
+					Node	   *qnode = remap_varno_mutator(copyObject(query->jointree->quals), &mctx);
+
+					if (mctx.foreign_var)
+					{
+						unsup_reason = "WHERE references non-target RTE";
+						goto done_classify;
+					}
+					wquals = list_concat(wquals, make_ands_implicit((Expr *) expression_planner((Expr *) qnode)));
 				}
 				if (wquals != NIL)
 				{
@@ -3393,6 +3908,19 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 				bq->limitCount = NULL;
 				bq->limitOffset = NULL;
 				bq->distinctClause = NIL;
+#if PG_VERSION_NUM >= 180000
+				bq->hasGroupRTE = false;
+				foreach(lc, bq->rtable)
+				{
+					RangeTblEntry *grte = lfirst_node(RangeTblEntry, lc);
+
+					if (grte->rtekind == RTE_GROUP)
+					{
+						grte->rtekind = RTE_RESULT;
+						grte->groupexprs = NIL;
+					}
+				}
+#endif
 				for (i = 0; i < v->ngroups; i++)
 					btl = lappend(btl, makeTargetEntry((Expr *) copyObject(v->group_exprs[i]), resno++, NULL, false));
 				for (i = 0; i < v->naggs; i++)
@@ -3452,6 +3980,7 @@ kyber_ivm_sql_register(PG_FUNCTION_ARGS)
 
 			snap = GetTransactionSnapshot();
 			PushActiveSnapshot(snap);
+			snap = GetActiveSnapshot();
 
 			if (v->mode == IVM_SQL_SINGLE_AGG)
 			{
@@ -3626,7 +4155,7 @@ PG_FUNCTION_INFO_V1(kyber_ivm_sql_sync);
 Datum
 kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 {
-	int64		view_id = PG_GETARG_INT64(0);
+	int64		view_id;
 	IvmSqlSlot *slot;
 	IvmSqlView *v;
 	MemoryContext outer_cxt = CurrentMemoryContext;
@@ -3635,6 +4164,14 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 	int			txns_applied = 0;
 	int			rows_applied = 0;
 	bool		overrun = false;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("kyber.ivm_sql_sync: view_id must not be NULL")));
+	if (IsolationUsesXactSnapshot())
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("kyber.ivm_sql_sync runs at READ COMMITTED")));
+	view_id = PG_GETARG_INT64(0);
 
 	ensure_ivm_sql_registry();
 	slot = (IvmSqlSlot *) hash_search(ivm_sql_views, &view_id, HASH_FIND, NULL);
@@ -3658,14 +4195,17 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 
 		ivm_apply_settings(v->nsettings, v->settings);
 
-		if (v->horizon && next - v->horizon_xmax > (UINT64CONST(1) << 30))
+		if (v->poisoned || RecoveryInProgress() || !ivm_sql_lock_and_verify_rels(v))
+			overrun = true;
+
+		if (!overrun && v->horizon && next - v->horizon_xmax > (UINT64CONST(1) << 30))
 			v->horizon = false;
-		else if (v->horizon && KyberRingCommitting() == 0)
+		else if (!overrun && v->horizon && KyberRingCommitting() == 0)
 		{
 			pg_memory_barrier();
 			clear_at = KyberRingWritePos();
 		}
-		for (u = 0; u < v->nunseen;)
+		for (u = 0; !overrun && u < v->nunseen;)
 		{
 			TransactionId x = (TransactionId) v->unseen[u];
 
@@ -3682,8 +4222,17 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 
 		if (!overrun && v->mode == IVM_SQL_SINGLE_AGG)
 		{
+			uint64		try_pos = v->ring_pos;
+			uint64		target_pos = KyberRingWritePos();
+			uint64		new_csn = v->csn;
+
 			readbuf = (char *) palloc(2 * 1024 * 1024);
-			got = KyberRingRead(&v->ring_pos, readbuf, 2 * 1024 * 1024, &overrun);
+			got = KyberRingRead(&try_pos, readbuf, 2 * 1024 * 1024, &overrun);
+			/* If more than 2MB of ring data is unread, bail to overrun so we never miss a later DDL/TRUNCATE frame. */
+			if (!overrun && try_pos < target_pos)
+				overrun = true;
+			/* Pass 1: pre-scan ALL frames for DDL / OVERFLOW / COARSE / unseen before evaluating or detoasting any tuple! */
+			off = 0;
 			while (!overrun && off + sizeof(KyberRingTxnHeader) <= got)
 			{
 				KyberRingTxnHeader hdr;
@@ -3698,12 +4247,42 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 					overrun = true;
 					break;
 				}
-				v->csn = hdr.csn;
 				if (hdr.dboid == MyDatabaseId && ivm_sql_is_unseen(v, hdr.xid))
 				{
 					overrun = true;
 					break;
 				}
+				if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(v->horizon && ivm_sql_scan_showed(v, hdr.xid)))
+				{
+					p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader)) +
+						MAXALIGN((Size) hdr.nhits * sizeof(uint64));
+					for (i = 0; i < hdr.nchanges; i++)
+					{
+						KyberRingChangeHeader ch;
+
+						memcpy(&ch, p, sizeof(ch));
+						p += MAXALIGN(sizeof(KyberRingChangeHeader)) + MAXALIGN(ch.old_len) + MAXALIGN(ch.new_len);
+						if (watched_rel_matches(&v->rels[0], ch.relid, ch.relnumber) && ch.op == KYBER_OP_COARSE)
+						{
+							overrun = true;
+							break;
+						}
+					}
+				}
+				off += hdr.total_len;
+			}
+			/* Pass 2: apply clean frames */
+			off = 0;
+			while (!overrun && off + sizeof(KyberRingTxnHeader) <= got)
+			{
+				KyberRingTxnHeader hdr;
+				const char *p;
+				uint32		i;
+
+				memcpy(&hdr, readbuf + off, sizeof(hdr));
+				if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
+					break;
+				new_csn = hdr.csn;
 				if (hdr.dboid == MyDatabaseId && hdr.nchanges > 0 && !(v->horizon && ivm_sql_scan_showed(v, hdr.xid)))
 				{
 					txns_applied++;
@@ -3724,11 +4303,6 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 
 						if (!watched_rel_matches(&v->rels[0], ch.relid, ch.relnumber))
 							continue;
-						if (ch.op == KYBER_OP_COARSE)
-						{
-							overrun = true;
-							break;
-						}
 						if (ch.old_len >= SizeofHeapTupleHeader)
 						{
 							HeapTupleData ht;
@@ -3768,8 +4342,15 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 			pfree(readbuf);
 			if (!overrun && !ivm_sql_finalize_batch(v))
 				overrun = true;
-			if (clear_at > 0 && !overrun && v->ring_pos >= clear_at)
-				v->horizon = false;
+			if (!overrun)
+			{
+				v->ring_pos = try_pos;
+				v->csn = new_csn;
+				if (clear_at > 0 && v->ring_pos >= clear_at)
+					v->horizon = false;
+			}
+			else
+				v->poisoned = true;
 		}
 		else if (!overrun)
 		{
@@ -3814,14 +4395,18 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 					continue;
 				}
 				pg_memory_barrier();
-
-				got = KyberRingRead(&try_pos, readbuf, 2 * 1024 * 1024, &try_overrun);
-				if (try_overrun)
 				{
-					overrun = true;
-					pfree(da);
-					pfree(db);
-					break;
+					uint64		target_pos = KyberRingWritePos();
+
+					got = KyberRingRead(&try_pos, readbuf, 2 * 1024 * 1024, &try_overrun);
+					/* Never apply a truncated ring prefix against a newer snapshot — force overrun if >2MB unread! */
+					if (try_overrun || try_pos < target_pos)
+					{
+						overrun = true;
+						pfree(da);
+						pfree(db);
+						break;
+					}
 				}
 
 				off = 0;
@@ -3975,7 +4560,7 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 				{
 					/* Exact consistent cut! Execute bilinear ENR join at `snap`. */
 					PushActiveSnapshot(snap);
-					if (!ivm_sql_apply_join_deltas(v, da, nda, db, ndb, snap, &rows_applied))
+					if (!ivm_sql_apply_join_deltas(v, da, nda, db, ndb, GetActiveSnapshot(), &rows_applied))
 						overrun = true;
 					PopActiveSnapshot();
 					if (!overrun)
@@ -4002,6 +4587,8 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 			pfree(readbuf);
 			if (!synced && !overrun)
 				overrun = true;
+			if (overrun)
+				v->poisoned = true;
 		}
 
 		/* Format result JSON inside the role/settings context (output functions respect TimeZone, DateStyle, etc.) */
@@ -4024,6 +4611,7 @@ kyber_ivm_sql_sync(PG_FUNCTION_ARGS)
 	{
 		ErrorData  *edata;
 
+		v->poisoned = true;
 		MemoryContextSwitchTo(outer_cxt);
 		edata = CopyErrorData();
 		FlushErrorState();
@@ -4040,8 +4628,12 @@ PG_FUNCTION_INFO_V1(kyber_ivm_sql_unregister);
 Datum
 kyber_ivm_sql_unregister(PG_FUNCTION_ARGS)
 {
-	int64		view_id = PG_GETARG_INT64(0);
+	int64		view_id;
 	IvmSqlSlot *slot;
+
+	if (PG_ARGISNULL(0))
+		PG_RETURN_VOID();
+	view_id = PG_GETARG_INT64(0);
 
 	if (ivm_sql_views == NULL)
 		PG_RETURN_VOID();

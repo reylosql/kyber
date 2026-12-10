@@ -296,11 +296,14 @@ impl CoordinatorState {
     }
 
     /// Mark a query as backed by Gear 2 Z-Set IVM watching `rel_oids`.
-    pub fn mark_query_ivm(&self, query_id: i64, rel_oids: Vec<u32>) {
+    /// Record the table OIDs watched by an IVM view. Returns `true` if the coordinator has
+    /// already observed a commit past `reg_csn` (meaning a catch-up IVM sync is needed).
+    pub fn mark_query_ivm(&self, query_id: i64, rel_oids: Vec<u32>, reg_csn: u64) -> bool {
         let mut g = self.inner.lock().unwrap();
         if let Some(q) = g.queries.get_mut(&query_id) {
             q.ivm_rel_oids = rel_oids;
         }
+        g.latest_csn > reg_csn
     }
 
     /// Clear the IVM flag on a query (e.g., on fallback to standard `watch_exec`).
@@ -1223,7 +1226,7 @@ mod tests {
         state.handle_ring_frame(2, 0, false, &[q1]);
         assert!(rerun_rx.try_recv().is_err()); // waits until initialized
 
-        state.mark_query_ivm(q1, vec![16384]);
+        state.mark_query_ivm(q1, vec![16384], 0);
         state
             .finish_initial_subscribe(q1, Ok(sample_result(1, vec![vec![Some("0".into())]])), tx1)
             .unwrap();

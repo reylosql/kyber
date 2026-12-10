@@ -8,7 +8,8 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { KyberProxyClient, Postgres } from "../src/index.ts";
+import { Postgres } from "../src/index.ts";
+import { KyberProxyClient } from "../src/proxy.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 
 const coreUrl = process.env.KYBER_CORE_PG;
@@ -203,11 +204,57 @@ describe("hardened Z-Set IVM & Postgres-side SQL IVM (Gear 2)", { skip }, () => 
       ivmSession.query("select kyber.ivm_sql_register(204, $1)", ["select count(*) from ivm_orders where now() > timestamp '2000-01-01'"]),
       /now\(\)|cannot be made live/i,
     );
+
+    // 5. COUNT(*) FILTER (WHERE ...), fast-default ALTER TABLE ADD COLUMN, canonical numeric/float DISTINCT, RLS barrier ordering, NULL/0::regrole guards
+    await writer.query("create table ivm_edge (id int primary key, grp text, val numeric, flt float8, active bool)");
+    await writer.query("insert into ivm_edge values (1,'x',1.0,-0.0,true),(2,'x',1.00,0.0,false),(3,'y',2.5,3.5,true)");
+    await writer.query("alter table ivm_edge add column bonus int not null default 100");
+    const qEdge =
+      "select grp, count(*) as all_n, count(*) filter (where active) as act_n, " +
+      "count(distinct val) as dv, count(distinct flt) as df, sum(bonus) as sbonus " +
+      "from ivm_edge group by grp order by grp";
+    const rEdge = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_register(205, $1) as s", [qEdge]))[0]!.s);
+    assert.equal(rEdge.supported, true, JSON.stringify(rEdge));
+    assert.deepEqual(rEdge.rows, [
+      ["x", "2", "1", "1", "1", "200"],
+      ["y", "1", "1", "1", "1", "100"],
+    ]);
+    await writer.query("update ivm_edge set active = true where id = 2");
+    const sEdge = JSON.parse((await ivmSession.query<{ s: string }>("select kyber.ivm_sql_sync(205) as s"))[0]!.s);
+    assert.equal(sEdge.overrun, false);
+    assert.deepEqual(sEdge.rows, [
+      ["x", "2", "2", "1", "1", "200"],
+      ["y", "1", "1", "1", "1", "100"],
+    ]);
+    await ivmSession.query("select kyber.ivm_sql_unregister(205)");
+
+    // RLS security-barrier ordering: user WHERE `1 / (amount - 999) = 0` must NOT divide-by-zero on tenant 2's row!
+    const rBar = JSON.parse(
+      (await ivmSession.query<{ s: string }>(
+        "select kyber.ivm_sql_register(206, 'select count(*) from ivm_rls_tbl where 1 / (amount - 999) = 0', null, array['app.tenant', '1'], 'ivm_exp_rls'::regrole) as s",
+      ))[0]!.s,
+    );
+    assert.equal(rBar.supported, true);
+    assert.deepEqual(rBar.rows, [["2"]]);
+    await ivmSession.query("select kyber.ivm_sql_unregister(206)");
+
+    // NULL / invalid regrole guards must error cleanly (never crash!)
+    await assert.rejects(ivmSession.query("select kyber.ivm_agg_register(207, 'ivm_edge'::regclass, null)"));
+    await assert.rejects(ivmSession.query("select kyber.ivm_sql_register(208, 'select count(*) from ivm_edge', null, null, 0::regrole)"));
+
+    // STABLE SQL function reading another table must be declined by IVM (never silently stale!)
+    await writer.query("create table ivm_rates (id int primary key, r int not null)");
+    await writer.query("insert into ivm_rates values (1, 10)");
+    await writer.query("create function ivm_get_rate(int) returns int language sql stable as 'select r from ivm_rates where id = $1'");
+    const rFn = JSON.parse(
+      (await ivmSession.query<{ s: string }>("select kyber.ivm_sql_register(209, 'select sum(bonus * ivm_get_rate(1)) from ivm_edge') as s"))[0]!.s,
+    );
+    assert.equal(rFn.supported, false, "STABLE SQL function reading another table must not be accepted by IVM");
   });
 
   test("2-table INNER JOIN ENR bilinear delta randomized oracle (100 rounds of cross-table txns, agg + list)", async () => {
-    await writer.query("create table j_teams (id int primary key, name text not null, active bool not null)");
-    await writer.query("create table j_players (id int primary key, team_id int not null, score int not null, tag text)");
+    await writer.query("create table j_teams (id int primary key, name text not null, active bool not null) with (autovacuum_enabled = false)");
+    await writer.query("create table j_players (id int primary key, team_id int not null, score int not null, tag text) with (autovacuum_enabled = false)");
     await writer.query("create index on j_players (team_id)");
     for (let t = 1; t <= 8; t++) {
       await writer.query("insert into j_teams values ($1, $2, $3)", [t, `team_${t}`, t % 2 === 0]);

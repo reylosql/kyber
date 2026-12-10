@@ -237,11 +237,14 @@ async fn ivm_runner_loop(
                             let _ = reply.send(Ok(IvmRegisterOutcome::Unsupported));
                         } else {
                             let rel_oids = reg.rel_oids.clone();
-                            state.mark_query_ivm(query_id, rel_oids);
+                            let reg_csn = reg.csn;
+                            let behind = state.mark_query_ivm(query_id, rel_oids, reg_csn);
                             keys.insert(query_id, key);
-                            let _ = reply.send(Ok(IvmRegisterOutcome::Supported(
-                                reg.into_watch_exec_result(),
-                            )));
+                            let mut exec = reg.into_watch_exec_result();
+                            if behind {
+                                exec.rerun = true;
+                            }
+                            let _ = reply.send(Ok(IvmRegisterOutcome::Supported(exec)));
                         }
                     }
                     Err(Ok(e)) => {
@@ -287,9 +290,15 @@ async fn ivm_runner_loop(
                                     match run_ivm_sql_register(client, query_id, &saved_key).await {
                                         Ok(reg) if reg.supported => {
                                             let rel_oids = reg.rel_oids.clone();
-                                            state.mark_query_ivm(query_id, rel_oids);
+                                            let reg_csn = reg.csn;
+                                            let behind =
+                                                state.mark_query_ivm(query_id, rel_oids, reg_csn);
                                             state.stats.ivm_syncs.fetch_add(1, Ordering::Relaxed);
-                                            let _ = reply.send(Ok(reg.into_watch_exec_result()));
+                                            let mut exec = reg.into_watch_exec_result();
+                                            if behind {
+                                                exec.rerun = true;
+                                            }
+                                            let _ = reply.send(Ok(exec));
                                         }
                                         _ => {
                                             let _ = client
@@ -309,6 +318,12 @@ async fn ivm_runner_loop(
                                 }
                             }
                             Err(e) => {
+                                let _ = client
+                                    .execute(
+                                        "SELECT kyber.ivm_sql_unregister($1::bigint)",
+                                        &[&query_id],
+                                    )
+                                    .await;
                                 keys.remove(&query_id);
                                 state.clear_query_ivm(query_id);
                                 let _ = reply.send(Err(format!(
@@ -318,6 +333,14 @@ async fn ivm_runner_loop(
                         }
                     }
                     Err(e) => {
+                        if !client.is_closed() {
+                            let _ = client
+                                .execute(
+                                    "SELECT kyber.ivm_sql_unregister($1::bigint)",
+                                    &[&query_id],
+                                )
+                                .await;
+                        }
                         keys.remove(&query_id);
                         state.clear_query_ivm(query_id);
                         if client.is_closed() {
