@@ -729,6 +729,8 @@ inline_calls(Query *q)
 		ReleaseSysCache(tp);
 		if (!sql)
 			continue;
+		/* The inliner takes a call as the planner hands it one: simplified, its named arguments in place and its defaults added (preprocess_function_rtes). */
+		rte->functions = (List *) eval_const_expressions(&root, (Node *) rte->functions);
 #if PG_VERSION_NUM >= 190000
 		body = inline_function_in_from(&root, rte);
 #else

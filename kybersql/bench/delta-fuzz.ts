@@ -93,7 +93,8 @@ await db.query("alter table t add column dfln int default 7");
 await db.query("analyze t");
 if (shape === "view") await db.query(`create view v ${maybe(0.5) ? "with (security_barrier) " : ""}as select * from t where coalesce(i, 0) > -100`);
 if (shape === "function") await db.query(`create function f(lo int) returns setof t language sql stable as $$ select * from t where coalesce(i, 0) > lo $$`);
-const from = shape === "view" ? "v" : shape === "function" ? "f(-100)" : "t";
+// Half the seeds name the function's argument: the planner makes a call positional before it inlines it.
+const from = shape === "view" ? "v" : shape === "function" ? (seed % 2 ? "f(lo => -100)" : "f(-100)") : "t";
 const exprs = ["st + 1", "dfln + 1", "upper(dflt)", ...(pg18 ? ["vt + 1"] : []), "i + 1", "upper(tx)", "coalesce(tx, 'none')", "nullif(i, 3)", "case when i > 3 then 'big' when i is null then 'null' else 'small' end", "greatest(i, 3)", "i::text", "f::text", "n::text", "array[i, 5]", "length(big)", "md5(big)", "tx || '-'", "i is null", "not b", "lower(tci)", "m::text", "d::text", "ts::text", "(i * 2)::float8", "abs(i)", "j::text", "left(tx, 1)"];
 const sortable = ["st", "dflt", "dfln", ...(pg18 ? ["vt"] : []), "i", "f", "n", "tx", "tsv", "tci", "c", "m", "d", "ts", "gen", "b", "arr", "p"];
 const quals = ["st >= 0", "dfln = 7", "dflt = 'was missing'", ...(pg18 ? ["vt > 0"] : []), "i > 2", "i <= 5", "i is null", "i is not null", "f >= 0", "f = 0", "n > 1", "n = 1", "tx > 'B'", "tx = 'a'", "tx <> 'a'", "tsv < 'b'", "tci = 'a'", "c = 'a'", "m >= 'ok'", "b", "not b", "b is true", "gen > 2", "p > 1", "d >= '2024-01-01'", "ts >= '2024-01-01'", "i = any('{1,2,3}')", "i in (1, 2)", "tx is distinct from 'a'", "coalesce(i, 0) = 0"];
