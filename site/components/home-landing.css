@@ -1240,7 +1240,7 @@
 }
 
 .kh-cmp-mark.is-no {
-  color: color-mix(in oklab, var(--color-fd-muted-foreground) 60%, transparent);
+  color: var(--color-fd-error);
 }
 
 .kh-cmp-mark.has-note {
@@ -1255,7 +1255,7 @@
 
 .kh-cmp-mark.is-no.has-note:hover,
 .kh-cmp-mark.is-no.has-note:focus-visible {
-  color: var(--color-fd-error);
+  background: color-mix(in oklab, var(--color-fd-error) 14%, transparent);
 }
 
 .kh-cmp-tip {

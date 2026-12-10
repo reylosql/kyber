@@ -125,20 +125,6 @@ const ROWS: FeatureRow[] = [
       hasura: { ok: false, note: 'Auth rules are expressed through Hasura’s permission system.' },
     },
   },
-  {
-    label: 'Managed Postgres hosts',
-    cells: {
-      kyber: { ok: false, note: 'Requires installing the kyber C extension on self-hosted Postgres 14–19.' },
-      polling: true,
-      notify: true,
-      supabase: { ok: false, note: 'Runs only on Supabase.' },
-      neon: { ok: false, note: 'Runs only on Neon.' },
-      electric: true,
-      zero: true,
-      convex: { ok: false, note: 'Uses Convex’s own database, not Postgres.' },
-      hasura: true,
-    },
-  },
 ];
 
 function CheckIcon() {
