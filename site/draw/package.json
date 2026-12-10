@@ -1,0 +1,16 @@
+{
+  "name": "kyber-draw",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "kybersql": "link:../../kybersql"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.10.0",
+      "onFail": "ignore"
+    }
+  }
+}

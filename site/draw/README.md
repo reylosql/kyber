@@ -1,0 +1,54 @@
+# Kyber drawing demo
+
+The drawing app at [/draw](http://127.0.0.1:3411/draw) writes every cursor move, click, drag, color and width change to Postgres. `watch.ts` prints each one as Postgres commits it:
+
+```ts
+import postgres from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL);
+const events = await sql`select type, data from events order by id`.watch();
+
+for await (const e of events) {
+  console.log(e.row.type, e.row.data);
+}
+```
+
+The site's own Vite server, `nub run dev` or `nub run start`, takes the app's events at `/api/draw/events` (`server/draw-events.ts`). It writes them to `DRAW_DATABASE_URL`, which defaults to this folder's database. The production site has no such endpoint, so there the app draws and sends nothing.
+
+## Setup
+
+Build kybersql and the extension from this checkout, then start Postgres 18 with kyber on port 57431:
+
+```sh
+nub install
+./db.sh build
+./db.sh start
+```
+
+Run `./db.sh build` again whenever the checkout moves, then `./db.sh stop && ./db.sh start`. That way the demo runs the code it's recorded with. `./db.sh stop` also deletes the database.
+
+## Recording
+
+The app is a fixed 1000 × 424pt, centred in its window, and its canvas is 960pt wide. A click draws a dot and logs `clicked { x, y }`. Moving 3px with the button down starts a drag instead.
+
+Put the app across the top half of the screen. In Chrome, that's Window › Move & Resize › Top, or <kbd>fn</kbd><kbd>⌃</kbd><kbd>↑</kbd>.
+
+Then open the terminal beneath it:
+
+```sh
+./terminal.sh
+```
+
+That opens a separate Ghostty window, 960pt wide and centred under the canvas, with these settings:
+
+| Setting | Value |
+| --- | --- |
+| Font size | 16pt, with 10% more line height |
+| Size | 95 columns, 18 rows on a 1920 × 1080 screen (the rows fit the bottom half) |
+| Position | Centred, 8pt below the screen's midline |
+| Background | Opaque |
+| Folder and env | This folder, with `DATABASE_URL` set |
+
+Each column is 9.5pt and each row 23pt, as measured in Ghostty 1.4 on a 2x screen. The window quits when you close it, and your other Ghostty windows keep their own settings.
+
+In it, type `cat watch.ts`, then `node watch.ts`. Between takes, stop it with <kbd>⌃</kbd><kbd>C</kbd>, run `./db.sh reset`, and press <kbd>⌘</kbd><kbd>K</kbd> to clear the screen and scrollback. Record with <kbd>⌘</kbd><kbd>⇧</kbd><kbd>5</kbd>.

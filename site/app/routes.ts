@@ -5,6 +5,7 @@ export default [
   index('routes/home.tsx'),
   route('docs', 'routes/docs.tsx'),
   route('whitepaper', 'routes/whitepaper.tsx'),
+  route('draw', 'routes/draw.tsx'),
   ...docsRoutes({ page: false, sitemap: 'routes/sitemap.ts', manifest: false }),
   route('opengraph-image.png', 'routes/opengraph-image.tsx'),
 ] satisfies RouteConfig;
