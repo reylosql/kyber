@@ -553,7 +553,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
         : inner.batch,
       notify: as ? async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})` : inner.notify,
       begin: as ? (mode: unknown, fn?: unknown) => beginAs(p, as, mode, fn) : (mode: unknown, fn?: unknown) => (fn === undefined ? inner.begin(inTransaction(p, mode as Fn)) : inner.begin(mode, inTransaction(p, fn as Fn))),
-      reserve: async () => (as ? reservedAs(p, as, watch) : reserved(p, await inner.reserve(), watch)),
+      reserve: async () => (as ? reservedAs(p, as, identity!, watch) : reserved(p, await inner.reserve(), watch)),
       as: (other: Identity) => client(p, end, other),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
       watch: live,
@@ -609,7 +609,7 @@ function transaction(p: Parts, tx: PgSql): PgSql {
  * connections, not this one. Where `ended` is given, a query that runs once it says so is refused,
  * as postgres.js refuses one on a released reserve.
  */
-function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): PgSql {
+function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended?: () => boolean): PgSql {
   const gate = <Q extends Query>(q: Q): Q => {
     if (!ended) return q;
     const next = q.handler;
@@ -631,7 +631,7 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, ended?: () => boolean): Pg
         notify: async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})`,
       }),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
-      watch: (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, undefined, q, rest),
+      watch: (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, q, rest),
     },
   );
   return sql;
@@ -662,7 +662,7 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
  * reserved, and the session put back before it goes back to the pool, so that nothing the identity
  * left on it reaches the pool's next statement there.
  */
-async function reservedAs(p: Parts, as: As, watch: WatchFn): Promise<PgSql> {
+async function reservedAs(p: Parts, as: As, identity: Identity, watch: WatchFn): Promise<PgSql> {
   const r: PgSql = await p.pg.reserve();
   const params: string[] = [];
   const sets = as.names.map((name, i) => {
@@ -678,7 +678,7 @@ async function reservedAs(p: Parts, as: As, watch: WatchFn): Promise<PgSql> {
   }
   let released = false;
   // A statement after release() would run as the pool's role, or leave what it sets for the pool's next statement.
-  const sql = reserved(p, r, watch, () => released);
+  const sql = reserved(p, r, watch, identity, () => released);
   sql.release = () => {
     if (released) return;
     released = true;
