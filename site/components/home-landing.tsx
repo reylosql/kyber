@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Brand } from './brand';
 import { CompareTable } from './compare-table';
 import { HeroDemo } from './hero-demo';
+import { Wordmark } from './wordmark';
 import site from '@/docs.config';
 import { KYBER_AGENT_PROMPT } from '@/lib/agent-prompt';
 import './home-landing.css';
@@ -526,8 +527,8 @@ function CompareSection() {
 function Foot() {
   return (
     <footer className="ml-foot">
-      <a className="kh-foot-brand" href="/">
-        Kyber
+      <a className="kh-foot-brand" href="/" aria-label="Kyber home">
+        <Wordmark className="kh-foot-wordmark" />
       </a>
       <div className="ml-foot-links">
         <a href="/docs">Docs</a>

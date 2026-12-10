@@ -69,57 +69,30 @@
   --color-fd-error: hsl(2, 74%, 68%);
 }
 
-/* ── Hilt-only sideways-database overline colors ────────────────────────────── */
-.saber-hilt {
-  color: var(--color-fd-headings);
-}
-
-.saber-blade {
-  fill: #7c3aed;
-}
-
-.saber-bloom-near {
-  flood-color: #9933ff;
-  flood-opacity: 0.25;
-}
-
-.dark .saber-hilt {
-  color: hsl(0, 0%, 86%);
-}
-
-.dark .saber-blade {
-  fill: #9933ff;
-}
-
-.dark .saber-bloom-near {
-  flood-color: #9933ff;
-  flood-opacity: 0.85;
-}
-
-/* ── Sidebar & top-row wordmark ─────────────────────────────────────────────── */
+/* ── Sidebar & top-row wordmark (official Open Loop mark + rounded Orbitron) ── */
 .kyber-brand {
-  display: inline-grid;
-  grid-template-columns: max-content;
-  gap: 3px;
+  display: inline-flex;
+  align-items: center;
   color: var(--color-fd-headings);
   text-decoration: none;
 }
 
-.kyber-brand-saber {
+.kyber-brand-wordmark {
   display: block;
-  width: 0;
-  min-width: 100%;
-  aspect-ratio: 240 / 24;
-  height: auto;
-  overflow: visible;
+  height: 1.5rem;
+  width: auto;
 }
 
-.kyber-brand-word {
-  font-family: 'Orbitron', var(--font-text);
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.08;
-  letter-spacing: 0.03em;
+.kyber-mark-dark {
+  display: none;
+}
+
+.dark .kyber-mark-light {
+  display: none;
+}
+
+.dark .kyber-mark-dark {
+  display: inline;
 }
 
 /* ── Inline code never breaks across lines in docs prose & TOC ──────────────── */

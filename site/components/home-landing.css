@@ -1328,9 +1328,16 @@
 }
 
 .kh-foot-brand {
-  font: 600 0.9375rem/1 'Orbitron', var(--font-text);
-  letter-spacing: 0.04em;
+  display: inline-flex;
+  align-items: center;
   color: var(--color-fd-headings);
+  text-decoration: none;
+}
+
+.kh-foot-wordmark {
+  display: block;
+  height: 1.1875rem;
+  width: auto;
 }
 
 .ml-foot-links {

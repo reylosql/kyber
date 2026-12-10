@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ReactNode } from 'react';
+import { wordmark } from '@/components/wordmark';
 
 const color = {
   page: '#0e0e0e',
@@ -70,24 +71,10 @@ function Card(): ReactNode {
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', width: 120 }}>
-          <svg viewBox="0 0 240 24" width={120} height={12} fill="none">
-            <ellipse cx="11" cy="12" rx="8.5" ry="9.5" fill="#d4d4d8" />
-            <path
-              d="M25 2.5H98C104.5 2.5 108 6.8 108 12C108 17.2 104.5 21.5 98 21.5H25C30.8 19.2 33.8 15.8 33.8 12C33.8 8.2 30.8 4.8 25 2.5Z"
-              fill="#d4d4d8"
-            />
-            <path
-              d="M114.5 2.5H178C184.5 2.5 188 6.8 188 12C188 17.2 184.5 21.5 178 21.5H114.5C120.3 19.2 123.3 15.8 123.3 12C123.3 8.2 120.3 4.8 114.5 2.5Z"
-              fill="#d4d4d8"
-            />
-            <path d="M196 5H210V2.5H238L230.5 7.5H214.5V16.5H226L221.5 21.5H210V19H196V5Z" fill="#d4d4d8" />
-            <rect x="198" y="8.5" width="9" height="7" rx="2.5" fill={color.accent} />
-          </svg>
-          <div style={{ display: 'flex', fontSize: 40, fontWeight: 600, color: color.headings, letterSpacing: '-0.02em', marginTop: 4 }}>
-            Kyber
-          </div>
-        </div>
+        <svg viewBox={wordmark.viewBox} width={216} height={48} fill="none">
+          <path d={wordmark.mark} fill={color.accent} />
+          <path transform={wordmark.wordTransform} d={wordmark.word} fill={color.headings} />
+        </svg>
         <div style={{ display: 'flex', fontFamily: 'Geist Mono', fontSize: 22, color: color.muted }}>
           kybersql.dev
         </div>
