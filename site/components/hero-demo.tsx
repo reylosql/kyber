@@ -1,10 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+
+type EventType =
+  | 'drag_started'
+  | 'cursor_moved'
+  | 'drag_ended'
+  | 'color_changed'
+  | 'width_changed'
+  | 'canvas_cleared';
 
 interface DrawEventRow {
   id: number;
-  type: 'drag started' | 'cursor moved' | 'drag ended' | 'color changed' | 'width changed' | 'canvas cleared';
+  type: EventType;
   data: Record<string, number | string>;
-  txid: number;
+  txid?: string;
 }
 
 type ColorName = 'purple' | 'ink' | 'red' | 'orange' | 'green' | 'blue';
@@ -31,6 +39,12 @@ interface StrokeSegment {
   width: number;
 }
 
+const Kw = ({ children }: { children: ReactNode }) => <span className="tk-kw">{children}</span>;
+const Fn = ({ children }: { children: ReactNode }) => <span className="tk-fn">{children}</span>;
+const Str = ({ children }: { children: ReactNode }) => <span className="tk-str">{children}</span>;
+const Ty = ({ children }: { children: ReactNode }) => <span className="tk-ty">{children}</span>;
+const Cm = ({ children }: { children: ReactNode }) => <span className="tk-cm">{children}</span>;
+
 function resolveColor(name: ColorName, dark: boolean): string {
   const entry = COLORS.find((c) => c.name === name) ?? COLORS[0]!;
   return dark ? entry.dark : entry.light;
@@ -42,24 +56,32 @@ function formatData(data: Record<string, number | string>): string {
   return `{ ${entries.map(([k, v]) => `${k}: ${typeof v === 'string' ? `"${v}"` : v}`).join(', ')} }`;
 }
 
-export function HeroDemo() {
+export interface DemoStatus {
+  state: 'connecting' | 'live' | 'offline';
+  pg?: string;
+  kyber?: string;
+}
+
+export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   const segmentsRef = useRef<StrokeSegment[]>([]);
   const penRef = useRef({ x: 0, y: 0, color: 'purple' as ColorName, width: 8, drawing: false });
   const lastMoveRef = useRef(0);
-  const nextIdRef = useRef(1);
-  const nextTxRef = useRef(742);
-  const queueRef = useRef<Array<{ type: DrawEventRow['type']; data: Record<string, number | string> }>>([]);
+  const queueRef = useRef<Array<{ type: EventType; data: Record<string, number | string> }>>([]);
   const sendingRef = useRef(false);
 
   const [color, setColor] = useState<ColorName>('purple');
   const [width, setWidth] = useState<number>(8);
+  const [tab, setTab] = useState<'terminal' | 'watch' | 'query'>('terminal');
   const [events, setEvents] = useState<DrawEventRow[]>([]);
-  const [totalEvents, setTotalEvents] = useState(0);
   const [hasDrawn, setHasDrawn] = useState(false);
   const [isDark, setIsDark] = useState(true);
-  const [liveConnected, setLiveConnected] = useState(false);
+  const [status, setStatus] = useState<DemoStatus>({ state: 'connecting' });
+
+  const demoApi =
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
+    '/api/demo';
 
   // Track dark/light theme changes so ink and purple strokes re-render cleanly.
   useEffect(() => {
@@ -70,7 +92,6 @@ export function HeroDemo() {
     return () => obs.disconnect();
   }, []);
 
-  // Redraw strokes on resize or theme switch.
   const redraw = (dark: boolean) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -106,67 +127,69 @@ export function HeroDemo() {
     return () => ro.disconnect();
   }, []);
 
-  // Optional real Postgres + Kyber SSE backend (active only when configured via VITE_DEMO_API).
-  const demoApi = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API;
-
+  // Connect to the real Postgres + kyber backend. Never simulate fake events in the browser.
   useEffect(() => {
-    if (!demoApi) return;
-    const es = new EventSource(`${demoApi.replace(/\/$/, '')}/stream`);
-    es.onopen = () => setLiveConnected(true);
-    es.onerror = () => setLiveConnected(false);
+    const update = (next: DemoStatus) => {
+      setStatus(next);
+      onStatus?.(next);
+    };
+
+    const es = new EventSource(`${demoApi}/stream`);
     es.onmessage = (msg) => {
       try {
-        const payload = JSON.parse(msg.data) as { kind?: string; row?: DrawEventRow };
-        if (payload.kind === 'added' && payload.row) {
-          const row = payload.row;
+        const payload = JSON.parse(msg.data) as {
+          kind?: string;
+          pg?: string;
+          kyber?: string;
+          row?: DrawEventRow;
+          txids?: string[];
+        };
+        if (payload.kind === 'status') {
+          update({ state: 'live', pg: payload.pg, kyber: payload.kyber });
+        } else if (payload.kind === 'added' && payload.row) {
+          const row: DrawEventRow = {
+            ...payload.row,
+            txid: payload.txids?.[0],
+          };
           setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), row]);
-          setTotalEvents((n) => n + 1);
         }
       } catch {
-        // ignore malformed SSE frames
+        // ignore malformed frames
       }
+    };
+    es.onerror = () => {
+      update({ state: 'offline' });
     };
     return () => es.close();
   }, [demoApi]);
 
-  // Keep the terminal pinned to the newest event as rows stream in.
   useEffect(() => {
     const el = logRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [events.length]);
+    if (el && tab === 'terminal') el.scrollTop = el.scrollHeight;
+  }, [events.length, tab]);
 
-  const flushRemote = async () => {
-    if (!demoApi || sendingRef.current || queueRef.current.length === 0) return;
+  const flush = async () => {
+    if (sendingRef.current || queueRef.current.length === 0) return;
     sendingRef.current = true;
     const batch = queueRef.current;
     queueRef.current = [];
     try {
-      await fetch(`${demoApi.replace(/\/$/, '')}/events`, {
+      await fetch(`${demoApi}/events`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ events: batch }),
       });
     } catch {
-      // fall back silently if server is unreachable
+      // handled by EventSource status
     }
     sendingRef.current = false;
-    if (queueRef.current.length > 0) void flushRemote();
+    if (queueRef.current.length > 0) void flush();
   };
 
-  const emit = (type: DrawEventRow['type'], data: Record<string, number | string>) => {
-    if (demoApi && liveConnected) {
-      queueRef.current.push({ type, data });
-      void flushRemote();
-      return;
-    }
-    const row: DrawEventRow = {
-      id: nextIdRef.current++,
-      type,
-      data,
-      txid: nextTxRef.current++,
-    };
-    setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), row]);
-    setTotalEvents((n) => n + 1);
+  const emit = (type: EventType, data: Record<string, number | string>) => {
+    if (status.state !== 'live') return;
+    queueRef.current.push({ type, data });
+    void flush();
   };
 
   const pointOf = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -202,7 +225,7 @@ export function HeroDemo() {
     penRef.current.drawing = true;
     setHasDrawn(true);
     drawSegment(p.x, p.y, p.x, p.y);
-    emit('drag started', { x: p.x, y: p.y });
+    emit('drag_started', { x: p.x, y: p.y });
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -214,7 +237,7 @@ export function HeroDemo() {
     penRef.current.y = p.y;
     if (e.timeStamp - lastMoveRef.current >= MOVE_EVERY_MS) {
       lastMoveRef.current = e.timeStamp;
-      emit('cursor moved', { x: p.x, y: p.y });
+      emit('cursor_moved', { x: p.x, y: p.y });
     }
   };
 
@@ -224,53 +247,36 @@ export function HeroDemo() {
     penRef.current.x = p.x;
     penRef.current.y = p.y;
     penRef.current.drawing = false;
-    emit('drag ended', { x: p.x, y: p.y });
+    emit('drag_ended', { x: p.x, y: p.y });
   };
 
   const pickColor = (next: ColorName) => {
     if (penRef.current.color === next) return;
     penRef.current.color = next;
     setColor(next);
-    emit('color changed', { color: next });
+    emit('color_changed', { color: next });
   };
 
   const pickWidth = (next: number) => {
     if (penRef.current.width === next) return;
     penRef.current.width = next;
     setWidth(next);
-    emit('width changed', { width: next });
+    emit('width_changed', { width: next });
   };
 
   const clearCanvas = () => {
     segmentsRef.current = [];
     redraw(isDark);
     setHasDrawn(false);
-    emit('canvas cleared', {});
+    emit('canvas_cleared', {});
   };
 
   const activeHex = resolveColor(color, isDark);
 
   return (
     <div className="kd-win kd-draw-win">
-      <div className="kd-bar">
-        <div className="kd-bar-flow">
-          <span>Canvas</span>
-          <span className="kd-arrow" aria-hidden="true">→</span>
-          <code>INSERT INTO events</code>
-          <span className="kd-arrow" aria-hidden="true">→</span>
-          <code>sql.watch</code>
-        </div>
-        <div className="kd-bar-right">
-          <span className="kd-live-state" data-live={liveConnected || undefined}>
-            <i className="kd-dot" aria-hidden="true" />
-            {liveConnected ? 'Live Postgres · shared' : 'Interactive preview'}
-          </span>
-          <span className="kd-count">{totalEvents} {totalEvents === 1 ? 'event' : 'events'}</span>
-        </div>
-      </div>
-
       <div className="kd-draw-grid">
-        {/* Left pane: minimalist drawing canvas matching kyber-draw */}
+        {/* Left pane: minimalist drawing canvas */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-draw-bar">
             <div className="kd-draw-group" role="group" aria-label="Pen color">
@@ -331,37 +337,102 @@ export function HeroDemo() {
           </div>
         </section>
 
-        {/* Right pane: live watch.ts terminal stream */}
-        <section className="kd-col kd-col-events kd-draw-term" aria-label="Live watch.ts output">
-          <div className="kd-col-head">
-            <span className="kd-col-title">watch.ts</span>
-            <code className="kd-col-sub">select type, data from events order by id</code>
+        {/* Right pane: 3 clean tabs — Terminal | watch.ts | query.sql */}
+        <section className="kd-col kd-col-events kd-draw-term" aria-label="Live Postgres stream">
+          <div className="kd-term-tabs" role="tablist" aria-label="Demo view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'terminal'}
+              data-state={tab === 'terminal' ? 'active' : undefined}
+              onClick={() => setTab('terminal')}
+            >
+              Terminal
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'watch'}
+              data-state={tab === 'watch' ? 'active' : undefined}
+              onClick={() => setTab('watch')}
+            >
+              watch.ts
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'query'}
+              data-state={tab === 'query' ? 'active' : undefined}
+              onClick={() => setTab('query')}
+            >
+              query.sql
+            </button>
           </div>
-          <div ref={logRef} className="kd-col-body kd-draw-log" aria-live="polite">
-            <div className="kd-term-cmd">
-              <span className="tk-dim">$</span> node watch.ts
-            </div>
-            {events.length === 0 ? (
-              <div className="kd-empty">
-                Move or draw on the canvas to watch <code>added</code> row events stream in as commits land.
+
+          {tab === 'terminal' && (
+            <div ref={logRef} className="kd-draw-log" aria-live="polite">
+              <div className="kd-term-cmd">
+                <span className="tk-dim">$</span> node watch.ts
               </div>
-            ) : (
-              <ol className="kd-draw-lines">
-                {events.map((ev) => (
-                  <li key={ev.id} className="kd-draw-line">
-                    <span className="kd-kind" data-kind="added">added</span>
-                    <span className="kd-ev-type" data-accent={ev.type !== 'cursor moved' || undefined}>
-                      {ev.type}
-                    </span>
-                    <span className="kd-ev-data">{formatData(ev.data)}</span>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </div>
-          <div className="kd-col-foot kd-draw-foot">
-            <span>for await (const e of live) console.log(e.kind, e.row.type, e.row.data)</span>
-          </div>
+              {status.state === 'offline' ? (
+                <div className="kd-empty">
+                  Live Postgres demo backend is offline. Start <code>node site/server/demo.ts</code> against a Postgres
+                  database with <code>CREATE EXTENSION kyber</code> to stream real commits.
+                </div>
+              ) : events.length === 0 ? (
+                <div className="kd-empty">
+                  Draw on the canvas to watch committed rows stream from Postgres.
+                </div>
+              ) : (
+                <ol className="kd-draw-lines">
+                  {events.map((ev) => (
+                    <li key={ev.id} className="kd-draw-line">
+                      <span className="kd-kind" data-kind="added">added</span>
+                      <span className="kd-ev-type" data-accent={ev.type !== 'cursor_moved' || undefined}>
+                        {ev.type}
+                      </span>
+                      <span className="kd-ev-data">{formatData(ev.data)}</span>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          )}
+
+          {tab === 'watch' && (
+            <div className="kd-draw-code">
+              <pre className="kh-code">
+                <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+                {'\n'}
+                <Kw>const</Kw> sql = <Fn>postgres</Fn>(process.env.DATABASE_URL!);{'\n'}
+                <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn><Str>`</Str>{'\n'}
+                <Str>  select id, type, data from demo_draw_events order by id</Str>{'\n'}
+                <Str>`</Str>;{'\n'}
+                {'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> live) {'{'}{'\n'}
+                {'  '}console.<Fn>log</Fn>(e.kind, e.row.type, e.row.data);{'\n'}
+                {'}'}
+              </pre>
+            </div>
+          )}
+
+          {tab === 'query' && (
+            <div className="kd-draw-code">
+              <pre className="kh-code">
+                <Cm>-- table written by the canvas</Cm>{'\n'}
+                <Kw>create table</Kw> demo_draw_events ({'\n'}
+                {'  '}id   <Ty>bigint</Ty> <Kw>generated always as identity primary key</Kw>,{'\n'}
+                {'  '}type <Ty>text</Ty> <Kw>not null</Kw>,{'\n'}
+                {'  '}data <Ty>jsonb</Ty> <Kw>not null</Kw>{'\n'}
+                );{'\n'}
+                {'\n'}
+                <Cm>-- live query watched inside Postgres</Cm>{'\n'}
+                <Kw>select</Kw> id, type, data{'\n'}
+                <Kw>from</Kw> demo_draw_events{'\n'}
+                <Kw>order by</Kw> id;
+              </pre>
+            </div>
+          )}
         </section>
       </div>
     </div>

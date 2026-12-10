@@ -2,7 +2,7 @@
  * Shared multi-visitor live drawing demo server for Kyber's homepage.
  *
  * Connects to a real Postgres database with `CREATE EXTENSION kyber`, writes every canvas
- * event into `demo_draw_events`, watches `select id, type, data from demo_draw_events order by id`
+ * action into `demo_draw_events`, watches `select id, type, data from demo_draw_events order by id`
  * via `kybersql`, and fans committed `RowEvent`s out over SSE (`/api/demo/stream`).
  *
  * Usage:
@@ -26,16 +26,17 @@ if (!DATABASE_URL) {
 const PORT = Number(process.env.DEMO_PORT ?? 3415);
 const HOST = process.env.DEMO_HOST ?? '127.0.0.1';
 const ALLOWED_TYPES = new Set([
-  'drag started',
-  'cursor moved',
-  'drag ended',
-  'color changed',
-  'width changed',
-  'canvas cleared',
+  'drag_started',
+  'cursor_moved',
+  'drag_ended',
+  'color_changed',
+  'width_changed',
+  'canvas_cleared',
 ]);
 
 const sql = postgres(DATABASE_URL, { max: 8 });
 const clients = new Set<http.ServerResponse>();
+let serverInfo = { pg: '', kyber: '' };
 
 function broadcast(payload: unknown) {
   const line = `data: ${JSON.stringify(payload)}\n\n`;
@@ -58,6 +59,10 @@ async function setup() {
       at timestamptz NOT NULL DEFAULT clock_timestamp()
     )
   `);
+  const [row] = await sql<{ pg: string; kyber: string }[]>`
+    select split_part(current_setting('server_version'), ' ', 1) as pg, kyber.version() as kyber
+  `;
+  if (row) serverInfo = { pg: row.pg, kyber: row.kyber };
 }
 
 async function startWatch() {
@@ -106,13 +111,19 @@ async function main() {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/demo/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, ...serverInfo }));
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/demo/stream') {
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       });
-      res.write(': connected\n\n');
+      res.write(`data: ${JSON.stringify({ kind: 'status', ...serverInfo })}\n\n`);
       clients.add(res);
       req.on('close', () => clients.delete(res));
       return;
@@ -142,7 +153,7 @@ async function main() {
   });
 
   server.listen(PORT, HOST, () => {
-    console.log(`Kyber drawing demo server listening on http://${HOST}:${PORT}`);
+    console.log(`Kyber drawing demo server listening on http://${HOST}:${PORT} (Postgres ${serverInfo.pg}, kyber ${serverInfo.kyber})`);
   });
 }
 

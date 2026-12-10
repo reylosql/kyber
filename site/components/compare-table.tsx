@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { Wordmark } from './wordmark';
 
 type Cell = true | { ok: true; note: string } | { ok: false; note: string };
@@ -29,17 +28,31 @@ const TOOLS: ToolCol[] = [
 
 const ROWS: FeatureRow[] = [
   {
-    label: 'Push-driven (no polling)',
+    label: 'No polling',
     cells: {
       kyber: true,
       polling: { ok: false, note: 'Refetches the whole query on a timer.' },
       notify: true,
       supabase: true,
       neon: true,
+      electric: { ok: false, note: 'Clients long-poll HTTP shape logs from the Electric service.' },
+      zero: { ok: true, note: 'Reads Postgres WAL into zero-cache and pushes diffs over WebSocket.' },
+      convex: true,
+      hasura: { ok: false, note: 'Polls Postgres on a timer (every second by default).' },
+    },
+  },
+  {
+    label: 'No manual triggers',
+    cells: {
+      kyber: true,
+      polling: true,
+      notify: { ok: false, note: 'Requires manual triggers and pg_notify calls on every watched table.' },
+      supabase: true,
+      neon: true,
       electric: true,
       zero: true,
       convex: true,
-      hasura: { ok: false, note: 'Polls Postgres on a timer (every second by default).' },
+      hasura: true,
     },
   },
   {
@@ -47,27 +60,13 @@ const ROWS: FeatureRow[] = [
     cells: {
       kyber: true,
       polling: true,
-      notify: { ok: true, note: 'Your app decides which SQL to rerun on each signal.' },
+      notify: { ok: true, note: 'App code decides which SQL to rerun on each signal.' },
       supabase: { ok: false, note: 'Limited to single-table column filters combined by AND.' },
       neon: { ok: true, note: 'Read-only, deterministic SQL queries.' },
       electric: { ok: false, note: 'Single-table shapes with a WHERE clause; joins run client-side.' },
       zero: { ok: false, note: 'Queries are written in ZQL rather than SQL.' },
       convex: { ok: false, note: 'Queries are TypeScript functions over Convex’s own database.' },
       hasura: { ok: false, note: 'Queries are written in GraphQL.' },
-    },
-  },
-  {
-    label: 'Automatic invalidation',
-    cells: {
-      kyber: true,
-      polling: true,
-      notify: { ok: false, note: 'Requires manual triggers, pg_notify calls, and app-side invalidation.' },
-      supabase: true,
-      neon: true,
-      electric: true,
-      zero: true,
-      convex: true,
-      hasura: true,
     },
   },
   {
@@ -85,7 +84,7 @@ const ROWS: FeatureRow[] = [
     },
   },
   {
-    label: 'No separate sync service',
+    label: 'Runs inside vanilla Postgres',
     cells: {
       kyber: true,
       polling: true,
@@ -105,25 +104,11 @@ const ROWS: FeatureRow[] = [
       polling: true,
       notify: true,
       supabase: true,
-      neon: { ok: false, note: 'Row-level security is not supported on Neon Realtime yet.' },
+      neon: { ok: false, note: 'Row-level security is not supported on Neon Realtime.' },
       electric: { ok: false, note: 'Access control lives in a proxy you run, not Postgres RLS.' },
-      zero: { ok: false, note: 'Access control lives in your backend endpoints, not Postgres RLS.' },
+      zero: { ok: false, note: 'Access control lives in backend endpoints, not Postgres RLS.' },
       convex: { ok: false, note: 'Access control lives in TypeScript functions, not Postgres.' },
       hasura: { ok: false, note: 'Uses Hasura’s own permission rules.' },
-    },
-  },
-  {
-    label: 'Custom app-layer auth',
-    cells: {
-      kyber: true,
-      polling: true,
-      notify: true,
-      supabase: { ok: false, note: 'Authorization is tied to Supabase JWTs and RLS policies.' },
-      neon: { ok: true, note: 'Your backend seals each query into a capability token.' },
-      electric: { ok: true, note: 'Enforced in your own auth proxy.' },
-      zero: { ok: true, note: 'Enforced in your backend query and mutation endpoints.' },
-      convex: true,
-      hasura: { ok: false, note: 'Auth rules are expressed through Hasura’s permission system.' },
     },
   },
 ];
@@ -145,8 +130,6 @@ function CrossIcon() {
 }
 
 export function CompareTable() {
-  const [activeNote, setActiveNote] = useState<string | null>(null);
-
   return (
     <div className="kh-cmp">
       <div className="kh-cmp-scroll">
@@ -179,54 +162,47 @@ export function CompareTable() {
                 ))}
               </tr>
             </thead>
-          <tbody>
-            {ROWS.map((row) => (
-              <tr key={row.label}>
-                <th scope="row" className="kh-cmp-rowhead">
-                  {row.label}
-                </th>
-                {TOOLS.map((tool) => {
-                  const cell = row.cells[tool.id]!;
-                  const ok = cell === true ? true : cell.ok;
-                  const note = cell === true ? undefined : cell.note;
-                  return (
-                    <td key={tool.id} data-self={tool.self || undefined}>
-                      {note ? (
-                        <button
-                          type="button"
-                          className={`kh-cmp-mark ${ok ? 'is-ok' : 'is-no'} has-note`}
-                          aria-label={`${tool.name}, ${row.label}: ${ok ? 'Yes' : 'No'}. ${note}`}
-                          title={note}
-                          onMouseEnter={() => setActiveNote(`${tool.name} — ${row.label}: ${note}`)}
-                          onMouseLeave={() => setActiveNote(null)}
-                          onFocus={() => setActiveNote(`${tool.name} — ${row.label}: ${note}`)}
-                          onBlur={() => setActiveNote(null)}
-                        >
-                          {ok ? <CheckIcon /> : <CrossIcon />}
-                          <span className="kh-cmp-tip" role="tooltip">
-                            {note}
+            <tbody>
+              {ROWS.map((row) => (
+                <tr key={row.label}>
+                  <th scope="row" className="kh-cmp-rowhead">
+                    {row.label}
+                  </th>
+                  {TOOLS.map((tool) => {
+                    const cell = row.cells[tool.id]!;
+                    const ok = cell === true ? true : cell.ok;
+                    const note = cell === true ? undefined : cell.note;
+                    return (
+                      <td key={tool.id} data-self={tool.self || undefined}>
+                        {note ? (
+                          <button
+                            type="button"
+                            className={`kh-cmp-mark ${ok ? 'is-ok' : 'is-no'} has-note`}
+                            aria-label={`${tool.name}, ${row.label}: ${ok ? 'Yes' : 'No'}. ${note}`}
+                          >
+                            {ok ? <CheckIcon /> : <CrossIcon />}
+                            <span className="kh-cmp-tip" role="tooltip">
+                              {note}
+                            </span>
+                          </button>
+                        ) : (
+                          <span
+                            className={`kh-cmp-mark ${ok ? 'is-ok' : 'is-no'}`}
+                            aria-label={`${tool.name}, ${row.label}: ${ok ? 'Yes' : 'No'}`}
+                          >
+                            {ok ? <CheckIcon /> : <CrossIcon />}
                           </span>
-                        </button>
-                      ) : (
-                        <span
-                          className={`kh-cmp-mark ${ok ? 'is-ok' : 'is-no'}`}
-                          aria-label={`${tool.name}, ${row.label}: ${ok ? 'Yes' : 'No'}`}
-                        >
-                          {ok ? <CheckIcon /> : <CrossIcon />}
-                        </span>
-                      )}
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
+                        )}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
       </div>
-      <div className="kh-cmp-caption" aria-live="polite">
-        {activeNote ?? 'Hover any × to see why.'}
-      </div>
+      <div className="kh-cmp-caption">Hover any × to see why.</div>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Brand } from './brand';
 import { CompareTable } from './compare-table';
-import { HeroDemo } from './hero-demo';
+import { HeroDemo, type DemoStatus } from './hero-demo';
 import { Wordmark } from './wordmark';
 import site from '@/docs.config';
 import { KYBER_AGENT_PROMPT } from '@/lib/agent-prompt';
@@ -27,19 +27,6 @@ function GitHubIcon() {
   return (
     <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
       <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-    </svg>
-  );
-}
-
-function CopyIcon({ done }: { done: boolean }) {
-  return done ? (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <path d="M3 8.5l3.2 3.2L13 4.8" />
-    </svg>
-  ) : (
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <rect x="5.25" y="5.25" width="8.5" height="8.5" rx="1.75" />
-      <path d="M10.75 5.25v-1.5a1.5 1.5 0 0 0-1.5-1.5h-5.5a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5h1.5" />
     </svg>
   );
 }
@@ -139,9 +126,7 @@ function Nav() {
 }
 
 function InstallRow({ centered = false }: { centered?: boolean }) {
-  const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedAgent, setCopiedAgent] = useState(false);
-  const command = 'CREATE EXTENSION kyber;';
 
   return (
     <div className={`ml-install kh-install${centered ? ' ml-centered' : ''}`}>
@@ -149,19 +134,7 @@ function InstallRow({ centered = false }: { centered?: boolean }) {
         <div className="ml-box">
           <div className="ml-cmd">
             <span className="ml-dollar">=#</span>
-            <span>{command}</span>
-            <button
-              type="button"
-              className="ml-copybtn"
-              aria-label="Copy SQL command"
-              onClick={() => {
-                void navigator.clipboard.writeText(command);
-                setCopiedCmd(true);
-                setTimeout(() => setCopiedCmd(false), 1400);
-              }}
-            >
-              <CopyIcon done={copiedCmd} />
-            </button>
+            <span>CREATE EXTENSION kyber;</span>
           </div>
         </div>
         <a className="ml-docs ml-docs-primary" href="/docs">
@@ -194,7 +167,7 @@ function InstallRow({ centered = false }: { centered?: boolean }) {
 
 function Hero() {
   const [heroTab, setHeroTab] = useState<'sql' | 'reylo'>('sql');
-  const [showQueryPop, setShowQueryPop] = useState(false);
+  const [activePop, setActivePop] = useState<'event' | 'query' | null>(null);
 
   return (
     <header className="ml-hero kh-hero-split">
@@ -208,7 +181,7 @@ function Hero() {
         <InstallRow />
       </div>
 
-      {/* Twin overlapping dark windows with subtle SQL / Reylo switcher; hovering `listTodos` previews its SQL */}
+      {/* Twin overlapping dark windows with subtle SQL / Reylo switcher; hovering `event` reveals its discriminated union */}
       <div className="ml-hero-visual kh-hero-pair">
         <div className="ml-pair">
           <div className="ml-win ml-editor">
@@ -240,7 +213,7 @@ function Hero() {
                   data-state={heroTab === 'sql' ? 'active' : undefined}
                   onClick={() => {
                     setHeroTab('sql');
-                    setShowQueryPop(false);
+                    setActivePop(null);
                   }}
                 >
                   SQL
@@ -249,7 +222,10 @@ function Hero() {
                   type="button"
                   aria-pressed={heroTab === 'reylo'}
                   data-state={heroTab === 'reylo' ? 'active' : undefined}
-                  onClick={() => setHeroTab('reylo')}
+                  onClick={() => {
+                    setHeroTab('reylo');
+                    setActivePop(null);
+                  }}
                 >
                   Reylo
                 </button>
@@ -266,7 +242,20 @@ function Hero() {
                 <Str>  where owner = </Str>${'{'}owner{'}'}<Str> order by id</Str>{'\n'}
                 <Str>`</Str>;{'\n'}
                 {'\n'}
-                <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
+                <Cm>{'//               👇 hover to see the type'}</Cm>{'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw>{' '}
+                <span
+                  className="kh-ref kh-sym"
+                  tabIndex={0}
+                  aria-label="event: hover to inspect discriminated union type"
+                  onMouseEnter={() => setActivePop('event')}
+                  onMouseLeave={() => setActivePop((p) => (p === 'event' ? null : p))}
+                  onFocus={() => setActivePop('event')}
+                  onBlur={() => setActivePop((p) => (p === 'event' ? null : p))}
+                >
+                  event
+                </span>{' '}
+                <Kw>of</Kw> live) {'{'}{'\n'}
                 {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
                 {'}'}
               </pre>
@@ -281,31 +270,46 @@ function Hero() {
                   className="kh-ref"
                   tabIndex={0}
                   aria-label="listTodos: preview imported SQL"
-                  onMouseEnter={() => setShowQueryPop(true)}
-                  onMouseLeave={() => setShowQueryPop(false)}
-                  onFocus={() => setShowQueryPop(true)}
-                  onBlur={() => setShowQueryPop(false)}
+                  onMouseEnter={() => setActivePop('query')}
+                  onMouseLeave={() => setActivePop((p) => (p === 'query' ? null : p))}
+                  onFocus={() => setActivePop('query')}
+                  onBlur={() => setActivePop((p) => (p === 'query' ? null : p))}
                 >
                   listTodos
                 </span>
                 , {'{'} owner {'}'});{'\n'}
                 {'\n'}
-                <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
+                <Cm>{'//               👇 hover to see the type'}</Cm>{'\n'}
+                <Kw>for await</Kw> (<Kw>const</Kw>{' '}
+                <span
+                  className="kh-ref kh-sym"
+                  tabIndex={0}
+                  aria-label="event: hover to inspect discriminated union type"
+                  onMouseEnter={() => setActivePop('event')}
+                  onMouseLeave={() => setActivePop((p) => (p === 'event' ? null : p))}
+                  onFocus={() => setActivePop('event')}
+                  onBlur={() => setActivePop((p) => (p === 'event' ? null : p))}
+                >
+                  event
+                </span>{' '}
+                <Kw>of</Kw> live) {'{'}{'\n'}
                 {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
                 {'}'}
               </pre>
             )}
 
-            {heroTab === 'reylo' && showQueryPop ? (
-              <div className="kh-hover kh-sql-pop" role="tooltip">
+            {activePop === 'query' && heroTab === 'reylo' && (
+              <div className="kh-hover kh-hover-float" role="tooltip">
                 <pre className="kh-code">
                   <Cm>-- list_todos.sql</Cm>{'\n'}
                   <Kw>select</Kw> id, title, done <Kw>from</Kw> todos{'\n'}
                   <Kw>where</Kw> owner = :owner <Kw>order by</Kw> id
                 </pre>
               </div>
-            ) : (
-              <div className="kh-hover" aria-hidden="true">
+            )}
+
+            {activePop === 'event' && (
+              <div className="kh-hover kh-hover-float" role="tooltip">
                 <pre className="kh-code">
                   <Kw>const</Kw> event:{'\n'}
                   {'  '}| {'{'} kind: <Str>&quot;added&quot;</Str>; row: <Ty>Todo</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
@@ -350,29 +354,74 @@ function Row({
   );
 }
 
-/* ── Row 01: Clean `for await` narrowing without synthetic badges ── */
-function TypedEventsVisual() {
+/* ── Row 01: Pure Postgres SELECT examples (joins, aggregates, CTEs, window functions) ── */
+function SelectQueriesVisual() {
+  const [tab, setTab] = useState<'joins' | 'aggregates' | 'ctes' | 'window'>('joins');
+
   return (
     <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
-        stream.ts
+        queries.sql
       </div>
-      <pre className="kh-code kh-pad">
-        <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) {'{'}{'\n'}
-        {'  '}<Kw>switch</Kw> (event.kind) {'{'}{'\n'}
-        {'    '}<Kw>case</Kw> <Str>&quot;added&quot;</Str>:{'\n'}
-        {'      '}console.<Fn>log</Fn>(<Str>&quot;added&quot;</Str>, event.newIndex, event.row);{'\n'}
-        {'      '}<Kw>break</Kw>;{'\n'}
-        {'    '}<Kw>case</Kw> <Str>&quot;changed&quot;</Str>:{'\n'}
-        {'      '}console.<Fn>log</Fn>(<Str>&quot;changed&quot;</Str>, event.oldIndex, event.newIndex, event.row);{'\n'}
-        {'      '}<Kw>break</Kw>;{'\n'}
-        {'    '}<Kw>case</Kw> <Str>&quot;removed&quot;</Str>:{'\n'}
-        {'      '}console.<Fn>log</Fn>(<Str>&quot;removed&quot;</Str>, event.oldIndex, event.row);{'\n'}
-        {'      '}<Kw>break</Kw>;{'\n'}
-        {'  '}{'}'}{'\n'}
-        {'}'}
-      </pre>
+      <div className="ml-tabs" role="group" aria-label="SQL query examples">
+        <button type="button" className={tab === 'joins' ? 'on' : undefined} aria-pressed={tab === 'joins'} onClick={() => setTab('joins')}>
+          Joins
+        </button>
+        <button type="button" className={tab === 'aggregates' ? 'on' : undefined} aria-pressed={tab === 'aggregates'} onClick={() => setTab('aggregates')}>
+          Aggregates
+        </button>
+        <button type="button" className={tab === 'ctes' ? 'on' : undefined} aria-pressed={tab === 'ctes'} onClick={() => setTab('ctes')}>
+          CTEs
+        </button>
+        <button type="button" className={tab === 'window' ? 'on' : undefined} aria-pressed={tab === 'window'} onClick={() => setTab('window')}>
+          Window
+        </button>
+      </div>
+      {tab === 'joins' && (
+        <pre className="kh-code kh-pad">
+          <Kw>select</Kw> o.id, c.name, o.status, o.total{'\n'}
+          <Kw>from</Kw> orders o{'\n'}
+          <Kw>join</Kw> customers c <Kw>on</Kw> c.id = o.customer_id{'\n'}
+          <Kw>where</Kw> o.org_id = $1{'\n'}
+          <Kw>order by</Kw> o.created_at <Kw>desc</Kw>, o.id{'\n'}
+          <Kw>limit</Kw> 25;
+        </pre>
+      )}
+      {tab === 'aggregates' && (
+        <pre className="kh-code kh-pad">
+          <Kw>select</Kw> status,{'\n'}
+          {'  '}<Fn>count</Fn>(*) <Kw>as</Kw> orders,{'\n'}
+          {'  '}<Fn>sum</Fn>(total) <Kw>as</Kw> revenue{'\n'}
+          <Kw>from</Kw> orders{'\n'}
+          <Kw>where</Kw> org_id = $1{'\n'}
+          <Kw>group by</Kw> status{'\n'}
+          <Kw>order by</Kw> status;
+        </pre>
+      )}
+      {tab === 'ctes' && (
+        <pre className="kh-code kh-pad">
+          <Kw>with</Kw> open_tasks <Kw>as</Kw> ({'\n'}
+          {'  '}<Kw>select</Kw> user_id, <Fn>count</Fn>(*) <Kw>as</Kw> open{'\n'}
+          {'  '}<Kw>from</Kw> tasks <Kw>where not</Kw> done{'\n'}
+          {'  '}<Kw>group by</Kw> user_id{'\n'}
+          ){'\n'}
+          <Kw>select</Kw> u.id, u.name, <Fn>coalesce</Fn>(t.open, 0) <Kw>as</Kw> open{'\n'}
+          <Kw>from</Kw> users u{'\n'}
+          <Kw>left join</Kw> open_tasks t <Kw>on</Kw> t.user_id = u.id{'\n'}
+          <Kw>where</Kw> u.team_id = $1 <Kw>order by</Kw> u.id;
+        </pre>
+      )}
+      {tab === 'window' && (
+        <pre className="kh-code kh-pad">
+          <Kw>select</Kw> id, player, score,{'\n'}
+          {'  '}<Fn>rank</Fn>() <Kw>over</Kw> (<Kw>order by</Kw> score <Kw>desc</Kw>) <Kw>as</Kw> place{'\n'}
+          <Kw>from</Kw> scores{'\n'}
+          <Kw>where</Kw> season_id = $1{'\n'}
+          <Kw>order by</Kw> score <Kw>desc</Kw>, id{'\n'}
+          <Kw>limit</Kw> 50;
+        </pre>
+      )}
     </div>
   );
 }
@@ -405,7 +454,7 @@ function WalMatcherVisual() {
   );
 }
 
-/* ── Row 03: Postgres roles and RLS ── */
+/* ── Row 03: Postgres roles and RLS (pure SQL) ── */
 function RlsVisual() {
   return (
     <div className="ml-pair kh-rls-pair">
@@ -424,45 +473,57 @@ function RlsVisual() {
       <div className="ml-win ml-under">
         <div className="ml-bar">
           <FileIcon />
-          session.ts
+          subscribe.sql
         </div>
         <pre className="kh-code">
-          <Kw>const</Kw> user = sql.<Fn>as</Fn>({'{'} {'\n'}
-          {'  '}role: <Str>&quot;authenticated&quot;</Str>,{'\n'}
-          {'  '}settings: {'{'} <Str>&quot;app.user&quot;</Str>: session.sub {'}'},{'\n'}
-          {'}'});{'\n'}
-          {'\n'}
-          <Kw>await using</Kw> live = <Kw>await</Kw> user.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
-          <Str>  select id, title from todos order by id</Str>{'\n'}
-          <Str>`</Str>;{'\n'}
-          {'\n'}
-          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) console.<Fn>log</Fn>(event.kind, event.row);
+          <Cm>-- reruns inside Postgres as this role and session setting</Cm>{'\n'}
+          <Kw>select</Kw> id, epoch, lease <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
+          {'  '}channel  =&gt; 1,{'\n'}
+          {'  '}query    =&gt; <Str>&apos;select id, title from todos order by id&apos;</Str>,{'\n'}
+          {'  '}settings =&gt; <Kw>array</Kw>[<Str>&apos;app.user&apos;</Str>, <Str>&apos;ada&apos;</Str>],{'\n'}
+          {'  '}as_role  =&gt; <Str>&apos;authenticated&apos;</Str>::<Ty>regrole</Ty>{'\n'}
+          );
         </pre>
       </div>
     </div>
   );
 }
 
-/* ── Row 04: Drop-in postgres.js 4.1, Reylo .sql, and Replicas ── */
+/* ── Row 04: Open SQL protocol + first-party kybersql driver + replicas ── */
 function DriverVisual() {
-  const [tab, setTab] = useState<'swap' | 'reylo' | 'replicas'>('swap');
+  const [tab, setTab] = useState<'protocol' | 'swap' | 'replicas'>('protocol');
   return (
     <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
-        {tab === 'swap' ? 'db.ts' : tab === 'reylo' ? 'app.ts' : 'client.ts'}
+        {tab === 'protocol' ? 'protocol.sql' : tab === 'swap' ? 'db.ts' : 'client.ts'}
       </div>
-      <div className="ml-tabs" role="group" aria-label="Driver usage">
+      <div className="ml-tabs" role="group" aria-label="Client interface">
+        <button type="button" className={tab === 'protocol' ? 'on' : undefined} aria-pressed={tab === 'protocol'} onClick={() => setTab('protocol')}>
+          SQL protocol
+        </button>
         <button type="button" className={tab === 'swap' ? 'on' : undefined} aria-pressed={tab === 'swap'} onClick={() => setTab('swap')}>
           postgres.js swap
-        </button>
-        <button type="button" className={tab === 'reylo' ? 'on' : undefined} aria-pressed={tab === 'reylo'} onClick={() => setTab('reylo')}>
-          Reylo .sql
         </button>
         <button type="button" className={tab === 'replicas' ? 'on' : undefined} aria-pressed={tab === 'replicas'} onClick={() => setTab('replicas')}>
           Replicas &amp; standby
         </button>
       </div>
+      {tab === 'protocol' && (
+        <pre className="kh-code kh-pad">
+          <Cm>-- 1. subscribe from any Postgres client</Cm>{'\n'}
+          <Kw>select</Kw> id, epoch <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
+          {'  '}1, <Str>&apos;select id, title from todos where owner = $1 order by id&apos;</Str>,{'\n'}
+          {'  '}<Kw>array</Kw>[<Str>&apos;ada&apos;</Str>]{'\n'}
+          );{'\n'}
+          {'\n'}
+          <Cm>-- 2. wait for committed row diffs</Cm>{'\n'}
+          <Kw>select</Kw> seq, sub, body <Kw>from</Kw> kyber.<Fn>next</Fn>(1, 0, 5000, epoch);{'\n'}
+          {'\n'}
+          <Cm>-- 3. unsubscribe when done</Cm>{'\n'}
+          <Kw>select</Kw> kyber.<Fn>unsubscribe</Fn>(id);
+        </pre>
+      )}
       {tab === 'swap' && (
         <pre className="ml-code kh-diff">
           <span className="ml-l ml-del" data-g="-">
@@ -489,19 +550,6 @@ function DriverVisual() {
           <span className="ml-l ml-add" data-g="+">
             <Str>`</Str>;
           </span>
-        </pre>
-      )}
-      {tab === 'reylo' && (
-        <pre className="kh-code kh-pad">
-          <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
-          <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./queries/list_todos.sql&quot;</Str>;{'\n'}
-          {'\n'}
-          <Cm>{'// row type and primary key inferred directly from Postgres'}</Cm>{'\n'}
-          <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>(listTodos, {'{'} owner: <Str>&quot;ada&quot;</Str> {'}'});{'\n'}
-          {'\n'}
-          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) {'{'}{'\n'}
-          {'  '}<Kw>if</Kw> (event.kind === <Str>&quot;added&quot;</Str>) console.<Fn>log</Fn>(event.row.title);{'\n'}
-          {'}'}
         </pre>
       )}
       {tab === 'replicas' && (
@@ -551,6 +599,8 @@ function Foot() {
 }
 
 export function HomeLanding() {
+  const [demoStatus, setDemoStatus] = useState<DemoStatus>({ state: 'connecting' });
+
   return (
     <div className="ml kh">
       <Nav />
@@ -558,43 +608,49 @@ export function HomeLanding() {
 
       <section id="demo" className="kh-demo-section" aria-labelledby="demo-heading">
         <header className="kh-demo-head">
-          <h2 id="demo-heading">Try it live</h2>
-          <p>
-            Draw on the canvas to insert rows into Postgres. Every stroke, color, and width change streams out of{' '}
-            <code>sql.watch</code>.
-          </p>
+          <div className="kh-demo-title-row">
+            <h2 id="demo-heading">Try it live</h2>
+            <span className="kh-demo-status" data-state={demoStatus.state}>
+              <i className="kd-dot" aria-hidden="true" />
+              {demoStatus.state === 'live'
+                ? `Postgres ${demoStatus.pg ?? ''} · kyber ${demoStatus.kyber ?? ''}`.trim()
+                : demoStatus.state === 'connecting'
+                  ? 'Connecting to Postgres…'
+                  : 'Demo backend offline'}
+            </span>
+          </div>
+          <p>Draw on the canvas to commit rows to Postgres.</p>
         </header>
-        <HeroDemo />
+        <HeroDemo onStatus={setDemoStatus} />
       </section>
 
       <div className="kh-rows">
-        <Row n={1} title="Works with any SELECT" visual={<TypedEventsVisual />}>
+        <Row n={1} title="Works with any SELECT" visual={<SelectQueriesVisual />}>
           <p>
-            Watch joins, aggregates, CTEs, and window functions on vanilla Postgres with standard{' '}
-            <code>for await</code> iteration. Narrow on <code>event.kind</code> for typed rows, prior snapshots,
-            indices, and transaction IDs.
+            Watch joins, aggregates, CTEs, and window functions on vanilla Postgres. Every commit that changes the
+            result pushes minimal <code>added</code>, <code>changed</code>, and <code>removed</code> row events.
           </p>
         </Row>
 
         <Row n={2} title="Smart invalidation, not polling" visual={<WalMatcherVisual />} flip>
           <p>
-            The <code>kyber</code> C extension runs inside vanilla Postgres 14–19, recording every B-tree scan range a
-            query reads and matching committed WAL tuples in-process. Commits outside the range never rerun the query.
+            The <code>kyber</code> C extension runs inside vanilla Postgres 14–19. It records every B-tree scan range a
+            query reads and matches committed WAL tuples in-process, so unrelated writes never rerun the query.
           </p>
         </Row>
 
         <Row n={3} title="Plays nice with RLS" visual={<RlsVisual />}>
           <p>
-            Pass any role and session settings to <code>sql.as()</code>. Row-level security policies run inside vanilla
-            Postgres on every rerun, and subscribers sharing an identity share one worker run.
+            Row-level security policies run inside vanilla Postgres on every rerun. Subscribers sharing a role and
+            session settings share one worker run.
           </p>
         </Row>
 
-        <Row n={4} title="First-party TypeScript driver" visual={<DriverVisual />} flip>
+        <Row n={4} title="Open SQL protocol, first-party driver" visual={<DriverVisual />} flip>
           <p>
-            <code>kybersql</code> is a drop-in <code>postgres.js</code> 4.1 driver — swap one import to keep existing
-            queries and transactions, run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports,
-            route reads to LSN-synced replicas, or offload live reruns to a physical standby.
+            Any Postgres client can subscribe through three plain SQL functions. For JavaScript and TypeScript,{' '}
+            <code>kybersql</code> drops in for <code>postgres.js</code> 4.1 with live queries,{' '}
+            <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, and LSN-synced read replicas.
           </p>
         </Row>
       </div>

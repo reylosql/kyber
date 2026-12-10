@@ -23,7 +23,7 @@ Here is how Kyber compares with polling, built-in notifications, managed realtim
 | `LISTEN`/`NOTIFY` | Push | Signal (8,000-byte cap); app refetches | Any | Any Postgres | Postgres roles/RLS or app auth |
 | Supabase Realtime | Push | Single-table row changes | Column filters | Supabase | Supabase JWTs + RLS |
 | Neon Realtime | Push | Query results | Deterministic SQL | Neon | Sealed capability tokens (no RLS) |
-| Electric | Push | Single-table shapes | `WHERE` + subqueries | External service | Auth proxy |
+| Electric | WAL → HTTP long-poll | Single-table shapes | `WHERE` + subqueries | External service | Auth proxy |
 | Zero | Push | Client-side store | ZQL | External service + SQLite replica | Query/mutation endpoints |
 | Convex | Push | Query results | TypeScript | Convex DB | In functions |
 | Hasura | Timer (polls) | Query results | GraphQL | External service | Hasura permissions |
