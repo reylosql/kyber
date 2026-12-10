@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Wordmark } from './wordmark';
 
 type Cell = true | { ok: true; note: string } | { ok: false; note: string };
 
@@ -149,31 +150,35 @@ export function CompareTable() {
   return (
     <div className="kh-cmp">
       <div className="kh-cmp-scroll">
-        <table className="kh-cmp-tbl">
-          <colgroup>
-            <col className="kh-cmp-col-feature" />
-            {TOOLS.map((tool) => (
-              <col key={tool.id} className="kh-cmp-col-tool" />
-            ))}
-          </colgroup>
-          <thead>
-            <tr>
-              <th className="kh-cmp-feature-col" aria-label="Capability" />
+        <div className="kh-cmp-stage">
+          <div className="kh-cmp-col-frame" aria-hidden="true" />
+          <table className="kh-cmp-tbl">
+            <colgroup>
+              <col className="kh-cmp-col-feature" />
               {TOOLS.map((tool) => (
-                <th key={tool.id} scope="col" data-self={tool.self || undefined}>
-                  {tool.lines ? (
-                    <>
-                      {tool.lines[0]}
-                      <br />
-                      {tool.lines[1]}
-                    </>
-                  ) : (
-                    tool.name
-                  )}
-                </th>
+                <col key={tool.id} className="kh-cmp-col-tool" />
               ))}
-            </tr>
-          </thead>
+            </colgroup>
+            <thead>
+              <tr>
+                <th className="kh-cmp-feature-col" aria-label="Capability" />
+                {TOOLS.map((tool) => (
+                  <th key={tool.id} scope="col" data-self={tool.self || undefined}>
+                    {tool.self ? (
+                      <Wordmark className="kh-cmp-wordmark" />
+                    ) : tool.lines ? (
+                      <>
+                        {tool.lines[0]}
+                        <br />
+                        {tool.lines[1]}
+                      </>
+                    ) : (
+                      tool.name
+                    )}
+                  </th>
+                ))}
+              </tr>
+            </thead>
           <tbody>
             {ROWS.map((row) => (
               <tr key={row.label}>
@@ -215,8 +220,9 @@ export function CompareTable() {
                 })}
               </tr>
             ))}
-          </tbody>
-        </table>
+            </tbody>
+          </table>
+        </div>
       </div>
       <div className="kh-cmp-caption" aria-live="polite">
         {activeNote ?? 'Hover any × to see why.'}

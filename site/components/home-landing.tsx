@@ -115,8 +115,8 @@ function Nav() {
       <Brand />
       <div className="ml-links kh-links">
         <a href="/docs">Docs</a>
-        <a href="/how-it-works" className="kh-nav-hide-sm">
-          How it works
+        <a href="/whitepaper" className="kh-nav-hide-sm">
+          Whitepaper
         </a>
         <a href="#demo">Live demo</a>
         <a href="#compare" className="kh-nav-hide-sm">
@@ -203,7 +203,7 @@ function Hero() {
           <span>Live queries</span> <em>for Postgres</em>
         </h1>
         <p className="ml-lede">
-          Watch any <code>SELECT</code> on self-hosted Postgres 14–19. Commits push typed row events as they land.
+          A Postgres extension that turns any <code>SELECT</code> into a live query. Runs inside vanilla Postgres 14–19 — no sync server, no fork, no polling.
         </p>
         <InstallRow />
       </div>
@@ -267,7 +267,7 @@ function Hero() {
                 <Str>`</Str>;{'\n'}
                 {'\n'}
                 <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
-                {'  '}<Fn>broadcast</Fn>(event);{'\n'}
+                {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
                 {'}'}
               </pre>
             ) : (
@@ -291,7 +291,7 @@ function Hero() {
                 , {'{'} owner {'}'});{'\n'}
                 {'\n'}
                 <Kw>for await</Kw> (<Kw>const</Kw> <span className="kh-sym">event</span> <Kw>of</Kw> live) {'{'}{'\n'}
-                {'  '}<Fn>broadcast</Fn>(event);{'\n'}
+                {'  '}console.<Fn>log</Fn>(event.kind, event.row);{'\n'}
                 {'}'}
               </pre>
             )}
@@ -307,8 +307,14 @@ function Hero() {
             ) : (
               <div className="kh-hover" aria-hidden="true">
                 <pre className="kh-code">
-                  <Kw>const</Kw> event: <Ty>RowEvent</Ty>&lt;<Ty>Todo</Ty>&gt;{'\n'}
-                  <Cm>{heroTab === 'reylo' ? '// row type and key inferred from list_todos.sql' : '// added | changed | removed, with row, index, txids'}</Cm>
+                  <Kw>const</Kw> event:{'\n'}
+                  {'  '}| {'{'} kind: <Str>&quot;added&quot;</Str>; row: <Ty>Todo</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
+                  {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}{'\n'}
+                  {'  '}| {'{'} kind: <Str>&quot;changed&quot;</Str>; row: <Ty>Todo</Ty>; previous: <Ty>Todo</Ty>;{'\n'}
+                  {'      '}oldIndex: <Ty>number</Ty>; newIndex: <Ty>number</Ty>;{'\n'}
+                  {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}{'\n'}
+                  {'  '}| {'{'} kind: <Str>&quot;removed&quot;</Str>; row: <Ty>Todo</Ty>; oldIndex: <Ty>number</Ty>;{'\n'}
+                  {'      '}key?: <Ty>unknown</Ty>; txids: <Ty>string</Ty>[] {'}'}
                 </pre>
               </div>
             )}
@@ -356,13 +362,13 @@ function TypedEventsVisual() {
         <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) {'{'}{'\n'}
         {'  '}<Kw>switch</Kw> (event.kind) {'{'}{'\n'}
         {'    '}<Kw>case</Kw> <Str>&quot;added&quot;</Str>:{'\n'}
-        {'      '}<Fn>insertAt</Fn>(event.newIndex, event.row);{'\n'}
+        {'      '}console.<Fn>log</Fn>(<Str>&quot;added&quot;</Str>, event.newIndex, event.row);{'\n'}
         {'      '}<Kw>break</Kw>;{'\n'}
         {'    '}<Kw>case</Kw> <Str>&quot;changed&quot;</Str>:{'\n'}
-        {'      '}<Fn>patch</Fn>(event.oldIndex, event.newIndex, event.row, event.previous);{'\n'}
+        {'      '}console.<Fn>log</Fn>(<Str>&quot;changed&quot;</Str>, event.oldIndex, event.newIndex, event.row);{'\n'}
         {'      '}<Kw>break</Kw>;{'\n'}
         {'    '}<Kw>case</Kw> <Str>&quot;removed&quot;</Str>:{'\n'}
-        {'      '}<Fn>removeAt</Fn>(event.oldIndex, event.row);{'\n'}
+        {'      '}console.<Fn>log</Fn>(<Str>&quot;removed&quot;</Str>, event.oldIndex, event.row);{'\n'}
         {'      '}<Kw>break</Kw>;{'\n'}
         {'  '}{'}'}{'\n'}
         {'}'}
@@ -430,7 +436,7 @@ function RlsVisual() {
           <Str>  select id, title from todos order by id</Str>{'\n'}
           <Str>`</Str>;{'\n'}
           {'\n'}
-          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) <Fn>send</Fn>(socket, event);
+          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) console.<Fn>log</Fn>(event.kind, event.row);
         </pre>
       </div>
     </div>
@@ -534,7 +540,7 @@ function Foot() {
         <a href="/docs">Docs</a>
         <a href="/docs#setup">Setup</a>
         <a href="/docs#live-queries">Live queries</a>
-        <a href="/docs#how-it-works">How it works</a>
+        <a href="/whitepaper">Whitepaper</a>
         <a href="/docs#production">Production</a>
         <a href={site.repo}>GitHub</a>
         <a href="https://reylo.dev">Reylo</a>
@@ -554,44 +560,51 @@ export function HomeLanding() {
         <header className="kh-demo-head">
           <h2 id="demo-heading">Try it live</h2>
           <p>
-            Edit rows on the left to commit to Postgres. Open a second tab to watch events stream across connections.
+            Draw on the canvas to insert rows into Postgres. Every stroke, color, and width change streams out of{' '}
+            <code>sql.watch</code>.
           </p>
         </header>
         <HeroDemo />
       </section>
 
       <div className="kh-rows">
-        <Row n={1} title="Any SELECT, typed events" visual={<TypedEventsVisual />}>
+        <Row n={1} title="Works with any SELECT" visual={<TypedEventsVisual />}>
           <p>
-            Watch joins, aggregates, CTEs, and window functions with standard <code>for await</code> iteration. Narrow on <code>event.kind</code> for typed rows, prior snapshots, indices, and transaction IDs.
+            Watch joins, aggregates, CTEs, and window functions on vanilla Postgres with standard{' '}
+            <code>for await</code> iteration. Narrow on <code>event.kind</code> for typed rows, prior snapshots,
+            indices, and transaction IDs.
           </p>
         </Row>
 
-        <Row n={2} title="Index-range invalidation" visual={<WalMatcherVisual />} flip>
+        <Row n={2} title="Smart invalidation, not polling" visual={<WalMatcherVisual />} flip>
           <p>
-            The <code>kyber</code> C extension records every B-tree scan range a query reads and matches committed WAL tuples inside Postgres. Commits outside the range never rerun the query.
+            The <code>kyber</code> C extension runs inside vanilla Postgres 14–19, recording every B-tree scan range a
+            query reads and matching committed WAL tuples in-process. Commits outside the range never rerun the query.
           </p>
         </Row>
 
-        <Row n={3} title="Postgres roles and RLS" visual={<RlsVisual />}>
+        <Row n={3} title="Plays nice with RLS" visual={<RlsVisual />}>
           <p>
-            Pass any role and session settings to <code>sql.as()</code>. Row-level security policies run inside Postgres on every rerun, and subscribers sharing an identity share one worker run.
+            Pass any role and session settings to <code>sql.as()</code>. Row-level security policies run inside vanilla
+            Postgres on every rerun, and subscribers sharing an identity share one worker run.
           </p>
         </Row>
 
-        <Row n={4} title="Drop-in postgres.js 4.1" visual={<DriverVisual />} flip>
+        <Row n={4} title="First-party TypeScript driver" visual={<DriverVisual />} flip>
           <p>
-            Swap one import to keep existing queries and transactions, run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, route reads to LSN-synced replicas, or offload live reruns to a physical standby.
+            <code>kybersql</code> is a drop-in <code>postgres.js</code> 4.1 driver — swap one import to keep existing
+            queries and transactions, run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports,
+            route reads to LSN-synced replicas, or offload live reruns to a physical standby.
           </p>
         </Row>
       </div>
 
       <CompareSection />
 
-      <span className="kh-blade" aria-hidden="true" />
+      <div className="kh-cta-sep" aria-hidden="true" />
 
       <section className="ml-end">
-        <h2>Add live queries to Postgres</h2>
+        <h2>Add live queries to vanilla Postgres</h2>
         <InstallRow centered />
       </section>
 

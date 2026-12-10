@@ -6,6 +6,7 @@
   --font-text: 'Geist', 'Geist Fallback';
   --font-code: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
   --font-hand: 'Caveat', 'Caveat Fallback';
+  --font-serif: 'Newsreader', 'Iowan Old Style', Georgia, serif;
 }
 
 /* ── Kyber: neutral greys and two-shade Mace Windu purple ─────────────────────
@@ -105,6 +106,43 @@
   filter:
     drop-shadow(0 0 8px rgb(153 51 255 / 0.68))
     drop-shadow(0 0 20px rgb(153 51 255 / 0.34));
+}
+
+/* ── Refined, restrained typography scale on /docs ─────────────────────────── */
+#nd-page h1 {
+  font-size: 2rem;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.025em;
+}
+
+html #nd-page .prose {
+  font-size: 0.90625rem;
+  line-height: 1.72;
+}
+
+#nd-page .prose .dk-subheader {
+  font-size: 1rem;
+  line-height: 1.55;
+  margin-bottom: 1.75rem;
+}
+
+html #nd-page .prose h2 {
+  font-size: 1.375rem;
+  font-weight: 600;
+  line-height: 1.28;
+  margin-top: 3.5rem;
+}
+
+html #nd-page .prose > h3 {
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.38;
+  margin-top: 2.25rem;
+}
+
+html #nd-page .prose pre {
+  font-size: 0.8125rem;
 }
 
 /* ── Inline code never breaks across lines in docs prose & TOC ──────────────── */

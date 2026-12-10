@@ -1,550 +1,366 @@
-import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
-interface TodoRow {
+interface DrawEventRow {
   id: number;
-  owner: 'ada' | 'bob';
-  title: string;
-  done: boolean;
+  type: 'drag started' | 'cursor moved' | 'drag ended' | 'color changed' | 'width changed' | 'canvas cleared';
+  data: Record<string, number | string>;
+  txid: number;
 }
 
-interface WatchedRow {
-  id: number;
-  title: string;
-  done: boolean;
-}
+type ColorName = 'purple' | 'ink' | 'red' | 'orange' | 'green' | 'blue';
 
-interface DemoEvent {
-  seq: number;
-  kind: 'added' | 'changed' | 'removed' | 'skipped';
-  txids: string[];
-  newIndex?: number;
-  oldIndex?: number;
-  row?: WatchedRow;
-  previous?: WatchedRow;
-  reason?: string;
-  actor?: string;
-}
-
-interface DemoState {
-  mode: 'live' | 'local';
-  visitors: number;
-  table: TodoRow[];
-  watched: WatchedRow[];
-  runCount: number;
-  skipped: number;
-  events: DemoEvent[];
-  lastSql: string;
-  nextId: number;
-  nextTxid: number;
-  nextSeq: number;
-}
-
-const SEED_TABLE: TodoRow[] = [
-  { id: 1, owner: 'ada', title: 'Write the docs', done: false },
-  { id: 2, owner: 'ada', title: 'Index owner column', done: true },
-  { id: 3, owner: 'bob', title: 'Tune shared_buffers', done: false },
+const COLORS: { name: ColorName; label: string; dark: string; light: string }[] = [
+  { name: 'purple', label: 'Purple', dark: '#b56bff', light: '#7c3aed' },
+  { name: 'ink', label: 'Ink', dark: '#f4f4f5', light: '#1c1917' },
+  { name: 'red', label: 'Red', dark: '#f87171', light: '#e5484d' },
+  { name: 'orange', label: 'Orange', dark: '#fb923c', light: '#f76b15' },
+  { name: 'green', label: 'Green', dark: '#4ade80', light: '#30a46c' },
+  { name: 'blue', label: 'Blue', dark: '#38bdf8', light: '#0090ff' },
 ];
 
-const ADA_TITLES = [
-  'Add replica routing',
-  'Verify delta probe',
-  'Enable RLS policy',
-  'Check WAL slot',
-];
+const WIDTHS = [3, 8, 16] as const;
+const MOVE_EVERY_MS = 28;
+const MAX_EVENTS = 120;
 
-const BOB_TITLES = [
-  'Vacuum orders table',
-  'Rotate backup key',
-  'Inspect pg_stat_io',
-];
-
-function adaView(table: TodoRow[]): WatchedRow[] {
-  return table
-    .filter((r) => r.owner === 'ada')
-    .map(({ id, title, done }) => ({ id, title, done }));
+interface StrokeSegment {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  color: ColorName;
+  width: number;
 }
 
-function makeInitialState(): DemoState {
-  return {
-    mode: 'local',
-    visitors: 1,
-    table: SEED_TABLE,
-    watched: adaView(SEED_TABLE),
-    runCount: 1,
-    skipped: 0,
-    events: [],
-    lastSql: 'select id, title, done from demo_todos where owner = \'ada\' order by id;',
-    nextId: 4,
-    nextTxid: 1041,
-    nextSeq: 0,
-  };
+function resolveColor(name: ColorName, dark: boolean): string {
+  const entry = COLORS.find((c) => c.name === name) ?? COLORS[0]!;
+  return dark ? entry.dark : entry.light;
 }
 
-type MutationInput =
-  | { action: 'toggle'; id: number }
-  | { action: 'add'; owner: 'ada' | 'bob'; title: string }
-  | { action: 'delete'; id: number }
-  | { action: 'reset' };
-
-type LocalMutation = MutationInput & { actor: string };
-
-type Action =
-  | {
-      type: 'server-snapshot';
-      visitors: number;
-      table: TodoRow[];
-      watched: WatchedRow[];
-      runCount: number;
-      skipped: number;
-      events: DemoEvent[];
-    }
-  | {
-      type: 'server-event';
-      event: DemoEvent;
-      watched: WatchedRow[];
-      runCount: number;
-      skipped: number;
-      table: TodoRow[];
-    }
-  | { type: 'server-visitors'; visitors: number }
-  | { type: 'set-sql'; sql: string }
-  | { type: 'local-mutate'; mutation: LocalMutation };
-
-function sqlForMutation(m: MutationInput, table: TodoRow[]): string {
-  if (m.action === 'toggle') {
-    const row = table.find((r) => r.id === m.id);
-    const nextDone = row ? !row.done : true;
-    return `update demo_todos set done = ${nextDone} where id = ${m.id};`;
-  }
-  if (m.action === 'add') {
-    return `insert into demo_todos (owner, title) values ('${m.owner}', '${m.title}');`;
-  }
-  if (m.action === 'delete') {
-    return `delete from demo_todos where id = ${m.id};`;
-  }
-  return `truncate demo_todos; -- re-seeded`;
-}
-
-function applyLocalMutation(state: DemoState, m: LocalMutation): DemoState {
-  let nextTable = state.table;
-  let nextId = state.nextId;
-  let mutatedOwner: 'ada' | 'bob' | undefined;
-  const lastSql = sqlForMutation(m, state.table);
-
-  if (m.action === 'toggle') {
-    const target = state.table.find((r) => r.id === m.id);
-    if (!target) return state;
-    mutatedOwner = target.owner;
-    nextTable = state.table.map((r) => (r.id === m.id ? { ...r, done: !r.done } : r));
-  } else if (m.action === 'add') {
-    mutatedOwner = m.owner;
-    const trimmed = state.table.length >= 8 ? state.table.slice(1) : state.table;
-    nextTable = [...trimmed, { id: nextId++, owner: m.owner, title: m.title, done: false }];
-  } else if (m.action === 'delete') {
-    const target = state.table.find((r) => r.id === m.id);
-    if (!target) return state;
-    mutatedOwner = target.owner;
-    nextTable = state.table.filter((r) => r.id !== m.id);
-  } else if (m.action === 'reset') {
-    nextTable = SEED_TABLE;
-    nextId = 4;
-  }
-
-  const txid = String(state.nextTxid + 1);
-  let seq = state.nextSeq;
-  const nextWatched = adaView(nextTable);
-
-  if (mutatedOwner === 'bob') {
-    const skippedEv: DemoEvent = {
-      seq: ++seq,
-      kind: 'skipped',
-      txids: [txid],
-      reason: "owner = 'bob' outside index range (0 reruns)",
-      actor: m.actor,
-    };
-    return {
-      ...state,
-      table: nextTable,
-      lastSql,
-      nextId,
-      nextTxid: state.nextTxid + 1,
-      nextSeq: seq,
-      skipped: state.skipped + 1,
-      events: [skippedEv, ...state.events].slice(0, 24),
-    };
-  }
-
-  const newEvents: DemoEvent[] = [];
-  const prevMap = new Map(state.watched.map((r, i) => [r.id, { r, i }]));
-  const nextMap = new Map(nextWatched.map((r, i) => [r.id, { r, i }]));
-
-  for (const [id, { r, i }] of prevMap) {
-    if (!nextMap.has(id)) {
-      newEvents.push({ seq: ++seq, kind: 'removed', oldIndex: i, row: r, txids: [txid], actor: m.actor });
-    }
-  }
-  for (const [id, { r, i }] of nextMap) {
-    const old = prevMap.get(id);
-    if (!old) {
-      newEvents.push({ seq: ++seq, kind: 'added', newIndex: i, row: r, txids: [txid], actor: m.actor });
-    } else if (old.r.title !== r.title || old.r.done !== r.done || old.i !== i) {
-      newEvents.push({
-        seq: ++seq,
-        kind: 'changed',
-        oldIndex: old.i,
-        newIndex: i,
-        row: r,
-        previous: old.r,
-        txids: [txid],
-        actor: m.actor,
-      });
-    }
-  }
-
-  return {
-    ...state,
-    table: nextTable,
-    watched: nextWatched,
-    runCount: state.runCount + (newEvents.length > 0 ? 1 : 0),
-    events: [...newEvents.reverse(), ...state.events].slice(0, 24),
-    lastSql,
-    nextId,
-    nextTxid: state.nextTxid + 1,
-    nextSeq: seq,
-  };
-}
-
-function reducer(state: DemoState, action: Action): DemoState {
-  switch (action.type) {
-    case 'server-snapshot':
-      return {
-        ...state,
-        mode: 'live',
-        visitors: action.visitors,
-        table: action.table,
-        watched: action.watched,
-        runCount: action.runCount,
-        skipped: action.skipped,
-        events: action.events,
-      };
-    case 'server-event': {
-      const exists = state.events.some((e) => e.seq === action.event.seq);
-      return {
-        ...state,
-        mode: 'live',
-        table: action.table,
-        watched: action.watched,
-        runCount: action.runCount,
-        skipped: action.skipped,
-        events: exists ? state.events : [action.event, ...state.events].slice(0, 24),
-      };
-    }
-    case 'server-visitors':
-      return { ...state, visitors: action.visitors };
-    case 'set-sql':
-      return { ...state, lastSql: action.sql };
-    case 'local-mutate':
-      return applyLocalMutation(state, action.mutation);
-  }
+function formatData(data: Record<string, number | string>): string {
+  const entries = Object.entries(data);
+  if (entries.length === 0) return '{}';
+  return `{ ${entries.map(([k, v]) => `${k}: ${typeof v === 'string' ? `"${v}"` : v}`).join(', ')} }`;
 }
 
 export function HeroDemo() {
-  const [state, dispatch] = useReducer(reducer, undefined, makeInitialState);
-  const [busy, setBusy] = useState(false);
-  const adaIdx = useRef(0);
-  const bobIdx = useRef(0);
-  const channelRef = useRef<BroadcastChannel | null>(null);
-  const actorId = useMemo(() => `v-${Math.random().toString(36).slice(2, 8)}`, []);
-  const demoBase = (import.meta.env.VITE_DEMO_URL as string | undefined) ?? '/api/demo';
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const segmentsRef = useRef<StrokeSegment[]>([]);
+  const penRef = useRef({ x: 0, y: 0, color: 'purple' as ColorName, width: 8, drawing: false });
+  const lastMoveRef = useRef(0);
+  const nextIdRef = useRef(1);
+  const nextTxRef = useRef(742);
+  const queueRef = useRef<Array<{ type: DrawEventRow['type']; data: Record<string, number | string> }>>([]);
+  const sendingRef = useRef(false);
+
+  const [color, setColor] = useState<ColorName>('purple');
+  const [width, setWidth] = useState<number>(8);
+  const [events, setEvents] = useState<DrawEventRow[]>([]);
+  const [totalEvents, setTotalEvents] = useState(0);
+  const [hasDrawn, setHasDrawn] = useState(false);
+  const [isDark, setIsDark] = useState(true);
+  const [liveConnected, setLiveConnected] = useState(false);
+
+  // Track dark/light theme changes so ink and purple strokes re-render cleanly.
+  useEffect(() => {
+    const check = () => setIsDark(document.documentElement.classList.contains('dark'));
+    check();
+    const obs = new MutationObserver(check);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => obs.disconnect();
+  }, []);
+
+  // Redraw strokes on resize or theme switch.
+  const redraw = (dark: boolean) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    for (const s of segmentsRef.current) {
+      ctx.strokeStyle = resolveColor(s.color, dark);
+      ctx.lineWidth = s.width;
+      ctx.beginPath();
+      ctx.moveTo(s.x0, s.y0);
+      ctx.lineTo(s.x1, s.y1);
+      ctx.stroke();
+    }
+  };
 
   useEffect(() => {
-    let closed = false;
-    let es: EventSource | null = null;
+    redraw(isDark);
+  }, [isDark]);
 
-    if (typeof BroadcastChannel !== 'undefined') {
-      const bc = new BroadcastChannel('kyber-live-demo-v3');
-      channelRef.current = bc;
-      bc.onmessage = (msg) => {
-        const data = msg.data as { kind?: string; mutation?: LocalMutation };
-        if (data?.kind === 'mutate' && data.mutation) {
-          dispatch({ type: 'local-mutate', mutation: data.mutation });
-        }
-      };
-    }
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ro = new ResizeObserver(() => redraw(document.documentElement.classList.contains('dark')));
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, []);
 
-    void fetch(`${demoBase}/health`, { method: 'GET' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((info) => {
-        if (closed || !info?.ok) return;
-        es = new EventSource(`${demoBase}/stream`);
-        es.onmessage = (ev) => {
-          const msg = JSON.parse(ev.data) as Record<string, unknown>;
-          if (msg.type === 'snapshot') {
-            const scenarios = msg.scenarios as Record<string, { data: WatchedRow[]; runCount: number; skipped: number; events: DemoEvent[] }>;
-            const idx = scenarios?.index;
-            if (!idx) return;
-            dispatch({
-              type: 'server-snapshot',
-              visitors: Number(msg.visitors ?? 1),
-              table: msg.table as TodoRow[],
-              watched: idx.data,
-              runCount: idx.runCount,
-              skipped: idx.skipped,
-              events: idx.events,
-            });
-          } else if (msg.type === 'event' && msg.scenario === 'index') {
-            dispatch({
-              type: 'server-event',
-              event: msg.event as DemoEvent,
-              watched: msg.data as WatchedRow[],
-              runCount: Number(msg.runCount ?? 1),
-              skipped: Number(msg.skipped ?? 0),
-              table: msg.table as TodoRow[],
-            });
-          } else if (msg.type === 'visitors') {
-            dispatch({ type: 'server-visitors', visitors: Number(msg.visitors ?? 1) });
-          }
-        };
-      })
-      .catch(() => {
-        // Static preview without backend; stay quietly in BroadcastChannel multi-tab mode.
-      });
+  // Optional real Postgres + Kyber SSE backend (active only when configured via VITE_DEMO_API).
+  const demoApi = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API;
 
-    return () => {
-      closed = true;
-      es?.close();
-      channelRef.current?.close();
-    };
-  }, [demoBase]);
-
-  async function mutate(mutation: MutationInput) {
-    const full: LocalMutation = { ...mutation, actor: actorId };
-    dispatch({ type: 'set-sql', sql: sqlForMutation(mutation, state.table) });
-
-    if (state.mode === 'live') {
-      setBusy(true);
+  useEffect(() => {
+    if (!demoApi) return;
+    const es = new EventSource(`${demoApi.replace(/\/$/, '')}/stream`);
+    es.onopen = () => setLiveConnected(true);
+    es.onerror = () => setLiveConnected(false);
+    es.onmessage = (msg) => {
       try {
-        await fetch(`${demoBase}/mutate`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(full),
-        });
-      } finally {
-        setBusy(false);
+        const payload = JSON.parse(msg.data) as { kind?: string; row?: DrawEventRow };
+        if (payload.kind === 'added' && payload.row) {
+          const row = payload.row;
+          setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), row]);
+          setTotalEvents((n) => n + 1);
+        }
+      } catch {
+        // ignore malformed SSE frames
       }
+    };
+    return () => es.close();
+  }, [demoApi]);
+
+  // Keep the terminal pinned to the newest event as rows stream in.
+  useEffect(() => {
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [events.length]);
+
+  const flushRemote = async () => {
+    if (!demoApi || sendingRef.current || queueRef.current.length === 0) return;
+    sendingRef.current = true;
+    const batch = queueRef.current;
+    queueRef.current = [];
+    try {
+      await fetch(`${demoApi.replace(/\/$/, '')}/events`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ events: batch }),
+      });
+    } catch {
+      // fall back silently if server is unreachable
+    }
+    sendingRef.current = false;
+    if (queueRef.current.length > 0) void flushRemote();
+  };
+
+  const emit = (type: DrawEventRow['type'], data: Record<string, number | string>) => {
+    if (demoApi && liveConnected) {
+      queueRef.current.push({ type, data });
+      void flushRemote();
       return;
     }
+    const row: DrawEventRow = {
+      id: nextIdRef.current++,
+      type,
+      data,
+      txid: nextTxRef.current++,
+    };
+    setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), row]);
+    setTotalEvents((n) => n + 1);
+  };
 
-    dispatch({ type: 'local-mutate', mutation: full });
-    channelRef.current?.postMessage({ kind: 'mutate', mutation: full });
-  }
+  const pointOf = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.round(e.clientX - rect.left),
+      y: Math.round(e.clientY - rect.top),
+    };
+  };
 
-  const lastEv = state.events[0];
+  const drawSegment = (x0: number, y0: number, x1: number, y1: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const dark = document.documentElement.classList.contains('dark');
+    const c = penRef.current.color;
+    const w = penRef.current.width;
+    segmentsRef.current.push({ x0, y0, x1, y1, color: c, width: w });
+    ctx.strokeStyle = resolveColor(c, dark);
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  };
+
+  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const p = pointOf(e);
+    penRef.current.x = p.x;
+    penRef.current.y = p.y;
+    penRef.current.drawing = true;
+    setHasDrawn(true);
+    drawSegment(p.x, p.y, p.x, p.y);
+    emit('drag started', { x: p.x, y: p.y });
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const p = pointOf(e);
+    if (penRef.current.drawing) {
+      drawSegment(penRef.current.x, penRef.current.y, p.x, p.y);
+    }
+    penRef.current.x = p.x;
+    penRef.current.y = p.y;
+    if (e.timeStamp - lastMoveRef.current >= MOVE_EVERY_MS) {
+      lastMoveRef.current = e.timeStamp;
+      emit('cursor moved', { x: p.x, y: p.y });
+    }
+  };
+
+  const onPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!penRef.current.drawing) return;
+    const p = pointOf(e);
+    penRef.current.x = p.x;
+    penRef.current.y = p.y;
+    penRef.current.drawing = false;
+    emit('drag ended', { x: p.x, y: p.y });
+  };
+
+  const pickColor = (next: ColorName) => {
+    if (penRef.current.color === next) return;
+    penRef.current.color = next;
+    setColor(next);
+    emit('color changed', { color: next });
+  };
+
+  const pickWidth = (next: number) => {
+    if (penRef.current.width === next) return;
+    penRef.current.width = next;
+    setWidth(next);
+    emit('width changed', { width: next });
+  };
+
+  const clearCanvas = () => {
+    segmentsRef.current = [];
+    redraw(isDark);
+    setHasDrawn(false);
+    emit('canvas cleared', {});
+  };
+
+  const activeHex = resolveColor(color, isDark);
 
   return (
-    <div className="kd-win" data-mode={state.mode}>
-      {/* Single quiet top bar */}
+    <div className="kd-win kd-draw-win">
       <div className="kd-bar">
         <div className="kd-bar-flow">
-          <span>Postgres</span>
-          <span className="kd-arrow" aria-hidden="true">
-            →
-          </span>
-          <span>Live query</span>
-          <span className="kd-arrow" aria-hidden="true">
-            →
-          </span>
-          <span>for await events</span>
+          <span>Canvas</span>
+          <span className="kd-arrow" aria-hidden="true">→</span>
+          <code>INSERT INTO events</code>
+          <span className="kd-arrow" aria-hidden="true">→</span>
+          <code>sql.watch</code>
         </div>
-
         <div className="kd-bar-right">
-          <span className="kd-live-state" data-live={state.mode === 'live' || undefined}>
-            <span className="kd-dot" aria-hidden="true" />
-            {state.mode === 'live'
-              ? `Live Postgres · ${state.visitors} ${state.visitors === 1 ? 'connected' : 'connected'}`
-              : 'Multi-tab sync'}
+          <span className="kd-live-state" data-live={liveConnected || undefined}>
+            <i className="kd-dot" aria-hidden="true" />
+            {liveConnected ? 'Live Postgres · shared' : 'Interactive preview'}
           </span>
-          <button type="button" className="kd-linkbtn" disabled={busy} onClick={() => void mutate({ action: 'reset' })}>
-            Reset
-          </button>
+          <span className="kd-count">{totalEvents} {totalEvents === 1 ? 'event' : 'events'}</span>
         </div>
       </div>
 
-      {/* Three flat, hairline-separated panes */}
-      <div className="kd-cols">
-        {/* 1. Postgres table */}
-        <section className="kd-col" aria-label="Postgres table">
-          <header className="kd-col-head">
-            <span className="kd-col-title">Postgres</span>
-            <code className="kd-col-sub">table demo_todos</code>
-          </header>
-
-          <div className="kd-col-body">
-            <table className="kd-tbl">
-              <thead>
-                <tr>
-                  <th aria-label="Done" />
-                  <th>owner</th>
-                  <th>title</th>
-                  <th aria-label="Delete" />
-                </tr>
-              </thead>
-              <tbody>
-                {state.table.map((row) => (
-                  <tr key={row.id} data-owner={row.owner}>
-                    <td className="kd-td-chk">
-                      <input
-                        type="checkbox"
-                        checked={row.done}
-                        disabled={busy}
-                        aria-label={`Toggle ${row.title}`}
-                        onChange={() => void mutate({ action: 'toggle', id: row.id })}
-                      />
-                    </td>
-                    <td className="kd-td-owner" data-ada={row.owner === 'ada' || undefined}>
-                      {row.owner}
-                    </td>
-                    <td className={row.done ? 'kd-td-title is-done' : 'kd-td-title'}>{row.title}</td>
-                    <td className="kd-td-del">
-                      <button
-                        type="button"
-                        disabled={busy}
-                        aria-label={`Delete ${row.title}`}
-                        onClick={() => void mutate({ action: 'delete', id: row.id })}
-                      >
-                        ×
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-
-            <div className="kd-actions">
-              <button
-                type="button"
-                className="kd-act"
-                disabled={busy}
-                onClick={() =>
-                  void mutate({ action: 'add', owner: 'ada', title: ADA_TITLES[adaIdx.current++ % ADA_TITLES.length]! })
-                }
-              >
-                + Insert for ada
-              </button>
-              <button
-                type="button"
-                className="kd-act kd-act-muted"
-                disabled={busy}
-                onClick={() =>
-                  void mutate({ action: 'add', owner: 'bob', title: BOB_TITLES[bobIdx.current++ % BOB_TITLES.length]! })
-                }
-              >
-                + Insert for bob
-              </button>
+      <div className="kd-draw-grid">
+        {/* Left pane: minimalist drawing canvas matching kyber-draw */}
+        <section className="kd-draw-pane" aria-label="Drawing canvas">
+          <div className="kd-draw-bar">
+            <div className="kd-draw-group" role="group" aria-label="Pen color">
+              {COLORS.map((c) => (
+                <button
+                  key={c.name}
+                  type="button"
+                  className="kd-swatch"
+                  title={c.label}
+                  aria-label={c.label}
+                  aria-pressed={color === c.name}
+                  style={{ '--swatch': isDark ? c.dark : c.light } as React.CSSProperties}
+                  onClick={() => pickColor(c.name)}
+                />
+              ))}
             </div>
+
+            <div
+              className="kd-draw-group"
+              role="group"
+              aria-label="Pen width"
+              style={{ '--pen': activeHex } as React.CSSProperties}
+            >
+              {WIDTHS.map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  className="kd-size"
+                  title={`${w}px`}
+                  aria-label={`${w}px pen`}
+                  aria-pressed={width === w}
+                  onClick={() => pickWidth(w)}
+                >
+                  <i style={{ width: `${Math.max(4, w)}px`, height: `${Math.max(4, w)}px` }} />
+                </button>
+              ))}
+            </div>
+
+            <button type="button" className="kd-clear" onClick={clearCanvas}>
+              Clear
+            </button>
           </div>
 
-          <footer className="kd-col-foot">
-            <code className="kd-sql-echo">{state.lastSql}</code>
-          </footer>
-        </section>
-
-        {/* 2. Watched live.data */}
-        <section className="kd-col" aria-label="Watched query result">
-          <header className="kd-col-head">
-            <span className="kd-col-title">live.data</span>
-            <code className="kd-col-sub">where owner = &apos;ada&apos;</code>
-          </header>
-
-          <div className="kd-col-body">
-            {state.watched.length === 0 ? (
-              <div className="kd-empty">No matching rows.</div>
-            ) : (
-              <table className="kd-tbl kd-tbl-result">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>title</th>
-                    <th>done</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {state.watched.map((row, idx) => {
-                    const fresh =
-                      lastEv &&
-                      (lastEv.kind === 'added' || lastEv.kind === 'changed') &&
-                      lastEv.row?.id === row.id;
-                    return (
-                      <tr key={row.id} data-fresh={fresh || undefined}>
-                        <td className="kd-td-idx">{idx}</td>
-                        <td className={row.done ? 'kd-td-title is-done' : 'kd-td-title'}>{row.title}</td>
-                        <td className="kd-td-bool">{String(row.done)}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+          <div className="kd-canvas-wrap">
+            <canvas
+              ref={canvasRef}
+              className="kd-canvas"
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerEnd}
+              onPointerCancel={onPointerEnd}
+            />
+            {!hasDrawn && (
+              <div className="kd-canvas-hint" aria-hidden="true">
+                Draw here to write rows to Postgres
+              </div>
             )}
           </div>
-
-          <footer className="kd-col-foot kd-stats">
-            <span>
-              runs <strong>{state.runCount}</strong>
-            </span>
-            <span>
-              skipped <strong>{state.skipped}</strong>
-            </span>
-          </footer>
         </section>
 
-        {/* 3. Dedicated Events stream */}
-        <section className="kd-col kd-col-events" aria-label="Events stream">
-          <header className="kd-col-head">
-            <span className="kd-col-title">Events</span>
-            <code className="kd-col-sub">for await (const event of live)</code>
-          </header>
-
-          <div className="kd-col-body kd-log-body">
-            {state.events.length === 0 ? (
+        {/* Right pane: live watch.ts terminal stream */}
+        <section className="kd-col kd-col-events kd-draw-term" aria-label="Live watch.ts output">
+          <div className="kd-col-head">
+            <span className="kd-col-title">watch.ts</span>
+            <code className="kd-col-sub">select type, data from events order by id</code>
+          </div>
+          <div ref={logRef} className="kd-col-body kd-draw-log" aria-live="polite">
+            <div className="kd-term-cmd">
+              <span className="tk-dim">$</span> node watch.ts
+            </div>
+            {events.length === 0 ? (
               <div className="kd-empty">
-                Edit a row on the left to watch commits stream in. Writes for <code>bob</code> skip the query.
+                Move or draw on the canvas to watch <code>added</code> row events stream in as commits land.
               </div>
             ) : (
-              <ol className="kd-log">
-                {state.events.map((ev) => {
-                  const remote = ev.actor && ev.actor !== actorId;
-                  const xid = ev.txids[ev.txids.length - 1];
-                  return (
-                    <li key={ev.seq} className="kd-log-item" data-kind={ev.kind}>
-                      <div className="kd-log-meta">
-                        <span className="kd-kind" data-kind={ev.kind}>
-                          {ev.kind === 'skipped' ? 'skipped' : ev.kind}
-                        </span>
-                        {ev.kind === 'added' && <span className="kd-pos">[{ev.newIndex}]</span>}
-                        {ev.kind === 'changed' && (
-                          <span className="kd-pos">
-                            [{ev.oldIndex === ev.newIndex ? ev.newIndex : `${ev.oldIndex}→${ev.newIndex}`}]
-                          </span>
-                        )}
-                        {ev.kind === 'removed' && <span className="kd-pos">[{ev.oldIndex}]</span>}
-                        <span className="kd-xid">
-                          txid {xid}
-                          {remote ? ' · remote' : ''}
-                        </span>
-                      </div>
-
-                      {ev.kind === 'skipped' ? (
-                        <div className="kd-log-skip">{ev.reason}</div>
-                      ) : (
-                        <code className="kd-log-row">
-                          {`{ id: ${ev.row!.id}, title: ${JSON.stringify(ev.row!.title)}, done: ${ev.row!.done} }`}
-                        </code>
-                      )}
-                    </li>
-                  );
-                })}
+              <ol className="kd-draw-lines">
+                {events.map((ev) => (
+                  <li key={ev.id} className="kd-draw-line">
+                    <span className="kd-kind" data-kind="added">added</span>
+                    <span className="kd-ev-type" data-accent={ev.type !== 'cursor moved' || undefined}>
+                      {ev.type}
+                    </span>
+                    <span className="kd-ev-data">{formatData(ev.data)}</span>
+                  </li>
+                ))}
               </ol>
             )}
+          </div>
+          <div className="kd-col-foot kd-draw-foot">
+            <span>for await (const e of live) console.log(e.kind, e.row.type, e.row.data)</span>
           </div>
         </section>
       </div>

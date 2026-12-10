@@ -4,7 +4,7 @@ import { docsRoutes } from 'docs-kit/routes';
 export default [
   index('routes/home.tsx'),
   route('docs', 'routes/docs.tsx'),
-  route('how-it-works', 'routes/how-it-works.tsx'),
+  route('whitepaper', 'routes/whitepaper.tsx'),
   ...docsRoutes({ page: false, sitemap: 'routes/sitemap.ts', manifest: false }),
   route('opengraph-image.png', 'routes/opengraph-image.tsx'),
 ] satisfies RouteConfig;

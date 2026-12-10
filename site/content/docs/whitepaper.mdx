@@ -1,9 +1,7 @@
 ---
-title: How Kyber works
-description: How Kyber turns any Postgres SELECT into a live query by tracking runtime index ranges and row keys inside Postgres.
+title: Whitepaper
+description: How Kyber turns any Postgres SELECT into a live query by tracking runtime index ranges and row keys inside vanilla Postgres.
 ---
-
-<p className="dk-subheader">Inside the Postgres extension that powers live queries.</p>
 
 Kyber turns any Postgres `SELECT` into a live query by tracking the exact index ranges and row keys each query reads inside Postgres:
 
@@ -18,9 +16,13 @@ await using live = await sql.watch<{ id: number; title: string }[]>`
 `;
 
 for await (const event of live) {
-  if (event.kind === "added") console.log("added", event.newIndex, event.row);
-  if (event.kind === "changed") console.log("changed", event.oldIndex, event.newIndex, event.row);
-  if (event.kind === "removed") console.log("removed", event.oldIndex, event.row);
+  if (event.kind === "added") {
+    console.log("added", event.newIndex, event.row);
+  } else if (event.kind === "changed") {
+    console.log("changed", event.oldIndex, event.newIndex, event.row);
+  } else if (event.kind === "removed") {
+    console.log("removed", event.oldIndex, event.row);
+  }
 }
 ```
 
