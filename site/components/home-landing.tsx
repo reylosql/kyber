@@ -454,7 +454,7 @@ function WalMatcherVisual() {
   );
 }
 
-/* ── Row 03: Postgres roles and RLS (pure SQL) ── */
+/* ── Row 03: Postgres roles and RLS ── */
 function RlsVisual() {
   return (
     <div className="ml-pair kh-rls-pair">
@@ -473,48 +473,26 @@ function RlsVisual() {
       <div className="ml-win ml-under">
         <div className="ml-bar">
           <FileIcon />
-          subscribe.sql
+          session.ts
         </div>
         <pre className="kh-code">
-          <Cm>-- reruns inside Postgres as this role and session setting</Cm>{'\n'}
-          <Kw>select</Kw> id, epoch, lease <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
-          {'  '}channel  =&gt; 1,{'\n'}
-          {'  '}query    =&gt; <Str>&apos;select id, title from todos order by id&apos;</Str>,{'\n'}
-          {'  '}settings =&gt; <Kw>array</Kw>[<Str>&apos;app.user&apos;</Str>, <Str>&apos;ada&apos;</Str>],{'\n'}
-          {'  '}as_role  =&gt; <Str>&apos;authenticated&apos;</Str>::<Ty>regrole</Ty>{'\n'}
-          );
+          <Kw>const</Kw> user = sql.<Fn>as</Fn>({'{'} {'\n'}
+          {'  '}role: <Str>&quot;authenticated&quot;</Str>,{'\n'}
+          {'  '}settings: {'{'} <Str>&quot;app.user&quot;</Str>: session.sub {'}'},{'\n'}
+          {'}'});{'\n'}
+          {'\n'}
+          <Kw>await using</Kw> live = <Kw>await</Kw> user.<Fn>watch</Fn>&lt;<Ty>Todo</Ty>[]&gt;<Str>`</Str>{'\n'}
+          <Str>  select id, title from todos order by id</Str>{'\n'}
+          <Str>`</Str>;{'\n'}
+          {'\n'}
+          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) console.<Fn>log</Fn>(event.kind, event.row);
         </pre>
       </div>
     </div>
   );
 }
 
-/* ── Row 04: Plain SQL functions inside Postgres ── */
-function SqlFunctionsVisual() {
-  return (
-    <div className="ml-win">
-      <div className="ml-bar">
-        <FileIcon />
-        kyber.sql
-      </div>
-      <pre className="kh-code kh-pad">
-        <Cm>-- 1. subscribe from any Postgres client</Cm>{'\n'}
-        <Kw>select</Kw> id, epoch <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
-        {'  '}1, <Str>&apos;select id, title from todos where owner = $1 order by id&apos;</Str>,{'\n'}
-        {'  '}<Kw>array</Kw>[<Str>&apos;ada&apos;</Str>]{'\n'}
-        );{'\n'}
-        {'\n'}
-        <Cm>-- 2. wait for committed row diffs</Cm>{'\n'}
-        <Kw>select</Kw> seq, sub, body <Kw>from</Kw> kyber.<Fn>next</Fn>(1, 0, 5000, epoch);{'\n'}
-        {'\n'}
-        <Cm>-- 3. unsubscribe when done</Cm>{'\n'}
-        <Kw>select</Kw> kyber.<Fn>unsubscribe</Fn>(id);
-      </pre>
-    </div>
-  );
-}
-
-/* ── Row 05: First-party TypeScript driver (postgres.js 4.1, Reylo, Replicas) ── */
+/* ── Row 04: First-party TypeScript driver (postgres.js 4.1, Reylo, Replicas) ── */
 function DriverVisual() {
   const [tab, setTab] = useState<'swap' | 'reylo' | 'replicas'>('swap');
   return (
@@ -672,15 +650,7 @@ export function HomeLanding() {
           </p>
         </Row>
 
-        <Row n={4} title="Just three SQL functions" visual={<SqlFunctionsVisual />} flip>
-          <p>
-            Subscriptions run over ordinary Postgres connections with no custom wire protocol. Any client in any
-            language can watch a query by calling <code>kyber.subscribe()</code>, <code>kyber.next()</code>, and{' '}
-            <code>kyber.unsubscribe()</code>.
-          </p>
-        </Row>
-
-        <Row n={5} title="First-party TypeScript driver" visual={<DriverVisual />}>
+        <Row n={4} title="First-party TypeScript driver" visual={<DriverVisual />} flip>
           <p>
             Swap one import from <code>postgres.js</code> 4.1 to get live queries alongside your existing queries and
             transactions. Run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, route reads to
