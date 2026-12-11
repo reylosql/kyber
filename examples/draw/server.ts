@@ -42,7 +42,10 @@ interface Presence {
   color: string;
   width: number;
   drawing: boolean;
+  /** When the server got its position. */
   at: number;
+  /** When the visitor's page sampled that position, on the page's own clock, for smooth playback. */
+  t?: number;
 }
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -158,7 +161,8 @@ function clean(type: string, data: Record<string, unknown>): EventData | undefin
   if (type === 'width_changed') return PEN_WIDTHS.has(data.width as number) ? { width: data.width as number } : undefined;
   const p = point(data);
   if (!p) return undefined;
-  if (type === 'drag_moved' || type === 'drag_ended' || type === 'cursor_moved') return p;
+  if (type === 'cursor_moved') return typeof data.t === 'number' && Number.isFinite(data.t) ? { ...p, t: Math.round(data.t) } : p;
+  if (type === 'drag_moved' || type === 'drag_ended') return p;
   if (type !== 'clicked' && type !== 'drag_started') return undefined;
   if (!COLORS.has(data.color as string) || !PEN_WIDTHS.has(data.width as number)) return undefined;
   return { ...p, color: data.color as string, width: data.width as number };
@@ -166,9 +170,13 @@ function clean(type: string, data: Record<string, unknown>): EventData | undefin
 
 /** Moves a visitor's cursor, at the pen their events name. */
 function track(clientId: string, type: string, data: EventData) {
-  const p = presence.get(clientId) ?? { id: clientId, x: 0, y: 0, color: 'purple', width: 8, drawing: false, at: 0 };
-  if (typeof data.x === 'number') p.x = data.x;
-  if (typeof data.y === 'number') p.y = data.y;
+  const p: Presence = presence.get(clientId) ?? { id: clientId, x: 0, y: 0, color: 'purple', width: 8, drawing: false, at: 0 };
+  // A page that times its cursor moves only by them, since its other events carry no time.
+  if (typeof data.x === 'number' && typeof data.y === 'number' && (type === 'cursor_moved' || p.t === undefined)) {
+    p.x = data.x;
+    p.y = data.y;
+    if (typeof data.t === 'number') p.t = data.t;
+  }
   if (typeof data.color === 'string') p.color = data.color;
   if (typeof data.width === 'number') p.width = data.width;
   if (type === 'drag_started') p.drawing = true;
@@ -178,7 +186,10 @@ function track(clientId: string, type: string, data: EventData) {
   moved.add(clientId);
 }
 
-/** Each moved cursor as `[id, x, y, color, width, drawing, at]`, the most recently moved first, `at` when it moved. */
+/**
+ * Each moved cursor as `[id, x, y, color, width, drawing, at, t]`, the most recently moved first: `at` when the
+ * server got that position, `t` when the visitor's page sampled it, on that page's clock.
+ */
 function broadcastCursors() {
   if (moved.size === 0) return;
   const cursors = [...moved]
@@ -186,7 +197,7 @@ function broadcastCursors() {
     .filter((p) => p !== undefined)
     .sort((a, b) => b.at - a.at)
     .slice(0, MAX_CURSORS)
-    .map((p) => [p.id, p.x, p.y, p.color, p.width, p.drawing ? 1 : 0, p.at]);
+    .map((p) => [p.id, p.x, p.y, p.color, p.width, p.drawing ? 1 : 0, p.at, p.t ?? null]);
   moved.clear();
   broadcast({ kind: 'cursors', now: Date.now(), cursors });
   const stale = Date.now() - 10_000;

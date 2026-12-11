@@ -14,10 +14,30 @@ const DRAG_AFTER_PX = 3;
 const CURSOR_EVERY_MS = 50;
 const CURSOR_TTL_MS = 4500;
 /**
- * Other visitors are played back this far behind the server's clock, interpolated, so the bursts the network
- * delivers them in come out as smooth motion: their cursors and the strokes they are drawing.
+ * Other visitors are played back behind the server's clock, interpolated, so the bursts the network delivers them
+ * in come out as smooth motion: their cursors and the strokes they are drawing. Each starts this far behind, and
+ * falls further behind whenever something of theirs arrives after playback needed it, then eases back.
  */
-const PLAYBACK_MS = 150;
+const PLAYBACK_MS = 200;
+const PLAYBACK_MAX_MS = 600;
+/** How much sooner than playback needs it something has to arrive to count as on time. */
+const PLAYBACK_MARGIN_MS = 30;
+/** A gap between two positions longer than this is a pause, which playback holds through rather than waits for. */
+const PAUSE_MS = 400;
+
+/**
+ * The delay to play at once something arrived `waited` ms after the position before it was due: playback needs
+ * it before it gets past that position, or it stops there until it comes.
+ */
+function replay(delay: number, waited: number): number {
+  const need = Math.min(PLAYBACK_MAX_MS, waited + PLAYBACK_MARGIN_MS);
+  return need > delay ? need : Math.max(PLAYBACK_MS, delay - 1);
+}
+
+/** The time as `Date.now()` gives it, to a fraction of a millisecond, so motion played from it moves evenly. */
+function clock(): number {
+  return performance.timeOrigin + performance.now();
+}
 const MAX_LOG = 120;
 
 /** Two stops per pen color, for each theme: a stroke runs from the first to the second. */
@@ -73,8 +93,12 @@ interface Stroke {
   width: number;
   points: Point[];
   born: number;
-  /** For another visitor's stroke arriving live: when its first point plays, on the server's clock. */
+  /** For another visitor's stroke arriving live: when its first point was written, on the server's clock. */
   plays?: number;
+  /** How far behind that it plays. */
+  delay?: number;
+  /** How far into it playback has got, which never goes back when the delay grows. */
+  elapsed?: number;
   /** Whether its last point has arrived. */
   ended?: boolean;
 }
@@ -104,8 +128,8 @@ interface Frame {
   /** When each visitor in a batch sent it, for their own round trip. */
   sent?: Record<string, number>;
   events?: Row[];
-  /** `[id, x, y, color, width, drawing, at]`, `at` when the server got that position */
-  cursors?: Array<[string, number, number, ColorName, number, 0 | 1, number?]>;
+  /** `[id, x, y, color, width, drawing, at, t]`: `at` when the server got that position, `t` when its page sampled it */
+  cursors?: Array<[string, number, number, ColorName, number, 0 | 1, number?, (number | null)?]>;
 }
 
 const RECONNECT_MS = 1500;
@@ -271,9 +295,10 @@ function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolea
  * The part of a stroke drawn by `then`, on the server's clock: all of it unless another visitor is drawing it live,
  * else the points due by then and a point partway to the next. Undefined before its first point is due.
  */
-function played(stroke: Stroke, then: number): Point[] | undefined {
+function played(stroke: Stroke, now: number): Point[] | undefined {
   if (stroke.plays === undefined) return stroke.points;
-  const elapsed = then - stroke.plays;
+  const elapsed = Math.max(stroke.elapsed ?? -Infinity, now - (stroke.delay ?? PLAYBACK_MS) - stroke.plays);
+  stroke.elapsed = elapsed;
   if (elapsed < 0) return undefined;
   const pts = stroke.points;
   let n = 0;
@@ -364,7 +389,22 @@ export class SharedCanvas {
     lastCursor: 0,
   };
   /** Each visitor's cursor positions, on the server's clock, for playback. */
-  #peers = new Map<string, { path: Array<{ at: number; x: number; y: number }>; color: ColorName; width: number; drawing: boolean; seen: number }>();
+  #peers = new Map<
+    string,
+    {
+      path: Array<{ at: number; x: number; y: number }>;
+      /** How far behind the server's clock its cursor plays. */
+      delay: number;
+      /** Where its playback has got, which never goes back when the delay grows. */
+      then: number;
+      /** How far the server's clock runs ahead of that page's, from its quickest positions lately. */
+      skews: number[];
+      color: ColorName;
+      width: number;
+      drawing: boolean;
+      seen: number;
+    }
+  >();
   #peerListeners = new Set<() => void>();
   #peerFrame = 0;
   /** How far ahead this page's clock runs of the server's, from the quickest frames lately: their delay is least. */
@@ -476,11 +516,12 @@ export class SharedCanvas {
     this.#retry = window.setTimeout(() => (this.loaded ? this.#stream() : void this.#connect()), RECONNECT_MS);
   }
 
-  /** Other visitors' cursors, where they were PLAYBACK_MS ago, between the positions on either side of then. */
+  /** Other visitors' cursors, where each was its playback delay ago, between the positions on either side of then. */
   get peers(): Peer[] {
     const v = this.#view;
-    const then = this.#playhead();
+    const now = this.#serverNow();
     return [...this.#peers].map(([id, p]) => {
+      const then = (p.then = Math.max(p.then, now - p.delay));
       const path = p.path;
       let i = 0;
       while (i + 1 < path.length && path[i + 1]!.at <= then) i++;
@@ -501,19 +542,15 @@ export class SharedCanvas {
 
   /** The server's clock, now. */
   #serverNow() {
-    return Date.now() - this.#skew;
-  }
-
-  /** Where other visitors are played back to. */
-  #playhead() {
-    return this.#serverNow() - PLAYBACK_MS;
+    return clock() - this.#skew;
   }
 
   #animatePeers() {
     this.#peerFrame = 0;
-    const then = this.#playhead();
+    const now = this.#serverNow();
     let moving = false;
     for (const p of this.#peers.values()) {
+      const then = (p.then = Math.max(p.then, now - p.delay));
       while (p.path.length > 2 && p.path[1]!.at <= then) p.path.shift();
       if (p.path[p.path.length - 1]!.at > then) moving = true;
     }
@@ -567,7 +604,7 @@ export class SharedCanvas {
       return;
     }
     // The server's clock, for how old each row already is.
-    const offset = typeof f.now === 'number' ? Date.now() - f.now : 0;
+    const offset = typeof f.now === 'number' ? clock() - f.now : 0;
     if (typeof f.now === 'number') {
       this.#skews.push(offset);
       if (this.#skews.length > 40) this.#skews.shift();
@@ -590,19 +627,37 @@ export class SharedCanvas {
         });
         // This page drew its own strokes as it sent them; another visitor's plays from when it was written.
         if (mine) continue;
+        const pen = this.#scene.pens.get(r.client ?? 'peer');
+        const going = pen?.stroke;
+        const before = going?.points[going.points.length - 1]?.t;
         const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset);
         if (started) started.plays = r.at;
+        // Points that arrived after playback reached the stroke's last one slow its playback, so it never stops short.
+        if (!started && going?.plays !== undefined && before !== undefined) {
+          going.delay = replay(going.delay ?? PLAYBACK_MS, this.#serverNow() - (going.plays + before));
+        }
       }
       if (this.log.length > MAX_LOG) this.log = this.log.slice(-MAX_LOG);
       this.#repaint();
     } else if (f.kind === 'cursors' && f.cursors) {
       const seen = Date.now();
-      for (const [id, x, y, color, width, drawing, moved] of f.cursors) {
+      for (const [id, x, y, color, width, drawing, got, sampled] of f.cursors) {
         if (id === this.#clientId) continue;
-        const peer = this.#peers.get(id) ?? { path: [], color, width, drawing: false, seen };
+        const peer = this.#peers.get(id) ?? { path: [], delay: PLAYBACK_MS, then: -Infinity, skews: [], color, width, drawing: false, seen };
         Object.assign(peer, { color, width, drawing: drawing === 1, seen });
-        const at = moved ?? f.now ?? this.#serverNow();
-        if (peer.path.length === 0 || at > peer.path[peer.path.length - 1]!.at) peer.path.push({ at, x, y });
+        // Each position at the time its page sampled it, moved onto the server's clock.
+        let at = got ?? f.now ?? this.#serverNow();
+        if (typeof sampled === 'number' && got !== undefined) {
+          peer.skews.push(got - sampled);
+          if (peer.skews.length > 40) peer.skews.shift();
+          at = sampled + Math.min(...peer.skews);
+        }
+        const prev = peer.path[peer.path.length - 1];
+        if (prev && at <= prev.at) continue;
+        // After a pause the cursor sets off from where it rested when playback reaches the move, not seconds back.
+        if (prev && at - prev.at >= PAUSE_MS) prev.at = Math.min(at - 1, Math.max(prev.at, peer.then));
+        else if (prev) peer.delay = replay(peer.delay, this.#serverNow() - prev.at);
+        peer.path.push({ at, x, y });
         this.#peers.set(id, peer);
       }
       if (!this.#peerFrame) this.#peerFrame = requestAnimationFrame(() => this.#animatePeers());
@@ -633,10 +688,10 @@ export class SharedCanvas {
     ctx.setTransform(dpr, 0, 0, dpr, dpr * this.#view.ox, dpr * this.#view.oy);
     const now = Date.now();
     const fading = this.#scene.prune(now);
-    const then = this.#playhead();
+    const serverNow = this.#serverNow();
     let playing = false;
     for (const s of this.#scene.strokes) {
-      const shown = played(s, then);
+      const shown = played(s, serverNow);
       if (shown === undefined) {
         playing = true;
         continue;
@@ -726,7 +781,7 @@ export class SharedCanvas {
     }
     if (stamp - p.lastCursor >= CURSOR_EVERY_MS) {
       p.lastCursor = stamp;
-      this.#send('cursor_moved', { ...p.world });
+      this.#send('cursor_moved', { ...p.world, t: Math.round(stamp) });
     }
   }
 
