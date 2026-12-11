@@ -74,15 +74,32 @@ interface Pen {
   stroke?: Stroke;
 }
 
+/** A stored event as the server sends it: `at` is when it was written, on the server's clock. */
+interface Row {
+  id: number;
+  type: DrawEventType;
+  data: EventData;
+  at: number;
+  client: string | null;
+}
+
 interface Frame {
-  kind: 'status' | 'replay' | 'batch' | 'cursors';
+  kind: 'status' | 'batch' | 'cursors';
   now?: number;
   pg?: string;
   kyber?: string;
   subscribers?: number;
-  events?: Array<{ row: LogRow & { at: number }; txid?: string; sentAt?: number; clientId?: string }>;
-  cursors?: Array<{ id: string; x: number; y: number; color: ColorName; width: number; drawing: boolean }>;
+  txid?: string;
+  /** When each visitor in a batch sent it, for their own round trip. */
+  sent?: Record<string, number>;
+  events?: Row[];
+  /** `[id, x, y, color, width, drawing]` */
+  cursors?: Array<[string, number, number, ColorName, number, 0 | 1]>;
 }
+
+const RECONNECT_MS = 1500;
+/** A page sends what it has at most this often, so a busy hand is one request per frame or so, not one per point. */
+const SEND_EVERY_MS = 50;
 
 function alphaAt(stroke: Stroke, now: number): number {
   const left = LIFETIME_MS - (now - stroke.born);
@@ -212,6 +229,8 @@ export interface SharedCanvasOptions {
 /** The shared canvas on one `<canvas>`: its strokes, its connection to the server, and this visitor's pen. */
 export class SharedCanvas {
   status: Status = { state: 'connecting' };
+  /** Whether the strokes already on the canvas have arrived and been painted. */
+  loaded = false;
   log: LogRow[] = [];
   color: ColorName = 'purple';
   width = 8;
@@ -235,9 +254,12 @@ export class SharedCanvas {
     lastCursor: 0,
   };
   #peers = new Map<string, { x: number; y: number; color: ColorName; width: number; drawing: boolean; seen: number }>();
-  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false };
+  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false, last: 0, timer: 0 };
   #frame = 0;
-  #events: EventSource;
+  #events?: EventSource;
+  #lastId = 0;
+  #closed = false;
+  #retry = 0;
   #cleanup: Array<() => void> = [];
 
   constructor(canvas: HTMLCanvasElement, opts: SharedCanvasOptions) {
@@ -250,7 +272,8 @@ export class SharedCanvas {
       this.#cleanup.push(() => canvas.removeEventListener(type, fn));
     };
     on('pointerdown', (e) => {
-      if (e.button !== 0 || this.#pen.drawing) return; // the main button alone draws
+      // the main button alone draws, once the strokes already there have arrived
+      if (e.button !== 0 || this.#pen.drawing || !this.loaded) return;
       canvas.setPointerCapture(e.pointerId);
       this.#moveTo(this.#at(e), e.timeStamp);
       this.#begin('pointer');
@@ -289,12 +312,47 @@ export class SharedCanvas {
     }, 1000);
     this.#cleanup.push(() => resize.disconnect(), () => clearInterval(tick), () => cancelAnimationFrame(this.#frame));
 
-    this.#events = new EventSource(`${opts.api}/stream`);
-    this.#events.onmessage = (msg) => this.#receive(msg.data);
-    this.#events.onerror = () => {
+    void this.#connect();
+  }
+
+  /** Fetches the last 60 s, paints it, then streams every commit after the last event it held. */
+  async #connect() {
+    try {
+      const res = await fetch(`${this.#opts.api}/replay`);
+      if (!res.ok) throw new Error(String(res.status));
+      const doc = (await res.json()) as { now: number; lastId: number; events: Row[] };
+      if (this.#closed) return;
+      const offset = Date.now() - doc.now;
+      this.#scene = new Scene();
+      for (const r of doc.events) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset);
+      this.#lastId = doc.lastId;
+      this.#paint();
+      this.loaded = true;
+      this.#changed();
+    } catch {
+      return this.#reconnect();
+    }
+    this.#stream();
+  }
+
+  #stream() {
+    if (this.#closed) return;
+    const es = new EventSource(`${this.#opts.api}/stream?since=${this.#lastId}`);
+    this.#events = es;
+    es.onmessage = (msg) => this.#receive(msg.data);
+    // The server's own buffer catches a stream up from the last event this page saw, so it reopens from there.
+    es.onerror = () => {
+      es.close();
       this.status = { state: 'offline' };
       this.#changed();
+      this.#reconnect();
     };
+  }
+
+  #reconnect() {
+    if (this.#closed) return;
+    clearTimeout(this.#retry);
+    this.#retry = window.setTimeout(() => (this.loaded ? this.#stream() : void this.#connect()), RECONNECT_MS);
   }
 
   /** Other visitors' cursors. */
@@ -329,7 +387,7 @@ export class SharedCanvas {
 
   /** Starts a stroke at the pointer, for a key held down, if the pointer is over the canvas and nothing is drawing. */
   press() {
-    if (this.#pen.over && !this.#pen.drawing) this.#begin('key');
+    if (this.#pen.over && !this.#pen.drawing && this.loaded) this.#begin('key');
   }
 
   release() {
@@ -337,7 +395,10 @@ export class SharedCanvas {
   }
 
   destroy() {
-    this.#events.close();
+    this.#closed = true;
+    clearTimeout(this.#retry);
+    clearTimeout(this.#out.timer);
+    this.#events?.close();
     for (const fn of this.#cleanup) fn();
   }
 
@@ -356,28 +417,29 @@ export class SharedCanvas {
     const offset = typeof f.now === 'number' ? Date.now() - f.now : 0;
     if (f.kind === 'status') {
       this.status = { state: 'live', pg: f.pg, kyber: f.kyber, subscribers: f.subscribers };
-    } else if (f.kind === 'replay' && f.events) {
-      this.#scene = new Scene();
-      for (const e of f.events) this.#scene.apply(e.clientId ?? 'peer', e.row.type, e.row.data, e.row.at + offset);
-      this.#repaint();
     } else if (f.kind === 'batch' && f.events) {
-      for (const e of f.events) {
-        const mine = e.clientId === this.#clientId;
+      const sentAt = f.sent?.[this.#clientId];
+      for (const r of f.events) {
+        if (r.id <= this.#lastId) continue;
+        this.#lastId = r.id;
+        const mine = r.client === this.#clientId;
         this.log.push({
-          id: e.row.id,
-          type: e.row.type,
-          data: e.row.data,
-          txid: e.txid,
-          rttMs: mine && typeof e.sentAt === 'number' ? Math.max(1, Date.now() - e.sentAt) : undefined,
+          id: r.id,
+          type: r.type,
+          data: r.data,
+          txid: f.txid,
+          rttMs: mine && sentAt !== undefined ? Math.max(1, Date.now() - sentAt) : undefined,
         });
         // This page drew its own strokes as it sent them.
-        if (!mine) this.#scene.apply(e.clientId ?? 'peer', e.row.type, e.row.data, e.row.at + offset);
+        if (!mine) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + offset);
       }
       if (this.log.length > MAX_LOG) this.log = this.log.slice(-MAX_LOG);
       this.#repaint();
     } else if (f.kind === 'cursors' && f.cursors) {
       const seen = Date.now();
-      for (const c of f.cursors) if (c.id !== this.#clientId) this.#peers.set(c.id, { ...c, seen });
+      for (const [id, x, y, color, width, drawing] of f.cursors) {
+        if (id !== this.#clientId) this.#peers.set(id, { x, y, color, width, drawing: drawing === 1, seen });
+      }
     }
     this.#changed();
   }
@@ -420,8 +482,17 @@ export class SharedCanvas {
 
   async #flush() {
     const o = this.#out;
-    if (o.sending || o.queue.length === 0) return;
+    if (o.sending || o.queue.length === 0 || o.timer) return;
+    const wait = o.last + SEND_EVERY_MS - Date.now();
+    if (wait > 0) {
+      o.timer = window.setTimeout(() => {
+        o.timer = 0;
+        void this.#flush();
+      }, wait);
+      return;
+    }
     o.sending = true;
+    o.last = Date.now();
     const events = o.queue;
     o.queue = [];
     try {

@@ -63,9 +63,21 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-pane-bar">
             <span className="kd-pane-label">Canvas</span>
+            {status.subscribers !== undefined && (
+              <span
+                className="kd-pane-label kd-pane-muted kd-viewers"
+                title={status.subscribers === 1 ? '1 viewer' : `${status.subscribers} viewers`}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M8 3.5C4.6 3.5 2.1 6 1.2 8c.9 2 3.4 4.5 6.8 4.5s5.9-2.5 6.8-4.5c-.9-2-3.4-4.5-6.8-4.5Z" />
+                  <circle cx="8" cy="8" r="2.2" />
+                </svg>
+                {status.subscribers.toLocaleString()}
+              </span>
+            )}
           </div>
 
-          <div className="kd-canvas-wrap">
+          <div className="kd-canvas-wrap" data-loaded={board?.loaded || undefined}>
             <div className="kd-canvas-tools">
               <div className="kd-draw-group" role="group" aria-label="Pen color">
                 {COLORS.map((c) => {
@@ -129,7 +141,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               );
             })}
 
-            {!hasStrokes && (
+            {board?.loaded && !hasStrokes && (
               <div className="kd-canvas-hint" aria-hidden="true">
                 Draw here to commit rows to Postgres
               </div>

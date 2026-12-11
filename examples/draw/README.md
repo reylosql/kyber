@@ -54,12 +54,12 @@ nub run clear
 
 | File | What it does |
 | --- | --- |
-| `server.ts` | Writes every page's events in one `INSERT` every 30 ms, follows the newest 4,000 rows with one live query, and streams each commit to every page |
+| `server.ts` | Writes every page's events in one `INSERT` every 30 ms, follows the newest 1,000 rows with one live query, and streams each commit to every page |
 | `src/canvas.ts` | Turns events into strokes on a `<canvas>`, and sends this page's own |
 | `src/main.ts` | The page: colors, widths, other visitors' cursors, and <kbd>D</kbd> to draw |
 | `src/world.ts` | The rules both sides check: how far out a point can be, the colors and widths |
 
-Points are pixels from the centre of the canvas, so a wide window sees more of the drawing than a phone. Strokes fade after 60 seconds, and the server deletes their rows a few seconds later. Cursors go to every page without being written.
+Points are pixels from the centre of the canvas, so a wide window sees more of the drawing than a phone. A new page fetches the last 60 seconds from `/api/demo/replay`, then streams from its last event. Strokes fade after 60 seconds, and the server deletes their rows a few seconds later. Cursors go to every page ten times a second without being written.
 
 To deploy, build the page and a server with kybersql bundled into it, and run it under a supervisor that restarts it:
 

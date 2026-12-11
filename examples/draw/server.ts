@@ -3,9 +3,10 @@
  *
  * Every visitor's stroke events go into one table, `events`, batched across visitors into one INSERT every 30 ms.
  * One live query follows the table, and each commit it delivers goes to every page as one server-sent event, so
- * `curl -N https://draw.kybersql.com/api/demo/stream` tails it too. A stroke lasts 60 s: a new page gets the last
- * 60 s of events, and older rows are deleted. Cursors are presence, relayed to every page and never written. It
- * also serves the page itself, from `dist/` (or `STATIC`).
+ * `curl -N https://draw.kybersql.com/api/demo/stream` tails it too. A stroke lasts 60 s: a new page fetches the last
+ * 60 s of events from `/replay`, then streams from the last one it got, and older rows are deleted. Cursors are
+ * presence, relayed to every page ten times a second and never written. It also serves the page itself, from
+ * `dist/` (or `STATIC`).
  *
  * Any failure it can't carry on from (the database gone, the live query ended) exits, for systemd to restart it:
  * a restart rebuilds everything from the table, and every page's EventSource reconnects and gets the replay.
@@ -15,6 +16,7 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
+import { gzipSync } from 'node:zlib';
 import path from 'node:path';
 import postgres from 'kybersql';
 import { COLOR_NAMES, EXTENT, LIFETIME_MS, WIDTHS, type DrawEventType, type EventData } from './src/world.ts';
@@ -56,14 +58,23 @@ const STATIC = path.resolve(
 );
 
 const FLUSH_EVERY_MS = 30;
-const CURSORS_EVERY_MS = 50;
+const CURSORS_EVERY_MS = 100;
+/** Cursors in one frame at most, the most recently moved. */
+const MAX_CURSORS = 64;
+const STATUS_EVERY_MS = 1000;
+/** How stale the replay a new page fetches may be: the stream catches it up from its last event. */
+const REPLAY_EVERY_MS = 500;
 const PRUNE_EVERY_MS = 5000;
-/** Rows the live query holds at most: the newest, far under kyber.max_result_rows however fast people draw. */
-const WINDOW_ROWS = 4000;
+/**
+ * Rows the live query holds: the newest, more than one commit can add at MAX_EVENTS_PER_SECOND, and small, because
+ * each commit reruns it. The replay's older rows come from a plain query at start.
+ */
+const WINDOW_ROWS = 1000;
 /** Events stored per second across everyone; past it, a batch's points are dropped rather than queued. */
 const MAX_EVENTS_PER_SECOND = 1500;
 const MAX_STREAMS = 5000;
-const MAX_STREAMS_PER_IP = 20;
+/** Streams one address may hold; `STREAMS_PER_IP` raises it for a load test from one machine. */
+const MAX_STREAMS_PER_IP = Number(process.env.STREAMS_PER_IP ?? 20);
 const MAX_SOCKET_BACKLOG = 64 * 1024;
 const MAX_REPLAY = 20_000;
 const STORED = new Set<string>(['clicked', 'drag_started', 'drag_moved', 'drag_ended', 'color_changed', 'width_changed']);
@@ -72,8 +83,10 @@ const PEN_WIDTHS = new Set<number>(WIDTHS);
 
 const sql = postgres(DATABASE_URL, { max: 8, onnotice: () => {} });
 const streams = new Map<http.ServerResponse, string>();
-/** The last 60 s of events, for a page that connects now. */
-const recent: Array<{ row: Omit<EventRow, 'client'>; clientId?: string; txid?: string }> = [];
+/** The last 60 s of events, oldest first, for a page that connects now. */
+const recent: EventRow[] = [];
+let replay = { text: '', gz: Buffer.alloc(0), at: 0, dirty: true };
+let statusDue = false;
 /** When each visitor sent the batch a transaction wrote, for their round trip. */
 const sentAt = new Map<string, Map<string, number>>();
 const buckets = new Map<string, { tokens: number; at: number }>();
@@ -122,8 +135,13 @@ function broadcast(frame: object) {
   }
 }
 
+function statusFrame() {
+  return { kind: 'status', ...info, subscribers: streams.size };
+}
+
+/** Viewers come and go in bursts: the count goes out once a second at most. */
 function broadcastStatus() {
-  broadcast({ kind: 'status', ...info, subscribers: streams.size });
+  statusDue = true;
 }
 
 /** A point within EXTENT of the centre, rounded, or undefined. */
@@ -160,9 +178,15 @@ function track(clientId: string, type: string, data: EventData) {
   moved.add(clientId);
 }
 
+/** Each moved cursor as `[id, x, y, color, width, drawing]`, the most recently moved first. */
 function broadcastCursors() {
   if (moved.size === 0) return;
-  const cursors = [...moved].map((id) => presence.get(id)).filter(Boolean);
+  const cursors = [...moved]
+    .map((id) => presence.get(id))
+    .filter((p) => p !== undefined)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, MAX_CURSORS)
+    .map((p) => [p.id, p.x, p.y, p.color, p.width, p.drawing ? 1 : 0]);
   moved.clear();
   broadcast({ kind: 'cursors', now: Date.now(), cursors });
   const stale = Date.now() - 10_000;
@@ -195,14 +219,37 @@ async function flush() {
 }
 
 /** Keeps a row for the replay. A `canvas_cleared` row, which only `clear.ts` writes, starts the replay afresh. */
-function remember(row: EventRow, txid?: string) {
-  const { client, ...pub } = row;
+function remember(row: EventRow) {
   if (row.type === 'canvas_cleared') recent.length = 0;
-  recent.push({ row: pub, clientId: client ?? undefined, txid });
+  recent.push(row);
+  replay.dirty = true;
   const old = Date.now() - LIFETIME_MS;
   let drop = 0;
-  while (drop < recent.length && (recent[drop]!.row.at < old || recent.length - drop > MAX_REPLAY)) drop++;
+  while (drop < recent.length && (recent[drop]!.at < old || recent.length - drop > MAX_REPLAY)) drop++;
   if (drop) recent.splice(0, drop);
+}
+
+/** The rows after `id`, from the replay buffer, which is in id order. */
+function since(id: number): EventRow[] {
+  let lo = 0;
+  let hi = recent.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (recent[mid]!.id <= id) lo = mid + 1;
+    else hi = mid;
+  }
+  return recent.slice(lo);
+}
+
+/** The last 60 s as one JSON document, built at most every REPLAY_EVERY_MS however many pages open at once. */
+function replayDocument() {
+  if (replay.dirty && Date.now() - replay.at >= REPLAY_EVERY_MS) {
+    const old = Date.now() - LIFETIME_MS;
+    const events = recent.filter((r) => r.at >= old);
+    const text = JSON.stringify({ now: Date.now(), lastId: recent.at(-1)?.id ?? 0, events });
+    replay = { text, gz: gzipSync(text), at: Date.now(), dirty: false };
+  }
+  return replay;
 }
 
 async function follow() {
@@ -213,8 +260,15 @@ async function follow() {
     where id > (select coalesce(max(id), 0) - ${WINDOW_ROWS} from events)
     order by id
   `.watch();
+  const first = live.data.length > 0 ? Number(live.data[0]!.id) : Number.MAX_SAFE_INTEGER;
+  const older = await sql<EventRow[]>`
+    select id, type, data, client, (extract(epoch from at) * 1000)::float8 as at
+    from events
+    where id < ${first} and at > clock_timestamp() - ${`${LIFETIME_MS / 1000} seconds`}::interval
+    order by id
+  `;
   let lastId = 0;
-  for (const row of live.data) {
+  for (const row of [...older, ...live.data]) {
     remember({ ...row, id: Number(row.id) });
     lastId = Math.max(lastId, Number(row.id));
   }
@@ -222,17 +276,20 @@ async function follow() {
     for await (const batch of live.batches()) {
       const txid = batch.txids[0];
       const times = txid ? sentAt.get(txid) : undefined;
-      const added = [];
+      const added: EventRow[] = [];
+      // When each visitor in this commit sent it, for their own round trip.
+      const sent: Record<string, number> = {};
       for (const event of batch.events) {
         if (event.kind !== 'added' || Number(event.row.id) <= lastId) continue;
         const row = { ...event.row, id: Number(event.row.id) };
         lastId = row.id;
-        remember(row, txid);
+        remember(row);
         if (row.type === 'canvas_cleared') sql`delete from events where id < ${row.id}`.catch((err) => fail('clear', err));
-        const { client, ...pub } = row;
-        added.push({ row: pub, txid, sentAt: client ? times?.get(client) : undefined, clientId: client ?? undefined });
+        const at = row.client ? times?.get(row.client) : undefined;
+        if (at !== undefined) sent[row.client!] = at;
+        added.push(row);
       }
-      if (added.length > 0) broadcast({ kind: 'batch', now: Date.now(), events: added });
+      if (added.length > 0) broadcast({ kind: 'batch', now: Date.now(), txid, sent, events: added });
     }
     fail('live query', 'ended');
   })().catch((err) => fail('live query', err));
@@ -277,15 +334,22 @@ async function serveFile(pathname: string, res: http.ServerResponse) {
   }
 }
 
-function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: string) {
+/** A page streams from the last event its replay held (`?since=`); `curl` with no `since` gets the replay first. */
+function openStream(req: http.IncomingMessage, res: http.ServerResponse, ip: string, from: string | null) {
   let fromIp = 0;
   for (const owner of streams.values()) if (owner === ip) fromIp++;
   if (streams.size >= MAX_STREAMS || fromIp >= MAX_STREAMS_PER_IP) return res.writeHead(503).end();
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-accel-buffering': 'no' });
   streams.set(res, ip);
   res.on('error', () => streams.delete(res));
-  const old = Date.now() - LIFETIME_MS;
-  res.write(`data: ${JSON.stringify({ kind: 'replay', now: Date.now(), events: recent.filter((r) => r.row.at >= old) })}\n\n`);
+  const after = Number(from);
+  if (from !== null && Number.isSafeInteger(after)) {
+    const missed = since(after);
+    if (missed.length > 0) res.write(`data: ${JSON.stringify({ kind: 'batch', now: Date.now(), sent: {}, events: missed })}\n\n`);
+  } else {
+    res.write(`data: {"kind":"replay",${replayDocument().text.slice(1)}\n\n`);
+  }
+  res.write(`data: ${JSON.stringify(statusFrame())}\n\n`);
   broadcastStatus();
   req.on('close', () => {
     streams.delete(res);
@@ -338,6 +402,11 @@ async function main() {
 
   setInterval(() => void flush(), FLUSH_EVERY_MS);
   setInterval(broadcastCursors, CURSORS_EVERY_MS);
+  setInterval(() => {
+    if (!statusDue) return;
+    statusDue = false;
+    broadcast(statusFrame());
+  }, STATUS_EVERY_MS);
   // Rows go a few seconds after their strokes have faded from every page.
   setInterval(() => {
     sql`delete from events where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval`.catch((err) =>
@@ -357,7 +426,13 @@ async function main() {
         res.writeHead(200, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ ok: true, ...info, subscribers: streams.size }));
       }
-      if (req.method === 'GET' && url.pathname === '/api/demo/stream') return openStream(req, res, ip);
+      if (req.method === 'GET' && url.pathname === '/api/demo/stream') return openStream(req, res, ip, url.searchParams.get('since'));
+      if (req.method === 'GET' && url.pathname === '/api/demo/replay') {
+        const doc = replayDocument();
+        const gzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(gzip ? { 'content-encoding': 'gzip' } : {}) });
+        return res.end(gzip ? doc.gz : doc.text);
+      }
       if (req.method === 'POST' && url.pathname === '/api/demo/events') return void takeEvents(req, res, ip);
       if (req.method === 'GET') return void serveFile(url.pathname, res);
       res.writeHead(404).end();

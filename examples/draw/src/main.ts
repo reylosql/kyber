@@ -3,6 +3,8 @@ import { COLORS, SharedCanvas, WIDTHS, swatchStops } from './canvas.ts';
 const app = document.querySelector<HTMLElement>('.app')!;
 const colors = document.querySelector<HTMLElement>('#colors')!;
 const widths = document.querySelector<HTMLElement>('#widths')!;
+const viewers = document.querySelector<HTMLElement>('#viewers')!;
+const viewerCount = document.querySelector<HTMLElement>('#viewer-count')!;
 const board = new SharedCanvas(document.querySelector<HTMLCanvasElement>('#canvas')!, {
   api: import.meta.env.VITE_API ?? '/api/demo',
   onChange: render,
@@ -31,6 +33,12 @@ const sizes = WIDTHS.map((w) => {
 
 const peers = new Map<string, HTMLSpanElement>();
 function render() {
+  app.toggleAttribute('data-loaded', board.loaded);
+  app.toggleAttribute('data-offline', board.status.state === 'offline');
+  const count = board.status.subscribers;
+  viewers.hidden = count === undefined;
+  viewerCount.textContent = count === undefined ? '' : count.toLocaleString();
+  viewers.title = count === 1 ? '1 viewer' : `${count ?? 0} viewers`;
   swatches.forEach((b, i) => b.setAttribute('aria-pressed', String(COLORS[i]!.name === board.color)));
   sizes.forEach((b, i) => b.setAttribute('aria-pressed', String(WIDTHS[i] === board.width)));
   widths.style.setProperty('--pen', swatchStops(board.color, false)[0]);
