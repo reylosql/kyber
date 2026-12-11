@@ -1,41 +1,50 @@
 /**
- * Shared multi-visitor live drawing demo server for Kyber's homepage.
+ * The server behind the shared canvas on Kyber's homepage and at /draw.
  *
- * Connects to Postgres with `CREATE EXTENSION kyber`, batches incoming canvas writes across all
- * connected visitors into one multi-row INSERT every 30 ms (coalescing cursor moves per visitor),
- * holds one shared `sql.watch()` subscription, and fans out pre-serialized SSE batches to all
- * connected browsers (supporting 10,000+ concurrent viewers with backpressure).
+ * Every visitor's stroke events go into one table, `events`, batched across visitors into one multi-row INSERT
+ * every 30 ms. One live query follows the table, and each commit it delivers goes to every page as one
+ * server-sent event, pre-serialized, with backpressure, so `curl -N <host>/api/demo/stream` tails it too. A stroke
+ * lasts 60 s: a new page gets the last 60 s of events, and rows older than that are deleted. Cursors are presence:
+ * relayed to every page every 50 ms and never written.
  *
  * Usage:
  *   DEMO_DATABASE_URL=postgres://... node site/server/demo.ts
  */
 import http from 'node:http';
 import postgres from '../../kybersql/src/index.ts';
+import { COLOR_NAMES, LIFETIME_MS, WIDTHS, WORLD } from '../components/canvas-world.ts';
 
-type EventType =
-  | 'drag_started'
-  | 'cursor_moved'
-  | 'drag_ended'
-  | 'color_changed'
-  | 'width_changed'
-  | 'canvas_cleared';
+type EventType = 'clicked' | 'drag_started' | 'drag_moved' | 'drag_ended' | 'color_changed' | 'width_changed';
+type EventData = Record<string, number | string>;
 
 interface IncomingEvent {
   type: EventType;
-  data: Record<string, number | string>;
+  data: EventData;
   clientId: string;
 }
 
-interface DrawEventRow {
+interface EventRow {
   id: number;
   type: EventType;
-  data: Record<string, number | string>;
+  data: EventData;
+  client: string | null;
+  at: number;
 }
 
 interface QueuedBatch {
   events: IncomingEvent[];
   sentAt: number;
   clientId: string;
+}
+
+interface Presence {
+  id: string;
+  x: number;
+  y: number;
+  color: string;
+  width: number;
+  drawing: boolean;
+  at: number;
 }
 
 const DATABASE_URL = process.env.DEMO_DATABASE_URL;
@@ -48,22 +57,24 @@ const PORT = Number(process.env.DEMO_PORT ?? 3415);
 const HOST = process.env.DEMO_HOST ?? '0.0.0.0';
 const FLUSH_INTERVAL_MS = 30;
 const MAX_EVENTS_PER_FLUSH = 500;
-const MAX_STORED_ROWS = 2000;
+const CURSOR_INTERVAL_MS = 50;
+/** Rows the live query holds at most: a window of the newest, far under kyber.max_result_rows however fast people draw. */
+const WINDOW_ROWS = 4000;
+const PRUNE_INTERVAL_MS = 5000;
 const MAX_SOCKET_BACKLOG = 64 * 1024;
-const ALLOWED_TYPES = new Set<EventType>([
-  'drag_started',
-  'cursor_moved',
-  'drag_ended',
-  'color_changed',
-  'width_changed',
-  'canvas_cleared',
-]);
+const MAX_REPLAY = 20_000;
+const STORED_TYPES = new Set<EventType>(['clicked', 'drag_started', 'drag_moved', 'drag_ended', 'color_changed', 'width_changed']);
+const COLORS = new Set<string>(COLOR_NAMES);
+const PEN_WIDTHS = new Set<number>(WIDTHS);
 
-const sql = postgres(DATABASE_URL, { max: 8 });
+const sql = postgres(DATABASE_URL, { max: 8, onnotice: () => {} });
 const clients = new Set<http.ServerResponse>();
-const recentRows: Array<{ row: DrawEventRow; txid?: string; clientId?: string }> = [];
+/** The last 60 s of events, for a page that connects now. */
+const recent: Array<{ row: Omit<EventRow, 'client'>; clientId?: string; txid?: string }> = [];
 const txMeta = new Map<string, Map<string, number>>();
 const rateBuckets = new Map<string, { tokens: number; at: number }>();
+const presence = new Map<string, Presence>();
+const movedCursors = new Set<string>();
 
 let pending: QueuedBatch[] = [];
 let flushing = false;
@@ -75,16 +86,13 @@ function allowIp(ip: string): boolean {
   const elapsed = (now - bucket.at) / 1000;
   bucket.tokens = Math.min(120, bucket.tokens + elapsed * 45);
   bucket.at = now;
-  if (bucket.tokens < 1) {
-    rateBuckets.set(ip, bucket);
-    return false;
-  }
-  bucket.tokens -= 1;
   rateBuckets.set(ip, bucket);
   if (rateBuckets.size > 20_000) {
     const first = rateBuckets.keys().next().value;
     if (first) rateBuckets.delete(first);
   }
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
   return true;
 }
 
@@ -118,7 +126,48 @@ function broadcastStatus() {
   broadcastRaw(`data: ${JSON.stringify({ kind: 'status', ...serverInfo, subscribers: clients.size })}\n\n`);
 }
 
-/** Flush queued browser writes as ONE batched multi-row INSERT, coalescing cursor_moved per client. */
+/** A point inside the world, rounded, or undefined. */
+function point(data: Record<string, unknown>): { x: number; y: number } | undefined {
+  const { x, y } = data;
+  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return undefined;
+  return { x: Math.round(Math.min(WORLD.w, Math.max(0, x))), y: Math.round(Math.min(WORLD.h, Math.max(0, y))) };
+}
+
+/** An event in the shape its type takes, every value checked, or undefined. */
+function clean(type: string, data: Record<string, unknown>): EventData | undefined {
+  if (type === 'color_changed') return COLORS.has(data.color as string) ? { color: data.color as string } : undefined;
+  if (type === 'width_changed') return PEN_WIDTHS.has(data.width as number) ? { width: data.width as number } : undefined;
+  const p = point(data);
+  if (!p) return undefined;
+  if (type === 'drag_moved' || type === 'drag_ended' || type === 'cursor_moved') return p;
+  if (!COLORS.has(data.color as string) || !PEN_WIDTHS.has(data.width as number)) return undefined;
+  return { ...p, color: data.color as string, width: data.width as number };
+}
+
+/** Moves a visitor's cursor, at the pen their events name. */
+function updatePresence(clientId: string, type: string, data: EventData) {
+  const p = presence.get(clientId) ?? { id: clientId, x: 0, y: 0, color: 'purple', width: 8, drawing: false, at: 0 };
+  if (typeof data.x === 'number') p.x = data.x;
+  if (typeof data.y === 'number') p.y = data.y;
+  if (typeof data.color === 'string') p.color = data.color;
+  if (typeof data.width === 'number') p.width = data.width;
+  if (type === 'drag_started') p.drawing = true;
+  if (type === 'drag_ended' || type === 'clicked') p.drawing = false;
+  p.at = Date.now();
+  presence.set(clientId, p);
+  movedCursors.add(clientId);
+}
+
+function broadcastCursors() {
+  if (movedCursors.size === 0) return;
+  const cursors = [...movedCursors].map((id) => presence.get(id)).filter(Boolean);
+  movedCursors.clear();
+  broadcastRaw(`data: ${JSON.stringify({ kind: 'cursors', now: Date.now(), cursors })}\n\n`);
+  const stale = Date.now() - 10_000;
+  for (const [id, p] of presence) if (p.at < stale) presence.delete(id);
+}
+
+/** Flush queued browser writes as ONE batched multi-row INSERT. */
 async function flushWrites() {
   if (flushing || pending.length === 0) return;
   flushing = true;
@@ -126,42 +175,21 @@ async function flushWrites() {
   pending = [];
 
   try {
-    const ordered: Array<{ type: EventType; data: Record<string, number | string> }> = [];
-    const lastCursorSlot = new Map<string, number>();
+    const ordered: Array<{ type: EventType; data: EventData; client: string }> = [];
     const clientTimes = new Map<string, number>();
-
     for (const b of batches) {
-      if (b.clientId && typeof b.sentAt === 'number') {
-        clientTimes.set(b.clientId, b.sentAt);
-      }
-      for (const ev of b.events) {
-        const cleanData: Record<string, number | string> = { ...ev.data, c: ev.clientId };
-        if (ev.type === 'cursor_moved') {
-          const prevIdx = lastCursorSlot.get(ev.clientId);
-          if (prevIdx !== undefined) {
-            ordered[prevIdx] = { type: ev.type, data: cleanData };
-          } else {
-            lastCursorSlot.set(ev.clientId, ordered.length);
-            ordered.push({ type: ev.type, data: cleanData });
-          }
-        } else {
-          lastCursorSlot.delete(ev.clientId);
-          ordered.push({ type: ev.type, data: cleanData });
-        }
-      }
+      clientTimes.set(b.clientId, b.sentAt);
+      for (const ev of b.events) ordered.push({ type: ev.type, data: ev.data, client: ev.clientId });
     }
-
     const capped = ordered.slice(-MAX_EVENTS_PER_FLUSH);
     if (capped.length > 0) {
       const rows = await sql<{ txid: string }[]>`
-        insert into demo_draw_events (type, data)
-        select type, data from jsonb_to_recordset(${sql.json(capped)}) as e(type text, data jsonb)
+        insert into events (type, data, client)
+        select type, data, client from jsonb_to_recordset(${sql.json(capped)}) as e(type text, data jsonb, client text)
         returning pg_current_xact_id()::text as txid
       `;
       const txid = rows[0]?.txid;
-      if (txid && clientTimes.size > 0) {
-        recordTxMeta(txid, clientTimes);
-      }
+      if (txid) recordTxMeta(txid, clientTimes);
     }
   } catch (err) {
     console.error('flushWrites error:', err instanceof Error ? err.message : err);
@@ -173,66 +201,58 @@ async function flushWrites() {
 async function setup() {
   await sql.unsafe(`CREATE EXTENSION IF NOT EXISTS kyber`);
   await sql.unsafe(`
-    CREATE TABLE IF NOT EXISTS demo_draw_events (
+    CREATE TABLE IF NOT EXISTS events (
       id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
       type text NOT NULL,
       data jsonb NOT NULL,
       at timestamptz NOT NULL DEFAULT clock_timestamp()
     )
   `);
+  await sql.unsafe(`ALTER TABLE events ADD COLUMN IF NOT EXISTS client text`);
   const [row] = await sql<{ pg: string; kyber: string }[]>`
-    select split_part(current_setting('server_version'), ' ', 1) as pg, kyber.version() as kyber
+    select split_part(current_setting('server_version'), ' ', 1) as pg,
+      (select extversion from pg_extension where extname = 'kyber') as kyber
   `;
   if (row) serverInfo = { pg: row.pg, kyber: row.kyber };
+}
 
-  const initial = await sql<DrawEventRow[]>`
-    select id, type, data from (
-      select id, type, data from demo_draw_events order by id desc limit 200
-    ) t order by id asc
-  `;
-  for (const r of initial) {
-    const cid = typeof r.data?.c === 'string' ? r.data.c : undefined;
-    const { c: _drop, ...publicData } = r.data;
-    recentRows.push({ row: { id: r.id, type: r.type, data: publicData }, clientId: cid });
-  }
+function remember(row: EventRow, txid?: string) {
+  const { client, ...pub } = row;
+  recent.push({ row: pub, clientId: client ?? undefined, txid });
+  const old = Date.now() - LIFETIME_MS;
+  let drop = 0;
+  while (drop < recent.length && (recent[drop]!.row.at < old || recent.length - drop > MAX_REPLAY)) drop++;
+  if (drop) recent.splice(0, drop);
 }
 
 async function startWatch() {
-  const live = await sql.watch<DrawEventRow[]>`
-    select id, type, data from demo_draw_events order by id
-  `;
+  // The newest WINDOW_ROWS rows: a commit's new rows arrive as "added", and the ones the window leaves as "removed".
+  const live = await sql<EventRow[]>`
+    select id, type, data, client, (extract(epoch from at) * 1000)::float8 as at
+    from events
+    where id > (select coalesce(max(id), 0) - ${WINDOW_ROWS} from events)
+    order by id
+  `.watch();
+  let lastId = 0;
+  for (const row of live.data) {
+    remember({ ...row, id: Number(row.id) });
+    lastId = Math.max(lastId, Number(row.id));
+  }
   void (async () => {
     try {
       for await (const batch of live.batches()) {
-        const added: Array<{
-          row: DrawEventRow;
-          txid?: string;
-          sentAt?: number;
-          clientId?: string;
-        }> = [];
         const txid = batch.txids[0];
         const times = txid ? txMeta.get(txid) : undefined;
-
+        const added: Array<{ row: Omit<EventRow, 'client'>; txid?: string; sentAt?: number; clientId?: string }> = [];
         for (const event of batch.events) {
-          if (event.kind !== 'added') continue;
-          const cid = typeof event.row.data?.c === 'string' ? event.row.data.c : undefined;
-          const { c: _drop, ...publicData } = event.row.data;
-          const cleanRow: DrawEventRow = { id: event.row.id, type: event.row.type, data: publicData };
-
-          recentRows.push({ row: cleanRow, txid, clientId: cid });
-          if (recentRows.length > 250) recentRows.shift();
-
-          added.push({
-            row: cleanRow,
-            txid,
-            sentAt: cid && times ? times.get(cid) : undefined,
-            clientId: cid,
-          });
+          if (event.kind !== 'added' || Number(event.row.id) <= lastId) continue;
+          const row = { ...event.row, id: Number(event.row.id) };
+          lastId = row.id;
+          remember(row, txid);
+          const { client, ...pub } = row;
+          added.push({ row: pub, txid, sentAt: client && times ? times.get(client) : undefined, clientId: client ?? undefined });
         }
-
-        if (added.length > 0) {
-          broadcastRaw(`data: ${JSON.stringify({ kind: 'batch', events: added })}\n\n`);
-        }
+        if (added.length > 0) broadcastRaw(`data: ${JSON.stringify({ kind: 'batch', now: Date.now(), events: added })}\n\n`);
       }
     } catch (err) {
       console.error('watch loop ended:', err instanceof Error ? err.message : err);
@@ -241,20 +261,15 @@ async function startWatch() {
   })();
 }
 
-/** Periodically trim old rows so the demo database stays small indefinitely. */
+/** Deletes rows a few seconds after their strokes have faded from every page. */
 function startPruning() {
   setInterval(async () => {
     try {
-      await sql`
-        delete from demo_draw_events
-        where id < (
-          select coalesce(max(id), 0) - ${MAX_STORED_ROWS} from demo_draw_events
-        )
-      `;
-    } catch {
-      // ignore transient pruning errors
+      await sql`delete from events where at < clock_timestamp() - ${`${LIFETIME_MS / 1000 + 5} seconds`}::interval`;
+    } catch (err) {
+      console.error('prune error:', err instanceof Error ? err.message : err);
     }
-  }, 30_000).unref();
+  }, PRUNE_INTERVAL_MS).unref();
 }
 
 function readJson(req: http.IncomingMessage): Promise<unknown> {
@@ -280,6 +295,7 @@ async function main() {
   await startWatch();
   startPruning();
   setInterval(() => void flushWrites(), FLUSH_INTERVAL_MS).unref();
+  setInterval(broadcastCursors, CURSOR_INTERVAL_MS).unref();
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -306,18 +322,9 @@ async function main() {
         'x-accel-buffering': 'no',
       });
       clients.add(res);
-      // Send initial snapshot of recent strokes since the last canvas_cleared.
-      let startIdx = 0;
-      for (let i = recentRows.length - 1; i >= 0; i--) {
-        if (recentRows[i]!.row.type === 'canvas_cleared') {
-          startIdx = i + 1;
-          break;
-        }
-      }
-      const replay = recentRows.slice(startIdx);
-      if (replay.length > 0) {
-        res.write(`data: ${JSON.stringify({ kind: 'replay', events: replay })}\n\n`);
-      }
+      const old = Date.now() - LIFETIME_MS;
+      const replay = recent.filter((r) => r.row.at >= old);
+      res.write(`data: ${JSON.stringify({ kind: 'replay', now: Date.now(), events: replay })}\n\n`);
       broadcastStatus();
       req.on('close', () => {
         clients.delete(res);
@@ -328,38 +335,28 @@ async function main() {
 
     if (req.method === 'POST' && url.pathname === '/api/demo/events') {
       const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? 'local').split(',')[0]!.trim();
-      if (!allowIp(ip)) {
-        res.writeHead(429).end();
-        return;
-      }
       try {
-        const body = (await readJson(req)) as {
-          events?: Array<{ type: string; data: Record<string, unknown> }>;
-          sentAt?: number;
-          clientId?: string;
-        };
-        const clientId =
-          typeof body.clientId === 'string' && body.clientId.length <= 24 ? body.clientId : 'anon';
+        const body = (await readJson(req)) as { events?: unknown[]; sentAt?: number; clientId?: unknown };
+        const clientId = typeof body.clientId === 'string' && /^[\w-]{1,24}$/.test(body.clientId) ? body.clientId : 'anon';
         const raw = Array.isArray(body.events) ? body.events.slice(0, 60) : [];
         const valid: IncomingEvent[] = [];
-        for (const e of raw) {
-          if (!e || typeof e.type !== 'string' || !ALLOWED_TYPES.has(e.type as EventType)) continue;
-          if (!e.data || typeof e.data !== 'object') continue;
-          const clean: Record<string, number | string> = {};
-          for (const [k, v] of Object.entries(e.data)) {
-            if (typeof v === 'number' && Number.isFinite(v)) clean[k] = Math.round(v);
-            else if (typeof v === 'string' && v.length <= 32) clean[k] = v;
+        let limited = false;
+        for (const e of raw as Array<{ type?: unknown; data?: unknown }>) {
+          if (!e || typeof e.type !== 'string' || !e.data || typeof e.data !== 'object') continue;
+          const data = clean(e.type, e.data as Record<string, unknown>);
+          if (!data) continue;
+          updatePresence(clientId, e.type, data);
+          if (!STORED_TYPES.has(e.type as EventType)) continue;
+          if (!allowIp(ip)) {
+            limited = true;
+            continue;
           }
-          valid.push({ type: e.type as EventType, data: clean, clientId });
+          valid.push({ type: e.type as EventType, data, clientId });
         }
         if (valid.length > 0) {
-          pending.push({
-            events: valid,
-            sentAt: typeof body.sentAt === 'number' ? body.sentAt : Date.now(),
-            clientId,
-          });
+          pending.push({ events: valid, sentAt: typeof body.sentAt === 'number' ? body.sentAt : Date.now(), clientId });
         }
-        res.writeHead(204).end();
+        res.writeHead(limited ? 429 : 204).end();
       } catch {
         res.writeHead(400).end();
       }

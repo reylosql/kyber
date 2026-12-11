@@ -2,7 +2,7 @@
 # The drawing demo's database: DATABASE_URL, from the shell or .env.local, such as a Kyberbase box's, else a local
 # Postgres 18 with logical decoding on and kyber preloaded, on port 57431.
 #   ./db.sh setup    creates kyber and the events table in DATABASE_URL's database
-#   ./db.sh reset    empties the events table, for another take
+#   ./db.sh reset    empties the events table, for another take (ids keep counting, as the canvas server expects)
 #   ./db.sh build    builds kybersql and the extension from this checkout, for the local Postgres
 #   ./db.sh start    starts the local Postgres (made the first time) and creates the events table
 #   ./db.sh stop     stops the local Postgres and deletes it
@@ -15,7 +15,8 @@ BIN="$("$PG_CONFIG" --bindir)" PORT=57431 DIR="$HERE/.pg"
 # loads this build too, and never an older kyber already in $libdir.
 EXT="$HERE/.kyber" LIB="$HERE/.kyber$("$PG_CONFIG" --pkglibdir)" SHARE="$HERE/.kyber$("$PG_CONFIG" --sharedir)"
 SQL="create extension if not exists kyber;
-create table if not exists events (id bigint generated always as identity primary key, type text not null, data jsonb not null, at timestamptz not null default clock_timestamp());
+create table if not exists events (id bigint generated always as identity primary key, type text not null, data jsonb not null, client text, at timestamptz not null default clock_timestamp());
+alter table events add column if not exists client text;
 "
 URL="${DATABASE_URL:-$(sed -n "s/^DATABASE_URL=['\"]*\([^'\"]*\)['\"]*\$/\1/p" "$HERE/.env.local" 2>/dev/null || true)}"
 psql() { "$BIN/psql" -q -v ON_ERROR_STOP=1 "${URL:-postgres://postgres@127.0.0.1:$PORT/postgres}" "$@"; }
@@ -36,7 +37,7 @@ case "${1:-}" in
     LANG=en_US.UTF-8 "$BIN/pg_ctl" -D "$DIR" -o "-p $PORT -k /tmp" -l "$DIR.log" -w start > /dev/null
     URL= psql -c "$SQL"; echo "Postgres is up on port $PORT." ;;
   setup) psql -c "$SQL"; echo "Ready." ;;
-  reset) psql -c "truncate events restart identity;"; echo "Reset." ;;
+  reset) psql -c "delete from events;"; echo "Reset." ;;
   stop) "$BIN/pg_ctl" -D "$DIR" -m fast stop > /dev/null 2>&1 || true; rm -rf "$DIR" "$DIR.log"; echo "Stopped and deleted." ;;
   *) echo "usage: ./db.sh setup | reset | build | start | stop" >&2; exit 2 ;;
 esac

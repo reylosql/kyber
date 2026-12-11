@@ -3,7 +3,6 @@ import path from 'node:path';
 import { docsKit } from 'docs-kit/vite';
 import { defineConfig, type Plugin } from 'vite';
 import * as mdxConfig from './source.config.ts';
-import { drawEvents } from './server/draw-events.ts';
 
 const demoProxy = {
   '/api/demo': {
@@ -30,7 +29,7 @@ function previewCleanUrls(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [...docsKit(mdxConfig), previewCleanUrls(), drawEvents(import.meta.dirname)],
+  plugins: [...docsKit(mdxConfig), previewCleanUrls()],
   resolve: {
     alias: {
       '@': import.meta.dirname,

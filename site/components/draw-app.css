@@ -1,5 +1,5 @@
-/* The drawing app at /draw: a canvas that fills the window, 14px in from each edge, with its toolbar inside its top
-   edge. A resize keeps what is drawn (DrawApp's fit). */
+/* The shared canvas at /draw: the world's shape, as large as fits in the window 14px in from each edge, with its
+   toolbar inside its top edge. */
 .kdraw {
   position: fixed;
   inset: 0;
@@ -7,11 +7,13 @@
   color-scheme: light;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   background: #f4f4f3;
+  display: grid;
+  place-items: center;
 }
 .kdraw * { box-sizing: border-box; }
-.kdraw-app { position: relative; width: 100%; height: 100%; }
+.kdraw-app { position: relative; width: min(100%, calc((100vh - 28px) * 1000 / 625)); }
 /* Over the canvas: only the controls take the pointer, so a stroke can start in the gaps between them. */
-.kdraw-bar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; align-items: center; gap: 10px; height: 38px; pointer-events: none; }
+.kdraw-bar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; align-items: center; gap: 10px; height: 38px; pointer-events: none; z-index: 2; }
 .kdraw-bar > * { pointer-events: auto; }
 .kdraw-group { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #fff; border: 1px solid #e4e4e2; border-radius: 999px; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); }
 .kdraw-swatch, .kdraw-size { width: 24px; height: 24px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; background: transparent; }
@@ -19,8 +21,6 @@
 .kdraw-swatch[aria-pressed='true'] { box-shadow: inset 0 0 0 2px var(--c), inset 0 0 0 4px #fff; }
 .kdraw-size[aria-pressed='true'] { background: #ececea; }
 .kdraw-size i { display: block; border-radius: 50%; background: var(--pen); }
-.kdraw-clear { margin-left: auto; height: 38px; padding: 0 18px; font: inherit; font-size: 13px; line-height: 16px; color: #3f3f3c; background: #fff; border: 1px solid #e4e4e2; border-radius: 999px; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); cursor: pointer; }
-/* The label read 0.5px low at 2x, and padding moves it only by whole pixels. */
-.kdraw-clear span { display: block; transform: translateY(-0.5px); }
-.kdraw-clear:hover { background: #f8f8f7; }
 .kdraw canvas { display: block; width: 100%; height: 100%; background: #fff; border: 1px solid #e4e4e2; border-radius: 14px; cursor: crosshair; touch-action: none; }
+/* Other visitors' cursors, at their pen's color and size, as on the homepage. */
+.kdraw-peer { position: absolute; top: 0; left: 0; z-index: 1; border-radius: 50%; pointer-events: none; opacity: 0.9; box-shadow: 0 0 0 1.5px rgb(0 0 0 / 0.22), 0 1px 4px rgb(0 0 0 / 0.18); transition: transform 45ms linear, width 120ms ease, height 120ms ease; }

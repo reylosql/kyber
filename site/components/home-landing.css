@@ -759,6 +759,12 @@
   color: var(--color-fd-headings);
 }
 
+/* The code font seats its capitals 1px above the centre of a 12px line, which centring that line in the bar keeps:
+   2px on top lowers it by 1px. */
+.kd-pane-bar > .kd-pane-label {
+  padding-top: 2px;
+}
+
 .kd-pane-muted {
   font-weight: 400;
   color: var(--color-fd-muted-foreground);
