@@ -6,6 +6,9 @@
   "dependencies": {
     "kybersql": "link:../../kybersql"
   },
+  "devDependencies": {
+    "@types/node": "^26.6.1"
+  },
   "devEngines": {
     "packageManager": {
       "name": "nub",

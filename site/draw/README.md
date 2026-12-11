@@ -2,11 +2,17 @@
 
 The drawing app at [/draw](http://127.0.0.1:3411/draw) writes every cursor move, click, drag, color and width change to Postgres. `watch.ts` prints each one as Postgres commits it:
 
-```ts
+```ts title="watch.ts"
 import postgres from "kybersql";
 
+type Event =
+  | { type: "cursor moved" | "clicked" | "drag started" | "drag ended"; data: { x: number; y: number } }
+  | { type: "color changed"; data: { color: string } }
+  | { type: "width changed"; data: { width: number } }
+  | { type: "canvas cleared"; data: {} };
+
 const sql = postgres(process.env.DATABASE_URL);
-const events = await sql`select type, data from events order by id`.watch();
+const events = await sql<Event[]>`select type, data from events order by id`.watch();
 
 for await (const e of events) {
   console.log(e.row.type, e.row.data);
