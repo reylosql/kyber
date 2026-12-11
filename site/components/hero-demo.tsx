@@ -13,6 +13,7 @@ interface DrawEventRow {
   type: EventType;
   data: Record<string, number | string>;
   txid?: string;
+  rttMs?: number;
 }
 
 type ColorName = 'purple' | 'ink' | 'red' | 'orange' | 'green' | 'blue';
@@ -60,6 +61,7 @@ export interface DemoStatus {
   state: 'connecting' | 'live' | 'offline';
   pg?: string;
   kyber?: string;
+  subscribers?: number;
 }
 
 export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void }) {
@@ -67,6 +69,8 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
   const logRef = useRef<HTMLDivElement | null>(null);
   const segmentsRef = useRef<StrokeSegment[]>([]);
   const penRef = useRef({ x: 0, y: 0, color: 'purple' as ColorName, width: 8, drawing: false });
+  const remotePensRef = useRef(new Map<string, { x: number; y: number; color: ColorName; width: number; drawing: boolean }>());
+  const clientIdRef = useRef(`c_${Math.random().toString(36).slice(2, 10)}`);
   const lastMoveRef = useRef(0);
   const queueRef = useRef<Array<{ type: EventType; data: Record<string, number | string> }>>([]);
   const sendingRef = useRef(false);
@@ -83,7 +87,6 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
     '/api/demo';
 
-  // Track dark/light theme changes so ink and purple strokes re-render cleanly.
   useEffect(() => {
     const check = () => setIsDark(document.documentElement.classList.contains('dark'));
     check();
@@ -91,6 +94,21 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     return () => obs.disconnect();
   }, []);
+
+  const drawSegment = (x0: number, y0: number, x1: number, y1: number, segColor: ColorName, segWidth: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const dark = document.documentElement.classList.contains('dark');
+    segmentsRef.current.push({ x0, y0, x1, y1, color: segColor, width: segWidth });
+    ctx.strokeStyle = resolveColor(segColor, dark);
+    ctx.lineWidth = segWidth;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  };
 
   const redraw = (dark: boolean) => {
     const canvas = canvasRef.current;
@@ -127,7 +145,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
     return () => ro.disconnect();
   }, []);
 
-  // Connect to the real Postgres + kyber backend. Never simulate fake events in the browser.
+  // Connect to real Postgres + kyber via SSE. Never simulate fake events in the browser.
   useEffect(() => {
     const update = (next: DemoStatus) => {
       setStatus(next);
@@ -141,17 +159,59 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
           kind?: string;
           pg?: string;
           kyber?: string;
+          subscribers?: number;
           row?: DrawEventRow;
           txids?: string[];
+          sentAt?: number;
+          clientId?: string;
         };
         if (payload.kind === 'status') {
-          update({ state: 'live', pg: payload.pg, kyber: payload.kyber });
+          update({ state: 'live', pg: payload.pg, kyber: payload.kyber, subscribers: payload.subscribers });
         } else if (payload.kind === 'added' && payload.row) {
+          const rttMs =
+            typeof payload.sentAt === 'number' && payload.clientId === clientIdRef.current
+              ? Math.max(1, Date.now() - payload.sentAt)
+              : undefined;
           const row: DrawEventRow = {
             ...payload.row,
             txid: payload.txids?.[0],
+            rttMs,
           };
           setEvents((prev) => [...prev.slice(-(MAX_EVENTS - 1)), row]);
+
+          // Replay commits from OTHER tabs onto this canvas so multi-tab Postgres sync is visible.
+          if (payload.clientId && payload.clientId !== clientIdRef.current) {
+            const peer = remotePensRef.current.get(payload.clientId) ?? {
+              x: 0,
+              y: 0,
+              color: 'purple' as ColorName,
+              width: 8,
+              drawing: false,
+            };
+            remotePensRef.current.set(payload.clientId, peer);
+            const d = payload.row.data;
+            if (payload.row.type === 'color_changed' && typeof d.color === 'string') {
+              peer.color = d.color as ColorName;
+            } else if (payload.row.type === 'width_changed' && typeof d.width === 'number') {
+              peer.width = d.width;
+            } else if (payload.row.type === 'drag_started' && typeof d.x === 'number' && typeof d.y === 'number') {
+              peer.x = d.x;
+              peer.y = d.y;
+              peer.drawing = true;
+              setHasDrawn(true);
+              drawSegment(d.x, d.y, d.x, d.y, peer.color, peer.width);
+            } else if (payload.row.type === 'cursor_moved' && typeof d.x === 'number' && typeof d.y === 'number') {
+              if (peer.drawing) drawSegment(peer.x, peer.y, d.x, d.y, peer.color, peer.width);
+              peer.x = d.x;
+              peer.y = d.y;
+            } else if (payload.row.type === 'drag_ended') {
+              peer.drawing = false;
+            } else if (payload.row.type === 'canvas_cleared') {
+              segmentsRef.current = [];
+              redraw(document.documentElement.classList.contains('dark'));
+              setHasDrawn(false);
+            }
+          }
         }
       } catch {
         // ignore malformed frames
@@ -177,7 +237,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
       await fetch(`${demoApi}/events`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ events: batch }),
+        body: JSON.stringify({ events: batch, sentAt: Date.now(), clientId: clientIdRef.current }),
       });
     } catch {
       // handled by EventSource status
@@ -200,23 +260,6 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
     };
   };
 
-  const drawSegment = (x0: number, y0: number, x1: number, y1: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const dark = document.documentElement.classList.contains('dark');
-    const c = penRef.current.color;
-    const w = penRef.current.width;
-    segmentsRef.current.push({ x0, y0, x1, y1, color: c, width: w });
-    ctx.strokeStyle = resolveColor(c, dark);
-    ctx.lineWidth = w;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x1, y1);
-    ctx.stroke();
-  };
-
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = pointOf(e);
@@ -224,14 +267,14 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
     penRef.current.y = p.y;
     penRef.current.drawing = true;
     setHasDrawn(true);
-    drawSegment(p.x, p.y, p.x, p.y);
+    drawSegment(p.x, p.y, p.x, p.y, penRef.current.color, penRef.current.width);
     emit('drag_started', { x: p.x, y: p.y });
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const p = pointOf(e);
     if (penRef.current.drawing) {
-      drawSegment(penRef.current.x, penRef.current.y, p.x, p.y);
+      drawSegment(penRef.current.x, penRef.current.y, p.x, p.y, penRef.current.color, penRef.current.width);
     }
     penRef.current.x = p.x;
     penRef.current.y = p.y;
@@ -276,51 +319,56 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
   return (
     <div className="kd-win kd-draw-win">
       <div className="kd-draw-grid">
-        {/* Left pane: minimalist drawing canvas */}
+        {/* Left pane: writer (canvas with matching header bar & inset floating pen controls) */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">
-          <div className="kd-draw-bar">
-            <div className="kd-draw-group" role="group" aria-label="Pen color">
-              {COLORS.map((c) => (
-                <button
-                  key={c.name}
-                  type="button"
-                  className="kd-swatch"
-                  title={c.label}
-                  aria-label={c.label}
-                  aria-pressed={color === c.name}
-                  style={{ '--swatch': isDark ? c.dark : c.light } as React.CSSProperties}
-                  onClick={() => pickColor(c.name)}
-                />
-              ))}
-            </div>
-
-            <div
-              className="kd-draw-group"
-              role="group"
-              aria-label="Pen width"
-              style={{ '--pen': activeHex } as React.CSSProperties}
-            >
-              {WIDTHS.map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  className="kd-size"
-                  title={`${w}px`}
-                  aria-label={`${w}px pen`}
-                  aria-pressed={width === w}
-                  onClick={() => pickWidth(w)}
-                >
-                  <i style={{ width: `${Math.max(4, w)}px`, height: `${Math.max(4, w)}px` }} />
-                </button>
-              ))}
-            </div>
-
-            <button type="button" className="kd-clear" onClick={clearCanvas}>
+          <div className="kd-pane-bar">
+            <span className="kd-pane-label">
+              Canvas <span className="kd-pane-muted">· writes rows via INSERT</span>
+            </span>
+            <button type="button" className="kd-tab-btn" onClick={clearCanvas}>
               Clear
             </button>
           </div>
 
           <div className="kd-canvas-wrap">
+            <div className="kd-canvas-tools">
+              <div className="kd-draw-group" role="group" aria-label="Pen color">
+                {COLORS.map((c) => (
+                  <button
+                    key={c.name}
+                    type="button"
+                    className="kd-swatch"
+                    title={c.label}
+                    aria-label={c.label}
+                    aria-pressed={color === c.name}
+                    style={{ '--swatch': isDark ? c.dark : c.light } as React.CSSProperties}
+                    onClick={() => pickColor(c.name)}
+                  />
+                ))}
+              </div>
+
+              <div
+                className="kd-draw-group"
+                role="group"
+                aria-label="Pen width"
+                style={{ '--pen': activeHex } as React.CSSProperties}
+              >
+                {WIDTHS.map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    className="kd-size"
+                    title={`${w}px`}
+                    aria-label={`${w}px pen`}
+                    aria-pressed={width === w}
+                    onClick={() => pickWidth(w)}
+                  >
+                    <i style={{ width: `${Math.max(4, w)}px`, height: `${Math.max(4, w)}px` }} />
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <canvas
               ref={canvasRef}
               className="kd-canvas"
@@ -331,15 +379,15 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
             />
             {!hasDrawn && (
               <div className="kd-canvas-hint" aria-hidden="true">
-                Draw here to write rows to Postgres
+                Draw here to commit rows to Postgres
               </div>
             )}
           </div>
         </section>
 
-        {/* Right pane: 3 clean tabs — Terminal | watch.ts | query.sql */}
-        <section className="kd-col kd-col-events kd-draw-term" aria-label="Live Postgres stream">
-          <div className="kd-term-tabs" role="tablist" aria-label="Demo view">
+        {/* Right pane: live Postgres subscriber (node watch.ts | watch.ts | query.sql) */}
+        <section className="kd-col kd-col-events kd-draw-term" aria-label="Live Postgres subscriber">
+          <div className="kd-term-tabs" role="tablist" aria-label="Subscriber view">
             <button
               type="button"
               role="tab"
@@ -347,7 +395,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
               data-state={tab === 'terminal' ? 'active' : undefined}
               onClick={() => setTab('terminal')}
             >
-              Terminal
+              node watch.ts
             </button>
             <button
               type="button"
@@ -372,7 +420,12 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
           {tab === 'terminal' && (
             <div ref={logRef} className="kd-draw-log" aria-live="polite">
               <div className="kd-term-cmd">
-                <span className="tk-dim">$</span> node watch.ts
+                <span className="tk-dim">$</span> node watch.ts{' '}
+                <span className="tk-dim">
+                  {status.state === 'live'
+                    ? `# subscribed to demo_draw_events${status.subscribers && status.subscribers > 1 ? ` (${status.subscribers} tabs)` : ''}`
+                    : ''}
+                </span>
               </div>
               {status.state === 'offline' ? (
                 <div className="kd-empty">
@@ -381,12 +434,14 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
                 </div>
               ) : events.length === 0 ? (
                 <div className="kd-empty">
-                  Draw on the canvas to watch committed rows stream from Postgres.
+                  Waiting for commits on <code>demo_draw_events</code>… draw on the left (or open a second tab).
                 </div>
               ) : (
                 <ol className="kd-draw-lines">
                   {events.map((ev) => (
                     <li key={ev.id} className="kd-draw-line">
+                      <span className="kd-ev-tx">{ev.txid ? `#${ev.txid}` : ''}</span>
+                      <span className="kd-ev-rtt">{ev.rttMs !== undefined ? `${ev.rttMs}ms` : ''}</span>
                       <span className="kd-kind" data-kind="added">added</span>
                       <span className="kd-ev-type" data-accent={ev.type !== 'cursor_moved' || undefined}>
                         {ev.type}
@@ -410,7 +465,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
                 <Str>`</Str>;{'\n'}
                 {'\n'}
                 <Kw>for await</Kw> (<Kw>const</Kw> e <Kw>of</Kw> live) {'{'}{'\n'}
-                {'  '}console.<Fn>log</Fn>(e.kind, e.row.type, e.row.data);{'\n'}
+                {'  '}console.<Fn>log</Fn>(e.txids[0], e.kind, e.row.type, e.row.data);{'\n'}
                 {'}'}
               </pre>
             </div>

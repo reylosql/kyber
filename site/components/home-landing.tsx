@@ -489,41 +489,51 @@ function RlsVisual() {
   );
 }
 
-/* ── Row 04: Open SQL protocol + first-party kybersql driver + replicas ── */
-function DriverVisual() {
-  const [tab, setTab] = useState<'protocol' | 'swap' | 'replicas'>('protocol');
+/* ── Row 04: Plain SQL functions inside Postgres ── */
+function SqlFunctionsVisual() {
   return (
     <div className="ml-win">
       <div className="ml-bar">
         <FileIcon />
-        {tab === 'protocol' ? 'protocol.sql' : tab === 'swap' ? 'db.ts' : 'client.ts'}
+        kyber.sql
       </div>
-      <div className="ml-tabs" role="group" aria-label="Client interface">
-        <button type="button" className={tab === 'protocol' ? 'on' : undefined} aria-pressed={tab === 'protocol'} onClick={() => setTab('protocol')}>
-          SQL protocol
-        </button>
+      <pre className="kh-code kh-pad">
+        <Cm>-- 1. subscribe from any Postgres client</Cm>{'\n'}
+        <Kw>select</Kw> id, epoch <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
+        {'  '}1, <Str>&apos;select id, title from todos where owner = $1 order by id&apos;</Str>,{'\n'}
+        {'  '}<Kw>array</Kw>[<Str>&apos;ada&apos;</Str>]{'\n'}
+        );{'\n'}
+        {'\n'}
+        <Cm>-- 2. wait for committed row diffs</Cm>{'\n'}
+        <Kw>select</Kw> seq, sub, body <Kw>from</Kw> kyber.<Fn>next</Fn>(1, 0, 5000, epoch);{'\n'}
+        {'\n'}
+        <Cm>-- 3. unsubscribe when done</Cm>{'\n'}
+        <Kw>select</Kw> kyber.<Fn>unsubscribe</Fn>(id);
+      </pre>
+    </div>
+  );
+}
+
+/* ── Row 05: First-party TypeScript driver (postgres.js 4.1, Reylo, Replicas) ── */
+function DriverVisual() {
+  const [tab, setTab] = useState<'swap' | 'reylo' | 'replicas'>('swap');
+  return (
+    <div className="ml-win">
+      <div className="ml-bar">
+        <FileIcon />
+        {tab === 'swap' ? 'db.ts' : tab === 'reylo' ? 'app.ts' : 'client.ts'}
+      </div>
+      <div className="ml-tabs" role="group" aria-label="Driver usage">
         <button type="button" className={tab === 'swap' ? 'on' : undefined} aria-pressed={tab === 'swap'} onClick={() => setTab('swap')}>
           postgres.js swap
+        </button>
+        <button type="button" className={tab === 'reylo' ? 'on' : undefined} aria-pressed={tab === 'reylo'} onClick={() => setTab('reylo')}>
+          Reylo .sql
         </button>
         <button type="button" className={tab === 'replicas' ? 'on' : undefined} aria-pressed={tab === 'replicas'} onClick={() => setTab('replicas')}>
           Replicas &amp; standby
         </button>
       </div>
-      {tab === 'protocol' && (
-        <pre className="kh-code kh-pad">
-          <Cm>-- 1. subscribe from any Postgres client</Cm>{'\n'}
-          <Kw>select</Kw> id, epoch <Kw>from</Kw> kyber.<Fn>subscribe</Fn>({'\n'}
-          {'  '}1, <Str>&apos;select id, title from todos where owner = $1 order by id&apos;</Str>,{'\n'}
-          {'  '}<Kw>array</Kw>[<Str>&apos;ada&apos;</Str>]{'\n'}
-          );{'\n'}
-          {'\n'}
-          <Cm>-- 2. wait for committed row diffs</Cm>{'\n'}
-          <Kw>select</Kw> seq, sub, body <Kw>from</Kw> kyber.<Fn>next</Fn>(1, 0, 5000, epoch);{'\n'}
-          {'\n'}
-          <Cm>-- 3. unsubscribe when done</Cm>{'\n'}
-          <Kw>select</Kw> kyber.<Fn>unsubscribe</Fn>(id);
-        </pre>
-      )}
       {tab === 'swap' && (
         <pre className="ml-code kh-diff">
           <span className="ml-l ml-del" data-g="-">
@@ -550,6 +560,19 @@ function DriverVisual() {
           <span className="ml-l ml-add" data-g="+">
             <Str>`</Str>;
           </span>
+        </pre>
+      )}
+      {tab === 'reylo' && (
+        <pre className="kh-code kh-pad">
+          <Kw>import</Kw> postgres <Kw>from</Kw> <Str>&quot;kybersql&quot;</Str>;{'\n'}
+          <Kw>import</Kw> listTodos <Kw>from</Kw> <Str>&quot;./queries/list_todos.sql&quot;</Str>;{'\n'}
+          {'\n'}
+          <Cm>{'// row type and primary key inferred directly from Postgres'}</Cm>{'\n'}
+          <Kw>await using</Kw> live = <Kw>await</Kw> sql.<Fn>watch</Fn>(listTodos, {'{'} owner: <Str>&quot;ada&quot;</Str> {'}'});{'\n'}
+          {'\n'}
+          <Kw>for await</Kw> (<Kw>const</Kw> event <Kw>of</Kw> live) {'{'}{'\n'}
+          {'  '}<Kw>if</Kw> (event.kind === <Str>&quot;added&quot;</Str>) console.<Fn>log</Fn>(event.row.title);{'\n'}
+          {'}'}
         </pre>
       )}
       {tab === 'replicas' && (
@@ -619,7 +642,10 @@ export function HomeLanding() {
                   : 'Demo backend offline'}
             </span>
           </div>
-          <p>Draw on the canvas to commit rows to Postgres.</p>
+          <p>
+            Each stroke inserts into Postgres on the left; <code>node watch.ts</code> streams the committed rows on the
+            right.
+          </p>
         </header>
         <HeroDemo onStatus={setDemoStatus} />
       </section>
@@ -646,11 +672,19 @@ export function HomeLanding() {
           </p>
         </Row>
 
-        <Row n={4} title="Open SQL protocol, first-party driver" visual={<DriverVisual />} flip>
+        <Row n={4} title="Just three SQL functions" visual={<SqlFunctionsVisual />} flip>
           <p>
-            Any Postgres client can subscribe through three plain SQL functions. For JavaScript and TypeScript,{' '}
-            <code>kybersql</code> drops in for <code>postgres.js</code> 4.1 with live queries,{' '}
-            <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, and LSN-synced read replicas.
+            Subscriptions run over ordinary Postgres connections with no custom wire protocol. Any client in any
+            language can watch a query by calling <code>kyber.subscribe()</code>, <code>kyber.next()</code>, and{' '}
+            <code>kyber.unsubscribe()</code>.
+          </p>
+        </Row>
+
+        <Row n={5} title="First-party TypeScript driver" visual={<DriverVisual />}>
+          <p>
+            Swap one import from <code>postgres.js</code> 4.1 to get live queries alongside your existing queries and
+            transactions. Run typed <a href="https://reylo.dev">Reylo</a> <code>.sql</code> imports, route reads to
+            LSN-synced replicas, or offload live reruns to a physical standby.
           </p>
         </Row>
       </div>
