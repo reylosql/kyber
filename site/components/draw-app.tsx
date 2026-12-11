@@ -10,9 +10,9 @@ import './draw-app.css';
 const COLORS = { black: '#1c1917', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6' };
 type Color = keyof typeof COLORS;
 const WIDTHS = [3, 8, 16];
-/** Milliseconds between two "cursor moved" events: 60 a second (Chrome fires pointermove once a frame). */
+/** Milliseconds between two "cursor_moved" events: 60 a second (Chrome fires pointermove once a frame). */
 const MOVE_EVERY = 15;
-/** A press logs "drag started" only once the pointer has moved this far, so a click logs one "clicked" line. */
+/** A press logs "drag_started" only once the pointer has moved this far, so a click logs one "clicked" line. */
 const DRAG_AFTER = 3;
 
 type DrawEvent = { type: string; data: Record<string, unknown> };
@@ -93,20 +93,20 @@ export function DrawApp() {
       c.stroke();
       if (!p.dragging && Math.hypot(to.x - p.down.x, to.y - p.down.y) >= DRAG_AFTER) {
         p.dragging = true;
-        emit('drag started', p.down);
+        emit('drag_started', p.down);
       }
     }
     Object.assign(p, to);
     if (e.timeStamp - p.lastMove >= MOVE_EVERY) {
       p.lastMove = e.timeStamp;
-      emit('cursor moved', to);
+      emit('cursor_moved', to);
     }
   };
   const onPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const p = pen.current;
     if (!p.drawing) return;
     Object.assign(p, at(e), { drawing: false });
-    if (p.dragging) emit('drag ended', { x: p.x, y: p.y });
+    if (p.dragging) emit('drag_ended', { x: p.x, y: p.y });
     else emit('clicked', p.down);
   };
 
@@ -114,18 +114,18 @@ export function DrawApp() {
     if (pen.current.color === name) return;
     pen.current.color = name;
     setColor(name);
-    emit('color changed', { color: name });
+    emit('color_changed', { color: name });
   };
   const pickWidth = (w: number) => {
     if (pen.current.width === w) return;
     pen.current.width = w;
     setWidth(w);
-    emit('width changed', { width: w });
+    emit('width_changed', { width: w });
   };
   const clear = () => {
     const canvas = canvasRef.current!;
     ctx().clearRect(0, 0, canvas.width, canvas.height);
-    emit('canvas cleared', {});
+    emit('canvas_cleared', {});
   };
 
   return (

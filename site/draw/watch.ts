@@ -1,10 +1,13 @@
 import postgres from "kybersql";
 
 type Event =
-  | { type: "cursor moved" | "clicked" | "drag started" | "drag ended"; data: { x: number; y: number } }
-  | { type: "color changed"; data: { color: string } }
-  | { type: "width changed"; data: { width: number } }
-  | { type: "canvas cleared"; data: {} };
+  | { type: "cursor_moved"; data: { x: number; y: number } }
+  | { type: "clicked"; data: { x: number; y: number } }
+  | { type: "drag_started"; data: { x: number; y: number } }
+  | { type: "drag_ended"; data: { x: number; y: number } }
+  | { type: "color_changed"; data: { color: string } }
+  | { type: "width_changed"; data: { width: number } }
+  | { type: "canvas_cleared"; data: {} };
 
 const sql = postgres(process.env.DATABASE_URL);
 const events = await sql<Event[]>`select type, data from events order by id`.watch();
