@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type EventData, type Status } from './shared-canvas.ts';
+import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
+import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type EventData, type SharedCanvas, type Status } from './shared-canvas.ts';
 
 export type { Status as DemoStatus } from './shared-canvas.ts';
 
@@ -16,6 +16,30 @@ function formatData(data: EventData): string {
 }
 
 /** The homepage's view of the shared canvas at draw.kybersql.com, beside a terminal printing each commit it makes. */
+/** Other visitors' cursors, sized and coloured to each one's pen, re-rendered alone on every frame they move. */
+function PeerCursors({ board, isDark }: { board: SharedCanvas; isDark: boolean }) {
+  const [, moved] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => board.onPeers(moved), [board]);
+  return board.peers.map((peer) => {
+    const [c0] = swatchStops(peer.color, isDark);
+    const size = Math.max(8, peer.size + 2);
+    return (
+      <span
+        key={peer.id}
+        className="kd-peer-cursor"
+        data-drawing={peer.drawing || undefined}
+        aria-hidden="true"
+        style={{
+          transform: `translate(${peer.x - size / 2}px, ${peer.y - size / 2}px)`,
+          width: `${size}px`,
+          height: `${size}px`,
+          background: c0,
+        }}
+      />
+    );
+  });
+}
+
 export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -34,7 +58,6 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const events = board?.log ?? [];
   const color = board?.color ?? 'purple';
   const width = board?.width ?? 8;
-  const peers = board?.peers ?? [];
   const hasStrokes = board ? !board.empty : false;
 
   useEffect(() => {
@@ -121,25 +144,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
 
             <canvas ref={canvasRef} className="kd-canvas" />
 
-            {/* Live shared peer cursors sized and colored to each visitor's pen */}
-            {peers.map((peer) => {
-              const [c0] = swatchStops(peer.color, isDark);
-              const size = Math.max(8, peer.size + 2);
-              return (
-                <span
-                  key={peer.id}
-                  className="kd-peer-cursor"
-                  data-drawing={peer.drawing || undefined}
-                  aria-hidden="true"
-                  style={{
-                    transform: `translate(${peer.x - size / 2}px, ${peer.y - size / 2}px)`,
-                    width: `${size}px`,
-                    height: `${size}px`,
-                    background: c0,
-                  }}
-                />
-              );
-            })}
+            {board && <PeerCursors board={board} isDark={isDark} />}
 
             {board?.loaded && !hasStrokes && (
               <div className="kd-canvas-hint" aria-hidden="true">

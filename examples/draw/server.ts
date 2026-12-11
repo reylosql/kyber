@@ -178,7 +178,7 @@ function track(clientId: string, type: string, data: EventData) {
   moved.add(clientId);
 }
 
-/** Each moved cursor as `[id, x, y, color, width, drawing]`, the most recently moved first. */
+/** Each moved cursor as `[id, x, y, color, width, drawing, at]`, the most recently moved first, `at` when it moved. */
 function broadcastCursors() {
   if (moved.size === 0) return;
   const cursors = [...moved]
@@ -186,7 +186,7 @@ function broadcastCursors() {
     .filter((p) => p !== undefined)
     .sort((a, b) => b.at - a.at)
     .slice(0, MAX_CURSORS)
-    .map((p) => [p.id, p.x, p.y, p.color, p.width, p.drawing ? 1 : 0]);
+    .map((p) => [p.id, p.x, p.y, p.color, p.width, p.drawing ? 1 : 0, p.at]);
   moved.clear();
   broadcast({ kind: 'cursors', now: Date.now(), cursors });
   const stale = Date.now() - 10_000;

@@ -42,6 +42,11 @@ function render() {
   swatches.forEach((b, i) => b.setAttribute('aria-pressed', String(COLORS[i]!.name === board.color)));
   sizes.forEach((b, i) => b.setAttribute('aria-pressed', String(WIDTHS[i] === board.width)));
   widths.style.setProperty('--pen', swatchStops(board.color, false)[0]);
+  renderPeers();
+}
+
+/** Other visitors' cursors, on every frame they move. */
+function renderPeers() {
   const seen = new Set<string>();
   for (const p of board.peers) {
     seen.add(p.id);
@@ -58,6 +63,7 @@ function render() {
   for (const [id, el] of peers) if (!seen.has(id)) (el.remove(), peers.delete(id));
 }
 render();
+board.onPeers(renderPeers);
 
 // Holding D draws from the pointer, as the main button does; letting go, or leaving the window, ends the stroke.
 addEventListener('keydown', (e) => {
