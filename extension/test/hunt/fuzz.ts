@@ -678,6 +678,31 @@ const runSeed = async (seed: number): Promise<number> => {
   return failures.length;
 };
 
+// Loss windows and expiry need kyber preloaded. Without it each is refused with the reason, and there is nothing of theirs to fuzz.
+if (args["loss-windows"] || args.expiry) {
+  const check = new Postgres(url, { max: 1 });
+  const [{ s }] = (await check.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+  if (!(JSON.parse(s) as { preloaded: boolean }).preloaded) {
+    await check.query("drop table if exists fz_preload");
+    await check.query("create table fz_preload (id int primary key, ts timestamptz)");
+    await check.query("create index on fz_preload (ts)");
+    const call = args["loss-windows"] ? "select kyber.loss_window('fz_preload', '1 ms')" : "select kyber.expiry('fz_preload', 'ts')";
+    const refusal = await check.query(call).then(
+      () => "no error",
+      (e: Error) => e.message,
+    );
+    await check.query("drop table fz_preload");
+    await check.end();
+    if (!refusal.includes("shared_preload_libraries")) {
+      console.log(`FAILURE without the preload: ${call} gave ${refusal}`);
+      process.exit(1);
+    }
+    console.log(`kyber is not preloaded: ${call} is refused (${refusal}), so there is nothing to fuzz`);
+    process.exit(0);
+  }
+  await check.end();
+}
+
 let total = 0;
 const firstSeed = Number(args.seed);
 for (let s = firstSeed; s < firstSeed + Number(args.seeds); s++) total += await runSeed(s);
