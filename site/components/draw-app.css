@@ -1,11 +1,11 @@
 /* The drawing app at /draw: a canvas of a fixed 960 by 420, with its toolbar inside its top edge, in the window's
-   bottom-left corner, so a terminal of its width placed under the window sits right below it. It stands 14px in, a
-   terminal's own padding, so its left edge lines up with the terminal's text (draw/README.md). */
+   top-left corner. It stands 14px in, a terminal's own padding, so its left edge lines up with the text of a terminal
+   placed beneath it (draw/README.md). */
 .kdraw {
   position: fixed;
   inset: 0;
   display: grid;
-  place-items: end start;
+  place-items: start;
   padding: 14px;
   color-scheme: light;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
