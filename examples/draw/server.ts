@@ -17,7 +17,7 @@ import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import postgres from 'kybersql';
-import { COLOR_NAMES, LIFETIME_MS, WIDTHS, WORLD, type DrawEventType, type EventData } from './src/world.ts';
+import { COLOR_NAMES, EXTENT, LIFETIME_MS, WIDTHS, type DrawEventType, type EventData } from './src/world.ts';
 
 interface IncomingEvent {
   type: DrawEventType;
@@ -126,11 +126,12 @@ function broadcastStatus() {
   broadcast({ kind: 'status', ...info, subscribers: streams.size });
 }
 
-/** A point inside the square, rounded, or undefined. */
+/** A point within EXTENT of the centre, rounded, or undefined. */
 function point(data: Record<string, unknown>): { x: number; y: number } | undefined {
   const { x, y } = data;
   if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) return undefined;
-  return { x: Math.round(Math.min(WORLD, Math.max(0, x))), y: Math.round(Math.min(WORLD, Math.max(0, y))) };
+  const clamp = (n: number) => Math.round(Math.min(EXTENT, Math.max(-EXTENT, n)));
+  return { x: clamp(x), y: clamp(y) };
 }
 
 /** An event in the shape its type takes, every value checked, or undefined. */

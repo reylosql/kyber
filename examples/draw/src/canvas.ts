@@ -1,10 +1,10 @@
 /**
  * One canvas every visitor draws on. `server.ts` writes each stroke's events to Postgres, follows them with one
  * live query, and streams each commit to every page; this module turns those events into strokes and paints them,
- * and sends this page's own. Points are in world units, so every page shows the same square, scaled to fit. A
- * stroke fades out over the last 15 s of its 60. Cursors are presence: the server relays them without writing them.
+ * and sends this page's own. Points are in CSS pixels from the canvas's centre, which every page puts at its own
+ * centre, so a wide window shows more of the drawing than a phone. A stroke fades out over the last 15 s of its 60. Cursors are presence: the server relays them without writing them.
  */
-import { COLOR_NAMES, LIFETIME_MS, MOVE_EVERY_MS, WORLD, type ColorName, type DrawEventType, type EventData } from './world.ts';
+import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, type ColorName, type DrawEventType, type EventData } from './world.ts';
 
 export * from './world.ts';
 
@@ -59,7 +59,6 @@ export interface Peer {
 interface Point {
   x: number;
   y: number;
-  w: number;
 }
 
 interface Stroke {
@@ -85,53 +84,86 @@ interface Frame {
   cursors?: Array<{ id: string; x: number; y: number; color: ColorName; width: number; drawing: boolean }>;
 }
 
-/** Velocity-sensitive calligraphy: slower strokes lay down more ink, faster ones taper. */
-function calligraphicWidth(base: number, dx: number, dy: number, prevW: number): number {
-  const speed = Math.hypot(dx, dy) / MOVE_EVERY_MS;
-  const factor = Math.max(0.45, Math.min(1.22, 1.18 - speed * 0.34));
-  return prevW * 0.65 + Math.max(1.5, base * factor) * 0.35;
-}
-
 function alphaAt(stroke: Stroke, now: number): number {
   const left = LIFETIME_MS - (now - stroke.born);
   return left >= FADE_MS ? 1 : Math.max(0, left / FADE_MS);
 }
 
-/** A smooth stroke with a tonal gradient along its path. */
-function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolean, tail?: { x: number; y: number }) {
-  const pts = tail ? [...stroke.points, { ...tail, w: stroke.points[stroke.points.length - 1]!.w }] : stroke.points;
-  const [c0, c1] = swatchStops(stroke.color, dark);
+/** The pen is a broad nib held at 45°, as a calligrapher holds one: a stroke is thick across it and thin along it. */
+const NIB_ANGLE = -Math.PI / 4;
+/** The nib is this many times the pen's width across, so 8 sweeps up to 12px. */
+const NIB_SCALE = 1.5;
+
+/** Points closer than this to the last one kept are dropped, so a pointer's every sample draws as smoothly as a peer's. */
+const MIN_STEP = 5;
+
+/** Rounds off a stroke's corners, keeping its ends: two passes of Chaikin's cutting over points at least `MIN_STEP` apart. */
+function smooth(pts: Point[]): Point[] {
+  let out: Point[] = [];
+  for (const p of pts) {
+    const last = out[out.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) out.push(p);
+  }
+  const end = pts[pts.length - 1];
+  if (end && out[out.length - 1] !== end) {
+    if (out.length > 1) out[out.length - 1] = end;
+    else out.push(end);
+  }
+  for (let pass = 0; pass < 2 && out.length > 2; pass++) {
+    const next: Point[] = [out[0]!];
+    for (let i = 0; i < out.length - 1; i++) {
+      const a = out[i]!;
+      const b = out[i + 1]!;
+      next.push({ x: a.x * 0.75 + b.x * 0.25, y: a.y * 0.75 + b.y * 0.25 }, { x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75 });
+    }
+    next.push(out[out.length - 1]!);
+    out = next;
+  }
+  return out;
+}
+
+/** Adds a quadrilateral to `path`, always wound the same way, so overlapping ones fill as one shape. */
+function quad(path: Path2D, q: number[]) {
+  const area = (q[2]! - q[0]!) * (q[5]! - q[1]!) - (q[4]! - q[0]!) * (q[3]! - q[1]!);
+  const [x0, y0, x1, y1, x2, y2, x3, y3] = area < 0 ? [q[6]!, q[7]!, q[4]!, q[5]!, q[2]!, q[3]!, q[0]!, q[1]!] : q;
+  path.moveTo(x0!, y0!);
+  path.lineTo(x1!, y1!);
+  path.lineTo(x2!, y2!);
+  path.lineTo(x3!, y3!);
+  path.closePath();
+}
+
+/**
+ * A stroke as the nib sweeps it: each step from one point to the next fills the band the nib's edge covers, plus a
+ * hairline across the direction of travel, so a stroke along the nib still shows. One fill, so a fading stroke has
+ * no seams.
+ */
+function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolean) {
+  const [color] = swatchStops(stroke.color, dark);
+  const half = (stroke.width * NIB_SCALE) / 2;
+  const nx = Math.cos(NIB_ANGLE) * half;
+  const ny = Math.sin(NIB_ANGLE) * half;
+  const hair = Math.max(0.6, stroke.width * 0.08);
+  const path = new Path2D();
+  const pts = smooth(stroke.points);
   if (pts.length === 1) {
+    // A tap leaves the nib's own mark.
     const p = pts[0]!;
-    ctx.fillStyle = c0;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.w / 2, 0, Math.PI * 2);
-    ctx.fill();
-    return;
+    path.ellipse(p.x, p.y, half, Math.max(hair, half * 0.35), NIB_ANGLE, 0, Math.PI * 2);
   }
-  const first = pts[0]!;
-  const last = pts[pts.length - 1]!;
-  let style: string | CanvasGradient = c0;
-  if (Math.hypot(last.x - first.x, last.y - first.y) > 4) {
-    style = ctx.createLinearGradient(first.x, first.y, last.x, last.y);
-    style.addColorStop(0, c0);
-    style.addColorStop(1, c1);
-  }
-  ctx.strokeStyle = style;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
   for (let i = 1; i < pts.length; i++) {
-    const prev = pts[i - 1]!;
-    const curr = pts[i]!;
-    const next = pts[i + 1];
-    const mx0 = i === 1 ? prev.x : (pts[i - 2]!.x + prev.x) / 2;
-    const my0 = i === 1 ? prev.y : (pts[i - 2]!.y + prev.y) / 2;
-    ctx.lineWidth = (prev.w + curr.w) / 2;
-    ctx.beginPath();
-    ctx.moveTo(mx0, my0);
-    ctx.quadraticCurveTo(prev.x, prev.y, next ? (prev.x + curr.x) / 2 : curr.x, next ? (prev.y + curr.y) / 2 : curr.y);
-    ctx.stroke();
+    const a = pts[i - 1]!;
+    const b = pts[i]!;
+    quad(path, [a.x - nx, a.y - ny, a.x + nx, a.y + ny, b.x + nx, b.y + ny, b.x - nx, b.y - ny]);
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len > 0) {
+      const px = (-(b.y - a.y) / len) * hair;
+      const py = ((b.x - a.x) / len) * hair;
+      quad(path, [a.x - px, a.y - py, a.x + px, a.y + py, b.x + px, b.y + py, b.x - px, b.y - py]);
+    }
   }
+  ctx.fillStyle = color;
+  ctx.fill(path, 'nonzero');
 }
 
 /** Every visitor's strokes, built from their events in order. */
@@ -152,14 +184,12 @@ class Scene {
     if ((COLOR_NAMES as readonly string[]).includes(d.color as string)) pen.color = d.color as ColorName;
     if (typeof d.width === 'number') pen.width = d.width;
     if (type === 'clicked' || type === 'drag_started') {
-      const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y, w: pen.width }], born };
+      const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y }], born };
       this.strokes.push(stroke);
       pen.stroke = type === 'drag_started' ? stroke : undefined;
     } else if ((type === 'drag_moved' || type === 'drag_ended') && pen.stroke) {
       const last = pen.stroke.points[pen.stroke.points.length - 1]!;
-      if (x !== last.x || y !== last.y) {
-        pen.stroke.points.push({ x, y, w: calligraphicWidth(pen.stroke.width, x - last.x, y - last.y, last.w) });
-      }
+      if (x !== last.x || y !== last.y) pen.stroke.points.push({ x, y });
       if (type === 'drag_ended') pen.stroke = undefined;
     }
   }
@@ -175,8 +205,6 @@ export interface SharedCanvasOptions {
   /** The server's API, such as `https://draw.kybersql.com/api/demo`. */
   api: string;
   dark?: boolean;
-  /** Painted around the square where the canvas element is wider or taller than it. */
-  margin?: (dark: boolean) => string;
   /** Called after anything `state` reports has changed. */
   onChange?: () => void;
 }
@@ -194,7 +222,7 @@ export class SharedCanvas {
   #dark: boolean;
   #scene = new Scene();
   #clientId = `c_${Math.random().toString(36).slice(2, 10)}`;
-  #view = { scale: 1, ox: 0, oy: 0 };
+  #view = { ox: 0, oy: 0 };
   #pen = {
     over: false,
     screen: { x: 0, y: 0 },
@@ -227,9 +255,10 @@ export class SharedCanvas {
       this.#moveTo(this.#at(e), e.timeStamp);
       this.#begin('pointer');
     });
+    // Every sample the pointer reported since the last frame, so this page's own stroke follows the hand exactly.
     on('pointermove', (e) => {
       this.#pen.over = true;
-      this.#moveTo(this.#at(e), e.timeStamp);
+      for (const s of e.getCoalescedEvents?.() ?? [e]) this.#moveTo(this.#at(s), s.timeStamp);
     });
     on('pointerup', (e) => {
       if (this.#pen.drawing !== 'pointer') return;
@@ -273,9 +302,9 @@ export class SharedCanvas {
     const v = this.#view;
     return [...this.#peers].map(([id, p]) => ({
       id,
-      x: v.ox + p.x * v.scale,
-      y: v.oy + p.y * v.scale,
-      size: p.width * v.scale,
+      x: v.ox + p.x,
+      y: v.oy + p.y,
+      size: p.width,
       color: p.color,
       drawing: p.drawing,
     }));
@@ -370,23 +399,15 @@ export class SharedCanvas {
       canvas.width = w;
       canvas.height = h;
     }
-    const scale = Math.min(rect.width, rect.height) / WORLD;
-    this.#view = { scale, ox: (rect.width - WORLD * scale) / 2, oy: (rect.height - WORLD * scale) / 2 };
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, rect.width, rect.height);
-    const margin = this.#opts.margin?.(this.#dark);
-    if (margin) {
-      ctx.fillStyle = margin;
-      ctx.fillRect(0, 0, rect.width, rect.height);
-      ctx.clearRect(this.#view.ox, this.#view.oy, WORLD * scale, WORLD * scale);
-    }
-    ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * this.#view.ox, dpr * this.#view.oy);
+    this.#view = { ox: rect.width / 2, oy: rect.height / 2 };
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.setTransform(dpr, 0, 0, dpr, dpr * this.#view.ox, dpr * this.#view.oy);
     const now = Date.now();
     const fading = this.#scene.prune(now);
-    const own = this.#scene.pens.get(this.#clientId)?.stroke;
     for (const s of this.#scene.strokes) {
       ctx.globalAlpha = alphaAt(s, now);
-      paintStroke(ctx, s, this.#dark, s === own && this.#pen.dragging ? this.#pen.world : undefined);
+      paintStroke(ctx, s, this.#dark);
     }
     ctx.globalAlpha = 1;
     const empty = this.#scene.strokes.length === 0;
@@ -437,9 +458,9 @@ export class SharedCanvas {
   #moveTo(screen: { x: number; y: number }, stamp: number) {
     const p = this.#pen;
     const v = this.#view;
-    const clamp = (n: number) => Math.round(Math.min(WORLD, Math.max(0, n)));
+    const clamp = (n: number) => Math.round(Math.min(EXTENT, Math.max(-EXTENT, n)));
     p.screen = screen;
-    p.world = { x: clamp((screen.x - v.ox) / v.scale), y: clamp((screen.y - v.oy) / v.scale) };
+    p.world = { x: clamp(screen.x - v.ox), y: clamp(screen.y - v.oy) };
     if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {
       p.dragging = true;
       p.lastPoint = stamp;
@@ -448,6 +469,10 @@ export class SharedCanvas {
       p.lastPoint = stamp;
       this.#emit('drag_moved', { ...p.world });
     } else if (p.dragging) {
+      // Drawn here at once and sent at the next MOVE_EVERY_MS, so other pages get 30 points a second.
+      const own = this.#scene.pens.get(this.#clientId)?.stroke;
+      const last = own?.points[own.points.length - 1];
+      if (own && (last?.x !== p.world.x || last?.y !== p.world.y)) own.points.push({ ...p.world });
       this.#repaint();
     }
     if (stamp - p.lastCursor >= CURSOR_EVERY_MS) {

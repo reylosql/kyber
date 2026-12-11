@@ -29,7 +29,6 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
     api: demoApi,
     canvasRef,
     dark: isDark,
-    margin: (dark) => (dark ? 'hsl(0 0% 9.5%)' : 'hsl(0 0% 97%)'),
   });
   const status: Status = board?.status ?? { state: 'connecting' };
   const events = board?.log ?? [];

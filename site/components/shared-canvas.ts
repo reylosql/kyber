@@ -11,12 +11,11 @@ export function useSharedCanvas({
   canvasRef,
   api,
   dark,
-  margin,
-}: { canvasRef: React.RefObject<HTMLCanvasElement | null>; dark: boolean } & Pick<SharedCanvasOptions, 'api' | 'margin'>) {
+}: { canvasRef: React.RefObject<HTMLCanvasElement | null>; dark: boolean } & Pick<SharedCanvasOptions, 'api'>) {
   const [, changed] = useReducer((n: number) => n + 1, 0);
   const board = useRef<SharedCanvas | undefined>(undefined);
   useEffect(() => {
-    board.current = new SharedCanvas(canvasRef.current!, { api, dark, margin, onChange: changed });
+    board.current = new SharedCanvas(canvasRef.current!, { api, dark, onChange: changed });
     changed();
     return () => {
       board.current?.destroy();
