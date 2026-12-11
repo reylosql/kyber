@@ -4261,6 +4261,14 @@ sweep_tracked(void)
 	if (!TimestampDifferenceExceeds(tracked_swept, now, 1000))
 		return;
 	tracked_swept = now;
+#if HAVE_KYBER_CORE
+	/* The ring carries an unlogged table's changes itself, and nothing decodes the message that would take its rows: every row logged so far goes. */
+	if (using_core_ring)
+	{
+		kyber_track_sweep(kyber_insert_end());
+		return;
+	}
+#endif
 	oldest = ReorderBufferGetOldestTXN(dctx->reorder);
 	kyber_track_sweep(oldest != NULL ? oldest->first_lsn : dctx->reader->EndRecPtr);
 }
@@ -4387,6 +4395,7 @@ decode_available(void)
 			if (KyberRingCommitting() == 0 && KyberRingWritePos() == ring_cursor && cur > ring_lsn)
 				ring_lsn = cur;
 		}
+		sweep_tracked();
 		return;
 	}
 #endif
