@@ -84,6 +84,13 @@ const liveOn = (query: string, o: Parameters<typeof subscribe>[1] = {}): Live =>
 const must = (cond: boolean, what: string) => {
   if (!cond) throw new Error(what);
 };
+/** Whether kyber is preloaded here: loss windows, expiry, connections and coalesced writes need it, and without it a tracked table's rows never wait in shared memory. */
+const preloaded = (): boolean => (JSON.parse(q(`select kyber.server()`).out || "{}") as { preloaded?: boolean }).preloaded === true;
+/** A statement refused for want of the preload, with the reason. */
+const needsPreload = (sql: string, what: string) => {
+  const r = q(sql);
+  must(!r.ok && r.err.includes("shared_preload_libraries"), `${what} without the preload: ${(r.err || r.out).slice(0, 160)}`);
+};
 const workerPid = (db = DB): number => Number(q(`select coalesce((select (kyber.server()::json->>'worker')::int), 0)`, { db }).out);
 const up = async (): Promise<boolean> => {
   for (let i = 0; i < 120; i++) {
@@ -118,7 +125,8 @@ const stillDelivers = async (): Promise<string | null> => {
   return "the worker kept restarting";
 };
 
-type Case = { name: string; run: () => Promise<void> | void; restarts?: boolean; big?: boolean };
+/** `cleanup` runs after the case whether it passed or not, so that what a failed case left behind meets no later one. */
+type Case = { name: string; run: () => Promise<void> | void; restarts?: boolean; big?: boolean; cleanup?: string };
 const cases: Case[] = [];
 const test = (name: string, run: Case["run"], o: Partial<Case> = {}) => cases.push({ name, run, ...o });
 
@@ -349,6 +357,12 @@ test("expiry and connections: NULLs, every kind of relation and column, other ro
     const r = q(`select kyber.open_proxy(${lapse}::interval)`);
     if (r.ok && r.out) opened.push(r.out);
   }
+  if (!preloaded()) {
+    // No sweeper runs without the preload, so nothing would lapse or expire: both refuse.
+    needsPreload(`select kyber.open_proxy('1 day')`, "open_proxy");
+    needsPreload(`select kyber.expiry('h_ex', 'ends')`, "expiry");
+    return;
+  }
   const proxy = q(`select kyber.open_proxy('1 day')`).out;
   must(/^[0-9a-f]{64}$/.test(proxy), `open_proxy: ${proxy.slice(0, 80)}`);
   const conn = q(`select token from kyber.open_connection('${proxy}')`).out;
@@ -381,7 +395,7 @@ test("expiry and connections: NULLs, every kind of relation and column, other ro
   must(q(`select count(*) from kyber.expirations where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's expiry left behind");
   q(`drop table if exists h_ex, h_ex_rows`);
   must(q(`select (select count(*) from kyber.proxies) + (select count(*) from kyber.expirations where relid <> 'kyber.proxies'::regclass)`).out === "0", "something left to expire");
-});
+}, { cleanup: `drop table if exists h_ex, h_ex_rows, h_ex_parted cascade` });
 test("coalesced writes: every relation, every statement's shape, savepoints, triggers, hostile settings, a role gone before its window, DDL and locks under held writes, a full queue, and the sweeper killed", async () => {
   type Coalesced = { waiting: number; written: number; dropped: number };
   const stat = (): Coalesced => (JSON.parse(q(`select kyber.server()`).out || "{}") as { coalesced: Coalesced }).coalesced;
@@ -406,6 +420,11 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
   q(`create temp table h_co_temp (id int primary key); select kyber.loss_window('h_co_temp', '1 ms', true)`);
   must(!q(`select kyber.loss_window('h_co', '10 ms', true)`, { user: "h_m" }).ok, "a role that does not own the table");
   must(first(`select kyber.loss_window('h_co', '10 ms', true)`).includes("cannot call kyber's own functions"), "inside a live query");
+  if (!preloaded()) {
+    // No sweeper writes held writes without the preload, so coalescing is refused, as every loss window is.
+    needsPreload(`select kyber.loss_window('h_co', '50 ms', true)`, "coalescing h_co");
+    return;
+  }
   must(q(`select kyber.loss_window('h_co', '50 ms', true)`).ok, "coalescing h_co");
   const l = liveOn("select count(*)::int4 as c from h_co");
   // Every shape of statement: held, or refused with a reason.
@@ -540,11 +559,14 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
   must(q(`select count(*) from h_co where id = 4001`).out === "1", "a write after the sweeper was killed landed");
   q(`select kyber.unsubscribe(${l.id})`);
   q(`select kyber.loss_window('h_co', null); drop table if exists h_co, h_co_nokey, h_co_parted, h_co_unlogged, h_co_log, h_co_q cascade; drop view if exists h_co_view; drop owned by h_co_w; drop role if exists h_co_w`);
-}, { restarts: true });
+}, { restarts: true, cleanup: `drop table if exists h_co, h_co_nokey, h_co_parted, h_co_unlogged, h_co_log, h_co_q, h_co_ddl cascade; drop view if exists h_co_view` });
 test("tracked unlogged tables: every relation, every statement's shape, DDL and savepoints in the writing transaction, the trigger misused, forged messages, a transaction past the memory limit, a full table of waiting transactions, and the worker stopped and killed", async () => {
   type Tracked = { waiting: number; queued: number; whole: number };
   const stat = (): Tracked => (JSON.parse(q(`select kyber.server()`).out || "{}") as { tracked: Tracked }).tracked;
+  // Without the preload no rows wait: each commit reaches every live query on its tables, and kyber.server() has no count of them.
+  const pre = preloaded();
   const drained = async (ms = 20_000) => {
+    if (!pre) return true;
     for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(100)) if (stat()?.waiting === 0) return true;
     return false;
   };
@@ -639,16 +661,16 @@ test("tracked unlogged tables: every relation, every statement's shape, DDL and 
     q(`select pg_logical_emit_message(true, 'kyber.track', '\\x${f}'::bytea); insert into h_un (id, v) values (${40000 + f.length}, 'f')`);
   await follows("h_un", "a live query on a tracked table after forged messages");
   // A transaction past the memory limit reaches every query on its tables instead.
-  const before = stat();
+  const before = pre ? stat() : null;
   q(`alter system set kyber.tracked_memory = 1; select pg_reload_conf()`);
   await sleep(300);
   // Random hex, which does not compress: 2,000 rows of 1,280 bytes.
   q(`insert into h_un (id, v) select g, (select string_agg(md5(random()::text || i || g), '') from generate_series(1, 40) i) from generate_series(50000, 51999) g`);
   q(`alter system reset kyber.tracked_memory; select pg_reload_conf()`);
-  must(stat().whole > before.whole, "a transaction past the limit");
+  if (before) must(stat().whole > before.whole, "a transaction past the limit");
   await follows("h_un", "a live query after a transaction past the limit");
   // A full table of waiting transactions: the worker stopped while more commit than there is room for.
-  const w = workerPid();
+  const w = pre ? workerPid() : 0;
   if (w > 0) {
     const whole = stat().whole;
     spawnSync("kill", ["-STOP", String(w)]);
@@ -671,7 +693,7 @@ test("tracked unlogged tables: every relation, every statement's shape, DDL and 
     await follows("h_un", "a live query after the worker was killed");
   }
   q(`drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade; drop role if exists h_t`);
-}, { restarts: true });
+}, { restarts: true, cleanup: `drop table if exists h_un, h_un_nokey, h_un_parted, h_un_logged cascade` });
 test("client mode's functions are gone", () => {
   for (const s of ["select kyber.capture_begin()", "select kyber.capture_end(null, null)", "select kyber.capture_reset()", "select kyber.watch('s', '1', 'A')", "select kyber.unwatch('s', '1')"]) {
     const r = q(s);
@@ -812,12 +834,12 @@ test("relations a query may not read, and access methods", () => {
   q(`create extension if not exists file_fdw; create extension if not exists postgres_fdw; create extension if not exists bloom; create extension if not exists btree_gin; create extension if not exists btree_gist; create extension if not exists pg_trgm; create extension if not exists hstore; create extension if not exists tsm_system_rows;
      create server if not exists h_f foreign data wrapper file_fdw; create foreign table if not exists h_ft (a text) server h_f options (filename '/etc/hosts', format 'text');
      create server if not exists h_pf foreign data wrapper postgres_fdw options (dbname '${DB}', host '/tmp', port '${port}'); create user mapping if not exists for postgres server h_pf; create foreign table if not exists h_pt (id int, v text) server h_pf options (table_name 'canary');
-     create materialized view if not exists h_mv as select 1 as a; create sequence if not exists h_seq; create unlogged table if not exists h_un (a int);
+     create materialized view if not exists h_mv as select 1 as a; create sequence if not exists h_seq; create unlogged table if not exists h_rel_un (a int);
      create table if not exists h_am (id int primary key, t text); insert into h_am select g, md5(g::text) from generate_series(1,500) g on conflict do nothing;
      create index if not exists h_am_bloom on h_am using bloom (id); create index if not exists h_am_trgm on h_am using gin (t gin_trgm_ops); create index if not exists h_am_gist on h_am using gist (t gist_trgm_ops); create index if not exists h_am_bg on h_am using gin (id); create index if not exists h_am_bgi on h_am using gist (id); analyze h_am;
      drop access method if exists h_heap cascade; create access method h_heap type table handler heap_tableam_handler; create table if not exists h_tam (id int primary key, v text) using h_heap; insert into h_tam values (1,'a') on conflict do nothing;
      create temp table h_tmp (a int);`);
-  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", true], ["select last_value from h_seq", true], ["select * from h_un", true], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
+  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", true], ["select last_value from h_seq", true], ["select * from h_rel_un", true], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
     const b = first(s);
     if (refused) must(b.includes('"error"'), `not refused: ${s}: ${b.slice(0, 100)}`);
     else must(b.includes('"rows"'), `refused: ${s}: ${b.slice(0, 100)}`);
@@ -1537,7 +1559,7 @@ test("DROP DATABASE with its worker running, ALLOW_CONNECTIONS off, and the slot
   q(`create database h_d1`, { db: "postgres" });
   q(`create extension kyber`, { db: "h_d1" });
   must(first("select 1", { db: "h_d1" }).includes('"rows"'), "first");
-  if (JSON.parse(q(`select kyber.server()`).out).preloaded) {
+  if (preloaded()) {
     // A hook stops the worker first, whose active slot would keep the statement out even WITH (FORCE).
     must(q(`drop database h_d1`, { db: "postgres" }).ok, "dropped with its worker running");
   } else {
@@ -1694,6 +1716,7 @@ const run = async (): Promise<void> => {
       error = (e as Error).message;
     }
     if (!(await up())) error ||= "the server did not come back";
+    if (c.cleanup) q(c.cleanup);
     const state = scanServer(log, from);
     const signals = c.restarts ? state.signals.filter((s) => !/signal 9/.test(s)) : state.signals;
     let result = "pass";
