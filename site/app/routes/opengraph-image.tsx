@@ -76,7 +76,7 @@ function Card(): ReactNode {
           <path transform={wordmark.wordTransform} d={wordmark.word} fill={color.headings} />
         </svg>
         <div style={{ display: 'flex', fontFamily: 'Geist Mono', fontSize: 22, color: color.muted }}>
-          kybersql.dev
+          kybersql.com
         </div>
       </div>
 
