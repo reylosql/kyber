@@ -38,7 +38,7 @@ Run `./db.sh build` again whenever the checkout moves, then `./db.sh stop && ./d
 
 ## Recording
 
-The app is a canvas of a fixed 960 × 420pt with its toolbar inside. It sits in the window's top-left corner, 14pt in, so its left edge lines up with the text of a terminal beneath it. A click draws a dot and logs `clicked { x, y }`. Moving 3px with the button down starts a drag instead.
+The app is a canvas of a fixed 960 × 420pt with its toolbar inside. It sits in the window's top-left corner, 14pt in, so its left edge lines up with the text of a terminal beneath it. A click draws a dot and logs `clicked { x, y }`. Moving 3px with the button down starts a drag instead. Holding <kbd>D</kbd> over the canvas draws as the button does, from wherever the pointer is.
 
 Put the app across the top half of the screen. In Chrome, that's Window › Move & Resize › Top, or <kbd>fn</kbd><kbd>⌃</kbd><kbd>↑</kbd>.
 

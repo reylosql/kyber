@@ -5,10 +5,11 @@ import './draw-app.css';
  * The drawing app at /draw, for recording Kyber's demo. Every click, drag and the points along it,
  * color and width change and clear goes to `/api/draw/events`, which the site's Vite server writes to
  * Postgres as rows of `events` (`server/draw-events.ts`); `draw/watch.ts` prints each one as it is
- * committed. Moving the pointer without drawing logs nothing.
+ * committed. Moving the pointer without drawing logs nothing. Holding D over the canvas draws as the main
+ * button does, from wherever the pointer is.
  */
 
-const COLORS = { black: '#1c1917', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6', brown: '#ad7f58' };
+const COLORS = { black: '#1c1917', brown: '#6b4226', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6' };
 type Color = keyof typeof COLORS;
 const WIDTHS = [3, 8, 16];
 /** Milliseconds between two "drag_moved" events: 20 a second, so a stroke reads line by line. Moving without drawing logs nothing. */
@@ -43,7 +44,7 @@ export function DrawApp() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [color, setColor] = useState<Color>('black');
   const [width, setWidth] = useState(8);
-  const pen = useRef({ x: 0, y: 0, color: 'black' as Color, width: 8, drawing: false, dragging: false, down: { x: 0, y: 0 }, lastMove: 0 });
+  const pen = useRef({ x: 0, y: 0, over: false, color: 'black' as Color, width: 8, drawing: null as 'pointer' | 'key' | null, dragging: false, down: { x: 0, y: 0 }, lastMove: 0 });
   const emit = useEmit();
 
   useEffect(() => {
@@ -71,12 +72,10 @@ export function DrawApp() {
     return { x: Math.round(e.clientX - r.left), y: Math.round(e.clientY - r.top) };
   };
 
-  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return; // only the main button draws: a right-click opens the menu and logs nothing
-    e.currentTarget.setPointerCapture(e.pointerId);
+  /** A stroke starts with a dot at the pen, by the main button or by D. */
+  const begin = (by: 'pointer' | 'key') => {
     const p = pen.current;
-    Object.assign(p, at(e), { drawing: true, dragging: false });
-    p.down = { x: p.x, y: p.y };
+    Object.assign(p, { drawing: by, dragging: false, down: { x: p.x, y: p.y } });
     const c = ctx();
     c.strokeStyle = c.fillStyle = COLORS[p.color];
     c.lineWidth = p.width;
@@ -84,9 +83,25 @@ export function DrawApp() {
     c.arc(p.x, p.y, p.width / 2, 0, Math.PI * 2);
     c.fill();
   };
+  /** A stroke ends where the pen is: a drag if it moved DRAG_AFTER, else a click. */
+  const end = () => {
+    const p = pen.current;
+    const dragged = p.dragging;
+    Object.assign(p, { drawing: null, dragging: false });
+    if (dragged) emit('drag_ended', { x: p.x, y: p.y });
+    else emit('clicked', p.down);
+  };
+
+  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 || pen.current.drawing) return; // only the main button draws: a right-click opens the menu and logs nothing
+    e.currentTarget.setPointerCapture(e.pointerId);
+    Object.assign(pen.current, at(e));
+    begin('pointer');
+  };
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const p = pen.current;
     const to = at(e);
+    p.over = true;
     if (p.drawing) {
       const c = ctx();
       c.beginPath();
@@ -105,13 +120,42 @@ export function DrawApp() {
     }
   };
   const onPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const p = pen.current;
-    if (!p.drawing) return;
-    const dragged = p.dragging;
-    Object.assign(p, at(e), { drawing: false, dragging: false });
-    if (dragged) emit('drag_ended', { x: p.x, y: p.y });
-    else emit('clicked', p.down);
+    if (pen.current.drawing !== 'pointer') return;
+    Object.assign(pen.current, at(e));
+    end();
   };
+  // Leaving the canvas ends a stroke D started, since the canvas sees no move outside it.
+  const onPointerLeave = () => {
+    pen.current.over = false;
+    if (pen.current.drawing === 'key') end();
+  };
+
+  // Holding D draws from the pointer, as the main button does; letting go, or leaving the window, ends the stroke.
+  // The docs' theme toggle is also D, and its transition takes the pointer from the canvas: so this page claims D in
+  // the capture phase, before that listener, which leaves a key whose default is prevented alone.
+  useEffect(() => {
+    const isD = (e: KeyboardEvent) => e.code === 'KeyD' && !e.metaKey && !e.ctrlKey && !e.altKey;
+    const down = (e: KeyboardEvent) => {
+      if (!isD(e)) return;
+      e.preventDefault();
+      if (e.repeat || !pen.current.over || pen.current.drawing) return;
+      begin('key');
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.code === 'KeyD' && pen.current.drawing === 'key') end();
+    };
+    const blur = () => {
+      if (pen.current.drawing === 'key') end();
+    };
+    addEventListener('keydown', down, true);
+    addEventListener('keyup', up);
+    addEventListener('blur', blur);
+    return () => {
+      removeEventListener('keydown', down, true);
+      removeEventListener('keyup', up);
+      removeEventListener('blur', blur);
+    };
+  });
 
   const pickColor = (name: Color) => {
     if (pen.current.color === name) return;
@@ -125,6 +169,9 @@ export function DrawApp() {
     setWidth(w);
     emit('width_changed', { width: w });
   };
+  // A click leaves focus on the canvas's page, not on the button: a button that kept it would wear the browser's focus
+  // ring the moment D is pressed. Tab still focuses the buttons.
+  const keepFocus = (e: React.PointerEvent) => e.preventDefault();
   const clear = () => {
     const canvas = canvasRef.current!;
     ctx().clearRect(0, 0, canvas.width, canvas.height);
@@ -145,24 +192,27 @@ export function DrawApp() {
                 title={name}
                 aria-pressed={color === name}
                 style={{ '--c': COLORS[name] } as React.CSSProperties}
+                onPointerDown={keepFocus}
                 onClick={() => pickColor(name)}
               />
             ))}
           </div>
           <div className="kdraw-group" style={{ '--pen': COLORS[color] } as React.CSSProperties}>
             {WIDTHS.map((w) => (
-              <button key={w} type="button" className="kdraw-size" data-width={w} title={`${w}px`} aria-pressed={width === w} onClick={() => pickWidth(w)}>
+              <button key={w} type="button" className="kdraw-size" data-width={w} title={`${w}px`} aria-pressed={width === w} onPointerDown={keepFocus} onClick={() => pickWidth(w)}>
                 <i style={{ width: Math.max(4, w), height: Math.max(4, w) }} />
               </button>
             ))}
           </div>
-          <button type="button" className="kdraw-clear" id="clear" onClick={clear}>
+          <button type="button" className="kdraw-clear" id="clear" onPointerDown={keepFocus} onClick={clear}>
             <span>Clear</span>
           </button>
         </div>
         <canvas
           ref={canvasRef}
           onPointerDown={onPointerDown}
+          onPointerEnter={() => (pen.current.over = true)}
+          onPointerLeave={onPointerLeave}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerEnd}
           onPointerCancel={onPointerEnd}
