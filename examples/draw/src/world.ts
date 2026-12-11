@@ -10,5 +10,5 @@ export const LIFETIME_MS = 60_000;
 /** Milliseconds between two `drag_moved` points. Every page computes a point's width from this, not from when it arrived. */
 export const MOVE_EVERY_MS = 33;
 
-export type DrawEventType = 'clicked' | 'drag_started' | 'drag_moved' | 'drag_ended' | 'color_changed' | 'width_changed';
+export type DrawEventType = 'clicked' | 'drag_started' | 'drag_moved' | 'drag_ended' | 'color_changed' | 'width_changed' | 'canvas_cleared';
 export type EventData = Record<string, number | string>;

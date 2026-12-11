@@ -193,8 +193,10 @@ async function flush() {
   }
 }
 
+/** Keeps a row for the replay. A `canvas_cleared` row, which only `clear.ts` writes, starts the replay afresh. */
 function remember(row: EventRow, txid?: string) {
   const { client, ...pub } = row;
+  if (row.type === 'canvas_cleared') recent.length = 0;
   recent.push({ row: pub, clientId: client ?? undefined, txid });
   const old = Date.now() - LIFETIME_MS;
   let drop = 0;
@@ -225,6 +227,7 @@ async function follow() {
         const row = { ...event.row, id: Number(event.row.id) };
         lastId = row.id;
         remember(row, txid);
+        if (row.type === 'canvas_cleared') sql`delete from events where id < ${row.id}`.catch((err) => fail('clear', err));
         const { client, ...pub } = row;
         added.push({ row: pub, txid, sentAt: client ? times?.get(client) : undefined, clientId: client ?? undefined });
       }

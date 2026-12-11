@@ -140,6 +140,11 @@ class Scene {
   pens = new Map<string, Pen>();
 
   apply(client: string, type: string, d: EventData, born: number) {
+    if (type === 'canvas_cleared') {
+      this.strokes = [];
+      for (const pen of this.pens.values()) pen.stroke = undefined;
+      return;
+    }
     const pen = this.pens.get(client) ?? { color: 'purple', width: 8 };
     this.pens.set(client, pen);
     const x = Number(d.x);

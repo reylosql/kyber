@@ -44,6 +44,12 @@ Run it beside the page:
 node --env-file=.env.local watch.ts
 ```
 
+To clear the canvas on every page, write a `canvas_cleared` row with the database's own URL, which visitors don't have:
+
+```sh
+nub run clear
+```
+
 ## How it works
 
 | File | What it does |
