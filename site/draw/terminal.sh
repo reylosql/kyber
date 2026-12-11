@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Opens the Ghostty window for the recording: 95 columns at 16pt, the drawing canvas's 960pt width, centred across the
-# bottom half of the main screen, in this folder with DATABASE_URL set, so the take types only `cat watch.ts` and
-# `node watch.ts`. It is a separate Ghostty instance that quits when its window closes; other Ghostty windows keep
-# their own settings.
+# bottom half of the main screen, in this folder; load .env.local in it before the take (README.md). It is a separate
+# Ghostty instance that quits when its window closes; other Ghostty windows keep their own settings.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 # Measured from Ghostty 1.4 windows at 16pt with 10% more line height on a 2x screen: each column is 9.5pt and each
@@ -15,5 +14,5 @@ open -na Ghostty.app --args \
   --font-size=16 --adjust-cell-height=10% --window-padding-x=14 --window-padding-y=10 --window-padding-balance=true \
   --window-width=$COLS --window-height="$ROWS" --window-position-x="$X" --window-position-y="$Y" \
   --background-opacity=1 --window-save-state=never --quit-after-last-window-closed=true \
-  --working-directory="$DIR" --env="DATABASE_URL=postgres://postgres@127.0.0.1:57431/postgres"
+  --working-directory="$DIR"
 echo "Ghostty: $COLS x $ROWS at ($X, $Y) on a ${SCREEN_W} x ${SCREEN_H} screen."

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# The drawing demo's Postgres 18, with logical decoding on and kyber preloaded, on port 57431.
-#   ./db.sh build    builds kybersql and the extension from this checkout
-#   ./db.sh start    starts it (made the first time) and creates the events table
+# The drawing demo's database: DATABASE_URL, from the shell or .env.local, such as a Kyberbase box's, else a local
+# Postgres 18 with logical decoding on and kyber preloaded, on port 57431.
+#   ./db.sh setup    creates kyber and the events table in DATABASE_URL's database
 #   ./db.sh reset    empties the events table, for another take
-#   ./db.sh stop     stops it and deletes it
+#   ./db.sh build    builds kybersql and the extension from this checkout, for the local Postgres
+#   ./db.sh start    starts the local Postgres (made the first time) and creates the events table
+#   ./db.sh stop     stops the local Postgres and deletes it
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)" REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 PG_CONFIG="${PG_CONFIG:-/opt/homebrew/opt/postgresql@18/bin/pg_config}"
@@ -15,7 +17,8 @@ EXT="$HERE/.kyber" LIB="$HERE/.kyber$("$PG_CONFIG" --pkglibdir)" SHARE="$HERE/.k
 SQL="create extension if not exists kyber;
 create table if not exists events (id bigint generated always as identity primary key, type text not null, data jsonb not null, at timestamptz not null default clock_timestamp());
 "
-psql() { "$BIN/psql" -q -h 127.0.0.1 -p $PORT -U postgres -d postgres -v ON_ERROR_STOP=1 "$@"; }
+URL="${DATABASE_URL:-$(sed -n "s/^DATABASE_URL=['\"]*\([^'\"]*\)['\"]*\$/\1/p" "$HERE/.env.local" 2>/dev/null || true)}"
+psql() { "$BIN/psql" -q -v ON_ERROR_STOP=1 "${URL:-postgres://postgres@127.0.0.1:$PORT/postgres}" "$@"; }
 case "${1:-}" in
   build)
     (cd "$REPO/kybersql" && node scripts/build.mjs)
@@ -31,8 +34,9 @@ case "${1:-}" in
       printf "wal_level = logical\nshared_preload_libraries = 'kyber'\nlisten_addresses = '127.0.0.1'\ndynamic_library_path = '$LIB:\$libdir'\nextension_control_path = '$SHARE:\$system'\n" >> "$DIR/postgresql.conf"
     fi
     LANG=en_US.UTF-8 "$BIN/pg_ctl" -D "$DIR" -o "-p $PORT -k /tmp" -l "$DIR.log" -w start > /dev/null
-    psql -c "$SQL"; echo "Postgres is up on port $PORT." ;;
+    URL= psql -c "$SQL"; echo "Postgres is up on port $PORT." ;;
+  setup) psql -c "$SQL"; echo "Ready." ;;
   reset) psql -c "truncate events restart identity;"; echo "Reset." ;;
   stop) "$BIN/pg_ctl" -D "$DIR" -m fast stop > /dev/null 2>&1 || true; rm -rf "$DIR" "$DIR.log"; echo "Stopped and deleted." ;;
-  *) echo "usage: ./db.sh build | start | reset | stop" >&2; exit 2 ;;
+  *) echo "usage: ./db.sh setup | reset | build | start | stop" >&2; exit 2 ;;
 esac

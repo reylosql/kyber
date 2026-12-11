@@ -22,19 +22,26 @@ for await (const e of events) {
 }
 ```
 
-The site's own Vite server, `nub run dev` or `nub run start`, takes the app's events at `/api/draw/events` (`server/draw-events.ts`). It writes them to `DRAW_DATABASE_URL`, which defaults to this folder's database. The production site has no such endpoint, so there the app draws and sends nothing.
+The site's own Vite server, `nub run dev` or `nub run start`, takes the app's events at `/api/draw/events` (`server/draw-events.ts`). It writes them to `DRAW_DATABASE_URL`, else `DATABASE_URL` in `.env.local`, else the local database `./db.sh start` makes, and reads `.env.local` again on every batch. The production site has no such endpoint, so there the app draws and sends nothing.
 
 ## Setup
 
-Build kybersql and the extension from this checkout, then start Postgres 18 with kyber on port 57431:
+On a Kyberbase box, mint a credential for a database named `draw`, put its URL in `.env.local`, which git ignores, and create the table:
 
 ```sh
 nub install
+echo "DATABASE_URL='$(kyberbase credential mint draw)'" > .env.local
+./db.sh setup
+```
+
+Without `.env.local`, build kybersql and the extension from this checkout and start a local Postgres 18 with kyber on port 57431:
+
+```sh
 ./db.sh build
 ./db.sh start
 ```
 
-Run `./db.sh build` again whenever the checkout moves, then `./db.sh stop && ./db.sh start`. That way the demo runs the code it's recorded with. `./db.sh stop` also deletes the database.
+Run `./db.sh build` again whenever the checkout moves, then `./db.sh stop && ./db.sh start`. `./db.sh stop` also deletes the database.
 
 ## Recording
 
@@ -56,8 +63,8 @@ That opens a separate Ghostty window, 960pt wide and centred under the canvas, w
 | Size | 95 columns, 18 rows on a 1920 × 1080 screen (the rows fit the bottom half) |
 | Position | Centred, 8pt below the screen's midline |
 | Background | Opaque |
-| Folder and env | This folder, with `DATABASE_URL` set |
+| Folder | This folder |
 
 Each column is 9.5pt and each row 23pt, as measured in Ghostty 1.4 on a 2x screen. The window quits when you close it, and your other Ghostty windows keep their own settings.
 
-In it, type `cat watch.ts`, then `node watch.ts`. Between takes, stop it with <kbd>⌃</kbd><kbd>C</kbd>, run `./db.sh reset`, and press <kbd>⌘</kbd><kbd>K</kbd> to clear the screen and scrollback. Record with <kbd>⌘</kbd><kbd>⇧</kbd><kbd>5</kbd>.
+In it, load the URL with `set -a; . ./.env.local; set +a` before you start recording. Then type `cat watch.ts`, then `node watch.ts`. Between takes, stop it with <kbd>⌃</kbd><kbd>C</kbd>, run `./db.sh reset`, and press <kbd>⌘</kbd><kbd>K</kbd> to clear the screen and scrollback. Record with <kbd>⌘</kbd><kbd>⇧</kbd><kbd>5</kbd>.
