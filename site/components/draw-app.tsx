@@ -8,7 +8,7 @@ import './draw-app.css';
  * committed. Moving the pointer without drawing logs nothing.
  */
 
-const COLORS = { black: '#1c1917', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6' };
+const COLORS = { black: '#1c1917', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6', brown: '#ad7f58' };
 type Color = keyof typeof COLORS;
 const WIDTHS = [3, 8, 16];
 /** Milliseconds between two "drag_moved" events: 20 a second, so a stroke reads line by line. Moving without drawing logs nothing. */
