@@ -1,10 +1,12 @@
-/* The drawing app at /draw: a canvas of a fixed size, centred in any larger window, with its toolbar inside its top
-   edge. It spans 960 by 420, so a terminal 960 wide fits beneath it (draw/README.md). */
+/* The drawing app at /draw: a canvas of a fixed 960 by 420, with its toolbar inside its top edge, in the window's
+   bottom-left corner, so a terminal of its width placed under the window sits right below it. It stands 14px in, a
+   terminal's own padding, so its left edge lines up with the terminal's text (draw/README.md). */
 .kdraw {
   position: fixed;
   inset: 0;
   display: grid;
-  place-items: center;
+  place-items: end start;
+  padding: 14px;
   color-scheme: light;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   background: #f4f4f3;
