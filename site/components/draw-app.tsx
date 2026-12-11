@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import './draw-app.css';
 
 /**
- * The drawing app at /draw, for recording Kyber's demo. Every click, drag and the points along it, color and width change and
- * clear goes to `/api/draw/events`, which the site's Vite server writes to Postgres as rows of `events`
- * (`server/draw-events.ts`); `draw/watch.ts` prints each one as it is committed.
+ * The drawing app at /draw, for recording Kyber's demo. Every click, drag and the points along it,
+ * color and width change and clear goes to `/api/draw/events`, which the site's Vite server writes to
+ * Postgres as rows of `events` (`server/draw-events.ts`); `draw/watch.ts` prints each one as it is
+ * committed. Moving the pointer without drawing logs nothing.
  */
 
 const COLORS = { black: '#1c1917', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6' };
@@ -71,6 +72,7 @@ export function DrawApp() {
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return; // only the main button draws: a right-click opens the menu and logs nothing
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = pen.current;
     Object.assign(p, at(e), { drawing: true, dragging: false });
@@ -105,8 +107,9 @@ export function DrawApp() {
   const onPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const p = pen.current;
     if (!p.drawing) return;
-    Object.assign(p, at(e), { drawing: false });
-    if (p.dragging) emit('drag_ended', { x: p.x, y: p.y });
+    const dragged = p.dragging;
+    Object.assign(p, at(e), { drawing: false, dragging: false });
+    if (dragged) emit('drag_ended', { x: p.x, y: p.y });
     else emit('clicked', p.down);
   };
 
