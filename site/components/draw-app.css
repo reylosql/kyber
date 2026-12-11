@@ -1,5 +1,5 @@
-/* The drawing app at /draw: a fixed size, centred in any larger window. Its canvas spans 960 by 340, so a terminal
-   960 wide fits beneath it (draw/README.md). */
+/* The drawing app at /draw: a canvas of a fixed size, centred in any larger window, with its toolbar inside its top
+   edge. It spans 960 by 420, so a terminal 960 wide fits beneath it (draw/README.md). */
 .kdraw {
   position: fixed;
   inset: 0;
@@ -10,16 +10,18 @@
   background: #f4f4f3;
 }
 .kdraw * { box-sizing: border-box; }
-.kdraw-app { width: min(1000px, 100%); height: min(424px, 100%); display: flex; flex-direction: column; gap: 12px; padding: 16px 20px 20px; }
-.kdraw-bar { display: flex; align-items: center; gap: 18px; height: 36px; }
-.kdraw-group { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #fff; border: 1px solid #e4e4e2; border-radius: 999px; }
+.kdraw-app { position: relative; width: min(960px, 100%); height: min(420px, 100%); }
+/* Over the canvas: only the controls take the pointer, so a stroke can start in the gaps between them. */
+.kdraw-bar { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; align-items: center; gap: 10px; height: 38px; pointer-events: none; }
+.kdraw-bar > * { pointer-events: auto; }
+.kdraw-group { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #fff; border: 1px solid #e4e4e2; border-radius: 999px; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); }
 .kdraw-swatch, .kdraw-size { width: 24px; height: 24px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; display: grid; place-items: center; background: transparent; }
 .kdraw-swatch { background: var(--c); box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.08); }
 .kdraw-swatch[aria-pressed='true'] { box-shadow: inset 0 0 0 2px var(--c), inset 0 0 0 4px #fff; }
 .kdraw-size[aria-pressed='true'] { background: #ececea; }
 .kdraw-size i { display: block; border-radius: 50%; background: var(--pen); }
-.kdraw-clear { margin-left: auto; height: 38px; padding: 0 18px; font: inherit; font-size: 13px; line-height: 16px; color: #3f3f3c; background: #fff; border: 1px solid #e4e4e2; border-radius: 999px; cursor: pointer; }
+.kdraw-clear { margin-left: auto; height: 38px; padding: 0 18px; font: inherit; font-size: 13px; line-height: 16px; color: #3f3f3c; background: #fff; border: 1px solid #e4e4e2; border-radius: 999px; box-shadow: 0 1px 2px rgb(0 0 0 / 0.05); cursor: pointer; }
 /* The label read 0.5px low at 2x, and padding moves it only by whole pixels. */
 .kdraw-clear span { display: block; transform: translateY(-0.5px); }
 .kdraw-clear:hover { background: #f8f8f7; }
-.kdraw canvas { flex: 1; min-height: 0; width: 100%; background: #fff; border: 1px solid #e4e4e2; border-radius: 14px; cursor: crosshair; touch-action: none; }
+.kdraw canvas { display: block; width: 100%; height: 100%; background: #fff; border: 1px solid #e4e4e2; border-radius: 14px; cursor: crosshair; touch-action: none; }
