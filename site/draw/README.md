@@ -1,14 +1,14 @@
 # Kyber drawing demo
 
-The drawing app at [/draw](http://127.0.0.1:3411/draw) writes every cursor move, click, drag, color and width change to Postgres. `watch.ts` prints each one as Postgres commits it:
+The drawing app at [/draw](http://127.0.0.1:3411/draw) writes every click, drag and the points along it, color and width change, and clear to Postgres. `watch.ts` prints each one as Postgres commits it:
 
 ```ts title="watch.ts"
 import postgres from "kybersql";
 
 type Event =
-  | { type: "cursor_moved"; data: { x: number; y: number } }
   | { type: "clicked"; data: { x: number; y: number } }
   | { type: "drag_started"; data: { x: number; y: number } }
+  | { type: "drag_moved"; data: { x: number; y: number } }
   | { type: "drag_ended"; data: { x: number; y: number } }
   | { type: "color_changed"; data: { color: string } }
   | { type: "width_changed"; data: { width: number } }

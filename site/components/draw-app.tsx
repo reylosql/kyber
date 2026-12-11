@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import './draw-app.css';
 
 /**
- * The drawing app at /draw, for recording Kyber's demo. Every cursor move, click, drag, color and width change and
+ * The drawing app at /draw, for recording Kyber's demo. Every click, drag and the points along it, color and width change and
  * clear goes to `/api/draw/events`, which the site's Vite server writes to Postgres as rows of `events`
  * (`server/draw-events.ts`); `draw/watch.ts` prints each one as it is committed.
  */
@@ -10,8 +10,8 @@ import './draw-app.css';
 const COLORS = { black: '#1c1917', red: '#e5484d', orange: '#f76b15', green: '#30a46c', blue: '#0090ff', purple: '#8e4ec6' };
 type Color = keyof typeof COLORS;
 const WIDTHS = [3, 8, 16];
-/** Milliseconds between two "cursor_moved" events: 60 a second (Chrome fires pointermove once a frame). */
-const MOVE_EVERY = 15;
+/** Milliseconds between two "drag_moved" events: 20 a second, so a stroke reads line by line. Moving without drawing logs nothing. */
+const MOVE_EVERY = 50;
 /** A press logs "drag_started" only once the pointer has moved this far, so a click logs one "clicked" line. */
 const DRAG_AFTER = 3;
 
@@ -97,9 +97,9 @@ export function DrawApp() {
       }
     }
     Object.assign(p, to);
-    if (e.timeStamp - p.lastMove >= MOVE_EVERY) {
+    if (p.dragging && e.timeStamp - p.lastMove >= MOVE_EVERY) {
       p.lastMove = e.timeStamp;
-      emit('cursor_moved', to);
+      emit('drag_moved', to);
     }
   };
   const onPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
