@@ -6,7 +6,6 @@
     "dev": "react-router dev",
     "build": "react-router typegen && tsc && react-router build && node docs-kit/src/check-links.mjs build/client && node docs-kit/src/check-headings.mjs build/client && node docs-kit/src/sync.mjs . --check",
     "start": "vite preview --outDir build/client --port 3411",
-    "demo": "node server/demo.ts",
     "sync": "node docs-kit/src/sync.mjs . --check"
   },
   "dependencies": {

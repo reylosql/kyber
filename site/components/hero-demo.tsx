@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type DemoStatus, type EventData } from './shared-canvas.ts';
+import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type EventData, type Status } from './shared-canvas.ts';
 
-export type { DemoStatus } from './shared-canvas.ts';
+export type { Status as DemoStatus } from './shared-canvas.ts';
 
 const Kw = ({ children }: { children: ReactNode }) => <span className="tk-kw">{children}</span>;
 const Fn = ({ children }: { children: ReactNode }) => <span className="tk-fn">{children}</span>;
@@ -15,8 +15,8 @@ function formatData(data: EventData): string {
   return `{ ${entries.map(([k, v]) => `${k}: ${typeof v === 'string' ? `"${v}"` : v}`).join(', ')} }`;
 }
 
-/** The homepage's view of the shared canvas (`shared-canvas.ts`), beside a terminal printing each commit it makes. */
-export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void }) {
+/** The homepage's view of the shared canvas at draw.kybersql.com, beside a terminal printing each commit it makes. */
+export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<'terminal' | 'watch' | 'query'>('terminal');
@@ -24,12 +24,19 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
 
   const demoApi =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
-    '/api/demo';
-  const { status, log: events, hasStrokes, color, width, pickColor, pickWidth, pointer, peers } = useSharedCanvas({
+    'https://draw.kybersql.com/api/demo';
+  const board = useSharedCanvas({
     api: demoApi,
     canvasRef,
     dark: isDark,
+    margin: (dark) => (dark ? 'hsl(0 0% 9.5%)' : 'hsl(0 0% 97%)'),
   });
+  const status: Status = board?.status ?? { state: 'connecting' };
+  const events = board?.log ?? [];
+  const color = board?.color ?? 'purple';
+  const width = board?.width ?? 8;
+  const peers = board?.peers ?? [];
+  const hasStrokes = board ? !board.empty : false;
 
   useEffect(() => {
     const check = () => setIsDark(document.documentElement.classList.contains('dark'));
@@ -56,10 +63,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
         {/* Left pane: writer (canvas with matching header bar & inset floating pen controls) */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-pane-bar">
-            <span className="kd-pane-label">
-              Canvas <span className="kd-pane-muted">· writes rows via INSERT</span>
-            </span>
-            <span className="kd-pane-label kd-pane-muted">Strokes fade after 60s</span>
+            <span className="kd-pane-label">Canvas</span>
           </div>
 
           <div className="kd-canvas-wrap">
@@ -76,7 +80,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
                       aria-label={c.label}
                       aria-pressed={color === c.name}
                       style={{ '--swatch': c0, '--swatch-end': c1 } as React.CSSProperties}
-                      onClick={() => pickColor(c.name)}
+                      onClick={() => board?.pickColor(c.name)}
                     />
                   );
                 })}
@@ -96,7 +100,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
                     title={`${w}px`}
                     aria-label={`${w}px pen`}
                     aria-pressed={width === w}
-                    onClick={() => pickWidth(w)}
+                    onClick={() => board?.pickWidth(w)}
                   >
                     <i style={{ width: `${Math.max(4, w)}px`, height: `${Math.max(4, w)}px` }} />
                   </button>
@@ -104,7 +108,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
               </div>
             </div>
 
-            <canvas ref={canvasRef} className="kd-canvas" {...pointer} />
+            <canvas ref={canvasRef} className="kd-canvas" />
 
             {/* Live shared peer cursors sized and colored to each visitor's pen */}
             {peers.map((peer) => {
@@ -169,21 +173,15 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: DemoStatus) => void
           {tab === 'terminal' && (
             <div ref={logRef} className="kd-draw-log" aria-live="polite">
               <div className="kd-term-cmd">
-                <span className="tk-dim">$</span> node watch.ts{' '}
-                <span className="tk-dim">
-                  {status.state === 'live'
-                    ? `# events${status.subscribers && status.subscribers > 1 ? ` · ${status.subscribers} tabs` : ''}`
-                    : ''}
-                </span>
+                <span className="tk-dim">$</span> node watch.ts
               </div>
               {status.state === 'offline' ? (
                 <div className="kd-empty">
-                  Demo Postgres backend is offline. Start <code>node site/server/demo.ts</code> against a Postgres
-                  database with <code>CREATE EXTENSION kyber</code> to stream live commits.
+                  Reconnecting…
                 </div>
               ) : events.length === 0 ? (
                 <div className="kd-empty">
-                  Waiting for commits on <code>events</code>… draw on the left or open a second tab.
+                  Waiting for a commit…
                 </div>
               ) : (
                 <ol className="kd-draw-lines">
