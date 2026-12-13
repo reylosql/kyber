@@ -47,13 +47,22 @@ test("a live query on a tracked unlogged table runs on main, and follows each wr
   }
 });
 
-test("a live query on an ordinary table still runs on the standby beside it", { skip }, async () => {
+test("a live query on an ordinary table still works beside one on main", { skip }, async () => {
   const sql = postgres(url!, { onnotice: () => {} });
+  const logged = `${table}_logged`;
   try {
-    const live = await sql<{ recovering: boolean }[]>`select pg_is_in_recovery() as recovering`.watch();
-    assert.equal(live.data[0]!.recovering, true);
-    await live.close();
+    await sql.unsafe(`create table ${logged} (id int primary key)`);
+    const unlogged = await sql.unsafe<{ id: number }[]>(`select id from ${table} order by id`).watch({ key: (r) => r.id });
+    const ordinary = await sql.unsafe<{ id: number }[]>(`select id from ${logged} order by id`).watch({ key: (r) => r.id });
+    await sql.unsafe(`insert into ${logged} values (7); insert into ${table} values (8, 'c')`);
+    await ordinary.sync();
+    await unlogged.sync();
+    assert.deepEqual(ordinary.data.map((r) => r.id), [7]);
+    assert.ok(unlogged.data.some((r) => r.id === 8));
+    await ordinary.close();
+    await unlogged.close();
   } finally {
+    await sql.unsafe(`drop table if exists ${logged}`);
     await sql.end();
   }
 });
