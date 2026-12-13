@@ -202,8 +202,11 @@ export type WatchHandlers<T, L extends boolean = ListOf<T>> = [L] extends [true]
 /** What `watch()` takes: the live query's options and its handlers. */
 export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T, L> & WatchHandlers<T, L>;
 
+/** The pending query's two readers that use a watch with a different lifetime or first delivery. */
+export const queryReader = Symbol("queryReader");
+
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> } };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> }; [queryReader]?: "subscribe" | "changes" };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -309,6 +312,8 @@ export interface LiveQuery<T, L extends boolean = ListOf<T>> extends AsyncIterab
   awaitTxId(txid: string | bigint, options?: SyncOptions): Promise<void>;
   /** Ends every reader and the live query. */
   close(): Promise<void>;
+  /** The same as close(): ends this handle, not the others on its subscription. */
+  unsubscribe(): Promise<void>;
 }
 
 /**
@@ -498,6 +503,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#repairsAt = repairsAt;
     // `await watch()` goes on in a microtask of this turn, and everything after the first result waits for the next turn: the changes come after the handle, which a handler may use.
     this.#held = [];
+    const first = this.#options[queryReader] === "subscribe" && this.#options.onValue;
+    if (first) {
+      const value = list ? [...(own as unknown[])] : own;
+      this.#held.push(() => call(first as (value: unknown) => void, value, this.threw));
+    }
     this.#out = new Promise((resolve) =>
       setImmediate(() => {
         const held = this.#held!;
@@ -562,8 +572,12 @@ class LiveHandle<T> implements LiveQuery<T> {
         c.queue = [];
         c.costs = [];
         c.held = 0;
-        c.error = new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`);
+        const stream = this.#options[queryReader] === "changes";
+        const action = stream ? "Start a new watch for the current result." : "The live query goes on: its data is current, and a new loop reads the changes from there.";
+        c.error = new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. ${action}`);
         this.#consumers.delete(c);
+        // A changes() loop has no other owner. It may never ask for the error.
+        if (stream) void this.close();
       }
       c.wake?.();
     }
@@ -636,6 +650,10 @@ class LiveHandle<T> implements LiveQuery<T> {
     }
     this.#consumers.clear();
     await this.#manager.close(this.#sub, this);
+  }
+
+  unsubscribe(): Promise<void> {
+    return this.close();
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

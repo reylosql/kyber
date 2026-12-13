@@ -21,7 +21,7 @@ The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgre
 
 ## What kybersql adds
 
-Beside postgres.js's API, the client has `.watch()`, `as()`, `query()`, `openConnection()` and three options.
+The client adds live queries, identities, Standard Queries, and connections to postgres.js:
 
 ```ts
 const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) } });
@@ -233,6 +233,39 @@ Each replica URL must reach one server for each connection. A transaction pooler
 
 ## Live queries
 
+Use the same query for the current rows, a callback, or a change stream:
+
+```ts
+type Todo = { id: number; title: string };
+const todos = sql<Todo[]>`select id, title from todos where owner = ${owner} order by id`;
+const key = (row: Todo) => row.id;
+
+await using sub = await todos.subscribe(rows => console.log(rows), { key });
+sub.data;                                         // current rows, even outside the callback
+await using live = await todos.watch({ key });    // joins the same subscription
+await sub.unsubscribe();                          // live keeps running
+
+for await (const change of todos.changes({ key })) {
+  console.log(change.kind, change.row);
+  break;                                          // closes only this loop
+}
+```
+
+The callback receives the first result after the handle resolves, then a shallow list snapshot per changed result. Several commits can appear in one result. Use `await using`, `await sub.unsubscribe()`, or `await sub.close()`. The query's `.subscribe()` is separate from postgres.js's `sql.subscribe()` for logical replication.
+
+The change stream starts on its first read. A write during startup can be part of the initial result, which the stream omits. To read the result and all subsequent changes, start the iterator immediately after awaiting the watch:
+
+```ts
+await using live = await todos.watch({ key });
+const changes = live.batches()[Symbol.asyncIterator]();
+console.log(live.initialData);                     // includes commits before the watch, even on a late join
+const next = await changes.next();                 // the following delivery, including a resync
+```
+
+All three methods take an unexecuted query. After awaiting the SQL itself, build a new query to start a live one.
+
+### Watch options
+
 `sql.watch` watches a tagged template, a plain SQL string, a `sql\`…\`` query, or a Standard Query, resolving once its first result is in with a handle to it. Every `sql\`…\`` query also carries `.watch(options)`.
 
 ```ts
@@ -264,7 +297,7 @@ await live.awaitTxId(txid);                       // …and this one, once it co
 await live.close();                               // or `await using`, or the signal
 ```
 
-A `watch()` rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
+A watch rejects with the query's error or a refusal. The first result is not a change event. The driver delivers changes in order to the handlers, `data` and the handle's readers. Delivery waits until the handle is out, so a handler can use it. With several watches awaited together (`Promise.all`), a handler can run before the others resolve.
 
 A live query that fails after that (its statement fails or is refused, a typed query's columns change, or its connection cannot read its results, as when its role loses the right or the extension is dropped) ends: `status` becomes `error`, `onError` is called, and every reader's next step, `sync()` and `awaitTxId()` throw the `LiveError`. With no `onError` and no reader, the client emits a process warning. A handler that throws, or returns a promise that rejects, ends its live query the same way, with what it threw. A connection that is lost is not a failure: it connects again, and what it missed is read again as a resync, for as long as that takes.
 
@@ -301,7 +334,7 @@ The worker's first slot in a database waits for every transaction running then t
 
 ### Shared subscriptions
 
-The `watch()`es of one client with the same query, parameters and identity share one subscription:
+Within a client, `.watch()`, `.subscribe()`, and `.changes()` share one subscription for the same query, parameters, and identity:
 
 ```ts
 // one per socket: one subscription for the room, however many sockets watch it

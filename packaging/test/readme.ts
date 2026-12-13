@@ -153,6 +153,32 @@ try {
 
   // Live queries
   {
+    const todos = sql<Todo[]>`select id, title from todos where owner = ${owner} order by id`;
+    const key = (row: Todo) => row.id;
+    const snapshots: Todo[][] = [];
+    await using sub = await todos.subscribe((rows) => snapshots.push(rows), { key });
+    await using live = await todos.watch({ key });
+    const batches = live.batches()[Symbol.asyncIterator]();
+    // The loop omits its seed. Wait for its start before writing the first change.
+    let ready!: () => void;
+    const started = new Promise<void>((resolve) => (ready = resolve));
+    const onStart = (m: unknown) => { if ((m as LiveTrace).event === "start") ready(); };
+    diagnostics.subscribe("kybersql:live", onStart);
+    const first = (async () => {
+      for await (const change of todos.changes({ key })) return change;
+    })();
+    await started;
+    diagnostics.unsubscribe("kybersql:live", onStart);
+    await sql`update todos set title = 'Draft' where title = 'Write'`;
+    await sub.sync();
+    check(sub.data[0]!.title === "Draft" && snapshots.map((r) => r[0]!.title).join() === "Write,Draft", "subscribe() gives the first and changed rows");
+    check((await first)?.kind === "changed" && (await batches.next()).value.events[0].kind === "changed", "changes() and watch() see the same edit");
+    await sub.unsubscribe();
+    await sql`update todos set title = 'Write' where title = 'Draft'`;
+    await live.sync();
+    check(sub.status === "closed" && live.data[0]!.title === "Write" && snapshots.length === 2, "unsubscribe() leaves the watch running");
+  }
+  {
     const seen: string[] = [];
     let values = 0;
     await using live = await sql.watch(listTodos, { owner: "ada" }, {
