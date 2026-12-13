@@ -51,6 +51,8 @@ To clear the canvas on every page, write a `canvas_cleared` row with the databas
 nub run clear
 ```
 
+Or start the server with `CLEAR_KEY` set, and open the page once at `/#key=<CLEAR_KEY>`. That browser keeps the key and shows a button that clears the canvas.
+
 ## How it works
 
 | File | What it does |
