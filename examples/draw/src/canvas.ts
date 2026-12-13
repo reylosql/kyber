@@ -10,7 +10,7 @@ export * from './world.ts';
 
 const FADE_MS = 15_000;
 /** A press is a `clicked` until the pointer moves this many screen pixels. */
-const DRAG_AFTER_PX = 3;
+const DRAG_AFTER_PX = 4;
 const CURSOR_EVERY_MS = 50;
 const CURSOR_TTL_MS = 4500;
 /**
@@ -58,6 +58,8 @@ export function swatchStops(name: ColorName, dark: boolean): [string, string] {
 
 export interface LogRow {
   id: number;
+  batchId: number;
+  client?: string;
   type: DrawEventType;
   data: EventData;
   txid?: string;
@@ -149,44 +151,31 @@ const NIB_SCALE = 1.6;
 const THIN_SIDE = 0.42;
 /** Points closer than this to the last one kept are dropped, so a pointer's every sample draws as smoothly as a peer's. */
 const MIN_STEP = 5;
-/** Every stroke is this many thin washes; a slow stretch takes all of them, a fast one the first two. */
-const WASHES = 6;
-const ALWAYS = 2;
-/** How much colour one wash lays down. */
-const WASH = 0.3;
-
-interface Laid extends Point {
-  /** Pixels per millisecond, eased along the stroke. */
-  v: number;
-}
+/** A stroke's edge is this many ribbons, each moved by its own noise, laid together as one shape. */
+const EDGES = 2;
+/** How much colour a stroke's wash lays down, the same all along it: only another stroke over it glazes it darker. */
+const WASH = 0.34;
+/** How much more collects at its rim, as pigment does where a wash dries. */
+const RIM = 0.75;
 
 /** Rounds off a stroke's corners, keeping its ends: two passes of Chaikin's cutting over points at least `MIN_STEP` apart. */
-function smooth(points: Point[]): Laid[] {
-  const kept: Point[] = [];
+function smooth(points: Point[]): Point[] {
+  let out: Point[] = [];
   for (const p of points) {
-    const last = kept[kept.length - 1];
-    if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) kept.push(p);
+    const last = out[out.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) out.push(p);
   }
   const end = points[points.length - 1];
-  if (end && kept[kept.length - 1] !== end) {
-    if (kept.length > 1) kept[kept.length - 1] = end;
-    else kept.push(end);
+  if (end && out[out.length - 1] !== end) {
+    if (out.length > 1) out[out.length - 1] = end;
+    else out.push(end);
   }
-  let v = 0;
-  let out: Laid[] = kept.map((p, i) => {
-    const q = kept[i - 1];
-    if (q) {
-      const now = Math.hypot(p.x - q.x, p.y - q.y) / Math.max(1, p.t - q.t);
-      v = i === 1 ? now : v * 0.8 + now * 0.2;
-    }
-    return { ...p, v };
-  });
   for (let pass = 0; pass < 2 && out.length > 2; pass++) {
-    const next: Laid[] = [out[0]!];
+    const next: Point[] = [out[0]!];
     for (let i = 0; i < out.length - 1; i++) {
       const a = out[i]!;
       const b = out[i + 1]!;
-      const at = (k: number): Laid => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, t: a.t + (b.t - a.t) * k, v: a.v + (b.v - a.v) * k });
+      const at = (k: number): Point => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, t: a.t + (b.t - a.t) * k });
       next.push(at(0.25), at(0.75));
     }
     next.push(out[out.length - 1]!);
@@ -208,87 +197,177 @@ function noise(seed: number) {
   };
 }
 
-const smoothstep = (x: number) => {
-  const t = Math.min(1, Math.max(0, x));
-  return t * t * (3 - 2 * t);
-};
+type Layers = [CanvasRenderingContext2D, CanvasRenderingContext2D];
 
-/** How many washes a stretch takes, as a smooth number: slow, all of them; fast, the first ALWAYS. */
-function depth(v: number): number {
-  return ALWAYS + smoothstep(1 - (v - 0.08) / 0.82) * (WASHES - ALWAYS);
+/** Where a stroke is shaped when it has no layers of its own: its wash, and its rim. */
+let spare: Layers | undefined;
+
+/** How many of the page's own size in pixels the layers strokes keep may take, together. */
+const KEPT_PAGES = 6;
+
+/**
+ * Strokes already shaped, with the layers each was shaped on, so a frame only lays them on the page again: a stroke's
+ * shape never changes as it ages, only its alpha. A stroke not painted in a frame is forgotten after it.
+ */
+interface Shaped {
+  strokes: Map<Stroke, { key: string; layers: Layers; x: number; y: number; frame: number }>;
+  pixels: number;
+  frame: number;
+}
+
+function forgetUnpainted(shaped: Shaped) {
+  for (const [stroke, kept] of shaped.strokes) {
+    if (kept.frame === shaped.frame) continue;
+    shaped.pixels -= kept.layers[0].canvas.width * kept.layers[0].canvas.height * 2;
+    shaped.strokes.delete(stroke);
+  }
+  shaped.frame++;
+}
+
+function layersOf(ctx: CanvasRenderingContext2D): Layers {
+  return [0, 1].map(() => ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!) as Layers;
 }
 
 /**
- * A stroke as watercolour from a broad nib: WASHES thin washes of the ribbon the nib sweeps, each with its edges
- * moved by its own smooth noise, so colour builds up in the middle and the edges come out soft and uneven. Every
- * wash runs the whole stroke; one past the first ALWAYS narrows smoothly to nothing where the pen moved fast, so a
- * slow stretch is deep across its width and a fast one keeps a thin deep core, with no step between them. Each
- * wash is one fill multiplied onto the page,
- * so strokes that cross glaze darker. As it ages it dries paler and spreads a little; `alphaAt` then fades it.
+ * A stroke as watercolour from a broad nib: the ribbon the nib sweeps, its edges moved by smooth noise so they come out
+ * uneven, laid together as one shape. It goes on the page as a pale, even wash, with pigment pooled in a darker rim
+ * along its edge: the shape minus a blur of itself, so the rim follows every curve and a stroke that crosses itself
+ * keeps one tone inside. Both are multiplied onto the page, so only strokes that cross each other glaze darker. As it
+ * ages it dries paler; `alphaAt` then fades it. `points` is as much of it as has played.
  */
-function paintStroke(ctx: CanvasRenderingContext2D, stroke: Stroke, dark: boolean, age: number, alpha: number) {
-  const [color] = swatchStops(stroke.color, dark);
+function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stroke, points: Point[], dark: boolean, age: number, alpha: number) {
   const dry = Math.min(1, Math.max(0, (age - 2000) / 38_000));
+  const tone = (1 - 0.4 * dry) * alpha;
+  const t = ctx.getTransform();
+  const { width, height } = ctx.canvas;
+  const last = points[points.length - 1]!;
+  const key = `${points.length} ${last.x} ${last.y} ${dark} ${t.a} ${t.e} ${t.f} ${width} ${height}`;
+  let kept = shaped.strokes.get(stroke);
+  if (kept?.key === key) {
+    kept.frame = shaped.frame;
+    lay(ctx, kept.layers, kept.x, kept.y, dark, tone);
+    return;
+  }
+
+  const [color] = swatchStops(stroke.color, dark);
   const half = (stroke.width * NIB_SCALE) / 2;
   const nx = Math.cos(NIB_ANGLE) * half;
   const ny = Math.sin(NIB_ANGLE) * half;
   const hair = half * THIN_SIDE;
-  const amp = half * (0.2 + 0.1 * dry);
-  const pts = smooth(stroke.points);
-  const first = stroke.points[0]!;
+  const amp = half * 0.2;
+  const pts = smooth(points);
+  const first = points[0]!;
   const seed = (first.x * 31 + first.y * 17 + stroke.width) % 997;
-  ctx.fillStyle = color;
-  ctx.globalAlpha = WASH * (1 - 0.4 * dry) * alpha;
-  ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
+  const shapes: Path2D[] = [];
 
-  if (pts.length === 1) {
+  // A click, or a stroke too short to have a direction, is a dot: never thinner than a few pixels, so it reads.
+  if (pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP)) {
     const p = pts[0]!;
-    for (let k = 0; k < WASHES - 1; k++) {
+    const rx = Math.max(half, 3.2);
+    const ry = Math.max(half * 0.72, 2.6);
+    for (let k = 0; k < EDGES; k++) {
       const n = noise(seed + k * 13);
-      ctx.beginPath();
-      ctx.ellipse(p.x, p.y, half * (0.9 + 0.25 * n(k)), half * (0.5 + 0.2 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
-      ctx.fill();
+      const dot = new Path2D();
+      dot.ellipse(p.x, p.y, rx * (0.92 + 0.22 * n(k)), ry * (0.85 + 0.22 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
+      shapes.push(dot);
     }
-    ctx.globalCompositeOperation = 'source-over';
-    return;
+  } else {
+    // Each point's half-width across travel is the nib's reach across it, never under `hair`.
+    const side = pts.map((p, i) => {
+      const a = pts[Math.max(0, i - 1)]!;
+      const b = pts[Math.min(pts.length - 1, i + 1)]!;
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const sx = -(b.y - a.y) / len;
+      const sy = (b.x - a.x) / len;
+      const reach = nx * sx + ny * sy;
+      return { sx, sy, w: Math.sqrt(hair * hair + reach * reach) };
+    });
+    const along: number[] = [0];
+    for (let i = 1; i < pts.length; i++) along.push(along[i - 1]! + Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y));
+    for (let k = 0; k < EDGES; k++) {
+      const n = noise(seed + k * 13);
+      const left: Point[] = [];
+      const right: Point[] = [];
+      for (let m = 0; m < pts.length; m++) {
+        const p = pts[m]!;
+        const s = side[m]!;
+        const l = s.w + (n(along[m]! / 32) - 0.5) * 2 * amp;
+        const r = s.w + (n(along[m]! / 32 + 50) - 0.5) * 2 * amp;
+        left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l, t: 0 });
+        right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r, t: 0 });
+      }
+      const ribbon = new Path2D();
+      ribbon.moveTo(left[0]!.x, left[0]!.y);
+      for (const q of left) ribbon.lineTo(q.x, q.y);
+      for (let m = right.length - 1; m >= 0; m--) ribbon.lineTo(right[m]!.x, right[m]!.y);
+      ribbon.closePath();
+      shapes.push(ribbon);
+    }
   }
 
-  // Each point's half-width across travel is the nib's reach across it, never under `hair`.
-  const side = pts.map((p, i) => {
-    const a = pts[Math.max(0, i - 1)]!;
-    const b = pts[Math.min(pts.length - 1, i + 1)]!;
-    const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-    const sx = -(b.y - a.y) / len;
-    const sy = (b.x - a.x) / len;
-    const reach = nx * sx + ny * sy;
-    return { sx, sy, w: Math.sqrt(hair * hair + reach * reach) };
-  });
-  const deep = pts.map((p) => depth(p.v));
-  const along: number[] = [0];
-  for (let i = 1; i < pts.length; i++) along.push(along[i - 1]! + Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y));
-
-  for (let k = 0; k < WASHES; k++) {
-    const n = noise(seed + k * 13);
-    const left: Point[] = [];
-    const right: Point[] = [];
-    for (let m = 0; m < pts.length; m++) {
-      const p = pts[m]!;
-      const s = side[m]!;
-      // Inner washes sit a little narrower, so tone deepens toward the middle rather than in bands.
-      const f = (1 - 0.1 * k) * (k < ALWAYS ? 1 : smoothstep(deep[m]! - k));
-      const l = (s.w + (n(along[m]! / 32) - 0.5) * 2 * amp) * f;
-      const r = (s.w + (n(along[m]! / 32 + 50) - 0.5) * 2 * amp) * f;
-      left.push({ x: p.x + s.sx * l, y: p.y + s.sy * l, t: 0 });
-      right.push({ x: p.x - s.sx * r, y: p.y - s.sy * r, t: 0 });
-    }
-    const path = new Path2D();
-    path.moveTo(left[0]!.x, left[0]!.y);
-    for (const q of left) path.lineTo(q.x, q.y);
-    for (let m = right.length - 1; m >= 0; m--) path.lineTo(right[m]!.x, right[m]!.y);
-    path.closePath();
-    ctx.fill(path, 'nonzero');
+  // The stroke's box on the page, in device pixels, with room for the rim's blur: the transform only scales and moves.
+  const soften = Math.max(1.5, half * 0.5);
+  const reach = half + amp + 2 + soften * 2;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of pts) {
+    x0 = Math.min(x0, p.x - reach);
+    y0 = Math.min(y0, p.y - reach);
+    x1 = Math.max(x1, p.x + reach);
+    y1 = Math.max(y1, p.y + reach);
   }
-  ctx.globalCompositeOperation = 'source-over';
+  const bx = Math.max(0, Math.floor(t.a * x0 + t.e));
+  const by = Math.max(0, Math.floor(t.d * y0 + t.f));
+  const bw = Math.min(width, Math.ceil(t.a * x1 + t.e)) - bx;
+  const bh = Math.min(height, Math.ceil(t.d * y1 + t.f)) - by;
+  if (bw <= 0 || bh <= 0) return;
+
+  // The stroke's own layers, while the canvas keeps fewer than `KEPT_PAGES` of itself; else the spare pair, shaped every frame.
+  let layers: Layers;
+  if (kept) {
+    shaped.pixels += (bw * bh - kept.layers[0].canvas.width * kept.layers[0].canvas.height) * 2;
+    layers = kept.layers;
+  } else if (shaped.pixels + bw * bh * 2 <= KEPT_PAGES * width * height) {
+    shaped.pixels += bw * bh * 2;
+    layers = layersOf(ctx);
+    kept = { key, layers, x: bx, y: by, frame: shaped.frame };
+    shaped.strokes.set(stroke, kept);
+  } else layers = spare ??= layersOf(ctx);
+  if (kept) Object.assign(kept, { key, x: bx, y: by, frame: shaped.frame });
+
+  // Sized to the stroke's box, not the page: a filter works over the whole canvas it reads.
+  const [wash, rim] = layers;
+  for (const l of layers) {
+    if (l.canvas.width !== bw || l.canvas.height !== bh) {
+      l.canvas.width = bw;
+      l.canvas.height = bh;
+    } else {
+      l.setTransform(1, 0, 0, 1, 0, 0);
+      l.clearRect(0, 0, bw, bh);
+    }
+  }
+  wash.setTransform(t.a, 0, 0, t.d, t.e - bx, t.f - by);
+  wash.fillStyle = color;
+  for (const shape of shapes) wash.fill(shape, 'nonzero');
+  // The rim: the wash, less a blur of itself, which takes away all but a band along the edge.
+  rim.drawImage(wash.canvas, 0, 0);
+  rim.globalCompositeOperation = 'destination-out';
+  rim.filter = `blur(${soften * t.a}px)`;
+  rim.drawImage(wash.canvas, 0, 0);
+  rim.globalCompositeOperation = 'source-over';
+  rim.filter = 'none';
+  lay(ctx, layers, bx, by, dark, tone);
+}
+
+/** A stroke's wash and rim, multiplied onto the page at `tone`. */
+function lay(ctx: CanvasRenderingContext2D, [wash, rim]: Layers, x: number, y: number, dark: boolean, tone: number) {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
+  ctx.globalAlpha = WASH * tone;
+  ctx.drawImage(wash.canvas, x, y);
+  ctx.globalAlpha = RIM * tone;
+  ctx.drawImage(rim.canvas, x, y);
+  ctx.restore();
 }
 
 /**
@@ -372,6 +451,7 @@ export class SharedCanvas {
   #opts: SharedCanvasOptions;
   #dark: boolean;
   #scene = new Scene();
+  #shaped: Shaped = { strokes: new Map(), pixels: 0, frame: 0 };
   #clientId = `c_${Math.random().toString(36).slice(2, 10)}`;
   #view = { ox: 0, oy: 0 };
   #pen = {
@@ -414,6 +494,7 @@ export class SharedCanvas {
   #frame = 0;
   #events?: EventSource;
   #lastId = 0;
+  #batchSeq = 0;
   #closed = false;
   #retry = 0;
   #cleanup: Array<() => void> = [];
@@ -430,7 +511,11 @@ export class SharedCanvas {
     on('pointerdown', (e) => {
       // the main button alone draws, once the strokes already there have arrived
       if (e.button !== 0 || this.#pen.drawing || !this.loaded) return;
-      canvas.setPointerCapture(e.pointerId);
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // synthetic or non-captured pointer events still draw normally
+      }
       this.#moveTo(this.#at(e), e.timeStamp);
       this.#begin('pointer');
     });
@@ -584,6 +669,24 @@ export class SharedCanvas {
     if (this.#pen.drawing === 'key') this.#end();
   }
 
+  /** Clears the shared canvas for every connected visitor. */
+  async clear(authHeader?: string) {
+    this.#scene.apply(this.#clientId, 'canvas_cleared', {}, Date.now());
+    this.#repaint();
+    this.#changed();
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (authHeader) headers.authorization = authHeader;
+    try {
+      return await fetch(`${this.#opts.api}/clear`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ sentAt: Date.now(), clientId: this.#clientId }),
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
   destroy() {
     this.#closed = true;
     clearTimeout(this.#retry);
@@ -614,19 +717,26 @@ export class SharedCanvas {
       this.status = { state: 'live', pg: f.pg, kyber: f.kyber, subscribers: f.subscribers };
     } else if (f.kind === 'batch' && f.events) {
       const sentAt = f.sent?.[this.#clientId];
+      const batchId = ++this.#batchSeq;
       for (const r of f.events) {
         if (r.id <= this.#lastId) continue;
         this.#lastId = r.id;
         const mine = r.client === this.#clientId;
+        const rttMs =
+          mine && sentAt !== undefined
+            ? Math.max(1, Math.round(Date.now() - sentAt))
+            : Math.max(1, Math.round(this.#serverNow() - r.at));
         this.log.push({
           id: r.id,
+          batchId,
+          client: r.client ?? undefined,
           type: r.type,
           data: r.data,
           txid: f.txid,
-          rttMs: mine && sentAt !== undefined ? Math.max(1, Date.now() - sentAt) : undefined,
+          rttMs,
         });
         // This page drew its own strokes as it sent them; another visitor's plays from when it was written.
-        if (mine) continue;
+        if (mine && r.type !== 'canvas_cleared') continue;
         const pen = this.#scene.pens.get(r.client ?? 'peer');
         const going = pen?.stroke;
         const before = going?.points[going.points.length - 1]?.t;
@@ -698,8 +808,9 @@ export class SharedCanvas {
       }
       if (shown !== s.points) playing = true;
       else if (s.plays !== undefined && s.ended) s.plays = undefined;
-      paintStroke(ctx, { ...s, points: shown }, this.#dark, now - s.born, alphaAt(s, now));
+      paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
     }
+    forgetUnpainted(this.#shaped);
     ctx.globalAlpha = 1;
     const empty = this.#scene.strokes.length === 0;
     if (empty !== this.empty) {
