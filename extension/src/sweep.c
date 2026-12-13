@@ -1230,6 +1230,14 @@ sweep_table(Expiring e)
 				if (SPI_connect() != SPI_OK_CONNECT)
 					elog(ERROR, "kyber: SPI_connect failed");
 				PushActiveSnapshot(GetTransactionSnapshot());
+
+				/*
+				 * Deferred constraints are checked at each delete: Postgres refuses to queue a deferred
+				 * trigger in a security-restricted operation, which would hold back every row of a table a
+				 * deferred foreign key references, and a row it holds then refuses as any other.
+				 */
+				if (SPI_execute("SET CONSTRAINTS ALL IMMEDIATE", false, 0) != SPI_OK_UTILITY)
+					elog(ERROR, "kyber: SET CONSTRAINTS failed");
 				/* A cancel that came while the sweeper slept was for nothing it is doing now; a SIGTERM's still stands. */
 				if (!got_sigterm)
 					QueryCancelPending = false;
