@@ -75,7 +75,42 @@ describe("independent live handles and readers", { skip }, () => {
     }
   });
 
+  test("a rejection with no reason, reader or onError still emits a warning", async (t) => {
+    const warnings = t.mock.method(process, "emitWarning", () => {});
+    await using live = await db.watch<Row>(text, [], { onAdded: () => Promise.reject() });
+    await using sibling = await db.watch<Row>(text);
+    await db.query("insert into live_readers values (4)");
+    await sibling.sync();
+    await setImmediate();
+    assert.equal(live.status, "error");
+    assert.ok(warnings.mock.calls.some(({ arguments: args }) => String(args[1]) === "KyberWarning" && String(args[0]).startsWith("A live query ended:")));
+  });
+
   for (const mode of ["events", "batches"] as const) {
+    test(mode + ": a handler's rejection without a reason ends readers and waits", async () => {
+      const errors: unknown[] = [];
+      await using live = await db.watch<Row>(text, [], {
+        onAdded: () => Promise.reject(),
+        onError: (e) => errors.push(e),
+      });
+      await using sibling = await db.watch<Row>(text);
+      const iterate = () => (mode === "events" ? live : live.batches())[Symbol.asyncIterator]();
+      const it = iterate();
+      const reads = Promise.allSettled([it.next().then((r) => r.done), it.next()]);
+      await db.query("insert into live_readers values (4)");
+      await sibling.sync();
+      await setImmediate();
+      assert.deepEqual(errors, [undefined]);
+      assert.equal(live.status, "error");
+      const rejected = { status: "rejected", reason: undefined };
+      assert.deepEqual(await Promise.race([reads, setImmediate("pending")]), [{ status: "fulfilled", value: false }, rejected]);
+      assert.equal((await it.next()).done, true);
+      const late = iterate();
+      const waits = Promise.allSettled([live.sync(), live.awaitTxId("1"), late.next()]);
+      assert.deepEqual(await Promise.race([waits, setImmediate("pending")]), [rejected, rejected, rejected]);
+      assert.equal((await late.next()).done, true);
+    });
+
     test(mode + ": close leaves queued changes ahead of done", async () => {
       await using live = await db.watch<Row>(text);
       const it = (mode === "events" ? live : live.batches())[Symbol.asyncIterator]();

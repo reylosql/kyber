@@ -273,7 +273,7 @@ interface Consumer {
   costs: number[];
   held: number;
   wake: (() => void) | undefined;
-  error: unknown;
+  failure: { reason: unknown } | undefined;
   done: boolean;
 }
 
@@ -327,8 +327,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   #sub: Subscription<T>;
   #consumers = new Set<Consumer>();
   #closed = false;
-  #error: unknown;
-  #failed = false;
+  // A handler can reject with any value, including undefined.
+  #failure: { reason: unknown; quietly: boolean } | undefined;
   #initial: T | undefined;
   #data: T | undefined;
   /** The subscription's runs and repairs before this handle's first result, which its counts start after. */
@@ -382,7 +382,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   get status(): LiveStatus {
     if (this.#closed) return "closed";
     // Ended with an error of its own, while its subscription goes on for other handles; the client's end() says closed.
-    if (this.#failed) return "error";
+    if (this.#failure && !this.#failure.quietly) return "error";
     const status = this.#sub.status;
     return status === "live" && !this.#manager.current(this.#sub) ? "connecting" : status;
   }
@@ -437,14 +437,14 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   sync(options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.sync(options));
-    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#failure) return Promise.reject(this.#failure.reason);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#own(this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS));
   }
 
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.awaitTxId(txid, options));
-    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#failure) return Promise.reject(this.#failure.reason);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#own(this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS));
   }
@@ -454,15 +454,15 @@ class LiveHandle<T> implements LiveQuery<T> {
     try {
       await wait;
     } catch (e) {
-      throw this.#error ?? e;
+      throw this.#failure ? this.#failure.reason : e;
     }
-    if (this.#error !== undefined) throw this.#error;
+    if (this.#failure) throw this.#failure.reason;
     if (this.#closed) throw new LiveError("The live query closed before it caught up");
   }
 
   #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
-    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
-    if (!this.#closed) this.#consumers.add(consumer);
+    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, failure: this.#failure, done: this.#closed };
+    if (!this.#closed && !this.#failure) this.#consumers.add(consumer);
     const finish = async () => {
       consumer.done = true;
       this.#consumers.delete(consumer);
@@ -475,7 +475,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     return {
       next: async () => {
         if (consumer.wake) await new Promise<void>((resolve) => (followers ??= []).push(resolve));
-        while (!consumer.queue.length && consumer.error === undefined && !consumer.done) {
+        while (!consumer.queue.length && !consumer.failure && !consumer.done) {
           await new Promise<void>((resolve) => (consumer.wake = resolve));
         }
         consumer.wake = followers?.shift();
@@ -484,11 +484,11 @@ class LiveHandle<T> implements LiveQuery<T> {
           consumer.held -= consumer.costs.shift()!;
           return { done: false, value: consumer.queue.shift() };
         }
-        if (consumer.error !== undefined) {
-          const e = consumer.error;
-          consumer.error = undefined;
+        if (consumer.failure) {
+          const { reason } = consumer.failure;
+          consumer.failure = undefined;
           consumer.done = true;
-          throw e;
+          throw reason;
         }
         return { done: true, value: undefined };
       },
@@ -544,20 +544,20 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   #notify(batch: LiveBatch<T>): void {
-    if (this.#closed || this.#error !== undefined) return;
+    if (this.#closed || this.#failure) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
       if (handler) call(handler as (e: unknown) => void, e, this.threw);
       // A handler that threw, or that closed the live query, gets nothing more of the batch.
-      if (this.#closed || this.#error !== undefined) return;
+      if (this.#closed || this.#failure) return;
     }
     if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value, this.threw);
   }
 
   /** What a handler threw, or what a promise it returned rejected with: the live query ends with it, as with a statement's error, so `onError` and every reader hear of it. Other handles of its subscription go on. */
   readonly threw = (e: unknown): void => {
-    if (!this.#closed && this.#error === undefined) this.#manager.drop(this.#sub, this, e);
+    if (!this.#closed && !this.#failure) this.#manager.drop(this.#sub, this, e);
   };
 
   /** Queues a delivery for each reader, and ends one that holds too much. */
@@ -582,7 +582,7 @@ class LiveHandle<T> implements LiveQuery<T> {
         c.queue = [];
         c.costs = [];
         c.held = 0;
-        c.error = new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`);
+        c.failure = { reason: new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. The live query goes on: its data is current, and a new loop reads the changes from there.`) };
         this.#consumers.delete(c);
       }
       c.wake?.();
@@ -623,8 +623,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       return;
     }
     this.#stop();
-    this.#error = e;
-    this.#failed = !quietly;
+    this.#failure = { reason: e, quietly };
     this.#unlisten?.();
     // watch() rejecting says it, to whoever called it.
     const told = this.#settle !== undefined || quietly;
@@ -632,7 +631,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
-      c.error = e;
+      c.failure = this.#failure;
       c.wake?.();
     }
     this.#consumers.clear();
@@ -640,7 +639,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     const { onError } = this.#options;
     // What onError itself throws has nowhere left to go.
     if (onError) this.#manager.notify(() => call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning")));
-    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
+    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error | undefined)?.message}`, "KyberWarning");
   }
 
   async close(): Promise<void> {
