@@ -94,7 +94,9 @@ export class Connections {
       const opening = execute(this.#db, "select kyber.open_proxy(make_interval(secs => $1)) as token", [String(this.#lapse)]).then((r) => r.rows[0]![0]!);
       this.#proxy = opening;
       opening.then(
-        (token) => this.#renewing(token),
+        (token) => {
+          if (!this.#ended && this.#proxy === opening) this.#renewing(token);
+        },
         () => {
           if (this.#proxy === opening) this.#proxy = undefined;
         },

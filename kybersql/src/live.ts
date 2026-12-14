@@ -239,12 +239,16 @@ export class LiveError extends Error {
   override name = "LiveError";
 }
 
-/** Freezes a result deeply enough to stop an accidental edit: it, its rows, and their objects and arrays. */
-function deepFreeze<T>(value: T): T {
-  if (value === null || typeof value !== "object" || Object.isFrozen(value) || ArrayBuffer.isView(value)) return value;
+/** Freeze as before, but only share plain trees we froze ourselves. Freezing a Date does not
+ * freeze its time, and a view's bytes stay writable. Other decoders may have private state too. */
+function freezeForSharing(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return typeof value !== "function";
+  if (Object.isFrozen(value) || ArrayBuffer.isView(value)) return false;
   Object.freeze(value);
-  for (const v of Object.values(value as object)) deepFreeze(v);
-  return value;
+  const proto = Object.getPrototypeOf(value);
+  let share = proto === Object.prototype || proto === Array.prototype || proto === null;
+  for (const v of Object.values(value)) if (!freezeForSharing(v)) share = false;
+  return share;
 }
 
 /** A result as `data` keeps it: a list is changed in place, so one a decode froze is copied. */
@@ -462,25 +466,31 @@ class LiveHandle<T> implements LiveQuery<T> {
     const finish = async () => {
       consumer.done = true;
       this.#consumers.delete(consumer);
+      consumer.wake?.();
       return { done: true as const, value: undefined };
     };
+    // Only the oldest read waits on the consumer. Each subsequent read takes its turn even
+    // when the one before it threw: a terminal error is read once, then the iterator is done.
+    let followers: (() => void)[] | undefined;
     return {
       next: async () => {
-        for (;;) {
-          if (consumer.queue.length) {
-            consumer.held -= consumer.costs.shift()!;
-            return { done: false, value: consumer.queue.shift() };
-          }
-          if (consumer.error !== undefined) {
-            const e = consumer.error;
-            consumer.error = undefined;
-            consumer.done = true;
-            throw e;
-          }
-          if (consumer.done) return { done: true, value: undefined };
-          await new Promise<void>((r) => (consumer.wake = r));
-          consumer.wake = undefined;
+        if (consumer.wake) await new Promise<void>((resolve) => (followers ??= []).push(resolve));
+        while (!consumer.queue.length && consumer.error === undefined && !consumer.done) {
+          await new Promise<void>((resolve) => (consumer.wake = resolve));
         }
+        consumer.wake = followers?.shift();
+        consumer.wake?.();
+        if (consumer.queue.length) {
+          consumer.held -= consumer.costs.shift()!;
+          return { done: false, value: consumer.queue.shift() };
+        }
+        if (consumer.error !== undefined) {
+          const e = consumer.error;
+          consumer.error = undefined;
+          consumer.done = true;
+          throw e;
+        }
+        return { done: true, value: undefined };
       },
       return: finish,
       throw: async (e: unknown) => {
@@ -491,8 +501,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   /**
-   * Called by the subscription with this handle's first result: `initial`, frozen, which handles
-   * starting from one result share, and `own`, decoded for this handle alone, which is `data`.
+   * Called by the subscription with this handle's first result: `initial`, frozen, and `own`,
+   * decoded for this handle alone, which is `data`.
    * `runsAt` and `repairsAt` are the subscription's counts before it.
    */
   start(initial: T, own: T, list: boolean, runsAt: number, repairsAt: number): void {
@@ -716,8 +726,8 @@ class Subscription<T> {
   catching: Promise<void> | undefined;
   /** The handles it delivers to, by their `key`. */
   readonly groups = new Map<unknown, Group>();
-  /** The `initialData` of the handles that start from one result, frozen once for them all. */
-  frozen: { state: State<T>; value: T } | undefined;
+  /** The first decode can start one handle, or every handle if freezing made it safe to share. */
+  frozen: { state: State<T>; value: T; shared: boolean } | undefined;
   /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
   canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
   /** A live feed's rows, which its bodies build: a feed has no handles and no result. */
@@ -1353,16 +1363,20 @@ export class LiveManager {
     return ids;
   }
 
-  /** Starts a handle from its subscription's result now: its own decode of it, and the frozen one handles starting from it share. */
+  /** Starts a handle from its subscription's result now, sharing the frozen snapshot where possible. */
   #begin<T>(sub: Subscription<T>, h: LiveHandle<T>, runsAt: number): void {
     const state = sub.state!;
     let group = sub.groups.get(h.key);
     let own: T;
     let initial = sub.frozen?.state === state ? sub.frozen.value : undefined;
+    if (sub.frozen && !sub.frozen.shared) sub.frozen = undefined;
     try {
       own = this.#decode(sub, state);
       if (!group) group = { ids: this.#canon(sub, state, this.#ids(sub, h.key, state, own)), handles: new Set() };
-      if (initial === undefined) sub.frozen = { state, value: (initial = deepFreeze(this.#decode(sub, state))) };
+      if (initial === undefined) {
+        initial = this.#decode(sub, state);
+        if (freezeForSharing(initial)) sub.frozen = { state, value: initial, shared: true };
+      }
     } catch (e) {
       // Its own `key` threw, or the decode: the caller lets the subscription go if no handle is left.
       h.fail(e);
@@ -1394,7 +1408,7 @@ export class LiveManager {
       // A list a Standard Query does not order totally is refused, since its rows' positions would not be the result's.
       if (sub.statement.ordered === false && list)
         throw new LiveError("A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)");
-      sub.frozen = { state: next, value: deepFreeze(value) };
+      sub.frozen = { state: next, value, shared: freezeForSharing(value) };
       const waiting = [...sub.waiting];
       sub.waiting.clear();
       for (const h of waiting) this.#begin(sub, h, sub.runs);
