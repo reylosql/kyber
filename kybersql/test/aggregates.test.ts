@@ -110,12 +110,19 @@ const watched = (t: string): [string, unknown[]][] => [
   [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []],
   [`select price, count(*) as c, sum(n) as s from ${t} where room < 6 group by price order by price`, []],
   [`select room, string_agg(who, ',' order by id) as l, array_agg(n order by id desc) as ns, sum(f order by id) as fs, sum(distinct price) as sp from ${t} where room < 4 group by room order by room`, []],
+  [`select distinct room from ${t} order by room`, []],
+  [`select distinct who, room from ${t} where ok and room < 6 order by room, who`, []],
+  [`select distinct n from ${t} where room > $1 order by n nulls last`, [17]],
+  [`select distinct on (room) room, id, who, n from ${t} where ok order by room, n desc nulls last, id`, []],
+  [`select distinct on (n) id, room from ${t} where room < 10 order by n nulls first, id desc`, []],
+  [`with x as (select room, n, who from ${t} where ok) select room, count(*) as c, max(n) as hi, min(who) as lo from x group by room order by room`, []],
+  [`select distinct who from (select who, room from ${t} where room < 8) s order by who`, []],
 ];
 
 /**
- * Writes of every kind an aggregate meets, each reflected and compared with fresh runs before the next: rows joining a group and leaving one, moving between groups, groups that begin and end, NULLs, numerics of several scales, a text key changed, and transactions that touch a row twice, undo their own insert, or roll a savepoint back.
+ * Writes of every kind an aggregate meets, each reflected and compared with fresh runs before the next: rows joining a group and leaving one, moving between groups, groups that begin and end, NULLs, numerics of several scales, a text key changed, and transactions that touch a row twice, undo their own insert, or roll a savepoint back. `held`, where given, runs after the last write with every query still open: what must happen to them before they close.
  */
-async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, seed: number) {
+async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, seed: number, held?: () => Promise<void>) {
   const { sql } = db;
   const random = randomFrom(seed);
   const statements = watched(t);
@@ -173,6 +180,14 @@ async function fuzz(db: ReturnType<typeof database>, t: string, rounds: number, 
       assert.equal(lives[i]!.repairCount, 0, `round ${round}: no repair of ${text}`);
     }
   }
+  if (held) {
+    await held();
+    for (let i = 0; i < lives.length; i++) {
+      const [text, params] = statements[i]!;
+      assert.deepEqual(lives[i]!.data, await sql.query(text, params as never), `(seed ${seed}) once held: ${text}`);
+      assert.equal(lives[i]!.repairCount, 0, `once held: no repair of ${text}`);
+    }
+  }
   for (const live of lives) await live.close();
 }
 
@@ -196,6 +211,7 @@ describe("aggregates on the delta path", { skip }, () => {
     await sql.query(`create function ${t}_twice(int) returns int language plpgsql immutable as 'begin return $1 * 2; end'`);
     await sql.query(`create function ${t}_add(int, int) returns int language sql immutable as 'select coalesce($1, 0) + coalesce($2, 0)'`);
     await sql.query(`create aggregate ${t}_total(int) (sfunc = ${t}_add, stype = int)`);
+    await sql.query(`create view ${t}_v as select id, room, n from ${t} where ok`);
     await sql.query(`analyze`);
     /** Where a statement lands: a row joins room 3 and leaves it, and the worker says how it took each. */
     const lands = async (text: string, params: unknown[]) => {
@@ -235,6 +251,10 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, count(*) as c from ${t} group by room`, []], // no order: its groups are a multiset
       [`select room, min(price) as lo, max(price) as hi from ${t} group by room order by room`, []], // a numeric of a declared scale: 2 and 2.00 are both 2.00
       [`select price, count(*) as c from ${t} group by price order by price`, []], // and a key of one
+      [`select room, count(*) as c, sum(n) as s from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM that is the table's rows, filtered: the grouping is the table's
+      [`with x as (select room, n * 2 as twice from ${t} where n > 3) select room, count(*) as c, sum(twice) as s from x group by room order by room`, []], // and a WITH query read once
+      [`select distinct room from ${t} order by room`, []], // DISTINCT is a grouping by every column it returns
+      [`select distinct who, room from ${t} where room < 5`, []],
     ];
     const probed: [string, unknown[]][] = [
       [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
@@ -247,6 +267,10 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select room, string_agg(who, ',' order by id) as l from ${t} where room < 5 group by room order by room`, []], // an order inside the aggregate that no two rows tie in
       [`select room, array_agg(n order by who, id desc) as l, json_agg(who order by id) as j from ${t} where room < 5 group by room order by room`, []],
       [`select room, sum(f order by id) as s from ${t} group by room order by room`, []], // a float's sum, added in one order
+      [`select distinct on (room) room, id, n from ${t} order by room, n desc nulls last, id`, []], // DISTINCT ON: each room's first row, by an order no two rows tie in
+      [`select distinct on (who) id, n from ${t} where room < 10 order by who, id desc`, []], // its ON column not shown
+      [`select distinct on (room, who) room, who, id from ${t} where ok order by room, who, id`, []],
+      [`select distinct m.room from ${t} m join ${t}_r r using (room) where r.name <> 'room 7' order by m.room`, []], // DISTINCT over a join
     ];
     const runs: [string, unknown[]][] = [
       [`select room, sum(f) as s from ${t} group by room order by room`, []], // a float's sum rounds in the order it adds
@@ -269,14 +293,75 @@ describe("aggregates on the delta path", { skip }, () => {
       [`select m.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by m.room, r.name order by m.room`, []], // a key of two tables
       [`select room, count(*) as c from ${t} group by room order by c desc limit 3`, []], // a LIMIT over groups that tie
       [`select room, who, count(*) as c from ${t} group by rollup (room, who) order by 1, 2`, []], // grouping sets
-      [`select distinct room from ${t} order by room`, []], // DISTINCT
+      [`select distinct room % 2 as odd from ${t} order by 1`, []], // DISTINCT of what is no column
+      [`select distinct on (room) room, id, n from ${t} order by room, n desc`, []], // DISTINCT ON whose order ties: which row is a room's first is the scan's to say
+      [`select distinct on (room) room, id from ${t}`, []],
+      [`select distinct on (room % 2) room, id from ${t} order by room % 2, id`, []],
+      [`select distinct on (room) room, id from ${t} order by room, id limit 5`, []],
+      [`select distinct amt from ${t} order by amt`, []], // of 2 and 2.00, DISTINCT returns one
       [`select room, ${t}_total(n) as s from ${t} group by room order by room`, []], // an aggregate of the database's own
       [`select room, count(*) as c from ${t} group by room order by room offset 1`, []], // OFFSET
-      [`select room, count(*) as c from (select * from ${t} where ok) s group by room order by room`, []], // a subquery in FROM
+      [`select room, count(*) as c from (select * from ${t} where ok limit 1000) s group by room order by room`, []], // a subquery in FROM that is more than a table's rows filtered
+      [`select s.room, count(*) as c from (select m.room from ${t} m join ${t}_r r using (room)) s group by s.room order by s.room`, []], // or more than one table's
+      [`select odd, count(*) as c from (select room % 2 as odd from ${t}) s group by odd order by odd`, []], // a grouping column that is an expression of the table's
+      [`with x as materialized (select room, n from ${t} where ok) select room, count(*) as c from x group by room order by room`, []], // a WITH query Postgres is told to keep whole
+      [`with x as (select room, n from ${t} where ok) select a.room, count(*) as c from x a join x b on b.room = a.room and b.n = a.n where a.room = 3 group by a.room order by a.room`, []], // and one read twice
+      [`select room, count(*) as c from ${t}_v group by room order by room`, []], // a view: its own entry is what its permission is checked by
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
     for (const [text, params] of probed) assert.equal(await lands(text, params), db.here.ring && /_r\b/.test(text) ? "runs" : "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
+
+    // An order inside an aggregate is on the path by what the catalog proves of it, and for as long as it does: a unique index over columns that hold no NULL, sorted by their type's own operator.
+    await sql.query(`create sequence ${t}_ordinals start 1000000`);
+    await sql.query(`alter table ${t} add column ordinal int default nextval('${t}_ordinals')`);
+    await sql.query(`create unique index ${t}_ordinal on ${t} (ordinal)`);
+    await sql.query(`analyze ${t}`);
+    const ordered = `select room, array_agg(id order by ordinal) as l from ${t} where room < 5 group by room order by room`;
+    assert.equal(await lands(ordered, []), "runs", "a unique column that may be NULL: two NULLs tie");
+    const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int as version")) as [{ version: number }];
+    if (version >= 180000) {
+      // From Postgres 18 a NOT NULL may be NOT VALID: the column says it has no NULL, of rows nobody looked at.
+      await sql.query(`alter table ${t} add constraint ${t}_ordinal_set not null ordinal not valid`);
+      assert.equal(await lands(ordered, []), "runs", "a NOT NULL that was never validated proves nothing of the rows already there");
+      await sql.query(`alter table ${t} validate constraint ${t}_ordinal_set`);
+    } else await sql.query(`alter table ${t} alter column ordinal set not null`);
+    assert.equal(await lands(ordered, []), "probed", "unique, and no NULL");
+    assert.equal(await lands(`select room, array_agg(id order by ordinal using >) as l from ${t} where room < 5 group by room order by room`, []), "probed", "the type's own operator, downward");
+    // An operator class of the database's own, in which 5 and -5 are equal: the index says no two rows hold the same number, and this order ties two that differ.
+    for (const [name, op] of [["lt", "<"], ["le", "<="], ["eq", "="], ["ge", ">="], ["gt", ">"]]) {
+      await sql.query(`create function ${t}_abs_${name}(int, int) returns bool language sql immutable as 'select abs($1) ${op} abs($2)'`);
+      await sql.query(`create operator ${op}| (leftarg = int, rightarg = int, function = ${t}_abs_${name})`);
+    }
+    await sql.query(`create function ${t}_abs_cmp(int, int) returns int language sql immutable as 'select abs($1) - abs($2)'`);
+    await sql.query(`create operator class ${t}_abs_ops for type int using btree as operator 1 <|, operator 2 <=|, operator 3 =|, operator 4 >=|, operator 5 >|, function 1 ${t}_abs_cmp(int, int)`);
+    assert.equal(await lands(`select room, array_agg(id order by ordinal using <|) as l from ${t} where room < 5 group by room order by room`, []), "runs", "an order by another class's operator");
+
+    // What proved the order can go while the statement is watched: the plan cache analyzes it anew, and it is classified by the catalog as it is then.
+    const still = (await sql.watch(ordered)) as Live;
+    let next = 900010;
+    const took = async () => {
+      let a: Server;
+      let b: Server;
+      let again = 0;
+      do {
+        await still.sync();
+        a = await server();
+        await sql.query(`insert into ${t} values (${next++}, 3, 'u1', 5, 2.5, 1.5, true)`);
+        await still.sync();
+        b = await server();
+      } while (b.delta_revalidations !== a.delta_revalidations && ++again < 10);
+      return b.probes > a.probes ? "probed" : b.reruns > a.reruns ? "runs" : "neither";
+    };
+    assert.equal(await took(), "probed", "watched, and on the path");
+    await sql.query(`drop index ${t}_ordinal`);
+    assert.equal(await took(), "runs", "its unique index dropped");
+    await sql.query(`create unique index ${t}_ordinal on ${t} (ordinal)`);
+    assert.equal(await took(), "probed", "and made again");
+    await sql.query(`alter table ${t} alter column ordinal drop not null`);
+    assert.equal(await took(), "runs", "its column allowed NULL");
+    assert.deepEqual(still.data, await sql.query(ordered), "and a fresh run's");
+    await closed(still);
   });
 
   test("a row that is logged whole moves its group's kept aggregates, with no read of the table", () => steady(async () => {
@@ -397,9 +482,11 @@ describe("aggregates on the delta path", { skip }, () => {
     await sql.query(`update ${t} set n = 1 where id = 3`);
     await live.sync();
     const a = await server();
-    for (let i = 0; i < 70; i++) {
-      await Promise.all(Array.from({ length: 100 }, (_, j) => sql.query(`insert into ${t} values (${100000 + i * 100 + j}, 3, 'u1', 1, 1, 1, true)`)));
-      await Promise.all(Array.from({ length: 100 }, (_, j) => sql.query(`delete from ${t} where id = ${100000 + i * 100 + j}`)));
+    // Twenty commits at a time, each lot reflected before the next: a batch of more changes than a query takes in for one turn (64) is a run of another kind, and not the one counted here.
+    for (let i = 0; i < 350; i++) {
+      await Promise.all(Array.from({ length: 20 }, (_, j) => sql.query(`insert into ${t} values (${100000 + i * 20 + j}, 3, 'u1', 1, 1, 1, true)`)));
+      await live.sync({ timeout: 60_000 });
+      await Promise.all(Array.from({ length: 20 }, (_, j) => sql.query(`delete from ${t} where id = ${100000 + i * 20 + j}`)));
       await live.sync({ timeout: 60_000 });
     }
     const b = await server();
@@ -530,6 +617,26 @@ describe("aggregates on the delta path", { skip }, () => {
     assert.ok(s.maintained + s.folds > before.maintained + before.folds, "the owner's, whom no policy binds, by kept aggregates");
     await theirs.close();
     await mine.close();
+
+    // Through a WITH query, second in its FROM: the table takes the query's place in the statement that is probed, and its policy comes with it.
+    await sql.query(`create table ${t}_names (room int primary key, name text not null)`);
+    await sql.query(`insert into ${t}_names select g, 'room ' || g from generate_series(0, 30) g`);
+    await sql.query(`grant select on ${t}_names to kyber_agg_reader`);
+    const through = `with x as (select room, n from ${t} where room < 5) select x.room, count(*) as c, sum(x.n) as s from ${t}_names r, x where r.room = x.room group by x.room order by x.room`;
+    const theirsThrough = (await reader.watch(through)) as Live;
+    const mineThrough = (await sql.watch(through)) as Live;
+    const then = await server();
+    for (const write of [`update ${t} set ok = false where id = 4`, `insert into ${t} values (7003, 2, 'u', 4, 1, 1, false)`, `insert into ${t} values (7004, 2, 'u', 4, 1, 1, true)`, `update ${t} set ok = true, room = 1 where id = 4`, `delete from ${t} where id = 7004`]) {
+      await sql.query(write);
+      await theirsThrough.sync();
+      await mineThrough.sync();
+      assert.deepEqual(theirsThrough.data, await reader.query(through), `the reader's through a WITH query, after ${write}`);
+      assert.deepEqual(mineThrough.data, await sql.query(through), `the owner's, after ${write}`);
+    }
+    assert.notDeepEqual(theirsThrough.data, mineThrough.data);
+    if (!db.here.ring) assert.ok((await server()).probes > then.probes, "both by probes");
+    await theirsThrough.close();
+    await mineThrough.close();
     assert.equal((await server()).delta_mismatches, 0);
   });
 
@@ -586,7 +693,10 @@ describe("aggregates on the delta path", { skip }, () => {
     test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
       const t = await table(identity);
       const a = await server();
-      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), identity.length);
+      // A check comes due a second after a query's first delta, which a fast machine's writes end inside: the queries stay open until the worker has held one against a run.
+      await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), identity.length, async () => {
+        if (!db.here.ring) for (const deadline = Date.now() + 20_000; (await server()).delta_checks === a.delta_checks && Date.now() < deadline; ) await sleep(50);
+      });
       const b = await server();
       assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
       assert.deepEqual(b.off_path_statements, [], "no statement left the path");

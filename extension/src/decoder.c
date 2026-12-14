@@ -58,6 +58,7 @@
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "parser/parse_coerce.h"
+#include "port/pg_bitutils.h"
 #include "port/pg_bswap.h"
 #include "replication/logical.h"
 #include "replication/output_plugin.h"
@@ -92,6 +93,8 @@
 #define CHANGE_NEW(c) ((c)->data.tp.newtuple ? &(c)->data.tp.newtuple->tuple : NULL)
 #define CHANGE_OLD(c) ((c)->data.tp.oldtuple ? &(c)->data.tp.oldtuple->tuple : NULL)
 #endif
+
+#include "keys.h"
 
 /* Recent commits kept, and the tables kept for each before it counts as writing every table. */
 #define RECENT 16384
@@ -136,15 +139,14 @@ typedef struct DRel
 	bool		keysend_ready;
 	List	   *ranges;
 	/*
-	 * The keys of the rows its scans returned, sorted, each once: an array of strings a few bytes
-	 * long, where a hash table of fixed-size keys took 24 kB for any read set. `keyed` is false
+	 * The keys of the rows its scans returned, packed, sorted, each once (keys.h). `keyed` is false
 	 * where the table is not watched by key.
 	 */
 	bool		keyed;
-	int			nkeys;
+	KeySet		keys;
 	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
-	char	  **keys;
-	List	   *pending;		/* the keys while the read set is parsed */
+	List	   *pending;		/* the keys while the read set is parsed, in the parse's own memory */
+	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
 	int			sec_idx;		/* -1, or secondary joined table index (0..KYBER_DELTA_MAX_SEC-1) probed on change */
 } DRel;
@@ -180,12 +182,13 @@ typedef struct SubEntry
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
  * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
- * each of whose ranges has an equality on a column of a type below is also put in two indexes: by
- * the values of all those equalities together, and by each row key its scans returned. A change then
- * checks the read sets in its values' buckets and its key's, and those on the relation's scan list
- * (every other read set), rather than every read set on the relation. Each candidate is still checked
- * whole, so a hash that collides costs a check, never a miss; and leaving an equality out of the hash
- * only makes a bucket larger, so a range can be indexed on any of its equalities.
+ * whose ranges all have usable equalities or bounds is indexed by those equalities or intervals,
+ * and by each row key its scans returned (the relation's Dictionary, dictionary.h, which holds each
+ * key once with the read sets that hold it). A change then checks the read sets in its values'
+ * buckets, the intervals that hold its values, and its key's read sets, and those on the relation's
+ * scan list (every other read set), rather than every read set on the relation. Each candidate is
+ * still checked whole, so a hash that collides costs a check, never a miss; and leaving an equality
+ * out of the hash only makes a bucket larger, so a range can be indexed on any of its equalities.
  */
 
 /* The most equalities of a range the index by value hashes together. */
@@ -208,15 +211,9 @@ typedef struct ValueKey
 	uint64		hash;
 } ValueKey;
 
-typedef struct KeyKey
-{
-	Oid			relid;
-	uint64		hash;
-} KeyKey;
-
 typedef struct Bucket
 {
-	char		key[sizeof(ValueKey) > sizeof(KeyKey) ? sizeof(ValueKey) : sizeof(KeyKey)];
+	ValueKey	key;
 	dlist_head	entries;
 } Bucket;
 
@@ -227,10 +224,13 @@ typedef struct Watcher
 	bool		scanned;
 	bool		indexed;
 	bool		full;			/* indexed by its ranges alone, as a read set by whole rows ('F'): a change's old row is looked up too */
+	bool		counted;		/* in its relation's nfull or nkeyed */
 	uint64		checked;		/* the change it was last checked against */
 	struct ByRel *br;
+	uint32		widx;			/* its number in its relation's index by key, or 0 */
 	DSub	   *sub;
 	DRel	   *rel;			/* NULL for a relation the sub only depends on */
+	struct Span *spans;
 	List	   *entries;		/* its entries in the indexes */
 	List	   *groups;			/* the value groups it counts in */
 } Watcher;
@@ -239,8 +239,7 @@ typedef struct Entry
 {
 	dlist_node	node;
 	Watcher    *w;
-	HTAB	   *table;
-	char		key[sizeof(ValueKey) > sizeof(KeyKey) ? sizeof(ValueKey) : sizeof(KeyKey)];
+	ValueKey	key;
 } Entry;
 
 typedef struct ByRel
@@ -250,7 +249,9 @@ typedef struct ByRel
 	dlist_head	scan;			/* read sets each change is checked against one by one */
 	int			nindexed;		/* read sets in the indexes instead */
 	int			nfull;			/* of those, read sets by whole rows, which key nothing */
+	List	   *spans;			/* SpanGroup */
 	List	   *groups;			/* ValueGroup */
+	struct Dictionary *dict;
 	int			nkeyed;			/* indexed read sets, which all key their rows on: */
 	int			nkeyatts;
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
@@ -332,7 +333,10 @@ typedef struct State
 	HTAB	   *subs;
 	HTAB	   *byrel;			/* the index by relation: each read set's entries, kept as it is registered and dropped */
 	HTAB	   *by_value;		/* Bucket by ValueKey */
-	HTAB	   *by_key;			/* Bucket by KeyKey */
+	Size		key_bytes;		/* the indexes by key (dictionary.h), counted as they change: no query's own */
+	MemoryContext parse_cxt;	/* a read set's keys while it is parsed, reset after */
+	PackedKey	change_key;		/* the change's row key (ChangeView.key_done), packed */
+	PackedKey	learned_key;	/* a new row's key, for the delta path */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	uint64		commits;		/* the transactions with changes decoded */
@@ -527,6 +531,133 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 	return true;
 }
 
+#include "stabbing.h"
+#include "dictionary.h"
+
+/* What a dictionary holds is counted as it changes: it can pass the budget within one batch, before the worker's next walk. Its context has children only where a compaction failed, so this takes constant time. */
+static void
+charge_keys(State *st, Dictionary *d)
+{
+	Size		now = MemoryContextMemAllocated(d->cxt, true);
+
+	st->key_bytes = st->key_bytes - d->bytes + now;
+	d->bytes = now;
+}
+
+/*
+ * A one-column key as an end point of a span over its column: the key's bytes are its column's send
+ * form, as a span's bounds are. False for a key of more columns, or of the wrong length for its type.
+ */
+static bool
+key_point(const PackedKey *k, Oid type, unsigned char *buf, EndPoint *p)
+{
+	int			len;
+
+	if (k->nparts != 1 || k->len < 1)
+		return false;
+	len = k->bytes[0];
+	if (1 + len != k->len || (binary_size(type) && len != binary_size(type)))
+		return false;
+	memcpy(buf, k->bytes + 1, len);
+	bias_sign(type, buf);
+	p->bytes = buf;
+	p->len = len;
+	p->side = 0;
+	return true;
+}
+
+/*
+ * A key one of the read set's own spans over its key column holds. A change that names it, its old
+ * row's key among them, is looked up in those spans (stab_key), so the index by key need not hold it
+ * for this read set: a cursor's page holds every key it read this way.
+ */
+static bool
+key_covered(Watcher *w, const PackedKey *k)
+{
+	DRel	   *rel = w->rel;
+	unsigned char buf[PACKED_MAX];
+	EndPoint	p;
+	Span	   *s;
+
+	if (rel->nkeyatts != 1 || !key_point(k, rel->keytypes[0], buf, &p))
+		return false;
+	for (s = w->spans; s; s = s->next)
+		if (s->att == rel->keyatts[0] && s->type == rel->keytypes[0] &&
+			end_cmp(s->lo, p) <= 0 && end_cmp(p, s->hi) <= 0)
+			return true;
+	return false;
+}
+
+/* A read set indexed by key: a number on its relation, and each of its keys its spans do not hold in the relation's dictionary. */
+static void
+index_keys(State *st, Watcher *w)
+{
+	ByRel	   *br = w->br;
+	KeySet	   *ks = &w->rel->keys;
+	PackedKey	k;
+	uint32		i;
+
+	if (br->dict == NULL)
+	{
+		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber row keys", ALLOCSET_SMALL_SIZES);
+
+		br->dict = MemoryContextAllocZero(cxt, sizeof(Dictionary));
+		br->dict->cxt = cxt;
+	}
+	w->widx = dict_add_watcher(br->dict, w);
+	for (i = 0; i < ks->n; i++)
+	{
+		keyset_get(ks, i, &k);
+		if (!key_covered(w, &k))
+			dict_post(br->dict, w->widx, &k);
+	}
+	charge_keys(st, br->dict);
+}
+
+/* After a read set lets go of keys: the dictionary smaller, once it is mostly room. */
+static void
+settle_dictionary(State *st, ByRel *br)
+{
+	Dictionary *d = br->dict;
+
+	if (d->nwatchers == 0)
+	{
+		st->key_bytes -= d->bytes;
+		MemoryContextDelete(d->cxt);
+		br->dict = NULL;
+		return;
+	}
+	if (dict_sparse(d))
+	{
+		Size		had = d->bytes;
+
+		br->dict = d = dict_compact(d);
+		st->key_bytes -= had;
+	}
+	charge_keys(st, d);
+}
+
+/* A read set's keys out of its relation's dictionary, and its number with them. */
+static void
+unindex_keys(State *st, Watcher *w)
+{
+	Dictionary *d = w->br->dict;
+	KeySet	   *ks = &w->rel->keys;
+	PackedKey	k;
+	uint32		i;
+
+	if (w->widx == 0 || d == NULL)
+		return;
+	for (i = 0; i < ks->n; i++)
+	{
+		keyset_get(ks, i, &k);
+		dict_unpost(d, w->widx, &k);
+	}
+	dict_remove_watcher(d, w->widx);
+	w->widx = 0;
+	settle_dictionary(st, w->br);
+}
+
 static ByRel *
 byrel_for(State *st, Oid relid)
 {
@@ -540,6 +671,8 @@ byrel_for(State *st, Oid relid)
 		br->nindexed = 0;
 		br->nfull = 0;
 		br->groups = NIL;
+		br->dict = NULL;
+		br->spans = NIL;
 		br->nkeyed = 0;
 		br->nkeyatts = 0;
 		br->keysend_ready = false;
@@ -548,18 +681,17 @@ byrel_for(State *st, Oid relid)
 }
 
 static void
-add_entry(State *st, Watcher *w, HTAB *table, const void *key)
+add_entry(State *st, Watcher *w, const ValueKey *key)
 {
 	bool		found;
-	Bucket	   *b = hash_search(table, key, HASH_ENTER, &found);
+	Bucket	   *b = hash_search(st->by_value, key, HASH_ENTER, &found);
 	Entry	   *e = MemoryContextAllocZero(w->sub->cxt, sizeof(Entry));
 	MemoryContext old;
 
 	if (!found)
 		dlist_init(&b->entries);
 	e->w = w;
-	e->table = table;
-	memcpy(e->key, key, table == st->by_value ? sizeof(ValueKey) : sizeof(KeyKey));
+	e->key = *key;
 	dlist_push_tail(&b->entries, &e->node);
 	old = MemoryContextSwitchTo(w->sub->cxt);
 	w->entries = lappend(w->entries, e);
@@ -586,6 +718,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	int			nranges = list_length(rel->ranges);
 	bool		full = rel->mode == 'F';
 	ValueGroup *chosen;
+	Span	  **spans;
 	uint64	   *hashes;
 	ListCell   *lc;
 	int			i = 0;
@@ -595,6 +728,7 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		return false;
 	if (!full && br->nkeyed > 0 && !same_key_columns(br, rel))
 		return false;
+	spans = palloc0(sizeof(Span *) * Max(nranges, 1));
 	chosen = palloc0(sizeof(ValueGroup) * Max(nranges, 1));
 	hashes = palloc0(sizeof(uint64) * Max(nranges, 1));
 	foreach(lc, rel->ranges)
@@ -631,6 +765,13 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		}
 		if (g->natts == 0)
 		{
+			spans[i] = choose_span(range, w);
+			if (spans[i])
+			{
+				i++;
+				continue;
+			}
+			pfree(spans);
 			pfree(chosen);
 			pfree(hashes);
 			return false;
@@ -652,16 +793,22 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		memcpy(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts);
 		br->keysend_ready = false;
 	}
+	w->counted = true;
 	for (i = 0; i < nranges; i++)
 	{
 		ValueKey	vk;
 		ValueGroup *g = NULL;
 
+		if (spans[i])
+		{
+			link_span(st, w, spans[i]);
+			continue;
+		}
 		memset(&vk, 0, sizeof(vk));
 		vk.relid = br->relid;
 		vk.signature = chosen[i].signature;
 		vk.hash = hashes[i];
-		add_entry(st, w, st->by_value, &vk);
+		add_entry(st, w, &vk);
 		foreach(lc, br->groups)
 		{
 			ValueGroup *c = lfirst(lc);
@@ -685,15 +832,9 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		w->groups = lappend(w->groups, g);
 		MemoryContextSwitchTo(old);
 	}
-	for (i = 0; i < (full ? 0 : rel->nkeys); i++)
-	{
-		KeyKey		kk;
-
-		memset(&kk, 0, sizeof(kk));
-		kk.relid = br->relid;
-		kk.hash = hash_bytes_extended((const unsigned char *) rel->keys[i], strlen(rel->keys[i]), 0);
-		add_entry(st, w, st->by_key, &kk);
-	}
+	if (!full)
+		index_keys(st, w);
+	pfree(spans);
 	pfree(chosen);
 	pfree(hashes);
 	return true;
@@ -714,6 +855,7 @@ add_watcher(State *st, DSub *sub, Oid relid, DRel *rel)
 	MemoryContextSwitchTo(old);
 	if (rel == NULL)
 		return;
+	rel->watcher = w;
 	if (index_watcher(st, br, w))
 	{
 		w->indexed = true;
@@ -768,22 +910,27 @@ unindex_sub(State *st, DSub *sub)
 		if (w->scanned)
 			dlist_delete(&w->scan_node);
 		if (w->indexed)
-		{
 			w->br->nindexed--;
+		/* Whatever index_watcher counted and linked, even where it did not finish. */
+		if (w->counted)
+		{
 			if (w->full)
 				w->br->nfull--;
 			else
 				w->br->nkeyed--;
 		}
+		unlink_spans(st, w);
+		/* Whatever index_keys posted, even where it did not finish. */
+		unindex_keys(st, w);
 		foreach(ec, w->entries)
 		{
 			Entry	   *e = lfirst(ec);
 			Bucket	   *b;
 
 			dlist_delete(&e->node);
-			b = hash_search(e->table, e->key, HASH_FIND, NULL);
+			b = hash_search(st->by_value, &e->key, HASH_FIND, NULL);
 			if (b && dlist_is_empty(&b->entries))
-				hash_search(e->table, e->key, HASH_REMOVE, NULL);
+				hash_search(st->by_value, &e->key, HASH_REMOVE, NULL);
 		}
 		foreach(ec, w->groups)
 		{
@@ -928,15 +1075,9 @@ flush_terms(DRange *range, List **terms)
 	*terms = NIL;
 }
 
-static int
-compare_keys(const void *a, const void *b)
-{
-	return strcmp(*(char *const *) a, *(char *const *) b);
-}
-
-/* Each table's keys, as read, into a sorted array without repeats. */
+/* Each table's keys, as read, into its KeySet in the subscription's memory. What they were read into is the caller's to reset. */
 static void
-sort_keys(DSub *sub)
+sort_keys(DSub *sub, MemoryContext keys_cxt)
 {
 	ListCell   *lc;
 
@@ -944,21 +1085,19 @@ sort_keys(DSub *sub)
 	{
 		DRel	   *rel = lfirst(lc);
 		ListCell   *kc;
+		unsigned char **keys;
 		int			n = 0;
-		int			i;
+		MemoryContext old;
 
 		if (rel->pending == NIL)
 			continue;
-		rel->keys = palloc(sizeof(char *) * list_length(rel->pending));
+		old = MemoryContextSwitchTo(keys_cxt);
+		keys = palloc(sizeof(unsigned char *) * list_length(rel->pending));
 		foreach(kc, rel->pending)
-			rel->keys[n++] = lfirst(kc);
-		list_free(rel->pending);
+			keys[n++] = lfirst(kc);
+		MemoryContextSwitchTo(old);
 		rel->pending = NIL;
-		qsort(rel->keys, n, sizeof(char *), compare_keys);
-		rel->nkeys = 0;
-		for (i = 0; i < n; i++)
-			if (rel->nkeys == 0 || strcmp(rel->keys[rel->nkeys - 1], rel->keys[i]) != 0)
-				rel->keys[rel->nkeys++] = rel->keys[i];
+		keyset_build(&rel->keys, keys, n, sub->cxt);
 	}
 }
 
@@ -1005,7 +1144,7 @@ read_snapshot(const char **p, const char *end, Snap *snap)
  * an error: the caller watches every table instead, and says why.
  */
 static const char *
-parse_readset(DSub *sub, const char *p, const char *end)
+parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 {
 	DRel	   *rel = NULL;
 	DRange	   *range = NULL;
@@ -1107,16 +1246,21 @@ parse_readset(DSub *sub, const char *p, const char *end)
 				{
 					size_t		len;
 					char	   *key;
+					PackedKey	k;
+					MemoryContext old;
 
 					if (rel == NULL || sscanf(line, "I %zu", &len) < 1)
 						return "a malformed key";
+					/* The key's text and the list are the parse's; only the KeySet is the subscription's. */
+					old = MemoryContextSwitchTo(keys_cxt);
 					key = read_value(&p, end, len);
+					if (key != NULL && rel->keyed && pack_key(key, len, &k))
+						rel->pending = lappend(rel->pending, packed_copy(&k));
+					else if (key != NULL)
+						rel->coarse = true;
+					MemoryContextSwitchTo(old);
 					if (key == NULL)
 						return "a key runs past the end";
-					if (rel->keyed && len < KYBER_KEY_SIZE)
-						rel->pending = lappend(rel->pending, key);
-					else
-						rel->coarse = true;
 					break;
 				}
 			default:
@@ -1124,8 +1268,29 @@ parse_readset(DSub *sub, const char *p, const char *end)
 		}
 	}
 	flush_terms(range, &terms);
-	sort_keys(sub);
+	sort_keys(sub, keys_cxt);
 	return NULL;
+}
+
+/*
+ * parse_readset, with the keys read into the parse's own memory, which is let go of after: a
+ * malformed read set leaves no key behind. A parse an error stopped, which a probe catches, left its
+ * lists in that memory, so they are cleared before as well as after.
+ */
+static const char *
+parse_into(State *st, DSub *sub, const char *p, const char *end)
+{
+	const char *bad;
+	ListCell   *lc;
+
+	foreach(lc, sub->rels)
+		((DRel *) lfirst(lc))->pending = NIL;
+	MemoryContextReset(st->parse_cxt);
+	bad = parse_readset(sub, p, end, st->parse_cxt);
+	foreach(lc, sub->rels)
+		((DRel *) lfirst(lc))->pending = NIL;
+	MemoryContextReset(st->parse_cxt);
+	return bad;
 }
 
 /* A transaction's list of what the subtransaction `xid` reached, made if `txn` is given. */
@@ -1370,7 +1535,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = 0;
-		if (!good || parse_readset(sub, p, end))
+		if (!good || parse_into(st, sub, p, end))
 			sub->all = true;
 		else
 		{
@@ -1415,16 +1580,20 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 		return;
 	sub = e->sub;
 	had = list_length(sub->rels);
-	old = MemoryContextSwitchTo(sub->cxt);
-	if (!good || parse_readset(sub, p, end))
-		sub->all = true;
-	MemoryContextSwitchTo(old);
-	sub->has_text = false;
-	if (sub->all && !sub->indexed_all)
+	/*
+	 * Every change reaches it until what it adds is watched: an error partway, which the probe catches
+	 * and carries on from, leaves a relation it read with no watcher, or one half in the indexes.
+	 */
+	if (!sub->indexed_all)
 	{
 		dlist_push_tail(&st->all, &sub->all_node);
 		sub->indexed_all = true;
 	}
+	old = MemoryContextSwitchTo(sub->cxt);
+	if (!good || parse_into(st, sub, p, end))
+		sub->all = true;
+	MemoryContextSwitchTo(old);
+	sub->has_text = false;
 	if (sub->calls_bodies && !sub->indexed_bodies)
 	{
 		dlist_push_tail(&st->bodies, &sub->bodies_node);
@@ -1463,6 +1632,11 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 			}
 			add_watcher(st, sub, nrel->relid, nrel);
 		}
+	if (!sub->all)
+	{
+		dlist_delete(&sub->all_node);
+		sub->indexed_all = false;
+	}
 	if (snap.present)
 	{
 		ctx->accept_writes = true;
@@ -1490,6 +1664,12 @@ KyberPending *
 kyber_decoder_pending(LogicalDecodingContext *ctx)
 {
 	return &((State *) ctx->output_plugin_private)->pending;
+}
+
+Size
+kyber_decoder_key_bytes(LogicalDecodingContext *ctx)
+{
+	return ((State *) ctx->output_plugin_private)->key_bytes;
 }
 
 /* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
@@ -1623,53 +1803,30 @@ kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
 	ListCell   *lc;
 	bool		dropped = false;
+	PackedKey	k;
 
 	if (e == NULL || !e->sub->delta)
 		return false;
 	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
 	e->sub->has_text = false;
+	/* A key no read set can hold is in none. */
+	if (!pack_key(key, strlen(key), &k))
+		return false;
 	/* Drop from every driving DRel (the initial one and any extended by secondary probes). */
 	foreach(lc, e->sub->rels)
 	{
 		DRel	   *rel = lfirst(lc);
-		char	  **found;
-		ListCell   *wc;
+		Watcher    *w = rel->watcher;
 
-		if (!rel->driving || rel->coarse || !rel->keyed || rel->nkeys <= 0)
+		if (!rel->driving || rel->coarse || !rel->keyed || !keyset_has(&rel->keys, &k))
 			continue;
-		found = bsearch(&key, rel->keys, rel->nkeys, sizeof(char *), compare_keys);
-		if (found == NULL)
-			continue;
-		foreach(wc, e->sub->watchers)
+		/* The index first: a key the dictionary still routes after an error is one the read set still holds. */
+		if (w != NULL && w->widx != 0 && w->br->dict != NULL)
 		{
-			Watcher    *w = lfirst(wc);
-			ListCell   *ec;
-			KeyKey		kk;
-
-			if (w->rel != rel || !w->indexed)
-				continue;
-			memset(&kk, 0, sizeof(kk));
-			kk.relid = rel->relid;
-			kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
-			foreach(ec, w->entries)
-			{
-				Entry	   *entry = lfirst(ec);
-				Bucket	   *b;
-
-				if (entry->table != st->by_key || memcmp(entry->key, &kk, sizeof(kk)) != 0)
-					continue;
-				dlist_delete(&entry->node);
-				b = hash_search(st->by_key, entry->key, HASH_FIND, NULL);
-				if (b && dlist_is_empty(&b->entries))
-					hash_search(st->by_key, entry->key, HASH_REMOVE, NULL);
-				w->entries = foreach_delete_current(w->entries, ec);
-				pfree(entry);
-				break;
-			}
+			dict_unpost(w->br->dict, w->widx, &k);
+			settle_dictionary(st, w->br);
 		}
-		pfree(*found);
-		memmove(found, found + 1, sizeof(char *) * (rel->keys + rel->nkeys - found - 1));
-		rel->nkeys--;
+		keyset_remove(&rel->keys, &k, e->sub->cxt);
 		dropped = true;
 	}
 	return dropped;
@@ -1950,6 +2107,13 @@ term_fault(int code)
 	return code != ERRCODE_DATA_CORRUPTED && code != ERRCODE_INDEX_CORRUPTED;
 }
 
+/* Whether an error a value's function raised while a change was decoded is the value's own, as a term's is: the rest are passed on. */
+bool
+kyber_value_fault(int code)
+{
+	return term_fault(code);
+}
+
 /*
  * Whether the row satisfies every term of one of the relation's ranges.
  *
@@ -2049,7 +2213,6 @@ typedef struct ChangeView
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
 	Oid			keytypes[INDEX_MAX_KEYS];
 	bool		unusable;
-	uint64		key_hash64;		/* as the index by key does */
 	KyberChange *change;		/* what the worker's delta path holds of it, made once */
 	bool		whole_old;		/* its old row is whole whatever the table's replica identity: a tracked table's (track.c) */
 } ChangeView;
@@ -2127,7 +2290,7 @@ compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const
 	return out->len < KYBER_KEY_SIZE;
 }
 
-/* The change's row key on these columns, made once per change, in st->key with its hashes: false when it cannot be compared. */
+/* The change's row key on these columns, made once per change, in st->key and packed in st->change_key: false when it cannot be compared. */
 static bool
 view_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
 {
@@ -2139,12 +2302,8 @@ view_key(State *st, ChangeView *v, int n, const AttrNumber *atts, const Oid *typ
 		v->nkeyatts = n;
 		memcpy(v->keyatts, atts, sizeof(AttrNumber) * n);
 		memcpy(v->keytypes, types, sizeof(Oid) * n);
-		v->unusable = !compute_key(st, v, st->key, false, n, atts, types, send, send_ready);
-		if (!v->unusable)
-		{
-			/* As the index by key hashes it. */
-			v->key_hash64 = hash_bytes_extended((const unsigned char *) st->key->data, st->key->len, 0);
-		}
+		v->unusable = !compute_key(st, v, st->key, false, n, atts, types, send, send_ready) ||
+			!pack_key(st->key->data, st->key->len, &st->change_key);
 	}
 	return !v->unusable;
 }
@@ -2155,7 +2314,7 @@ key_known(State *st, ChangeView *v, DRel *rel)
 {
 	if (!view_key(st, v, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
 		return true;
-	return rel->nkeys > 0 && bsearch(&st->key->data, rel->keys, rel->nkeys, sizeof(char *), compare_keys) != NULL;
+	return keyset_has(&rel->keys, &st->change_key);
 }
 
 static bool
@@ -2487,6 +2646,8 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->cxt = AllocSetContextCreate(ctx->context, "kyber registry", ALLOCSET_DEFAULT_SIZES);
 	st->change_cxt = AllocSetContextCreate(ctx->context, "kyber change", ALLOCSET_DEFAULT_SIZES);
 	st->txn_cxt = AllocSetContextCreate(ctx->context, "kyber transaction", ALLOCSET_SMALL_SIZES);
+	st->parse_cxt = AllocSetContextCreate(ctx->context, "kyber read set keys", ALLOCSET_SMALL_SIZES);
+	draw_key_seed();
 	ctl.keysize = sizeof(int64);
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = st->cxt;
@@ -2502,8 +2663,6 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	ctl.keysize = sizeof(ValueKey);
 	ctl.entrysize = sizeof(Bucket);
 	st->by_value = hash_create("kyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	ctl.keysize = sizeof(KeyKey);
-	st->by_key = hash_create("kyber index by key", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(TransactionId);
 	ctl.entrysize = sizeof(OpenTxn);
 	st->open = hash_create("kyber streamed transactions", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -2553,54 +2712,29 @@ static bool
 learn_key(State *st, Watcher *w, ChangeView *v)
 {
 	DRel	   *rel = w->rel;
-	MemoryContext old;
-	char	   *key;
-	char	   *probe;
-	int			lo = 0;
-	int			hi = rel->nkeys;
 
 	if (rel->coarse || rel->mode != 'K' || !rel->keyed || v->newt == NULL)
 		return true;
-	if (!compute_key(st, v, st->new_key, true, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
+	if (!compute_key(st, v, st->new_key, true, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready) ||
+		!pack_key(st->new_key->data, st->new_key->len, &st->learned_key))
 		return false;
 	/*
 	 * A statement on the path by group holds groups, not rows, so nothing says which of these rows have left its range, and their keys stay (kyber_decoder_drop_key is for a result of rows).
 	 * Once they are as many again as a run read, a run reads them anew.
 	 */
-	if (w->sub->grouped && rel->nlearned > rel->nkeys - rel->nlearned + 4096)
+	if (w->sub->grouped && rel->nlearned > (int64) rel->keys.n - rel->nlearned + 4096)
 		return false;
-	probe = st->new_key->data;
-	while (lo < hi)
-	{
-		int			mid = (lo + hi) / 2;
-		int			c = strcmp(rel->keys[mid], probe);
-
-		if (c == 0)
-			return true;
-		if (c < 0)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-	old = MemoryContextSwitchTo(w->sub->cxt);
-	key = pstrdup(probe);
-	rel->keys = rel->keys ? repalloc(rel->keys, sizeof(char *) * (rel->nkeys + 1)) : palloc(sizeof(char *));
-	MemoryContextSwitchTo(old);
-	memmove(rel->keys + lo + 1, rel->keys + lo, sizeof(char *) * (rel->nkeys - lo));
-	rel->keys[lo] = key;
-	rel->nkeys++;
+	if (!keyset_add(&rel->keys, &st->learned_key, w->sub->cxt))
+		return true;
 	rel->nlearned++;
 	/* No run's read set is these keys with one of them gone, unless the row is: the next run's is parsed, whatever its text. */
 	if (w->sub->grouped)
 		w->sub->has_text = false;
-	if (w->indexed)
+	/* The index by key holds it too, unless a span does, which can move the dictionary's slots: a caller walking them reads them again. */
+	if (w->widx != 0 && w->br->dict != NULL && !key_covered(w, &st->learned_key))
 	{
-		KeyKey		kk;
-
-		memset(&kk, 0, sizeof(kk));
-		kk.relid = rel->relid;
-		kk.hash = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
-		add_entry(st, w, st->by_key, &kk);
+		dict_post(w->br->dict, w->widx, &st->learned_key);
+		charge_keys(st, w->br->dict);
 	}
 	return true;
 }
@@ -2655,9 +2789,9 @@ check(State *st, Watcher *w, ChangeView *v)
 
 /* Checks the read sets in a bucket of an index. */
 static void
-check_bucket(State *st, HTAB *table, const void *key, ChangeView *v)
+check_bucket(State *st, const ValueKey *key, ChangeView *v)
 {
-	Bucket	   *b = hash_search(table, key, HASH_FIND, NULL);
+	Bucket	   *b = hash_search(st->by_value, key, HASH_FIND, NULL);
 	dlist_iter	iter;
 
 	if (b == NULL)
@@ -2713,6 +2847,37 @@ group_hash(ValueGroup *g, TupleDesc desc, Datum *values, bool *nulls, uint64 *ha
 	return true;
 }
 
+static void
+stab(State *st, Branch *b, EndPoint point, ChangeView *v)
+{
+	if (!b || end_cmp(b->top->hi, point) < 0)
+		return;
+	if (end_cmp(b->top->lo, point) <= 0)
+		check(st, b->top->watcher, v);
+	stab(st, b->child[0], point, v);
+	if (end_cmp(b->cut, point) <= 0)
+		stab(st, b->child[1], point, v);
+}
+
+/* The read sets whose spans over the key column hold the change's key, its old row's: those key_covered left out of the index by key. */
+static void
+stab_key(State *st, ByRel *br, ChangeView *v)
+{
+	unsigned char buf[PACKED_MAX];
+	EndPoint	p;
+	ListCell   *lc;
+
+	if (br->nkeyatts != 1 || br->spans == NIL || !key_point(&st->change_key, br->keytypes[0], buf, &p))
+		return;
+	foreach(lc, br->spans)
+	{
+		SpanGroup  *g = lfirst(lc);
+
+		if (g->att == br->keyatts[0] && g->type == br->keytypes[0])
+			stab(st, g->root, p, v);
+	}
+}
+
 /* Checks the read sets the index by value holds for a change's new row, or its old one: false when a group cannot place the row. */
 static bool
 check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
@@ -2722,6 +2887,39 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 	ListCell   *lc;
 
 	view_row(v, old_row, &values, &nulls);
+	foreach(lc, br->spans)
+	{
+		SpanGroup  *g = lfirst(lc);
+		int			i = g->att - 1;
+		Form_pg_attribute a;
+		unsigned char fixed[16];
+		EndPoint	point = {0};
+
+		if (i < 0 || i >= v->desc->natts)
+			return false;
+		a = TupleDescAttr(v->desc, i);
+		if (a->attisdropped || a->atttypid != g->type)
+			return false;
+		if (nulls[i])
+			continue;
+		if (a->attlen == -1)
+		{
+			struct varlena *val = (struct varlena *) DatumGetPointer(values[i]);
+
+			if (VARATT_IS_EXTERNAL_ONDISK(val))
+				return false;
+			val = pg_detoast_datum_packed(val);
+			point.bytes = (unsigned char *) VARDATA_ANY(val);
+			point.len = VARSIZE_ANY_EXHDR(val);
+		}
+		else
+		{
+			point.len = binary_form(g->type, values[i], fixed);
+			point.bytes = fixed;
+			bias_sign(g->type, fixed);
+		}
+		stab(st, g->root, point, v);
+	}
 	foreach(lc, br->groups)
 	{
 		ValueKey	vk;
@@ -2734,7 +2932,7 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 			return false;
 		/* A NULL satisfies no equality, so no range of this group holds. */
 		if (!none)
-			check_bucket(st, st->by_value, &vk, v);
+			check_bucket(st, &vk, v);
 	}
 	return true;
 }
@@ -2781,16 +2979,15 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 		}
 		if (!every && br->nkeyed > 0)
 		{
-			KeyKey		kk;
-
 			if (!view_key(st, &view, br->nkeyatts, br->keyatts, br->keytypes, br->keysend, &br->keysend_ready))
 				every = true;
 			else
 			{
-				memset(&kk, 0, sizeof(kk));
-				kk.relid = relid;
-				kk.hash = view.key_hash64;
-				check_bucket(st, st->by_key, &kk, &view);
+				uint32		id = dict_find(br->dict, &st->change_key);
+
+				if (id)
+					dict_check_owners(st, br->dict, id, &view);
+				stab_key(st, br, &view);
 			}
 		}
 		if (every)
@@ -2808,8 +3005,10 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 			Watcher    *w = dlist_container(Watcher, node, iter.cur);
 
 			term_presumed = false;
-			if (w->indexed && w->sub->hit_xid != st->full && reaches(st, w->rel, &view) && !term_presumed)
-				elog(PANIC, "kyber: the index by value left out read set " INT64_FORMAT, w->sub->id);
+			if (w->indexed && w->checked != st->stamp &&
+				(w->sub->hit_xid != st->full || (w->sub->delta && w->sub->hit_delta)) &&
+				reaches(st, w->rel, &view) && !term_presumed)
+				elog(PANIC, "kyber: the matcher indexes left out read set " INT64_FORMAT, w->sub->id);
 		}
 #endif
 	}
@@ -2819,17 +3018,23 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 		kyber_change_release(view.change);
 }
 
+#ifdef KYBER_FAULTS
+static ReorderBufferTXN *paused_txn = NULL;
+#endif
+
 static void
 kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relation, ReorderBufferChange *change)
 {
 	State	   *st = ctx->output_plugin_private;
 
 #ifdef KYBER_FAULTS
-	/* A test's stop, on a standby, inside the subtransaction a commit's changes are handed over in when the worker decodes inside a batch's transaction: a recovery conflict that meets it must not end the worker (decode_record_held). */
-	if (kyber_decode_pause > 0 && IsSubTransaction() && RecoveryInProgress())
+	/* A test's stop, at the first change of each transaction decoded while a standby's worker catches up with a probe's snapshot: a long decoding, during which a conflict and a shutdown must reach the worker (standby_caught_up). */
+	if (kyber_decode_pause > 0 && kyber_catching_up && txn != paused_txn)
 	{
 		TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_decode_pause);
 
+		paused_txn = txn;
+		pgstat_report_activity(STATE_RUNNING, "kyber.decode_pause");
 		while (GetCurrentTimestamp() < until)
 		{
 			pgstat_report_wait_start(PG_WAIT_EXTENSION);
@@ -2837,6 +3042,7 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 			pgstat_report_wait_end();
 			CHECK_FOR_INTERRUPTS();
 		}
+		pgstat_report_activity(STATE_IDLE, NULL);
 	}
 #endif
 	note_written(st, RelationGetRelid(relation));

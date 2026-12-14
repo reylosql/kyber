@@ -9,7 +9,8 @@ import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
 import type { Endpoint, Stream } from "./https.ts";
 import { Digest } from "./digest.ts";
-import { diff, type Edit } from "./diff.ts";
+import { diff, type Edit, splice, type Splice } from "./diff.ts";
+import { Feed, type FeedOptions, type LiveFeed } from "./feed.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -590,15 +591,15 @@ class LiveHandle<T> implements LiveQuery<T> {
       this.#data = [...rows] as T;
       return;
     }
-    if (!batch.resynced)
+    if (!batch.resynced) {
+      const splices: Splice<unknown>[] = [];
       for (const e of batch.events as RowEvent<unknown>[]) {
-        if (e.kind === "added") data.splice(e.newIndex, 0, e.row);
-        else if (e.kind === "removed") data.splice(e.oldIndex, 1);
-        else {
-          data.splice(e.oldIndex, 1);
-          data.splice(e.newIndex, 0, e.row);
-        }
+        if (e.kind === "added") splices.push({ at: e.newIndex, insert: true, row: e.row });
+        else if (e.kind === "removed") splices.push({ at: e.oldIndex, insert: false });
+        else splices.push({ at: e.oldIndex, insert: false }, { at: e.newIndex, insert: true, row: e.row });
       }
+      splice(data, splices);
+    }
     // The events rebuild the result by construction; a result read again after a lost stream is taken whole, row by row, since as arguments a large one would overflow the stack.
     if (data.length !== rows.length || batch.resynced) {
       data.length = 0;
@@ -720,6 +721,8 @@ class Subscription<T> {
   frozen: { state: State<T>; value: T } | undefined;
   /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
   canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
+  /** A live feed's rows, which its bodies build: a feed has no handles and no result. */
+  feed: Feed<any> | undefined;
 
   constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined) {
     this.id = id;
@@ -864,6 +867,59 @@ export class LiveManager {
   }
 
 
+  /**
+   * A live feed of `statement`, once it has started and loaded its first page. A server that routes
+   * live queries to a standby sends feeds to main, whose worker holds what a feed's reads stand on.
+   */
+  async feed<R>(statement: Statement<R[]>, options: FeedOptions<R> & Subscribed<R[]>): Promise<LiveFeed<R>> {
+    if (this.#ended) throw new LiveError("The client ended");
+    // A known route needs no standby listener to discover where feeds run.
+    if (this.#routed) return this.#mainManager().feed(statement, options);
+    const feed = new Feed<R>(statement, options);
+    const server = await this.#start();
+    if (this.#routed && this.#link.with && !this.#onMain) return this.#mainManager().feed(statement, options);
+    const sub = new Subscription(this.#nextId++, statement, options.as, undefined);
+    sub.feed = feed;
+    this.#subs.set(sub.id, sub);
+    feed.attach({
+      read: async (id, limit, until) => (sub.closed ? false : (await this.#start()).feedRead(sub, id, limit, until)),
+      mismatch: async (chunk) => (await this.#start()).feedMismatch(sub, chunk),
+      sync: (o) => this.sync(sub, o?.timeout ?? SYNC_TIMEOUT_MS),
+      awaitTxId: (txid, o) => this.awaitTxId(sub, String(txid), o?.timeout ?? SYNC_TIMEOUT_MS),
+      close: () => this.#closeFeed(sub),
+      reloading: (on) => {
+        sub.resync = on;
+        if (!on) this.#wake();
+      },
+      saw: (txids) => sub.saw(txids),
+    });
+    const abort = () => void feed.close();
+    if (options.signal?.aborted) throw options.signal.reason;
+    options.signal?.addEventListener("abort", abort, { once: true });
+    void server.subscribe(sub).catch((e) => this.#fail(sub, e));
+    try {
+      await feed.started;
+      sub.started = true;
+      sub.status = "live";
+      await feed.loadMore();
+    } catch (e) {
+      options.signal?.removeEventListener("abort", abort);
+      await feed.close().catch(() => {});
+      throw e;
+    }
+    return feed;
+  }
+
+  async #closeFeed(sub: Subscription<any>): Promise<void> {
+    if (sub.closed) return;
+    sub.closed = true;
+    sub.status = "closed";
+    this.#subs.delete(sub.id);
+    if (!this.#server) return;
+    await this.#server.unsubscribe(sub);
+    if (this.#subs.size === 0) await this.#server.stop();
+  }
+
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
     if (this.#ended) return Promise.reject(new LiveError("The client ended"));
@@ -945,7 +1001,11 @@ export class LiveManager {
       const left = deadline - Date.now();
       const current = sub.started && !sub.resync;
       if (current && reached) return;
-      if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
+      if (left <= 0) {
+        // Not current, it waited on the listener, whose refusals (a server starting up, a lost connection) are the reason.
+        const why = current ? undefined : server.failed;
+        throw new LiveError(`The live query did not catch up within ${timeout} ms${why ? `: ${(why as Error).message}` : ""}`, why ? { cause: why } : undefined);
+      }
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
       if (current) {
         reached = await server.wait(target, Math.min(left, 5000), sub, nudge);
@@ -1261,6 +1321,7 @@ export class LiveManager {
 
   #fail(sub: Subscription<any>, e: unknown): void {
     if (this.#toMain(sub, e)) return;
+    sub.feed?.fail(e);
     sub.status = "error";
     sub.error = e;
     sub.closed = true;
@@ -1282,12 +1343,9 @@ export class LiveManager {
 
   /** Moves a routed live query its standby refused for reading an unlogged table to main, if nothing of it was delivered yet. */
   #toMain(sub: Subscription<any>, e: unknown): boolean {
-    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || !unloggedInRecovery(e)) return false;
+    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || sub.feed || !unloggedInRecovery(e)) return false;
     this.#mainStatements.add(sub.statement.text);
-    if (!this.#main) {
-      const link = this.#link.with({ "kyber.live": "main" });
-      this.#main = { manager: new LiveManager(this.#link, link, { onMain: true }), link };
-    }
+    const main = this.#mainManager();
     const handles = [...sub.handles()];
     sub.closed = true;
     sub.status = "closed";
@@ -1298,8 +1356,17 @@ export class LiveManager {
     this.#unshare(sub);
     void this.#server?.unsubscribe(sub);
     void this.#stopIfIdle();
-    for (const h of handles) h.move(this.#main.manager);
+    for (const h of handles) h.move(main);
     return true;
+  }
+
+  /** The manager of a routed server's live queries that run on main. */
+  #mainManager(): LiveManager {
+    if (!this.#main) {
+      const link = this.#link.with!({ "kyber.live": "main" });
+      this.#main = { manager: new LiveManager(this.#link, link, { onMain: true }), link };
+    }
+    return this.#main.manager;
   }
 
   /** A result decoded for one handle alone: a decode may return the rows it was given, so those of a Standard Query are copied. */
@@ -1476,21 +1543,24 @@ export class LiveManager {
         : () => ({});
     const rows = h.current as unknown[];
     const events: LiveEvent<T>[] = [];
-    for (const e of edits) {
+    // The rows each edit adds, decoded in the edits' order, and then every splice at once.
+    const added = edits.map((e) => (e.kind === "removed" ? undefined : take(e.newIndex)));
+    const splices: Splice<unknown>[] = [];
+    edits.forEach((e, i) => {
+      if (e.kind === "removed") splices.push({ at: e.index, insert: false });
+      else if (e.kind === "added") splices.push({ at: e.index, insert: true, row: added[i] });
+      else splices.push({ at: e.from, insert: false }, { at: e.index, insert: true, row: added[i] });
+    });
+    const removed = splice(rows, splices)!;
+    let gone = 0;
+    edits.forEach((e, i) => {
+      const row = added[i];
       if (e.kind === "removed") {
-        const [row] = rows.splice(e.index, 1);
-        events.push({ kind: "removed", row, oldIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-      } else if (e.kind === "added") {
-        const row = take(e.newIndex);
-        rows.splice(e.index, 0, row);
-        events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-      } else {
-        const [previous] = rows.splice(e.from, 1);
-        const row = take(e.newIndex);
-        rows.splice(e.index, 0, row);
-        events.push({ kind: "changed", row, previous, oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
-      }
-    }
+        const old = removed[gone++];
+        events.push({ kind: "removed", row: old, oldIndex: e.index, ...keyOf(old), txids } as LiveEvent<T>);
+      } else if (e.kind === "added") events.push({ kind: "added", row, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+      else events.push({ kind: "changed", row, previous: removed[gone++], oldIndex: e.from, newIndex: e.index, ...keyOf(row), txids } as LiveEvent<T>);
+    });
     // A result read again is taken whole, row by row, since as arguments a large one would overflow the stack.
     if (resynced) {
       rows.length = 0;
@@ -1574,19 +1644,21 @@ async function check(conn: PgClient): Promise<void> {
 }
 
 const SUBSCRIBE = "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
+const FEED = "select id::text, epoch::text, lease::text from kyber.feed($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
 // The argument depends on the check, so even a function named kyber.subscribe in a database
 // without the extension cannot run. At replica, Postgres 19 turns logical WAL on for the slot.
-function checkedSubscribe(epoch: string): string {
+function checkedSubscribe(epoch: string, fn = "subscribe"): string {
   return `with ready as materialized (
     select $1::bigint as channel from pg_catalog.pg_extension where extname = 'kyber'
       and (current_setting('wal_level') = 'logical' or
            (current_setting('wal_level') = 'replica' and current_setting('server_version_num')::int >= 190000))
   )
   select id::text, ${epoch}, lease::text from ready,
-    lateral kyber.subscribe(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
+    lateral kyber.${fn}(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
 }
 
 const CHECKED = checkedSubscribe("epoch::text");
+const CHECKED_FEED = checkedSubscribe("epoch::text", "feed");
 // Only on the routed listener's private session. The two statements have separate Syncs in one
 // flight: the worker takes the request at commit, and the read needs that exact worker's epoch.
 // Without the setting (a refusal, or a new session), do not call next. The normal read follows.
@@ -1684,6 +1756,8 @@ class Server {
   #told = 0;
   /** Whether the listener's last read reached the server: until one does again, nothing says a result is current. */
   reading = true;
+  /** What the listener's last read failed with, until one succeeds: the reason a wait that runs out meanwhile names. */
+  failed: unknown;
 
   constructor(
     link: Link,
@@ -1974,8 +2048,9 @@ class Server {
       const h = first && this.#conn ? this.#conn : this.#link.sql;
       const params = [args.channel, args.query, args.params, encode(settings), args.role];
       const stream = first ? this.#stream : undefined;
-      const pipeline = first && this.#routed && !faults.listen && !stream;
-      const making = stream ? Promise.resolve({ rows: [stream.first.subscription] }) : execute(h, pipeline ? PIPELINED : this.#checked ? SUBSCRIBE : CHECKED, params);
+      const pipeline = first && this.#routed && !faults.listen && !sub.feed && !stream;
+      const statement = pipeline ? PIPELINED : sub.feed ? (this.#checked ? FEED : CHECKED_FEED) : this.#checked ? SUBSCRIBE : CHECKED;
+      const making = stream ? Promise.resolve({ rows: [stream.first.subscription] }) : execute(h, statement, params);
       const read = pipeline ? execute(h, FIRST_READ, [this.channel]) : undefined;
       read?.catch(() => {});
       let r: Pick<Result, "rows">;
@@ -1987,7 +2062,7 @@ class Server {
       }
       if (!r.rows.length) {
         await check(h);
-        r = await execute(h, SUBSCRIBE, params);
+        r = await execute(h, sub.feed ? FEED : SUBSCRIBE, params);
       }
       this.#checked = true;
       const [id, epoch, lease] = r.rows[0] as [string, string, string];
@@ -2079,6 +2154,21 @@ class Server {
     }
   }
 
+  /** Asks a feed for a read, numbered `read`; false while the feed is being made again, whose start asks for it. */
+  async feedRead(sub: Subscription<any>, read: number, limit: number | null, until: string | null): Promise<boolean> {
+    const id = this.#ids.get(sub);
+    if (id === undefined) return false;
+    await execute(this.#link.sql, "select kyber.feed_read($1, $2, $3::int4, $4)", [id, String(read), limit === null ? null : String(Math.min(limit, 2147483647)), until]);
+    return true;
+  }
+
+  /** Says what this client held of one of a feed's chunks differed from the worker's check of it. */
+  async feedMismatch(sub: Subscription<any>, chunk: number): Promise<void> {
+    const id = this.#ids.get(sub);
+    if (id === undefined) return;
+    await execute(this.#link.sql, "select kyber.feed_mismatch($1, $2)", [id, String(chunk)]);
+  }
+
   async unsubscribe(sub: Subscription<any>): Promise<void> {
     // Whatever else has gone: a live query that failed left the other two already, and this holds its rows and, through its key, its handle.
     this.#rows.delete(sub);
@@ -2132,13 +2222,16 @@ class Server {
         const pending = first;
         first = undefined;
         const epoch = this.#epoch;
-        // A proof newer than the last rides on every reply. Woken for one only while it can answer an await.
-        this.#woken = this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS;
+        // A proof newer than the last rides on every reply. Woken for one only while it can answer an await, and until the
+        // first: the worker seals a subscription's first result before its first proof, so a cold read can miss it and sleep,
+        // and an await nudges only a server known to send proofs.
+        this.#woken = !this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS;
         const known = -1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n));
         // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
         const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
         const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ms), epoch, String(known)]));
         this.reading = true;
+        this.failed = undefined;
         await this.#apply(r.rows as [string, string, string][], conn, epoch);
       } catch (e) {
         if (this.#stopped) break;
@@ -2148,6 +2241,7 @@ class Server {
         }
         // A connection lost or a server restarting, not a read cancelled and asked again at once.
         if (transient(e)) this.reading = false;
+        this.failed = e;
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }
@@ -2191,8 +2285,13 @@ class Server {
       this.#fail(sub, new LiveError(body.error));
       return;
     }
-    const txids = (body.txids as string[]) ?? [];
     const n = typeof body.n === "number" ? body.n : undefined;
+    // A feed's rows are its own to build, chunk by chunk.
+    if (sub.feed) {
+      if (sub.feed.receive(body, n) === "repair") this.#repair(sub);
+      return;
+    }
+    const txids = (body.txids as string[]) ?? [];
     let held = this.#rows.get(sub);
     if (Array.isArray(body.cols)) {
       // A whole result: what came before it no longer matters, whatever its number.
@@ -2203,21 +2302,30 @@ class Server {
       if (!held || (n !== undefined && held.n !== undefined && n !== held.n + 1)) return this.#repair(sub);
       const rows = [...held.rows];
       const digest = held.digest;
-      for (const edit of body.edits as [string, number, unknown?][]) {
-        if (edit[0] === "r") {
-          const [removed] = rows.splice(edit[1], 1);
-          if (!removed) return this.#repair(sub);
-          digest.toggle(removed);
-        } else if (edit[0] === "a") {
-          const added = edit[2] as (string | null)[];
-          if (edit[1] > rows.length) return this.#repair(sub);
-          rows.splice(edit[1], 0, added);
-          digest.toggle(added);
-        } else {
-          if (edit[1] >= rows.length || (edit[2] as number) > rows.length - 1) return this.#repair(sub);
-          rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+      const raw = body.edits as [string, number, unknown?][];
+      if (raw.every((edit) => edit[0] === "r" || edit[0] === "a")) {
+        // Removals and additions alone, as a result whose rows keep their places sends them, go at once.
+        const splices = raw.map((edit): Splice<(string | null)[]> => (edit[0] === "r" ? { at: edit[1], insert: false } : { at: edit[1], insert: true, row: edit[2] as (string | null)[] }));
+        const removed = splice(rows, splices);
+        if (!removed) return this.#repair(sub);
+        for (const row of removed) digest.toggle(row);
+        for (const s of splices) if (s.insert) digest.toggle(s.row);
+      } else
+        for (const edit of raw) {
+          if (edit[0] === "r") {
+            const [removed] = rows.splice(edit[1], 1);
+            if (!removed) return this.#repair(sub);
+            digest.toggle(removed);
+          } else if (edit[0] === "a") {
+            const added = edit[2] as (string | null)[];
+            if (edit[1] > rows.length) return this.#repair(sub);
+            rows.splice(edit[1], 0, added);
+            digest.toggle(added);
+          } else {
+            if (edit[1] >= rows.length || (edit[2] as number) > rows.length - 1) return this.#repair(sub);
+            rows.splice(edit[2] as number, 0, ...rows.splice(edit[1], 1));
+          }
         }
-      }
       held = { rows, fields: held.fields, n, digest };
     } else return;
     // The result as rebuilt is the worker's: its row count, its rows' hashes, its first and last.

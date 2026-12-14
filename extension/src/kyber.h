@@ -86,10 +86,14 @@ extern int kyber_memory_faults;
 extern int kyber_probe_pause;
 /* How long standby probes and families stop with their locks taken, from kyber.standby_pause, so that a test can make replay conflict with them. */
 extern int kyber_standby_pause;
-/* How long, on a standby, the worker stops before each batch transaction's snapshot and inside each change decoded in a subtransaction, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and make replay conflict with that decoding. */
+/* How long, on a standby, the worker stops before each batch transaction's snapshot and at the first change of each transaction it decodes to catch up with a probe's snapshot, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. */
 extern int kyber_decode_pause;
+/* Whether a standby's worker decodes to catch up with a probe's snapshot, for kyber.decode_pause. */
+extern bool kyber_catching_up;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
 extern int kyber_probe_faults;
+/* How many changes a live feed's decoding test raises an error on, from kyber.feed_faults. */
+extern int kyber_feed_faults;
 /* How many secondary probes raise an error while the nested capture frame is pushed, from kyber.sec_probe_faults. */
 extern int kyber_sec_probe_faults;
 /* How long a check waits before its run, from kyber.check_pause, so that a test can commit in between. */
@@ -112,6 +116,8 @@ extern void kyber_capture_snapshot(StringInfo readset);
 extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving);
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
 extern void kyber_capture_count_starts(bool on);
+extern int	kyber_capture_hold_starts(void);
+extern void kyber_capture_release_starts(int held);
 extern int kyber_capture_starts(void);
 extern bool kyber_capture_pause(int *saved_starts);
 extern void kyber_capture_resume(bool prev, int saved_starts);
@@ -174,6 +180,7 @@ typedef struct KyberPending
 	uint64		xids[KYBER_PROOF_PENDING];
 } KyberPending;
 extern KyberPending *kyber_decoder_pending(struct LogicalDecodingContext *ctx);
+extern Size kyber_decoder_key_bytes(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
@@ -461,6 +468,9 @@ extern int kyber_delta_nsec(DeltaPlan *plan);
 extern Oid kyber_delta_sec_relid(DeltaPlan *plan, int sec_idx);
 extern int kyber_delta_sec_rels(DeltaPlan *plan, int sec_idx, const Oid **relids);
 extern int kyber_delta_sec_key(DeltaPlan *plan, int sec_idx, const AttrNumber **atts, const Oid **types);
+extern bool kyber_delta_sec_sublink(DeltaPlan *plan, int sec_idx);
+extern bool kyber_delta_sec_arm(DeltaPlan *plan, int sec_idx);
+extern int kyber_delta_sec_params(DeltaPlan *plan, int sec_idx, const Oid **types);
 extern TupleDesc kyber_delta_sec_desc(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_sec_desc_ok(DeltaPlan *plan, int sec_idx, TupleDesc desc);
 extern struct PlannedStmt *kyber_sec_probe_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
@@ -472,6 +482,20 @@ extern bool kyber_delta_grouped(DeltaPlan *plan);
 extern bool kyber_delta_old_keyed(DeltaPlan *plan);
 extern bool kyber_equal_is_identical(Oid type, Oid collation);
 extern bool kyber_expr_equal_is_identical(Node *expr);
+
+/*
+ * Whether a column holds no NULL: it is declared NOT NULL, and by a constraint every row was held to. From Postgres 18 one added NOT VALID sets attnotnull over rows nobody checked,
+ * so anything that is right only where a column has no NULL asks this and never attnotnull itself.
+ */
+static inline bool
+kyber_att_never_null(TupleDesc desc, int i)
+{
+#if PG_VERSION_NUM >= 180000
+	return TupleDescCompactAttr(desc, i)->attnullability == ATTNULLABLE_VALID;
+#else
+	return TupleDescAttr(desc, i)->attnotnull;
+#endif
+}
 
 /* Which group each of a change's rows is of, for a statement whose key is its group (delta.c, kyber_delta_change_keys). */
 #define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the members do not hold */
@@ -558,6 +582,36 @@ typedef struct KyberProbed
 } KyberProbed;
 
 extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+/* A set of keys' texts, by their pointers, for telling a key seen before among many. */
+typedef struct KyberKeySet
+{
+	int			size;
+	int			n;
+	const char **slots;
+} KyberKeySet;
+extern void kyber_keyset_init(KyberKeySet *s);
+extern bool kyber_keyset_add(KyberKeySet *s, const char *key);
+extern bool kyber_keyset_has(const KyberKeySet *s, const char *key);
+extern struct PlannedStmt *kyber_probe_batch_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
+/* A live feed's (delta.c): its classification, its statement over a range of keys, and its keys compared as their index orders them */
+extern const char *kyber_delta_feed_refusal(DeltaPlan *plan);
+/* A feed in its statement's order (delta.c): a place is its sort values and then its key, compared, read off a changed tuple, and written as a bound's text */
+extern const char *kyber_delta_ready_order(DeltaPlan *plan);
+extern bool kyber_value_fault(int code);
+extern int kyber_delta_pos_cmp(DeltaPlan *plan, const Datum *asort, const bool *anull, const Datum *akey, const Datum *bsort, const bool *bnull, const Datum *bkey);
+/* The longest sort value decoding compares, of a change or a feed's bound: a longer one sends the change to a probe. */
+#define KYBER_DECODE_SORT_BYTES 2048
+extern bool kyber_delta_tuple_sort_values(DeltaPlan *plan, HeapTuple tuple, TupleDesc desc, Datum *values, bool *nulls);
+extern char *kyber_delta_pos_text(DeltaPlan *plan, const Datum *sort, const bool *nulls, const char *key);
+extern bool kyber_delta_pos_read(DeltaPlan *plan, const char *text, Datum *sort, bool *nulls, Datum *key);
+extern void kyber_delta_sort_type(DeltaPlan *plan, int i, Oid *type, int16 *len, bool *byval);
+extern uint64 kyber_delta_key_hash(const char *key);
+extern struct PlannedStmt *kyber_range_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, int bounds);
+extern void kyber_delta_ready_keycmp(DeltaPlan *plan);
+extern int kyber_delta_key_cmp(DeltaPlan *plan, const Datum *a, const Datum *b);
+extern bool kyber_delta_tuple_key_values(DeltaPlan *plan, HeapTuple tuple, TupleDesc desc, Datum *values);
+extern int kyber_delta_key_cols(DeltaPlan *plan, const int **cols);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
 extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */

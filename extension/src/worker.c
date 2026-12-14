@@ -363,6 +363,14 @@ typedef struct KyberDb
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
 	uint64		delta_revalidations;	/* runs a cache invalidation cost queries on the path: a classification made stale, a catalog change on its way through decoding, a probe, run or check it met */
+	int32		nfeeds;			/* live feeds */
+	uint64		feed_events;	/* rows a feed's changes sent: a key's row, or its removal */
+	uint64		feed_reads;		/* reads feeds' clients asked for and got */
+	uint64		feed_read_rows;	/* the rows they returned */
+	uint64		feed_checks;	/* chunks of what a feed's client loaded, run whole and sent as a count and a digest */
+	uint64		feed_resets;	/* feeds that started again over what their clients had loaded: DDL, a change not handed over, a stale classification */
+	uint64		feed_mismatches;	/* clients that found what they held differ from a check */
+	uint64		feed_refills;	/* turns that read what a feed's client loaded whole again, its changes outnumbering it */
 	uint64		recycles;		/* workers that ended to give back what Postgres keeps for a process's life (recycle_if_due) */
 	TimestampTz recycled_at;	/* when the last did; 0 for never */
 	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
@@ -389,7 +397,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 4
+#define KYBER_SHARED_VERSION 5
 
 typedef struct KyberShared
 {
@@ -688,6 +696,14 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
+	db->nfeeds = 0;
+	db->feed_events = 0;
+	db->feed_reads = 0;
+	db->feed_read_rows = 0;
+	db->feed_checks = 0;
+	db->feed_resets = 0;
+	db->feed_mismatches = 0;
+	db->feed_refills = 0;
 	db->recycles = 0;
 	db->recycled_at = 0;
 	db->probation_passes = 0;
@@ -952,6 +968,8 @@ typedef struct KyberRequest
 	int32		rerun_timeout;	/* kyber.rerun_timeout in the subscribing session, 0 for none */
 	int32		rerun_share;	/* kyber.rerun_max_share there */
 	bool		drop;
+	char		kind;			/* 's' a subscription, 'f' a live feed, 'r' a feed's read, 'm' a difference a feed's client found */
+	int64		tag;			/* a read's number, which its body names; a difference's chunk */
 	int32		nparams;
 	int32		nsettings;
 	Size		size;
@@ -1119,7 +1137,7 @@ append_items(StringInfo data, Datum array, bool isnull)
 
 /* Keeps a request for the end of this transaction. */
 static void
-request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, const char *query, Datum params, bool noparams, Datum settings, bool nosettings)
+request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, char kind, int64 tag, const char *query, Datum params, bool noparams, Datum settings, bool nosettings)
 {
 	static bool registered = false;
 	MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
@@ -1154,6 +1172,8 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 	r->rerun_timeout = role_given("kyber.rerun_timeout") ? kyber_rerun_timeout : 0;
 	r->rerun_share = role_given("kyber.rerun_max_share") ? kyber_rerun_max_share : 0;
 	r->drop = drop;
+	r->kind = kind;
+	r->tag = tag;
 	r->nparams = nparams;
 	r->nsettings = nsettings;
 	r->size = data.len;
@@ -1205,9 +1225,9 @@ refuse_waiting_on_self(void)
 				 errhint("Commit first, or call kyber.subscribe outside this transaction.")));
 }
 
-PG_FUNCTION_INFO_V1(kyber_subscribe);
-Datum
-kyber_subscribe(PG_FUNCTION_ARGS)
+/* A subscription, or a live feed (`kind`), made for the end of this transaction. */
+static Datum
+subscribe_as(FunctionCallInfo fcinfo, char kind)
 {
 	int64		channel;
 	text	   *query;
@@ -1262,7 +1282,7 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	SpinLockAcquire(&shared->mutex);
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
-	request(db, epoch, id, channel, role, GetUserId(), false, text_to_cstring(query), params, PG_ARGISNULL(2), settings, PG_ARGISNULL(3));
+	request(db, epoch, id, channel, role, GetUserId(), false, kind, 0, text_to_cstring(query), params, PG_ARGISNULL(2), settings, PG_ARGISNULL(3));
 	/*
 	 * The lease it joins, for the client: the worker takes the request when this transaction
 	 * commits, under the channel's lease then, which is this one or a later one. A later one, and a
@@ -1276,6 +1296,62 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 	out[1] = Int64GetDatum((int64) epoch);
 	out[2] = Int64GetDatum((int64) lease);
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, out, outnulls)));
+}
+
+PG_FUNCTION_INFO_V1(kyber_subscribe);
+Datum
+kyber_subscribe(PG_FUNCTION_ARGS)
+{
+	return subscribe_as(fcinfo, 's');
+}
+
+PG_FUNCTION_INFO_V1(kyber_feed);
+Datum
+kyber_feed(PG_FUNCTION_ARGS)
+{
+	return subscribe_as(fcinfo, 'f');
+}
+
+/* A request about a live feed already made, for the end of this transaction: a read, or a difference its client found. */
+static void
+feed_request(int64 id, char kind, int64 tag, int32 max_rows, const char *until)
+{
+	KyberDb    *db;
+	uint64		epoch;
+
+	require_shared();
+	refuse_in_worker();
+	db = find_db(MyDatabaseId, NULL);
+	if (db == NULL)
+		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE), errmsg("this database has no live feed")));
+	SpinLockAcquire(&shared->mutex);
+	epoch = db->epoch;
+	SpinLockRelease(&shared->mutex);
+	request(db, epoch, id, 0, GetUserId(), GetUserId(), false, kind, tag, until ? until : "", (Datum) 0, true, (Datum) 0, true);
+	if (max_rows > 0)
+		((PendingRequest *) llast(pending_requests))->local->max_rows = max_rows;
+	else
+		((PendingRequest *) llast(pending_requests))->local->max_rows = 0;
+}
+
+PG_FUNCTION_INFO_V1(kyber_feed_read);
+Datum
+kyber_feed_read(PG_FUNCTION_ARGS)
+{
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.feed_read takes a feed and a read's number")));
+	feed_request(PG_GETARG_INT64(0), 'r', PG_GETARG_INT64(1), PG_ARGISNULL(2) ? 0 : Max(PG_GETARG_INT32(2), 0), PG_ARGISNULL(3) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(3)));
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(kyber_feed_mismatch);
+Datum
+kyber_feed_mismatch(PG_FUNCTION_ARGS)
+{
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.feed_mismatch takes a feed and a chunk")));
+	feed_request(PG_GETARG_INT64(0), 'm', PG_GETARG_INT32(1), 0, NULL);
+	PG_RETURN_VOID();
 }
 
 PG_FUNCTION_INFO_V1(kyber_unsubscribe);
@@ -1293,7 +1369,7 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 	SpinLockAcquire(&shared->mutex);
 	epoch = db->epoch;
 	SpinLockRelease(&shared->mutex);
-	request(db, epoch, PG_GETARG_INT64(0), 0, GetUserId(), GetUserId(), true, NULL, (Datum) 0, true, (Datum) 0, true);
+	request(db, epoch, PG_GETARG_INT64(0), 0, GetUserId(), GetUserId(), true, 's', 0, NULL, (Datum) 0, true, (Datum) 0, true);
 	PG_RETURN_VOID();
 }
 
@@ -1998,7 +2074,7 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
@@ -2006,7 +2082,8 @@ kyber_server(PG_FUNCTION_ARGS)
 					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
-					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses);
+					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses,
+					 (int) copy.nfeeds, copy.feed_events, copy.feed_reads, copy.feed_read_rows, copy.feed_checks, copy.feed_resets, copy.feed_mismatches, copy.feed_refills);
 	if (slot == SLOT_MAKING || slot == SLOT_ENABLING)
 	{
 		appendStringInfoString(&s, ",\"waiting\":");
@@ -2166,6 +2243,7 @@ typedef struct LiveQuery
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	struct DeltaQuery *delta;	/* what the delta path holds of it: NULL off the path */
+	struct FeedQuery *feed;		/* a live feed's: NULL for any other query */
 	MemoryContext hybrid_cxt;	/* reset per run to hold Gear 2 hybrid qpqual filter without leaks */
 	KyberHybridFilter *hybrid_filter;
 	uint64		watch_after_xid;	/* next full xid right after WatchLocks + bloom were installed */
@@ -2209,8 +2287,10 @@ typedef struct DeltaQuery
 	bool		suspect_hit;	/* a commit reached it since, from before the check's position */
 	XLogRecPtr	suspect_lsn;	/* the check's position, past every commit its snapshot showed */
 	int			check_retries;	/* checks in a row that a commit could explain */
-	RowHash		others[8];		/* what its read set holds beside its driving table, as read at once by a run or a probe */
+	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
+	int			maxothers;
+	int			extended;		/* the bytes probes added to its read set since its last run (extend_room) */
 	uint64		drop_gen;		/* bumped when kyber_decoder_drop_key removes a driving key, so secondary-probe captures re-extend if a key returns */
 	KyberGroups *groups;		/* an aggregate statement's: the aggregates kept for its groups (maintain.c); NULL until a change needs them */
 	bool		keep_groups;	/* the run under way is a probation's, at the snapshot those were moved to: they outlast it if it agrees */
@@ -2224,6 +2304,92 @@ typedef struct DeltaQuery
 	List	   *answered;		/* the changes a run under way answers for, held until it registers so that the members can follow them */
 	bool		lost;			/* a commit reached it since its last run with no change held for it, so its members can no longer follow */
 } DeltaQuery;
+
+/* A live feed's (below, before run_batch). Past this many changes, and as many as half the rows its client holds, a turn reads them whole again rather than probing each. */
+#define FEED_REFILL_MIN 256
+
+/* The keys a feed's client holds, by their hashes, where a change can move a row out of what is loaded without saying where it was. */
+typedef struct FeedKey
+{
+	uint64		key;
+	int32		chunk;			/* the chunk its client holds it in */
+	char		status;
+} FeedKey;
+
+#define SH_PREFIX feedkeys
+#define SH_ELEMENT_TYPE FeedKey
+#define SH_KEY_TYPE uint64
+#define SH_KEY key
+#define SH_HASH_KEY(tb, k) ((uint32) ((k) ^ ((k) >> 32)))
+#define SH_EQUAL(tb, a, b) ((a) == (b))
+#define SH_SCOPE static inline
+#define SH_DECLARE
+#define SH_DEFINE
+#include "lib/simplehash.h"
+
+typedef struct FeedRead
+{
+	int64		id;				/* the client's number for it, which its body names */
+	int64		limit;			/* rows at most */
+	char	   *until;			/* a key, as the worker writes keys, or NULL: only rows at or before it */
+} FeedRead;
+
+/* A statement's classification for live feeds, with the probe and range statements it plans, shared by the feeds of one kept plan as a live query's is (KeptPlan.delta): the kept plan holds a reference while it is current, and each feed one. */
+typedef struct FeedPlan
+{
+	DeltaPlan  *plan;
+	int			refs;
+} FeedPlan;
+
+typedef struct FeedQuery
+{
+	bool		ready;			/* classified, and its read set registered */
+	FeedPlan   *shared;			/* its classification, its statement's */
+	DeltaPlan  *plan;			/* shared->plan */
+	int			nkeys;
+	int16		keylen[INDEX_MAX_KEYS];
+	bool		keybyval[INDEX_MAX_KEYS];
+	int			nsort;			/* its statement's sort values, which come before the key in its order: none for its key's order */
+	int16	   *sortlen;
+	bool	   *sortbyval;
+	int			nbounds;		/* the chunks' bounds, places in its order, ascending */
+	int			room;
+	char	  **bounds;			/* as its client holds them */
+	Datum	   *boundvals;		/* nbounds * nkeys */
+	Datum	   *boundsort;		/* nbounds * nsort */
+	bool	   *boundnull;
+	feedkeys_hash *held;		/* in its statement's order, the keys its client holds: a change to one reaches it wherever the row goes */
+	feedkeys_hash *pending;		/* and the keys of changes it holds that no turn has probed yet, which may bring a row into what is loaded */
+	bool		wide;			/* a bound holds a sort value longer than decoding compares: every change with a row is probed */
+	bool		all;			/* the last read reached the end: one more chunk holds every key after the last bound */
+	List	   *reads;			/* FeedReads waiting, oldest first */
+	Bitmapset  *to_check;		/* chunks its next check turn takes */
+	int			next_round;		/* the chunk the rounds take next */
+	bool		sweeping;		/* the rounds are partway through its chunks */
+	bool		changed;		/* a change reached what is loaded since the rounds last began */
+	TimestampTz swept;			/* when the rounds last took every chunk */
+	int			probation;		/* changes whose chunks are checked in their own turn */
+	TransactionId last_kept;	/* the commit whose change it last kept: decoding hands over a commit's changes just before its commit */
+	int			near;			/* of the changes held, at most this many reach what is loaded: each costs a probe */
+	bool		dropping;		/* past twice the rows its client holds, its changes are let go until its turn */
+	List	   *refill_xids;	/* the commits whose changes it let go: a turn whose snapshot shows one reads what is loaded whole again */
+	int64		loaded_rows;	/* the rows its reads returned since it last started */
+	char	   *cols;			/* its columns, as a result body writes them */
+} FeedQuery;
+
+static int	nfeeds = 0;
+static uint64 feed_events = 0;
+static uint64 feed_reads = 0;
+static uint64 feed_read_rows = 0;
+static uint64 feed_checks = 0;
+static uint64 feed_resets = 0;
+static uint64 feed_mismatches = 0;
+static uint64 feed_refills = 0;
+
+static bool feed_note(LiveQuery *q, KyberChange *change, TupleDesc desc);
+static bool feed_kept(LiveQuery *q, TransactionId xid);
+static void feed_request_taken(LiveQuery *q, struct KyberRequest *r);
+static void feed_fail(LiveQuery *q, const char *message, int code);
 
 /*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
@@ -2242,6 +2408,7 @@ typedef struct KeptPlan
 	int			nrelations;
 	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
 	DeltaPlan  *delta;			/* what its plan says of the delta path; NULL for a statement that stays on reruns */
+	FeedPlan   *feed;			/* the classification its live feeds share, while current; NULL until a feed asks */
 	List	   *delta_batch;	/* the queries on it this batch can apply changes to, not yet computed */
 	bool		any_identity;	/* its key leaves out the values of placeholder settings */
 	bool		folds;			/* its statement reaches a function the planner may fold into the plan (statement_folds), as of its last fresh parse */
@@ -2677,6 +2844,9 @@ ring_delta_reindex(LiveQuery *q)
 		const Oid  *srels;
 		int			nsrels = kyber_delta_sec_rels(p, s, &srels);
 
+		/* The ring finds a secondary's queries by the keys their rows hold, which a sublink's table has none of, nor a UNION ALL arm's, whose new rows hold keys no row did: a change there runs. */
+		if (kyber_delta_sec_sublink(p, s) || kyber_delta_sec_arm(p, s))
+			continue;
 		for (j = 0; j < nsrels; j++)
 		{
 			ring_delta_add_rel(q, srels[j], s);
@@ -3129,7 +3299,7 @@ static bool caches_fill_budget(void);
 static Size
 budget_used(void)
 {
-	return held + rest;
+	return held + rest + (dctx ? kyber_decoder_key_bytes(dctx) : 0);
 }
 
 static Size plan_bytes(SPIPlanPtr plan);
@@ -3160,6 +3330,15 @@ free_delta_plan(DeltaPlan *p)
 
 	rest = rest > bytes ? rest - bytes : 0;
 	kyber_delta_free(p);
+}
+
+static void
+feed_plan_release(FeedPlan *fp)
+{
+	if (--fp->refs > 0)
+		return;
+	free_delta_plan(fp->plan);
+	pfree(fp);
 }
 
 /*
@@ -3308,6 +3487,13 @@ budget_walk(void)
 
 	decoding = dctx ? MemoryContextMemAllocated(dctx->reorder->context, true) : 0;
 	all = all > decoding ? all - decoding : 0;
+	/* Shared dictionaries are charged as they grow, not again here. */
+	if (dctx)
+	{
+		Size		keys = kyber_decoder_key_bytes(dctx);
+
+		all = all > keys ? all - keys : 0;
+	}
 	rest = all > held ? all - held : 0;
 	grown = 0;
 }
@@ -3431,9 +3617,34 @@ delta_leave(LiveQuery *q)
 		suspects = list_delete_ptr(suspects, q);
 	kyber_groups_free(d->groups);
 	kyber_members_free(d->members);
+	if (d->others)
+		pfree(d->others);
 	pfree(d);
 	q->delta = NULL;
 	on_path--;
+}
+
+/* One more read beside the driving table, by its keyed hash, among those a query's read set holds. */
+static void
+delta_add_other(DeltaQuery *d, RowHash h)
+{
+	if (d->nothers == d->maxothers)
+	{
+		d->maxothers = Max(8, d->maxothers * 2);
+		d->others = d->others ? repalloc(d->others, sizeof(RowHash) * d->maxothers) : MemoryContextAlloc(delta_cxt, sizeof(RowHash) * d->maxothers);
+	}
+	d->others[d->nothers++] = h;
+}
+
+/*
+ * Whether a probe's read beside the driving table, `len` bytes more on top of `pending` this turn's probes add, still fits the query's read set: what probes add since its last run may be as much as that run read, and at least EXTEND_FLOOR, so a read set grows by its join partners' reads to twice a run's at most before a run makes it again, and that run's cost is spread over as many probes as its read set has room for.
+ */
+#define EXTEND_FLOOR 8192
+
+static bool
+extend_room(DeltaQuery *d, int pending, int len)
+{
+	return (int64) d->extended + pending + len <= Max(d->query->readset_len, EXTEND_FLOOR);
 }
 
 static uint64
@@ -3509,6 +3720,8 @@ release_kept(LiveQuery *q)
 		free_kept_plan(k->plan);
 	if (k->delta)
 		free_delta_plan(k->delta);
+	if (k->feed)
+		feed_plan_release(k->feed);
 	nkept--;
 	b = hash_search(kept_plans, &k->hash, HASH_FIND, NULL);
 	if (b)
@@ -3645,6 +3858,14 @@ drop_query(LiveQuery *q)
 	clear_settle(q);
 #endif
 	delta_leave(q);
+	if (q->feed)
+	{
+		nfeeds--;
+		if (q->feed->shared)
+			feed_plan_release(q->feed->shared);
+		q->feed->shared = NULL;
+		q->feed->plan = NULL;
+	}
 	release_kept(q);
 	if (q->coarse)
 	{
@@ -3736,7 +3957,10 @@ on_hit(int64 id, TransactionId xid, XLogRecPtr lsn, bool delta)
 	/* A commit a check had not decoded may be why it differed. */
 	if (q->delta && q->delta->suspect && lsn <= q->delta->suspect_lsn)
 		q->delta->suspect_hit = true;
-	if (q->result != NULL && snapshot_shows(q, xid))
+	if ((q->result != NULL || (q->feed && q->feed->ready)) && snapshot_shows(q, xid))
+		return;
+	/* A feed that let go of every change of this commit, each past what its client loaded, has nothing to answer for it: a read that loads one shows it. */
+	if (delta && q->feed && q->feed->ready && q->delta && !q->delta->rerun && !feed_kept(q, xid))
 		return;
 	/* A subscription with a result may be waiting on this commit, so it no longer waits only for room. */
 	q->held = false;
@@ -4087,15 +4311,11 @@ clear_decoding_flag(void)
 }
 
 /*
- * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory.
+ * Reads and decodes the WAL up to `end`. The reader keeps memory between records, allocated as it reads in whatever context is current: on 14 the buffers of a record's data, reused by every later record, and from 15 a record past its decode buffer. So it reads in the decoding context, which lasts as long as the reader, and never in a batch's, whose end would leave the next record written into freed memory. A standby decodes only outside a transaction (standby_caught_up).
  */
-static void decode_record_held(void);
-
 static void
 decode_to(XLogRecPtr end)
 {
-	bool		held = in_recovery && IsTransactionState();
-
 	while (dctx->reader->EndRecPtr < end)
 	{
 		char	   *errm = NULL;
@@ -4105,24 +4325,13 @@ decode_to(XLogRecPtr end)
 		MemoryContextSwitchTo(old);
 		if (errm)
 			elog(ERROR, "kyber: could not read the WAL: %s", errm);
-		if (record != NULL && held)
-			decode_record_held();
-		else if (record != NULL)
+		if (record != NULL)
+		{
+			Assert(!in_recovery || !IsTransactionState());
 			LogicalDecodingProcessRecord(dctx, dctx->reader);
+		}
 		CHECK_FOR_INTERRUPTS();
 	}
-}
-
-/*
- * Decodes the record just read, inside a batch's transaction on a standby. Decoding a commit there hands its changes over in a subtransaction of that transaction (ReorderBufferProcessTXN), and a recovery conflict that finds a process in a subtransaction ends it. From Postgres 17 a conflict is decided as it is processed, so holding interrupts keeps it out until the record is decoded, and it is taken at the top level, where it is an error the batch's transaction takes (batch_end); an error here zeroes the holdoff. Postgres 16 decides as the conflict's signal arrives, and the subtransaction unblocks signals as it ends (AbortSubTransaction), so it never decodes here (standby_caught_up).
- */
-static void
-decode_record_held(void)
-{
-	Assert(PG_VERSION_NUM >= 170000);
-	HOLD_INTERRUPTS();
-	LogicalDecodingProcessRecord(dctx, dctx->reader);
-	RESUME_INTERRUPTS();
 }
 
 #if HAVE_KYBER_CORE
@@ -4183,7 +4392,11 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 			for (s = 0; s < nsec && sec_idx < 0; s++)
 			{
 				const Oid  *srels;
-				int			nsrels = kyber_delta_sec_rels(plan, s, &srels);
+				int			nsrels;
+
+				if (kyber_delta_sec_sublink(plan, s) || kyber_delta_sec_arm(plan, s))
+					continue;
+				nsrels = kyber_delta_sec_rels(plan, s, &srels);
 
 				for (j = 0; j < nsrels; j++)
 					if (srels[j] == ch.relid)
@@ -4621,7 +4834,7 @@ query_key(StringInfo k, Oid role, int max_rows, int max_bytes, int rerun_timeout
 
 /* The query with this key, made when no subscription has it yet. */
 static LiveQuery *
-find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_share, const char *text, int nparams, char **params, int nsettings, char **settings)
+find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_share, const char *text, int nparams, char **params, int nsettings, char **settings, int64 feed)
 {
 	StringInfoData key;
 	uint64		hash;
@@ -4634,6 +4847,9 @@ find_query(Oid role, int max_rows, int max_bytes, int rerun_timeout, int rerun_s
 				old;
 
 	initStringInfo(&key);
+	/* A live feed is its subscription's alone: what its client has loaded is no other's. */
+	if (feed != 0)
+		appendStringInfo(&key, "feed " INT64_FORMAT ";", feed);
 	query_key(&key, role, max_rows, max_bytes, rerun_timeout, rerun_share, statement, nparams, params, nsettings, settings);
 	hash = key_hash(key.data, key.len);
 	k = hash_search(keys, &hash, HASH_ENTER, &found);
@@ -4791,6 +5007,15 @@ read_requests(void)
 			if (s && s->owner == r->owner)
 				drop_sub(s);
 		}
+		else if (r->kind == 'r' || r->kind == 'm')
+		{
+			Sub		   *s = get_sub(r->id);
+			LiveQuery  *q = s ? s->query : NULL;
+
+			/* A feed's own client's, about a feed still live: anything else names nothing. */
+			if (q != NULL && s->owner == r->owner && q->feed != NULL && !q->dead)
+				feed_request_taken(q, r);
+		}
 		/* Past the budget, a new subscription is refused with the reason: what it would cost cannot be known until it has run. */
 		else if (budget_limit() > 0 && budget_used() >= budget_limit())
 		{
@@ -4839,7 +5064,13 @@ read_requests(void)
 					continue;
 				}
 			}
-			q = find_query(r->role, r->max_rows, r->max_bytes, r->rerun_timeout, r->rerun_share, query, r->nparams, params, r->nsettings, settings);
+			q = find_query(r->role, r->max_rows, r->max_bytes, r->rerun_timeout, r->rerun_share, query, r->nparams, params, r->nsettings, settings, r->kind == 'f' ? r->id : 0);
+			if (r->kind == 'f' && q->feed == NULL)
+			{
+				q->feed = MemoryContextAllocZero(q->cxt, sizeof(FeedQuery));
+				q->feed->last_kept = InvalidTransactionId;
+				nfeeds++;
+			}
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = r->id;
 			s->channel = r->channel;
@@ -5425,6 +5656,8 @@ plan_bytes(SPIPlanPtr plan)
 static Snapshot batch_snapshot = NULL;
 /* The batch's snapshot, once decoding has passed every commit it shows (probe_catch_up); NULL before, and in a batch that had no need. */
 static Snapshot batch_caught = NULL;
+/* Between batch_begin and batch_end: decoding in a batch (its catch-up) finds commits its snapshot may not show. */
+static bool batch_open = false;
 
 /*
  * Counts the batch's snapshots: on a standby an error, or a run of its own, takes another within the batch (batch_begin), and an outcome is applied only on the snapshot it was worked out on. On a standby too, the end of the record replay began last when the snapshot was taken, and the snapshot decoding last caught up with.
@@ -5644,6 +5877,7 @@ kept_verified(KeptPlan *k)
 /* What is left of kyber.probe_faults and kyber.sec_probe_faults since the worker started or reloaded. */
 static int	probe_faults_left = 0;
 static int	sec_probe_faults_left = 0;
+static int	feed_faults_left = 0;
 #endif
 
 static uint64 async_flushed = 0;
@@ -5712,6 +5946,7 @@ batch_begin(MemoryContext batch)
 	empty_caches_for_types(batch_snapshot);
 	flush_async_commits();
 	batch_invalidations = invalidations;
+	batch_open = true;
 	MemoryContextSwitchTo(batch);
 }
 
@@ -5734,6 +5969,7 @@ is_recovery_conflict(ErrorData *e)
 static void
 batch_end(MemoryContext batch)
 {
+	batch_open = false;
 	if (in_recovery)
 	{
 		PG_TRY();
@@ -7733,6 +7969,10 @@ can_run(LiveQuery *q)
 {
 	ListCell   *lc;
 
+	/* A feed's read, check or start again is owed whatever commits it has. */
+	if (q->feed && q->feed->ready && (q->feed->reads != NIL || (q->delta && (q->delta->check || q->delta->rerun))))
+		return true;
+
 	foreach(lc, q->members)
 	{
 		Sub		   *s = lfirst(lc);
@@ -8218,13 +8458,30 @@ fail_query(LiveQuery *q, const char *message, int code)
  * to a run, whose own limit says whether that query is what is slow; the rest take their turns.
  */
 
-/* More changes than these on one query before its turn cost more to apply than one run. */
+/* The fewest changes a query on the path takes in for one turn, and the most. */
 #define DELTA_MAX_CHANGES 64
 /* The most groups one query holds aggregate states for, and the most memory they take: past either they are dropped, and made again as changes reach groups. */
 #define DELTA_MAX_GROUPS 100000
 #define DELTA_MAX_GROUP_BYTES ((Size) 64 * 1024 * 1024)
+#define DELTA_MAX_KEYS 16384
 /* The changes held at once for all queries. Past it, queries run instead. */
 #define DELTA_MAX_BYTES (64 * 1024 * 1024)
+
+/*
+ * The most changes, or keys, a query on the path takes in for one turn, each joined table's apart: twice what the breaker would probe once it has measured a key and a run (the batch's turn), so that the breaker still weighs a turn near its line, and before that an eighth of the rows the query holds, which probes by key read for less than a run that reads them all. Past it, the query runs.
+ */
+static int
+delta_cap(LiveQuery *q)
+{
+	DeltaQuery *d = q->delta;
+	double		cap;
+
+	if (d->change_cost > 0 && d->run_cost > 0 && d->cost_probes >= 3)
+		cap = 2 * d->run_cost / d->change_cost;
+	else
+		cap = q->result ? q->result->nrows / 8 : 0;
+	return (int) Max(DELTA_MAX_CHANGES, Min(DELTA_MAX_KEYS, cap));
+}
 /* The turns in a row that put a kept plan's queries to rest off the path, and the runs in a row that bring them back (weigh_whole_turn). */
 #define REST_TURNS 16
 /* What a run on the path may cost, at most, against probing every row it held, for a whole turn to count toward a rest: the run seeds the path as well, which a run off it does not. */
@@ -8339,6 +8596,8 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 
 	if (q == NULL || q->dead)
 		return true;
+	if (q->feed)
+		return feed_note(q, change, desc);
 	if (q->delta == NULL || q->delta->rerun || (q->kept && q->kept->resting))
 		return false;
 	if (q->result != NULL && snapshot_shows(q, change->xid))
@@ -8348,7 +8607,7 @@ kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc)
 	if (q->max_bytes > 0 && change->size / MAX_STORED_OVER_TEXT > (Size) q->max_bytes)
 		return false;
 	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
-		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+		!kyber_delta_desc_ok(plan, desc) || list_length(q->delta->changes) >= delta_cap(q) || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
 	old = MemoryContextSwitchTo(delta_cxt);
 	q->delta->changes = lappend(q->delta->changes, change);
@@ -8367,7 +8626,7 @@ kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc)
 
 	if (q == NULL || q->dead)
 		return true;
-	if (q->delta == NULL || q->delta->rerun || (q->kept && q->kept->resting) || sec_idx < 0 || sec_idx >= KYBER_DELTA_MAX_SEC)
+	if (q->feed || q->delta == NULL || q->delta->rerun || (q->kept && q->kept->resting) || sec_idx < 0 || sec_idx >= KYBER_DELTA_MAX_SEC)
 		return false;
 	if (q->result != NULL && snapshot_shows(q, change->xid))
 		return true;
@@ -8376,7 +8635,7 @@ kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc)
 		return false;
 	if (plan == NULL || q->result == NULL || q->result->keys == NULL || q->result->delta_gen != kyber_delta_gen(plan) ||
 		!kyber_delta_sec_probeable(plan, sec_idx) || !kyber_delta_sec_desc_ok(plan, sec_idx, desc) ||
-		list_length(q->delta->sec_changes[sec_idx]) >= DELTA_MAX_CHANGES || kyber_change_bytes() > DELTA_MAX_BYTES)
+		list_length(q->delta->sec_changes[sec_idx]) >= delta_cap(q) || kyber_change_bytes() > DELTA_MAX_BYTES)
 		return false;
 	old = MemoryContextSwitchTo(delta_cxt);
 	q->delta->sec_changes[sec_idx] = lappend(q->delta->sec_changes[sec_idx], change);
@@ -8613,19 +8872,37 @@ delta_finish(LiveQuery *q, Snapshot snap)
 	 * A key the result does not hold goes from the read set: a later change to that row need not
 	 * reach it. Changes still waiting may be about one, so it stays until they are applied.
 	 */
-	if (!using_core_ring && dctx != NULL && !delta_has_changes(d) && !kyber_delta_grouped(q->kept->delta))
+	if (!using_core_ring && dctx != NULL && !delta_has_changes(d) && !kyber_delta_grouped(q->kept->delta) && o->touched != NIL)
+	{
+		/* Many keys are looked up in a set of the rows' keys, a few by the rows' hashes. */
+		bool		many = list_length(o->touched) > 8;
+		KyberKeySet rowkeys = {0};
+		int			i;
+
+		if (many)
+		{
+			kyber_keyset_init(&rowkeys);
+			for (i = 0; i < r->nrows; i++)
+				(void) kyber_keyset_add(&rowkeys, r->keys[i]);
+		}
 		foreach(lc, o->touched)
 		{
 			const char *key = lfirst(lc);
-			uint64		h = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
-			int			i;
+			bool		kept = false;
 
-			for (i = 0; i < r->nrows; i++)
-				if (r->keyhash[i] == h && strcmp(r->keys[i], key) == 0)
-					break;
-			if (i == r->nrows && kyber_decoder_drop_key(dctx, q->id, key))
+			if (many)
+				kept = kyber_keyset_has(&rowkeys, key);
+			else
+			{
+				uint64		h = hash_bytes_extended((const unsigned char *) key, strlen(key), 0);
+
+				for (i = 0; i < r->nrows && !kept; i++)
+					kept = r->keyhash[i] == h && strcmp(r->keys[i], key) == 0;
+			}
+			if (!kept && kyber_decoder_drop_key(dctx, q->id, key))
 				d->drop_gen++;
 		}
+	}
 
 	initStringInfo(&body);
 	appendStringInfo(&body, "{\"edits\":%s,", o->edits.data);
@@ -8857,11 +9134,11 @@ static TimestampTz scrub_last = 0;
 static bool scrubbing = false;
 static uint64 scrubs = 0;
 
-/* A query the scrub may take now, whatever plan it is on. */
+/* A query the scrub may take now, whatever plan it is on. A live feed's checks keep their own time (feed_turn): it holds no result to check whole, and the chunks a change reached are checked at their time, or in its turn while on probation. */
 static bool
 scrubbable(LiveQuery *q)
 {
-	return !q->dead && !q->dirty && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS;
+	return !q->dead && !q->dirty && q->feed == NULL && !q->delta->suspect && q->last_ms < KYBER_BATCH_MAX_MS;
 }
 
 static void
@@ -9171,8 +9448,9 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 	/* What this run's registration reported (report_recent): commits it does not show, decoded before its read set was there, so the worker holds no change of them and only a run answers them. on_hit says so of a query on the path, and a query's first run registers before it has a place here: left unsaid, its next turn applied a later commit's change alone and named these as applied with it. */
 	if (q->txids != NIL)
 		q->delta->rerun = q->delta->lost = true;
-	q->delta->others[0] = result->others;
-	q->delta->nothers = 1;
+	q->delta->nothers = 0;
+	q->delta->extended = 0;
+	delta_add_other(q->delta, result->others);
 	q->delta->drop_gen = 0;
 }
 
@@ -9753,6 +10031,12 @@ statement_leaves_path(LiveQuery *failed)
 
 		if (m->kept == NULL || m->dead || strcmp(m->query, failed->query) != 0)
 			continue;
+		/* A live feed is the path's, and what its client holds may have been built by the same rules. */
+		if (m->feed)
+		{
+			feed_fail(m, "a check found a result the delta path built for this statement wrong, so it stays on runs while the server is up, and a live feed is the delta path's", ERRCODE_DATA_CORRUPTED);
+			continue;
+		}
 		if (m->kept->delta)
 		{
 			free_delta_plan(m->kept->delta);
@@ -10234,7 +10518,7 @@ probe_catch_up(bool *advanced, XLogRecPtr upto)
 }
 
 #if PG_VERSION_NUM >= 160000
-/* How long, in ms, a standby's probes wait for replay to finish the record their snapshot may show, inside their transaction; and on Postgres 16, how many snapshots a turn takes before its queries run. */
+/* How long, in ms, a standby's turn waits outside its transaction for replay to finish the record its snapshot may show, and how many snapshots it takes before its queries run. */
 #define REPLAY_WAIT_MS 2
 #define STANDBY_TRIES 4
 
@@ -10262,31 +10546,22 @@ replay_reaches(XLogRecPtr end, int ms)
 /*
  * On a standby, whether every commit the batch's snapshot shows has reached its queries. Replay makes a commit visible while it applies the commit's record, and says the record is done only after (ApplyWalRecord), and decoding reads only what it says is done (flush_ptr). So the end of the record replay began last, read after the snapshot (batch_begin), bounds what the snapshot can show, and decoding must reach it, and need go no further.
  *
- * Decoding inside the batch's transaction hands each commit over in a subtransaction of it, which a recovery conflict must not meet (decode_record_held). From Postgres 17 holding interrupts keeps the conflict out, so the worker waits for replay a little, since replay can itself be waiting for this batch, for its snapshot or a lock one of its queries holds, and decodes. Postgres 16 decides as the conflict's signal arrives, and the subtransaction unblocks signals as it ends (AbortSubTransaction), so there decoding stays out of the transaction: the transaction ends, and outside it, holding no snapshot, nothing waits on the worker while replay finishes and decoding catches up, and another snapshot is taken. Either way, a snapshot decoding does not reach in time sends the query to a run. Caught up once, a snapshot stays so: what replay applies later, it does not show.
+ * Decoding never runs inside the batch's transaction there. It hands each commit over in a subtransaction of the transaction it is in (ReorderBufferProcessTXN), and Postgres ends a process that a recovery conflict finds in a subtransaction: Postgres 16 as the conflict's signal arrives, which no holdoff defers, and later versions as they process it. Holding interrupts across the decoding would defer the conflict, and a shutdown, for as long as a large transaction takes to decode, where the reorder buffer otherwise takes them after each change. So the transaction ends, and outside it, holding no snapshot, so that replay waits on nothing of the worker's, it waits a little for replay to finish that record, decodes, and takes another snapshot. A snapshot decoding has not reached after STANDBY_TRIES of them sends the query to a run. Caught up once, a snapshot stays so: what replay applies later, it does not show.
  */
 static bool
 standby_caught_up(MemoryContext batch, Snapshot *snap)
 {
 	bool		advanced = false;
-#if PG_VERSION_NUM < 170000
 	int			tries = 0;
-#endif
 
 	if (caught_up_snapshot == snapshot_number)
 		return true;
+	if (dctx->reader->EndRecPtr < batch_replay_end)
+		replay_waits++;
 	while (dctx->reader->EndRecPtr < batch_replay_end)
 	{
 		if (!RecoveryInProgress())
 			return false;
-		replay_waits++;
-#if PG_VERSION_NUM >= 170000
-		if (!replay_reaches(batch_replay_end, REPLAY_WAIT_MS))
-		{
-			replay_misses++;
-			return false;
-		}
-		break;
-#else
 		if (++tries > STANDBY_TRIES)
 		{
 			replay_misses++;
@@ -10294,11 +10569,17 @@ standby_caught_up(MemoryContext batch, Snapshot *snap)
 		}
 		batch_end(batch);
 		(void) replay_reaches(batch_replay_end, REPLAY_WAIT_MS);
+#ifdef KYBER_FAULTS
+		kyber_catching_up = true;
+#endif
 		decode_available();
+#ifdef KYBER_FAULTS
+		kyber_catching_up = false;
+#endif
 		batch_begin(batch);
 		*snap = batch_snapshot;
-#endif
 	}
+	/* Decodes nothing more here, past where the loop left it; refuses while a catalog change is on its way through decoding. */
 	if (!RecoveryInProgress() || !probe_catch_up(&advanced, batch_replay_end) || dctx->reader->EndRecPtr < batch_replay_end)
 		return false;
 	caught_up_snapshot = snapshot_number;
@@ -10316,6 +10597,8 @@ typedef struct SecKeyDest
 	int			nkeys;
 	int			cap;
 	bool		overflow;
+	int			max_keys;		/* the most it takes (delta_cap) */
+	KyberKeySet seen;			/* the keys it holds */
 	int			ndrv_keys;
 	FmgrInfo	send[INDEX_MAX_KEYS];
 	int16		typlen[INDEX_MAX_KEYS];
@@ -10374,14 +10657,13 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		d->overflow = true;
 		return false;
 	}
-	for (i = 0; i < d->nkeys; i++)
-		if (strcmp(d->keys[i].key, kbuf.data) == 0)
-		{
-			pfree(kbuf.data);
-			MemoryContextSwitchTo(old);
-			return true;
-		}
-	if (d->nkeys >= DELTA_MAX_CHANGES)
+	if (kyber_keyset_has(&d->seen, kbuf.data))
+	{
+		pfree(kbuf.data);
+		MemoryContextSwitchTo(old);
+		return true;
+	}
+	if (d->nkeys >= d->max_keys)
 	{
 		pfree(kbuf.data);
 		MemoryContextSwitchTo(old);
@@ -10395,6 +10677,7 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 	}
 	memset(&d->keys[d->nkeys], 0, sizeof(KyberProbed));
 	d->keys[d->nkeys].key = kbuf.data;
+	(void) kyber_keyset_add(&d->seen, kbuf.data);
 	for (i = 0; i < d->ndrv_keys; i++)
 		d->keys[d->nkeys].values[i] = vals[i];
 	d->nkeys++;
@@ -10407,12 +10690,12 @@ static bool
 seckey_add_held(SecKeyDest *d, const char *hex_key)
 {
 	Datum		vals[INDEX_MAX_KEYS];
+	MemoryContext old;
 	int			i;
 
-	for (i = 0; i < d->nkeys; i++)
-		if (strcmp(d->keys[i].key, hex_key) == 0)
-			return true;
-	if (d->nkeys >= DELTA_MAX_CHANGES)
+	if (kyber_keyset_has(&d->seen, hex_key))
+		return true;
+	if (d->nkeys >= d->max_keys)
 	{
 		d->overflow = true;
 		return false;
@@ -10428,7 +10711,10 @@ seckey_add_held(SecKeyDest *d, const char *hex_key)
 		d->keys = repalloc(d->keys, sizeof(KyberProbed) * d->cap);
 	}
 	memset(&d->keys[d->nkeys], 0, sizeof(KyberProbed));
-	d->keys[d->nkeys].key = pstrdup(hex_key);
+	d->keys[d->nkeys].key = MemoryContextStrdup(d->cxt, hex_key);
+	old = MemoryContextSwitchTo(d->cxt);
+	(void) kyber_keyset_add(&d->seen, d->keys[d->nkeys].key);
+	MemoryContextSwitchTo(old);
 	for (i = 0; i < d->ndrv_keys; i++)
 		d->keys[d->nkeys].values[i] = vals[i];
 	d->nkeys++;
@@ -10458,6 +10744,127 @@ typedef struct FoldDest
 	DestReceiver pub;
 	KyberMaintEval *ev;
 } FoldDest;
+
+/* The fewest keys a probe sends to one executor as an array, rather than one at a time. */
+#define PROBE_BATCH_MIN 4
+
+/* The scans a capture has counted of the driving tables, then of each joined table's, in that order. */
+static void
+probe_scans(DeltaPlan *plan, const Oid *driving, int ndriving, int *scans)
+{
+	int			s;
+
+	scans[0] = kyber_capture_scans(driving, ndriving);
+	for (s = 0; s < kyber_delta_nsec(plan); s++)
+	{
+		const Oid  *srels;
+		int			nsrels = kyber_delta_sec_rels(plan, s, &srels);
+
+		scans[s + 1] = kyber_capture_scans(srels, nsrels);
+	}
+}
+
+/* The keys' values as one array of their type, in the current memory. */
+static Datum
+probe_key_array(KyberProbed *keys, int nkeys, Oid type)
+{
+	Datum	   *values = palloc(sizeof(Datum) * nkeys);
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	int			i;
+
+	get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
+	for (i = 0; i < nkeys; i++)
+		values[i] = keys[i].values[0];
+	return PointerGetDatum(construct_array(values, nkeys, type, typlen, typbyval, typalign));
+}
+
+static int
+probed_cmp(const void *a, const void *b, void *arg)
+{
+	KyberProbed *keys = arg;
+
+	return strcmp(keys[*(const int *) a].key, keys[*(const int *) b].key);
+}
+
+/*
+ * A batch's rows, each under the key whose bytes its own key has, in the order they came: false when one has none of them, which only an index whose collation calls other bytes equal returns, and a run says what is so.
+ */
+static bool
+group_probed(KyberProbed *keys, int nkeys, LiveResult *r, int nsort, int nsec)
+{
+	int		   *order = palloc(sizeof(int) * nkeys);
+	int		   *of = palloc(sizeof(int) * Max(r->nrows, 1));
+	int		   *fill = palloc0(sizeof(int) * nkeys);
+	int			i,
+				k;
+
+	for (k = 0; k < nkeys; k++)
+	{
+		order[k] = k;
+		keys[k].nrows = 0;
+	}
+	qsort_arg(order, nkeys, sizeof(int), probed_cmp, keys);
+	for (i = 0; i < r->nrows; i++)
+	{
+		int			lo = 0,
+					hi = nkeys;
+
+		if (r->keys == NULL || r->keys[i] == NULL)
+			return false;
+		while (lo < hi)
+		{
+			int			mid = (lo + hi) / 2;
+			int			cmp = strcmp(r->keys[i], keys[order[mid]].key);
+
+			if (cmp == 0)
+			{
+				lo = mid;
+				break;
+			}
+			if (cmp < 0)
+				hi = mid;
+			else
+				lo = mid + 1;
+		}
+		if (lo >= nkeys || strcmp(r->keys[i], keys[order[lo]].key) != 0)
+			return false;
+		of[i] = order[lo];
+		keys[of[i]].nrows++;
+	}
+	for (k = 0; k < nkeys; k++)
+	{
+		int			n = Max(keys[k].nrows, 1);
+
+		keys[k].rows = palloc(sizeof(char *) * n);
+		keys[k].keyed = palloc(sizeof(RowHash) * n);
+		keys[k].hashes = r->digests ? palloc(sizeof(uint64) * n) : NULL;
+		keys[k].keys = palloc(sizeof(char *) * n);
+		keys[k].sort = palloc(sizeof(Datum) * (n * nsort + 1));
+		keys[k].sortnull = palloc(sizeof(bool) * (n * nsort + 1));
+		keys[k].sec_keys = r->sec_keys && nsec > 0 ? palloc(sizeof(char *) * n * nsec) : NULL;
+	}
+	for (i = 0; i < r->nrows; i++)
+	{
+		KyberProbed *pk = &keys[of[i]];
+		int			at = fill[of[i]]++;
+
+		pk->rows[at] = r->rows[i];
+		pk->keyed[at] = r->hashes[i];
+		if (pk->hashes)
+			pk->hashes[at] = r->digests[i];
+		pk->keys[at] = r->keys[i];
+		if (nsort > 0)
+		{
+			memcpy(&pk->sort[at * nsort], &r->sort[i * nsort], sizeof(Datum) * nsort);
+			memcpy(&pk->sortnull[at * nsort], &r->sortnull[i * nsort], sizeof(bool) * nsort);
+		}
+		if (pk->sec_keys)
+			memcpy(&pk->sec_keys[at * nsec], &r->sec_keys[i * nsec], sizeof(char *) * nsec);
+	}
+	return true;
+}
 
 static bool
 fold_receive(TupleTableSlot *slot, DestReceiver *self)
@@ -10553,6 +10960,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		DeltaEval  *ev;
 		int			no_param;
 		bool		ran = false;
+		bool		qran = false;
+		Oid			batch_type = kyber_delta_batch_type(k->delta);
+		PlannedStmt *bstmt = NULL;
+		QueryDesc  *bqd = NULL;
+		int			bno_param = 0;
+		bool		bran = false;
+		int			qscans[KYBER_DELTA_MAX_SEC + 1] = {0};
+		int			bscans[KYBER_DELTA_MAX_SEC + 1] = {0};
+		bool		batch_run;
 		const AttrNumber *keyatts;
 		const Oid  *keytypes;
 		int			nkeys;
@@ -10740,6 +11156,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		}
 		qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
 		ExecutorStart(qd, EXEC_FLAG_REWIND);
+		/* What each executor's own plan scans of a table, which a capture counts across both, and so each's runs count without the other's. */
+		if (capture)
+			probe_scans(k->delta, driving, ndriving, qscans);
 		/* An executor a function starts reads what no plan names: counted under every probe. */
 		kyber_capture_count_starts(true);
 		no_param = list_length(stmt->paramExecTypes);
@@ -10761,8 +11180,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 			bool		answered = true;
 			List	   *extend = NIL;
 			List	   *extend_len = NIL;
-			RowHash		pending_others[lengthof(m->delta->others)];
+			RowHash    *pending_others = NULL;
 			int			npending = 0;
+			int			pending_bytes = 0;
 			double		member_cpu = one_member ? 0 : turn_ended > 0 ? turn_ended : worker_cpu_us();
 			instr_time	member_started;
 			int			j,
@@ -10884,10 +11304,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				sdest.cxt = cxt;
 				sdest.cap = Max(nprobed * 2, 16);
 				sdest.keys = palloc0(sizeof(KyberProbed) * sdest.cap);
+				sdest.max_keys = delta_cap(m);
+				kyber_keyset_init(&sdest.seen);
 				if (nprobed > 0)
 				{
 					memcpy(sdest.keys, keys, sizeof(KyberProbed) * nprobed);
 					sdest.nkeys = nprobed;
+					for (i = 0; i < nprobed; i++)
+						(void) kyber_keyset_add(&sdest.seen, sdest.keys[i].key);
 				}
 				sdest.ndrv_keys = nkeys;
 				for (kidx = 0; kidx < nkeys; kidx++)
@@ -10905,7 +11329,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					int			nskeys;
 					PlannedStmt *sstmt;
 					ParamListInfo sparams;
-					const AttrNumber *satts;
 					const Oid  *stypes;
 					int			snkeys;
 					QueryDesc  *sqd;
@@ -10921,21 +11344,29 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						answered = false;
 						break;
 					}
-					/* 1. Held rows whose secondary key matched any changed key (covers DELETE / unmatched UPDATE / LEFT JOIN NULLing). */
-					if (m->result->sec_keys != NULL)
+					/* A UNION ALL arm's key is the driving key: the probe for it reads every arm. */
+					if (kyber_delta_sec_arm(k->delta, s))
 					{
+						for (i = 0; i < nskeys && !sdest.overflow; i++)
+							(void) seckey_add_held(&sdest, skeys[i].key);
+						if (sdest.overflow)
+							answered = false;
+						continue;
+					}
+					/* 1. Held rows whose secondary key matched any changed key (covers DELETE / unmatched UPDATE / LEFT JOIN NULLing). */
+					if (m->result->sec_keys != NULL && nskeys > 0)
+					{
+						KyberKeySet changed;
+
+						kyber_keyset_init(&changed);
+						for (i = 0; i < nskeys; i++)
+							(void) kyber_keyset_add(&changed, skeys[i].key);
 						for (r = 0; r < m->result->nrows && !sdest.overflow; r++)
 						{
 							const char *hsk = m->result->sec_keys[r * nsec + s];
 
-							if (hsk == NULL)
-								continue;
-							for (i = 0; i < nskeys; i++)
-								if (strcmp(hsk, skeys[i].key) == 0)
-								{
-									(void) seckey_add_held(&sdest, m->result->keys[r]);
-									break;
-								}
+							if (hsk != NULL && kyber_keyset_has(&changed, hsk))
+								(void) seckey_add_held(&sdest, m->result->keys[r]);
 						}
 					}
 					if (sdest.overflow)
@@ -10951,7 +11382,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						answered = false;
 						break;
 					}
-					snkeys = kyber_delta_sec_key(k->delta, s, &satts, &stypes);
+					snkeys = kyber_delta_sec_params(k->delta, s, &stypes);
 					sparams = makeParamList(q->nptypes + snkeys);
 					sparams->numParams = q->nptypes + snkeys;
 					for (j = 0; j < q->nptypes; j++)
@@ -11014,13 +11445,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 								ExecutorRewind(sqd);
 							}
 							sran = true;
-							ExecutorRun(sqd, ForwardScanDirection, (uint64) DELTA_MAX_CHANGES + 1
+							ExecutorRun(sqd, ForwardScanDirection, (uint64) sdest.max_keys + 1
 #if PG_VERSION_NUM < 180000
 										,false
 #endif
 								);
 							MemoryContextSwitchTo(cxt);
-							if (sqd->estate->es_processed > (uint64) DELTA_MAX_CHANGES)
+							if (sqd->estate->es_processed > (uint64) sdest.max_keys)
 								sdest.overflow = true;
 							check_rerun_limit();
 							if (probe_invalidated(batch_invalidations, sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
@@ -11061,22 +11492,21 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 											seen_h = true;
 									if (!seen_h)
 									{
-										if (m->delta->nothers + npending >= lengthof(m->delta->others))
+										StringInfoData set;
+
+										initStringInfo(&set);
+										kyber_capture_snapshot(&set);
+										appendBinaryStringInfo(&set, others.data, others.len);
+										if (!extend_room(m->delta, pending_bytes, set.len))
 										{
 											sdest.overflow = true;
 											break;
 										}
-										else
-										{
-											StringInfoData set;
-
-											pending_others[npending++] = h;
-											initStringInfo(&set);
-											kyber_capture_snapshot(&set);
-											appendBinaryStringInfo(&set, others.data, others.len);
-											extend = lappend(extend, set.data);
-											extend_len = lappend_int(extend_len, set.len);
-										}
+										pending_others = pending_others ? repalloc(pending_others, sizeof(RowHash) * (npending + 1)) : palloc(sizeof(RowHash));
+										pending_others[npending++] = h;
+										pending_bytes += set.len;
+										extend = lappend(extend, set.data);
+										extend_len = lappend_int(extend_len, set.len);
 									}
 								}
 							}
@@ -11108,15 +11538,48 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				/* What an earlier turn did to them and no outcome took is not known to be so. */
 				kyber_groups_attempt(kyber_delta_maintain(k->delta), m->delta->groups);
 			}
-			for (i = 0; i < nprobed && answered; i++)
+			/* Many keys of one column go to one executor as an array, and each row it returns goes under its own key (group_probed). A group is probed or folded apart. */
+			batch_run = OidIsValid(batch_type) && !kyber_delta_grouped(k->delta) && nprobed >= PROBE_BATCH_MIN;
+			if (batch_run && bqd == NULL)
+			{
+				int			held_starts = kyber_capture_hold_starts();
+				int			before[KYBER_DELTA_MAX_SEC + 1];
+
+				bstmt = kyber_probe_batch_stmt(k->delta, k->plan, q->nptypes);
+				bno_param = list_length(bstmt->paramExecTypes);
+				bqd = CreateQueryDesc(bstmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
+				if (capture)
+					probe_scans(k->delta, driving, ndriving, before);
+				ExecutorStart(bqd, EXEC_FLAG_REWIND);
+				kyber_capture_release_starts(held_starts);
+				if (capture)
+				{
+					probe_scans(k->delta, driving, ndriving, bscans);
+					for (j = 0; j <= kyber_delta_nsec(k->delta); j++)
+						bscans[j] -= before[j];
+				}
+			}
+			for (i = 0; i < (batch_run ? 1 : nprobed) && answered; i++)
 			{
 				/* A group whose key is NULL in a column: GROUP BY's group of that column's NULLs, which no equality finds. */
 				uint32		nulls = kyber_delta_grouped(k->delta) ? kyber_key_nulls(keys[i].key) : 0;
 
-				for (j = 0; j < nkeys; j++)
+				if (batch_run)
 				{
-					params->params[m->nptypes + j].value = keys[i].values[j];
-					params->params[m->nptypes + j].isnull = (nulls & ((uint32) 1 << j)) != 0;
+					params->params[m->nptypes].ptype = batch_type;
+					params->params[m->nptypes].value = probe_key_array(keys, nprobed, keytypes[0]);
+					params->params[m->nptypes].isnull = false;
+				}
+				else
+				{
+					/* The first key column's slot, which a batch before gave the array's type; a statement of one group has none. */
+					if (nkeys > 0)
+						params->params[m->nptypes].ptype = keytypes[0];
+					for (j = 0; j < nkeys; j++)
+					{
+						params->params[m->nptypes + j].value = keys[i].values[j];
+						params->params[m->nptypes + j].isnull = (nulls & ((uint32) 1 << j)) != 0;
+					}
 				}
 				/* The probe's plan finds a key by equality: only kept states, and the fold that makes them, read such a group apart. */
 				if (nulls != 0 && kept == NULL)
@@ -11161,17 +11624,21 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 				}
 				else
 				{
-					if (ran)
+					QueryDesc  *rq = batch_run ? bqd : qd;
+					bool	   *rq_ran = batch_run ? &bran : &qran;
+
+					if (ran && capture)
+						kyber_capture_next_run();
+					if (*rq_ran)
 					{
-						if (capture)
-							kyber_capture_next_run();
-						MemoryContextSwitchTo(qd->estate->es_query_cxt);
-						(void) force_rescan(qd->planstate, &no_param);
+						MemoryContextSwitchTo(rq->estate->es_query_cxt);
+						(void) force_rescan(rq->planstate, batch_run ? &bno_param : &no_param);
 						MemoryContextSwitchTo(cxt);
-						ExecutorRewind(qd);
+						ExecutorRewind(rq);
 					}
 					ran = true;
-					ExecutorRun(qd, ForwardScanDirection, m->max_rows > 0 ? (uint64) m->max_rows + 1 : 0
+					*rq_ran = true;
+					ExecutorRun(rq, ForwardScanDirection, m->max_rows > 0 ? (uint64) m->max_rows + 1 : 0
 #if PG_VERSION_NUM < 180000
 								,false
 #endif
@@ -11194,7 +11661,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					break;
 				}
 				/* Past a limit, a key a probe cannot make, or the driving table read twice: a run says what is so. */
-				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) > 1))
+				if (dest.over || dest.result->seed_failed || (capture && kyber_capture_scans(driving, ndriving) - (batch_run ? qscans : bscans)[0] > 1))
 				{
 					answered = false;
 					break;
@@ -11208,18 +11675,29 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						const Oid  *srels;
 						int			nsrels = kyber_delta_sec_rels(k->delta, sc, &srels);
 
-						if (kyber_capture_scans(srels, nsrels) > 1)
+						if (kyber_capture_scans(srels, nsrels) - (batch_run ? qscans : bscans)[sc + 1] > 1)
 							kyber_delta_sec_unprobeable(k->delta, sc);
 					}
 				}
-				keys[i].nrows = dest.result->nrows;
-				keys[i].rows = dest.result->rows;
-				keys[i].keyed = dest.result->hashes;
-				keys[i].hashes = dest.result->digests;
-				keys[i].keys = dest.result->keys;
-				keys[i].sort = dest.result->sort;
-				keys[i].sortnull = dest.result->sortnull;
-				keys[i].sec_keys = dest.result->sec_keys;
+				if (batch_run)
+				{
+					if (!group_probed(keys, nprobed, dest.result, kyber_delta_nsort(k->delta), kyber_delta_nsec(k->delta)))
+					{
+						answered = false;
+						break;
+					}
+				}
+				else
+				{
+					keys[i].nrows = dest.result->nrows;
+					keys[i].rows = dest.result->rows;
+					keys[i].keyed = dest.result->hashes;
+					keys[i].hashes = dest.result->digests;
+					keys[i].keys = dest.result->keys;
+					keys[i].sort = dest.result->sort;
+					keys[i].sortnull = dest.result->sortnull;
+					keys[i].sec_keys = dest.result->sec_keys;
+				}
 				/* What it read beside the driving table: a later change there must reach this query, as it does what its last run read. */
 				if (capture && !using_core_ring)
 				{
@@ -11240,16 +11718,18 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 						{
 							StringInfoData set;
 
-							/* A read set that would grow past this many reads is made again by a run. */
-							if (m->delta->nothers + npending >= lengthof(m->delta->others))
+							initStringInfo(&set);
+							kyber_capture_snapshot(&set);
+							appendBinaryStringInfo(&set, others.data, others.len);
+							/* A read set that would grow past its room is made again by a run. */
+							if (!extend_room(m->delta, pending_bytes, set.len))
 							{
 								answered = false;
 								break;
 							}
+							pending_others = pending_others ? repalloc(pending_others, sizeof(RowHash) * (npending + 1)) : palloc(sizeof(RowHash));
 							pending_others[npending++] = h;
-							initStringInfo(&set);
-							kyber_capture_snapshot(&set);
-							appendBinaryStringInfo(&set, others.data, others.len);
+							pending_bytes += set.len;
 							extend = lappend(extend, set.data);
 							extend_len = lappend_int(extend_len, set.len);
 						}
@@ -11288,7 +11768,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					forboth(cc, extend, ec, extend_len)
 						kyber_decoder_extend(dctx, m->id, lfirst(cc), lfirst_int(ec));
 					for (j = 0; j < npending; j++)
-						m->delta->others[m->delta->nothers++] = pending_others[j];
+						delta_add_other(m->delta, pending_others[j]);
+					m->delta->extended += pending_bytes;
 				}
 			}
 			turns[nturns].q = m;
@@ -11318,6 +11799,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		ExecutorFinish(qd);
 		ExecutorEnd(qd);
 		FreeQueryDesc(qd);
+		if (bqd)
+		{
+			ExecutorFinish(bqd);
+			ExecutorEnd(bqd);
+			FreeQueryDesc(bqd);
+		}
 		kyber_delta_eval_end(ev);
 		ReleaseCachedPlan(cplan, CurrentResourceOwner);
 		/* What each query's turn took, with its share of what the batch's probes shared: a probe is held to kyber.rerun_max_share as a run is, when its outcome is written (delta_finish). */
@@ -11530,6 +12017,2038 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
 	return n;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * Live feeds: a statement's rows as keyed changes, loaded as the client asks, with no result held
+ *
+ * A feed is a statement the delta path can probe, one table's rows each a function of its own row,
+ * whose worker holds none of its rows. Its client loads them in its key's index order, a read at a
+ * time, and from then on gets, for each key a commit names within what it has loaded, that key's row
+ * as the statement's own plan returns it, or none. What is loaded is a prefix of the keys, cut into
+ * chunks at the reads' last keys: chunk j holds the keys after bound j - 1 and at or before bound j,
+ * and once a read reaches the end one more chunk holds every key after the last bound.
+ *
+ * A feed's turn works out, at its batch's snapshot and in this order: its changes, its reads, and
+ * its checks, and writes them in that order. Snapshots are taken one after another and each shows
+ * every commit the one before it showed, so where a read lands in the stream is where its snapshot
+ * falls among the changes: a change written before it, its rows replace, and one written after it
+ * applies to them. The client never compares snapshots, and no position in the WAL cuts anything.
+ *
+ * Its rows are what Postgres returned: a read's for the statement over a range of keys, a change's
+ * for the statement and one key, as a probe's are. What the client holds is built from them as the
+ * delta path builds a result, so runs check it: a check runs the statement over one chunk and sends
+ * the count and the XOR of the rows' digest hashes, which the client holds its chunk against. The
+ * first kyber.delta_probation changes check their chunks in their own turn; after that a chunk a
+ * change reached is checked a check period later, and each check turn takes chunks in rounds besides.
+ * A client that finds a difference says so (kyber.feed_mismatch), and the statement leaves the path.
+ */
+
+/* What a check turn gives the chunks it takes in rounds, in ms. */
+#define FEED_ROUNDS_MS 5
+/* The most a body of changes holds with no kyber.max_result_bytes. */
+#define FEED_BODY_BYTES (8 * 1024 * 1024)
+
+/* Whether this batch's catch-up decoded every commit its snapshot shows: a feed's turn waits for one that did. */
+static bool feed_caught_up = false;
+
+static int
+feed_chunks(FeedQuery *f)
+{
+	return f->nbounds + (f->all ? 1 : 0);
+}
+
+static bool
+feed_loaded(FeedQuery *f)
+{
+	return f->nbounds > 0 || f->all;
+}
+
+/* A place in a feed's order: its sort values, none in its key's order, then its key's columns in the order of their numbers. */
+typedef struct FeedPos
+{
+	Datum		sort[INDEX_MAX_KEYS];
+	bool		nulls[INDEX_MAX_KEYS];
+	Datum		key[INDEX_MAX_KEYS];
+} FeedPos;
+
+/* A bound's text read back into a place, in current memory: false where it is not one. */
+static bool
+feed_pos_read(FeedQuery *f, const char *text, FeedPos *pos)
+{
+	if (f->nsort > 0)
+		return kyber_delta_pos_read(f->plan, text, pos->sort, pos->nulls, pos->key);
+	return kyber_delta_decode_key(f->plan, text, pos->key);
+}
+
+/* A row's place as a bound's text: its key alone in its key's order. */
+static char *
+feed_pos_text(FeedQuery *f, const Datum *sort, const bool *nulls, const char *key)
+{
+	if (f->nsort > 0)
+		return kyber_delta_pos_text(f->plan, sort, nulls, key);
+	return pstrdup(key);
+}
+
+/* A place against a chunk's bound. */
+static int
+feed_bound_cmp(FeedQuery *f, const Datum *sort, const bool *nulls, const Datum *key, int b)
+{
+	return kyber_delta_pos_cmp(f->plan, sort, nulls, key, &f->boundsort[b * f->nsort], &f->boundnull[b * f->nsort], &f->boundvals[b * f->nkeys]);
+}
+
+/* The chunk a place falls in; -1 past what is loaded. */
+static int
+feed_chunk_of(FeedQuery *f, const Datum *sort, const bool *nulls, const Datum *key)
+{
+	int			lo = 0;
+	int			hi = f->nbounds;
+
+	while (lo < hi)
+	{
+		int			mid = (lo + hi) / 2;
+
+		if (feed_bound_cmp(f, sort, nulls, key, mid) <= 0)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	if (lo < f->nbounds)
+		return lo;
+	return f->all ? f->nbounds : -1;
+}
+
+/* The chunk the feed's client holds this key in, or -1: only a feed in its statement's order keeps them. */
+static int
+feed_held_chunk(FeedQuery *f, const char *key)
+{
+	FeedKey    *k;
+
+	if (f->held == NULL)
+		return -1;
+	k = feedkeys_lookup(f->held, kyber_delta_key_hash(key));
+	return k ? k->chunk : -1;
+}
+
+/* A key its client comes to hold in a chunk, or lets go of (-1), once the body that says so is queued. */
+typedef struct FeedHeld
+{
+	uint64		key;
+	int			chunk;
+} FeedHeld;
+
+static FeedHeld *
+feed_held_change(const char *key, int chunk)
+{
+	FeedHeld   *h = palloc(sizeof(FeedHeld));
+
+	h->key = kyber_delta_key_hash(key);
+	h->chunk = chunk;
+	return h;
+}
+
+static void
+feed_held_apply(LiveQuery *q, List *held)
+{
+	FeedQuery  *f = q->feed;
+	ListCell   *lc;
+
+	if (held == NIL)
+		return;
+	if (f->held == NULL)
+		f->held = feedkeys_create(q->cxt, 32, NULL);
+	foreach(lc, held)
+	{
+		FeedHeld   *h = lfirst(lc);
+
+		if (h->chunk < 0)
+			(void) feedkeys_delete(f->held, h->key);
+		else
+		{
+			bool		found;
+			FeedKey    *k = feedkeys_insert(f->held, h->key, &found);
+
+			k->chunk = h->chunk;
+		}
+	}
+}
+
+/* Whether decoding can say a tuple's place is past what is loaded. */
+static bool
+feed_tuple_far(FeedQuery *f, HeapTuple t, TupleDesc desc)
+{
+	FeedPos		pos;
+
+	return kyber_delta_tuple_sort_values(f->plan, t, desc, pos.sort, pos.nulls) &&
+		kyber_delta_tuple_key_values(f->plan, t, desc, pos.key) &&
+		feed_chunk_of(f, pos.sort, pos.nulls, pos.key) < 0;
+}
+
+/* Whether the feed's client may hold a tuple's row: it does, or its key cannot be made here. */
+static bool
+feed_tuple_held(FeedQuery *f, HeapTuple t, TupleDesc desc)
+{
+	StringInfoData key;
+	bool		held;
+
+	if (t == NULL)
+		return false;
+	initStringInfo(&key);
+	held = !kyber_delta_tuple_key(f->plan, -1, t, &key) || feed_held_chunk(f, key.data) >= 0;
+	pfree(key.data);
+	return held;
+}
+
+/* Whether a tuple's key is one a change the feed holds, not yet probed, names. */
+static bool
+feed_tuple_pending(FeedQuery *f, HeapTuple t)
+{
+	StringInfoData key;
+	bool		pending;
+
+	if (t == NULL || f->pending == NULL || f->pending->members == 0)
+		return false;
+	initStringInfo(&key);
+	pending = !kyber_delta_tuple_key(f->plan, -1, t, &key) || feedkeys_lookup(f->pending, kyber_delta_key_hash(key.data)) != NULL;
+	pfree(key.data);
+	return pending;
+}
+
+/*
+ * A tuple's key's hash, false where it cannot be made. Making it runs the key's types' send functions,
+ * which can raise as a change is decoded, as feed_reaches says: such an error is let go, and a later
+ * change to that row fails there too, where it counts as reaching what is loaded.
+ */
+static bool
+feed_tuple_key_hash(FeedQuery *f, HeapTuple t, uint64 *hash)
+{
+	MemoryContext old = CurrentMemoryContext;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
+	volatile bool made = false;
+
+	PG_TRY();
+	{
+		StringInfoData key;
+
+		initStringInfo(&key);
+		if (kyber_delta_tuple_key(f->plan, -1, t, &key))
+		{
+			*hash = kyber_delta_key_hash(key.data);
+			made = true;
+		}
+		pfree(key.data);
+	}
+	PG_CATCH();
+	{
+		int			code = geterrcode();
+
+		MemoryContextSwitchTo(old);
+		if (!kyber_value_fault(code))
+			PG_RE_THROW();
+		FlushErrorState();
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
+		made = false;
+	}
+	PG_END_TRY();
+	return made;
+}
+
+/* A change the feed holds names these keys, in its statement's order: until a turn probes it, a later change to them reaches what is loaded. */
+static void
+feed_note_pending(LiveQuery *q, KyberChange *change)
+{
+	FeedQuery  *f = q->feed;
+	HeapTuple	tuples[2] = {change->newt, change->oldt};
+	int			i;
+
+	if (f->nsort == 0)
+		return;
+	if (f->pending == NULL)
+		f->pending = feedkeys_create(q->cxt, 32, NULL);
+	for (i = 0; i < 2; i++)
+	{
+		uint64		hash;
+		bool		found;
+
+		if (tuples[i] != NULL && feed_tuple_key_hash(f, tuples[i], &hash))
+			(void) feedkeys_insert(f->pending, hash, &found);
+	}
+}
+
+static void
+feed_add_bound(LiveQuery *q, const char *text)
+{
+	FeedQuery  *f = q->feed;
+	MemoryContext old = MemoryContextSwitchTo(q->cxt);
+	FeedPos		pos;
+	int			k;
+
+	if (!feed_pos_read(f, text, &pos))
+		elog(ERROR, "kyber: a feed's bound could not be read back");
+	if (f->nbounds == f->room)
+	{
+		f->room = Max(16, f->room * 2);
+		f->bounds = f->bounds ? repalloc(f->bounds, sizeof(char *) * f->room) : palloc(sizeof(char *) * f->room);
+		f->boundvals = f->boundvals ? repalloc(f->boundvals, sizeof(Datum) * f->room * f->nkeys) : palloc(sizeof(Datum) * f->room * f->nkeys);
+		if (f->nsort > 0)
+		{
+			f->boundsort = f->boundsort ? repalloc(f->boundsort, sizeof(Datum) * f->room * f->nsort) : palloc(sizeof(Datum) * f->room * f->nsort);
+			f->boundnull = f->boundnull ? repalloc(f->boundnull, sizeof(bool) * f->room * f->nsort) : palloc(sizeof(bool) * f->room * f->nsort);
+		}
+	}
+	f->bounds[f->nbounds] = pstrdup(text);
+	for (k = 0; k < f->nkeys; k++)
+		f->boundvals[f->nbounds * f->nkeys + k] = datumCopy(pos.key[k], f->keybyval[k], f->keylen[k]);
+	for (k = 0; k < f->nsort; k++)
+	{
+		f->boundnull[f->nbounds * f->nsort + k] = pos.nulls[k];
+		f->boundsort[f->nbounds * f->nsort + k] = pos.nulls[k] ? (Datum) 0 : datumCopy(pos.sort[k], f->sortbyval[k], f->sortlen[k]);
+		if (!pos.nulls[k] && f->sortlen[k] == -1 && VARSIZE_ANY(DatumGetPointer(pos.sort[k])) > KYBER_DECODE_SORT_BYTES)
+			f->wide = true;
+	}
+	f->nbounds++;
+	MemoryContextSwitchTo(old);
+}
+
+/* Nothing loaded: every chunk goes. */
+static void
+feed_clear(FeedQuery *f)
+{
+	int			i;
+	int			k;
+
+	for (i = 0; i < f->nbounds; i++)
+	{
+		pfree(f->bounds[i]);
+		for (k = 0; k < f->nkeys; k++)
+			if (!f->keybyval[k])
+				pfree(DatumGetPointer(f->boundvals[i * f->nkeys + k]));
+		for (k = 0; k < f->nsort; k++)
+			if (!f->sortbyval[k] && !f->boundnull[i * f->nsort + k])
+				pfree(DatumGetPointer(f->boundsort[i * f->nsort + k]));
+	}
+	if (f->held)
+		feedkeys_reset(f->held);
+	if (f->pending)
+		feedkeys_reset(f->pending);
+	f->wide = false;
+	f->nbounds = 0;
+	f->all = false;
+	bms_free(f->to_check);
+	f->to_check = NULL;
+	f->next_round = 0;
+	f->sweeping = false;
+	f->changed = false;
+	f->near = 0;
+	f->loaded_rows = 0;
+	f->dropping = false;
+	list_free(f->refill_xids);
+	f->refill_xids = NIL;
+}
+
+/* Of the commits whose changes a feed let go, keeps those the snapshot does not show: only they are owed a read whole again. */
+static void
+feed_keep_owed(LiveQuery *q, Snapshot snap)
+{
+	FeedQuery  *f = q->feed;
+	List	   *owed = NIL;
+	MemoryContext old = MemoryContextSwitchTo(q->cxt);
+	ListCell   *lc;
+
+	foreach(lc, f->refill_xids)
+		if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+			owed = lappend_int(owed, lfirst_int(lc));
+	MemoryContextSwitchTo(old);
+	list_free(f->refill_xids);
+	f->refill_xids = owed;
+}
+
+/* About how many rows its client holds: exactly, in its statement's order. */
+static int64
+feed_rows(FeedQuery *f)
+{
+	return f->held ? (int64) f->held->members : f->loaded_rows;
+}
+
+/*
+ * Whether every read from now on shows this commit: it has left the transactions in progress, and the
+ * open batch's snapshot, taken before the decoding that found it, shows it too, or the feed has no read
+ * waiting for this batch to run (requests are taken between batches). A change outside what is loaded may
+ * be let go only then: a read that loads its key later shows it, where one whose snapshot did not would
+ * leave it unapplied.
+ */
+static bool
+feed_settled(LiveQuery *q, TransactionId xid)
+{
+	if (TransactionIdIsInProgress(xid))
+		return false;
+	return !(batch_open && q->feed->reads != NIL && XidInMVCCSnapshot(xid, batch_snapshot));
+}
+
+/* Whether a change may reach what is loaded, as decoding tells it. */
+static bool
+feed_reaches_as_told(FeedQuery *f, KyberChange *change, TupleDesc desc)
+{
+	Datum		v[INDEX_MAX_KEYS];
+
+	if (change->newt == NULL && change->oldt == NULL)
+		return true;
+	/* In its key's order, a row's place is its key's. */
+	if (f->nsort == 0)
+		return (change->newt != NULL && !(kyber_delta_tuple_key_values(f->plan, change->newt, desc, v) && feed_chunk_of(f, NULL, NULL, v) < 0)) ||
+			(change->oldt != NULL && !(kyber_delta_tuple_key_values(f->plan, change->oldt, desc, v) && feed_chunk_of(f, NULL, NULL, v) < 0));
+	/* In its statement's order a row's place moves with its values: a change reaches what is loaded where the row's new place is in it, or its client holds the row. */
+	return (change->newt != NULL && (f->wide || !feed_tuple_far(f, change->newt, desc))) ||
+		feed_tuple_held(f, change->newt, desc) || feed_tuple_held(f, change->oldt, desc) ||
+		feed_tuple_pending(f, change->newt) || feed_tuple_pending(f, change->oldt);
+}
+
+/*
+ * Whether a change may reach what is loaded. Comparing and sending its values runs their types'
+ * functions as it is decoded, where an error ends the worker: an enum's label renamed in the writing
+ * transaction no longer reads. Such an error stops here and the change counts as reaching what is
+ * loaded, as a term's does (decoder.c, in_some_range), so that its probe says what is so; every other
+ * error is passed on. The functions are a built-in type's or an enum's, in C, holding no more than a
+ * catalog read's pins and locks, which the replayed transaction's abort gives back.
+ */
+static bool
+feed_reaches(FeedQuery *f, KyberChange *change, TupleDesc desc)
+{
+	MemoryContext old = CurrentMemoryContext;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
+	volatile bool reaches = true;
+
+	PG_TRY();
+	{
+#ifdef KYBER_FAULTS
+		if (feed_faults_left > 0)
+		{
+			feed_faults_left--;
+			ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION), errmsg("kyber: a live feed's value raised on purpose (kyber.feed_faults)")));
+		}
+#endif
+		reaches = feed_reaches_as_told(f, change, desc);
+	}
+	PG_CATCH();
+	{
+		int			code = geterrcode();
+
+		MemoryContextSwitchTo(old);
+		if (!kyber_value_fault(code))
+			PG_RE_THROW();
+		FlushErrorState();
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
+		reaches = true;
+	}
+	PG_END_TRY();
+	return reaches;
+}
+
+/* A change to a feed's table, handed over by decoding. False sends the feed to read again what it has loaded. */
+static bool
+feed_note(LiveQuery *q, KyberChange *change, TupleDesc desc)
+{
+	FeedQuery  *f = q->feed;
+	bool		keep;
+	MemoryContext old;
+
+	if (!f->ready || q->delta == NULL)
+		return true;
+	if (q->delta->rerun)
+		return false;
+	if (snapshot_shows(q, change->xid))
+		return true;
+	if (!kyber_delta_desc_ok(f->plan, desc))
+		return false;
+	keep = feed_reaches(f, change, desc);
+	if (!keep && feed_settled(q, change->xid))
+		return true;
+	/*
+	 * Past twice as many changes as rows its client holds, or the memory changes may take, a read of
+	 * what is loaded costs less than their probes: they are let go, and the first turn whose snapshot
+	 * shows their commit reads what is loaded whole again. The commit is answered for by that turn.
+	 */
+	if (f->dropping || (keep && ++f->near > Max(FEED_REFILL_MIN, 2 * feed_rows(f))) || kyber_change_bytes() > DELTA_MAX_BYTES)
+	{
+		f->dropping = true;
+		if (f->refill_xids == NIL || (TransactionId) llast_int(f->refill_xids) != change->xid)
+		{
+			old = MemoryContextSwitchTo(q->cxt);
+			f->refill_xids = lappend_int(f->refill_xids, (int) change->xid);
+			MemoryContextSwitchTo(old);
+		}
+		f->last_kept = change->xid;
+		return true;
+	}
+	old = MemoryContextSwitchTo(delta_cxt);
+	q->delta->changes = lappend(q->delta->changes, change);
+	MemoryContextSwitchTo(old);
+	change->refs++;
+	f->last_kept = change->xid;
+	feed_note_pending(q, change);
+	return true;
+}
+
+/* Writes a body to every subscription of a feed, which waits for room as a first result does when `first`. False when one had no room. */
+static bool
+feed_deliver(LiveQuery *q, const char *body, bool first)
+{
+	SharedBody	one = NO_SHARED_BODY;
+	bool		all = true;
+	ListCell   *lc;
+
+	foreach(lc, q->members)
+	{
+		Sub		   *s = lfirst(lc);
+		KyberQueued queued = deliver(s, body, NULL, first, &one);
+
+		if (queued == KYBER_TOO_BIG)
+			refuse_too_big(s, strlen(body));
+		else if (queued == KYBER_NO_ROOM)
+			all = false;
+	}
+	release_body(&one);
+	return all;
+}
+
+/* The statement's own executor over a range of keys, or for one key a probe runs: its rows, each with its key. */
+typedef struct FeedExec
+{
+	PlannedStmt *stmt;
+	QueryDesc  *qd;
+	ParamListInfo params;
+	RowsDest	dest;
+	int			base;			/* the statement's own parameters */
+	bool		ran;
+	int			no_param;
+} FeedExec;
+
+/* An executor for the feed's probe, a key's columns its parameters after the statement's own, or for a range of its order (kyber_range_stmt). */
+static void
+feed_exec_begin(FeedExec *e, LiveQuery *q, PlannedStmt *stmt, bool range, MemoryContext cxt)
+{
+	FeedQuery  *f = q->feed;
+	const AttrNumber *keyatts;
+	const Oid  *keytypes;
+	int			nkeys = kyber_delta_key(f->plan, &keyatts, &keytypes);
+	int			width = f->nsort + nkeys;
+	int			nextra = range ? 2 * width + 1 : nkeys;
+	int			i;
+
+	memset(e, 0, sizeof(*e));
+	e->stmt = stmt;
+	e->base = q->nptypes;
+	e->params = makeParamList(q->nptypes + nextra);
+	e->params->numParams = q->nptypes + nextra;
+	for (i = 0; i < q->nptypes; i++)
+	{
+		Oid			input,
+					ioparam;
+
+		e->params->params[i].ptype = q->ptypes[i];
+		e->params->params[i].pflags = PARAM_FLAG_CONST;
+		e->params->params[i].isnull = q->params[i] == NULL;
+		e->params->params[i].value = (Datum) 0;
+		if (q->params[i])
+		{
+			getTypeInputInfo(q->ptypes[i], &input, &ioparam);
+			e->params->params[i].value = OidInputFunctionCall(input, q->params[i], ioparam, -1);
+		}
+	}
+	/* The extra parameters: a key's columns, by the order of their numbers; or for a range, two places, each its sort values and its key's columns, and a limit. */
+	for (i = 0; i < nextra; i++)
+	{
+		Oid			type = INT8OID;
+
+		if (!range)
+			type = keytypes[i];
+		else if (i < 2 * width && i % width < f->nsort)
+		{
+			int16		len;
+			bool		byval;
+
+			kyber_delta_sort_type(f->plan, i % width, &type, &len, &byval);
+		}
+		else if (i < 2 * width)
+			type = keytypes[i % width - f->nsort];
+
+		e->params->params[q->nptypes + i].ptype = type;
+		e->params->params[q->nptypes + i].pflags = PARAM_FLAG_CONST;
+		e->params->params[q->nptypes + i].isnull = true;
+		e->params->params[q->nptypes + i].value = (Datum) 0;
+	}
+	e->dest.pub.receiveSlot = rows_receive;
+	e->dest.pub.rStartup = rows_startup;
+	e->dest.pub.rShutdown = rows_shutdown;
+	e->dest.pub.rDestroy = rows_noop;
+	e->dest.pub.mydest = DestTuplestore;
+	e->dest.keep = cxt;
+	e->dest.row = row_cxt;
+	e->dest.seed = f->plan;
+	e->dest.has_visible_ncols = true;
+	e->dest.visible_ncols = kyber_delta_visible_ncols(f->plan);
+	e->dest.max_bytes = (Size) q->max_bytes;
+	e->qd = CreateQueryDesc(stmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &e->dest.pub, e->params, NULL, 0);
+	ExecutorStart(e->qd, EXEC_FLAG_REWIND);
+	/* An executor a function starts reads what no plan names, which a feed's read set does not hold. */
+	kyber_capture_count_starts(true);
+	e->no_param = list_length(stmt->paramExecTypes);
+}
+
+/* One more run on the executor, its parameters set: what it returned is in e->dest.result. */
+static void
+feed_exec_run(FeedExec *e, uint64 count, MemoryContext cxt)
+{
+	if (e->ran)
+	{
+		MemoryContextSwitchTo(e->qd->estate->es_query_cxt);
+		(void) force_rescan(e->qd->planstate, &e->no_param);
+		MemoryContextSwitchTo(cxt);
+		ExecutorRewind(e->qd);
+	}
+	e->ran = true;
+	ExecutorRun(e->qd, ForwardScanDirection, count
+#if PG_VERSION_NUM < 180000
+				,false
+#endif
+		);
+	MemoryContextSwitchTo(cxt);
+	check_rerun_limit();
+	if (kyber_capture_starts() > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a live feed's statement reads only its table, and a function it calls read through a query of its own")));
+	if (e->dest.result && e->dest.result->seed_failed)
+		elog(ERROR, "kyber: a feed's row has a key it cannot make");
+}
+
+static void
+feed_exec_end(FeedExec *e)
+{
+	kyber_capture_count_starts(false);
+	ExecutorFinish(e->qd);
+	ExecutorEnd(e->qd);
+	FreeQueryDesc(e->qd);
+	e->qd = NULL;
+}
+
+/* Sets one key's columns as the parameters from `at` on. */
+static void
+feed_set_key(FeedExec *e, int at, int nkeys, const Datum *values)
+{
+	int			k;
+
+	for (k = 0; k < nkeys; k++)
+	{
+		e->params->params[e->base + at + k].isnull = false;
+		e->params->params[e->base + at + k].value = values[k];
+	}
+}
+
+/* Sets a place, its sort values and then its key, as the parameters from `at` on. */
+static void
+feed_set_pos(FeedExec *e, FeedQuery *f, int at, const Datum *sort, const bool *nulls, const Datum *key)
+{
+	int			k;
+
+	for (k = 0; k < f->nsort; k++)
+	{
+		e->params->params[e->base + at + k].isnull = nulls[k];
+		e->params->params[e->base + at + k].value = nulls[k] ? (Datum) 0 : sort[k];
+	}
+	feed_set_key(e, at + f->nsort, f->nkeys, key);
+}
+
+/* Sets a chunk's bound as the parameters from `at` on. */
+static void
+feed_set_bound(FeedExec *e, FeedQuery *f, int at, int b)
+{
+	feed_set_pos(e, f, at, &f->boundsort[b * f->nsort], &f->boundnull[b * f->nsort], &f->boundvals[b * f->nkeys]);
+}
+
+/* A key a turn's changes named, probed: its row within what is loaded, or NULL where it goes, its place, and the chunk its client holds it in, in the statement's order. */
+typedef struct FeedChange
+{
+	char	   *key;
+	char	   *row;
+	char	   *after;			/* the key of the row before it in its chunk, NULL for the first */
+	int			chunk;
+	int			was;
+	Datum	   *sort;
+	bool	   *nulls;
+	Datum	   *keyvals;
+} FeedChange;
+
+/* Two changed rows, by their places. */
+static int
+feed_change_cmp(const void *a, const void *b, void *arg)
+{
+	FeedQuery  *f = arg;
+	const FeedChange *x = *(FeedChange *const *) a;
+	const FeedChange *y = *(FeedChange *const *) b;
+
+	return kyber_delta_pos_cmp(f->plan, x->sort, x->nulls, x->keyvals, y->sort, y->nulls, y->keyvals);
+}
+
+/*
+ * A row with its key and chunk, for a body: `[chunk,"key",row]`, the row null for none. A change's row
+ * also says where it goes, `[chunk,"key",row,after]`: the key of the row before it in its chunk, or
+ * null for the chunk's first. A read's rows come in their order, and need none.
+ */
+static void
+feed_row_json(StringInfo s, int chunk, const char *key, const char *row, bool first, bool placed, const char *after)
+{
+	if (!first)
+		appendStringInfoChar(s, ',');
+	appendStringInfoChar(s, '[');
+	kyber_append_int(s, chunk);
+	appendStringInfoChar(s, ',');
+	escape_json(s, key);
+	appendStringInfoChar(s, ',');
+	appendStringInfoString(s, row ? row : "null");
+	if (placed)
+	{
+		appendStringInfoChar(s, ',');
+		if (after)
+			escape_json(s, after);
+		else
+			appendStringInfoString(s, "null");
+	}
+	appendStringInfoChar(s, ']');
+}
+
+/* Sets the batch's snapshot as the feed's: a commit it shows that decoding hands over later was in what this turn returned. */
+static void
+feed_as_of(LiveQuery *q, Snapshot snap)
+{
+	MemoryContext o = MemoryContextSwitchTo(q->cxt);
+
+	q->xmin = full_xid(snap->xmin);
+	q->xmax = full_xid(snap->xmax);
+	if (q->xip)
+		pfree(q->xip);
+	q->nxip = snap->xcnt;
+	q->xip = palloc(sizeof(TransactionId) * Max(snap->xcnt, 1));
+	/* A snapshot with nothing in progress may have no array at all. */
+	if (snap->xcnt > 0)
+		memcpy(q->xip, snap->xip, sizeof(TransactionId) * snap->xcnt);
+	MemoryContextSwitchTo(o);
+}
+
+/*
+ * The feed's statement classified, its kept plan made and its read set registered, at the batch's
+ * snapshot: the driving table whole, so that every change to it reaches the feed, which lets go of
+ * those past what is loaded; and every relation the plan depends on, whose DDL reaches it as a run's.
+ * Returns false where the feed failed, with the reason; a query left to try again stays dirty.
+ */
+static bool
+feed_setup(LiveQuery *q, Snapshot snap, MemoryContext batch)
+{
+	FeedQuery  *f = q->feed;
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	bool		was_read_only = XactReadOnly;
+	char	   *volatile refusal = NULL;
+	volatile int refusal_code = ERRCODE_FEATURE_NOT_SUPPORTED;
+	volatile bool blocked = false;
+	List	   *depends = NIL;
+
+	XactReadOnly = true;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(batch);
+	PG_TRY();
+	{
+		Oid			save_user;
+		int			save_sec;
+		VarParams	vp = {NULL, 0};
+		SPIPrepareOptions opts;
+		SPIPlanPtr	fresh;
+		CachedPlan *cplan;
+		PlannedStmt *stmt;
+		DeltaPlan  *plan;
+		FeedPlan   *shared;
+		const char *why;
+		const Oid  *driving;
+		int			ndriving;
+		ListCell   *lc;
+		int			i;
+
+		rerun_query = q;
+		rerun_started = GetCurrentTimestamp();
+		if (in_recovery || dctx == NULL)
+		{
+			refusal = "a live feed runs on the primary, whose worker decodes the WAL itself";
+			elog(ERROR, "kyber: refused");
+		}
+		enter_role(q, &save_user, &save_sec);
+		apply_settings(q);
+		arm_rerun_limits(q);
+		kyber_capture_begin();
+		kyber_capture_reset();
+		memset(&opts, 0, sizeof(opts));
+		opts.parserSetup = varparams_setup;
+		opts.parserSetupArg = &vp;
+		opts.parseMode = RAW_PARSE_DEFAULT;
+		vp.types = MemoryContextAllocZero(batch, sizeof(Oid));
+		vp.n = 0;
+		fresh = SPI_prepare_extended(q->query, &opts);
+		if (fresh == NULL)
+			elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
+		refuse_but_one_select(fresh);
+		if (vp.n != q->nparams)
+			ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
+		for (i = 0; i < vp.n; i++)
+		{
+			if (vp.types[i] == UNKNOWNOID || !OidIsValid(vp.types[i]))
+				ereport(ERROR, (errmsg("could not determine the type of parameter $%d", i + 1)));
+			if (q->params[i] && kyber_value_reads_clock(vp.types[i], q->params[i]))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("The query's parameter $%d is '%s', which Postgres reads as a time each time it binds it, so no commit can say when its result changes", i + 1, q->params[i])));
+		}
+		keep_types(q, vp.n, vp.types, fresh);
+		SPI_freeplan(fresh);
+		if (!kept_verified(q->kept))
+			verify_kept_types(q, batch, invalidations);
+		prepare_kept_plan(q);
+		cplan = SPI_plan_get_cached_plan(q->kept->plan);
+		if (cplan == NULL)
+			elog(ERROR, "kyber: the statement has no plan");
+		if (off_the_path(q))
+		{
+			refusal = "a check found a result the delta path built for this statement wrong, so it stays on runs while the server is up, and a live feed is the delta path's";
+			ReleaseCachedPlan(cplan, CurrentResourceOwner);
+			elog(ERROR, "kyber: refused");
+		}
+		/* One classification for every feed of the kept plan, made again once it stops being the plan's. */
+		{
+			KeptPlan   *k = q->kept;
+
+			if (k->feed == NULL || !kyber_delta_tie(k->feed->plan, k->plan))
+			{
+				DeltaPlan  *fresh = kyber_delta_classify(k->plan, worker_cxt);
+
+				if (k->feed)
+					feed_plan_release(k->feed);
+				k->feed = NULL;
+				if (fresh)
+				{
+					k->feed = MemoryContextAlloc(worker_cxt, sizeof(FeedPlan));
+					k->feed->plan = fresh;
+					k->feed->refs = 1;
+					count_delta_plan(fresh);
+				}
+			}
+			shared = k->feed;
+			plan = shared ? shared->plan : NULL;
+		}
+		if (plan == NULL)
+		{
+			refusal = "a live feed's statement is one SELECT whose rows are each a function of one row of one table, as the delta path takes them: no aggregate, window function, DISTINCT, GROUP BY, set operation, WITH query, LIMIT, OFFSET or volatile function, the table's replica identity key among its columns, or a table it reads beside that one";
+			ReleaseCachedPlan(cplan, CurrentResourceOwner);
+			elog(ERROR, "kyber: refused");
+		}
+		why = kyber_delta_feed_refusal(plan);
+		if (why == NULL)
+		{
+			stmt = kyber_probe_stmt(plan, q->kept->plan, q->nptypes);
+			ndriving = kyber_delta_driving(plan, &driving);
+			/* One table, through views and a partitioned table's partitions: anything else the plan names could change a row no change of that table names. */
+			foreach(lc, stmt->relationOids)
+			{
+				Oid			relid = lfirst_oid(lc);
+				char		kind = get_rel_relkind(relid);
+				bool		mine = relid == kyber_delta_relid(plan) || kind == RELKIND_VIEW;
+
+				for (i = 0; !mine && i < ndriving; i++)
+					mine = driving[i] == relid;
+				if (!mine)
+					why = "a live feed's statement reads one table: another it reads, in a join, a subquery or a policy, could change rows no change of that table names";
+				depends = lappend_oid(depends, relid);
+			}
+			if (why == NULL && !kyber_plan_shares_a_run(stmt) && !kyber_plan_probes_alone(stmt))
+				why = "a live feed's statement must serve several keys on one executor";
+			if (why == NULL && kyber_delta_nsort(plan) > INDEX_MAX_KEYS)
+				why = "a live feed's ORDER BY has at most 32 items";
+			if (why == NULL)
+				why = kyber_delta_ready_order(plan);
+		}
+		if (why != NULL)
+		{
+			refusal = (char *) why;
+			ReleaseCachedPlan(cplan, CurrentResourceOwner);
+			elog(ERROR, "kyber: refused");
+		}
+		kyber_delta_ready_keycmp(plan);
+		{
+			const AttrNumber *keyatts;
+			const Oid  *keytypes;
+
+			f->nkeys = kyber_delta_key(plan, &keyatts, &keytypes);
+			for (i = 0; i < f->nkeys; i++)
+				get_typlenbyval(keytypes[i], &f->keylen[i], &f->keybyval[i]);
+			/* Its order: the statement's ORDER BY, then its key. */
+			f->nsort = kyber_delta_nsort(plan);
+			if (f->sortlen)
+				pfree(f->sortlen);
+			if (f->sortbyval)
+				pfree(f->sortbyval);
+			f->sortlen = MemoryContextAlloc(q->cxt, sizeof(int16) * Max(f->nsort, 1));
+			f->sortbyval = MemoryContextAlloc(q->cxt, sizeof(bool) * Max(f->nsort, 1));
+			for (i = 0; i < f->nsort; i++)
+			{
+				Oid			type;
+
+				kyber_delta_sort_type(plan, i, &type, &f->sortlen[i], &f->sortbyval[i]);
+			}
+		}
+		/* Its columns, as a run's receiver names them: a domain by its base type. */
+		{
+			CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(q->kept->plan));
+			TupleDesc	desc = ps->resultDesc;
+			int			n = kyber_delta_visible_ncols(plan);
+			StringInfoData cols;
+
+			initStringInfo(&cols);
+			appendStringInfoChar(&cols, '[');
+			for (i = 0; desc && i < n && i < desc->natts; i++)
+			{
+				appendStringInfoString(&cols, i ? ",[" : "[");
+				escape_json(&cols, NameStr(TupleDescAttr(desc, i)->attname));
+				appendStringInfo(&cols, ",%u]", getBaseType(TupleDescAttr(desc, i)->atttypid));
+			}
+			appendStringInfoChar(&cols, ']');
+			if (f->cols)
+				pfree(f->cols);
+			f->cols = MemoryContextStrdup(q->cxt, cols.data);
+		}
+		ReleaseCachedPlan(cplan, CurrentResourceOwner);
+		shared->refs++;
+		if (f->shared)
+			feed_plan_release(f->shared);
+		f->shared = shared;
+		f->plan = shared->plan;
+		disarm_rerun_limits();
+		kyber_capture_reset();
+		leave_role();
+		SetUserIdAndSecContext(save_user, save_sec);
+		RollbackAndReleaseCurrentSubTransaction();
+		CurrentResourceOwner = owner;
+		rerun_query = NULL;
+		reset_session_state(q);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *e;
+
+		hold_cancel();
+		MemoryContextSwitchTo(batch);
+		e = CopyErrorData();
+		FlushErrorState();
+		blocked = met_lock_timeout(e, rerun_started);
+		disarm_rerun_limits();
+		kyber_capture_reset();
+		leave_role();
+		RollbackAndReleaseCurrentSubTransaction();
+		CurrentResourceOwner = owner;
+		rerun_query = NULL;
+		reset_session_state(q);
+		if (refusal == NULL && !blocked)
+		{
+			refusal = e->message;
+			refusal_code = e->sqlerrcode;
+		}
+	}
+	PG_END_TRY();
+	XactReadOnly = was_read_only;
+	MemoryContextSwitchTo(old);
+	if (blocked)
+	{
+		defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
+		q->lock_waits++;
+		q->lock_deferred = true;
+		return false;
+	}
+	if (refusal != NULL)
+	{
+		fail_query(q, refusal, refusal_code);
+		return false;
+	}
+	/* The read set: the driving table whole, and what the plan depends on, at this snapshot, which reports every recent commit it does not show. */
+	{
+		StringInfoData set;
+		const AttrNumber *keyatts;
+		const Oid  *keytypes;
+		const Oid  *driving;
+		int			ndriving = kyber_delta_driving(f->plan, &driving);
+		int			nkeys = kyber_delta_key(f->plan, &keyatts, &keytypes);
+		ListCell   *lc;
+		int			i;
+
+		initStringInfo(&set);
+		appendStringInfo(&set, "S %u %u", snap->xmin, snap->xmax);
+		for (i = 0; i < snap->xcnt; i++)
+			appendStringInfo(&set, "%s%u", i ? "," : " ", snap->xip[i]);
+		appendStringInfoChar(&set, '\n');
+		for (i = 0; i < ndriving; i++)
+			appendStringInfo(&set, "R %u C\n", driving[i]);
+		foreach(lc, depends)
+			appendStringInfo(&set, "D %u\n", lfirst_oid(lc));
+		if (q->delta == NULL)
+		{
+			q->delta = MemoryContextAllocZero(delta_cxt, sizeof(DeltaQuery));
+			q->delta->query = q;
+			dlist_init(&q->delta->ring_keys);
+			dlist_init(&q->delta->ring_rels);
+			on_path++;
+		}
+		f->ready = true;
+		/* As of this snapshot, before the registration reports the commits it does not show: a commit it shows is in what a read returns, and one it does not reaches the feed. */
+		feed_as_of(q, snap);
+		kyber_decoder_set(dctx, q->id, set.data, set.len);
+		if (!kyber_decoder_delta(dctx, q->id, driving, ndriving, nkeys, keyatts, keytypes))
+		{
+			f->ready = false;
+			fail_query(q, "a live feed's table could not be followed change by change", ERRCODE_FEATURE_NOT_SUPPORTED);
+			return false;
+		}
+		pfree(set.data);
+	}
+	return true;
+}
+
+/* Whether a change of this commit is held for the feed: a commit all of whose changes it let go of has nothing to work out. A commit's changes are handed over one after another, just before it is, so its last kept change is the last kept. */
+static bool
+feed_kept(LiveQuery *q, TransactionId xid)
+{
+	return q->feed->last_kept == xid;
+}
+
+/* A check is owed on these chunks, and the rounds go on: a check turn a check period from now, unless one is queued. */
+static void
+feed_owe_check(LiveQuery *q, Bitmapset *chunks)
+{
+	DeltaQuery *d = q->delta;
+	MemoryContext old = MemoryContextSwitchTo(q->cxt);
+
+	q->feed->to_check = bms_add_members(q->feed->to_check, chunks);
+	MemoryContextSwitchTo(old);
+	if (kyber_delta_check_seconds > 0 && !d->check_queued)
+	{
+		d->check_due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_delta_check_seconds * (int64) 1000);
+		d->check_queued = true;
+		dlist_push_tail(&check_queue, &d->check_node);
+	}
+}
+
+/* A request about a feed, from its own client: a read, waiting its turn, or a difference it found. */
+static void
+feed_request_taken(LiveQuery *q, KyberRequest *r)
+{
+	FeedQuery  *f = q->feed;
+
+	if (r->kind == 'r')
+	{
+		MemoryContext old = MemoryContextSwitchTo(q->cxt);
+		FeedRead   *rd = palloc0(sizeof(FeedRead));
+
+		rd->id = r->tag;
+		rd->limit = r->max_rows;
+		rd->until = r->data[0] != '\0' ? pstrdup(r->data) : NULL;
+		f->reads = lappend(f->reads, rd);
+		MemoryContextSwitchTo(old);
+		mark_dirty(q);
+		return;
+	}
+	/* What its client holds was built from what Postgres returned by the same rules as the path's results: the statement leaves the path, as on a check that differs. */
+	feed_mismatches++;
+	ereport(WARNING,
+			(errmsg("kyber: what a live feed's client held of one chunk differed from a run of it; the statement stays off the delta path while the server is up"),
+			 errdetail("Statement: %s", q->query),
+			 errhint("Either a change no commit reports (an enum's value renamed) or a bug in kyber's delta path, which kyber.delta_path = off avoids.")));
+	put_off_path(q, "what a live feed's client held differed from a run");
+	feed_fail(q, "what this live feed's client held differed from a run of its statement, so the statement stays off the delta path while the server is up", ERRCODE_DATA_CORRUPTED);
+}
+
+/* Ends a feed outside its own turn: it goes with the next batch. */
+static void
+feed_fail(LiveQuery *q, const char *message, int code)
+{
+	fail_query(q, message, code);
+	mark_dirty(q);
+	wake_clients();
+}
+
+/* What a feed's turn writes, in order, and what each changes once it is queued. */
+typedef struct FeedBody
+{
+	char	   *text;
+	char		kind;			/* 'e' changes, 'r' a read, 'c' a check */
+	int			chunk;			/* a check's */
+	char	   *bound;			/* a read's new bound, NULL for none */
+	bool		all;			/* a read that reached the end */
+	int			rows;
+	List	   *held;			/* FeedHelds: in the statement's order, the keys its client holds once it is queued */
+	bool		refill;			/* a part of what is loaded read whole again */
+	bool		clear;			/* its first: what its client held before is let go */
+} FeedBody;
+
+static FeedBody *
+feed_body(char kind, char *text)
+{
+	FeedBody   *b = palloc0(sizeof(FeedBody));
+
+	b->kind = kind;
+	b->text = text;
+	b->chunk = -1;
+	return b;
+}
+
+/* A chunk's rows, run whole: their count and the XOR of their digest hashes, for the client to hold its own against. */
+static FeedBody *
+feed_check_chunk(LiveQuery *q, int chunk, MemoryContext cxt, List **rels)
+{
+	FeedQuery  *f = q->feed;
+	int			nkeys = f->nkeys;
+	int			bounds = (chunk > 0 ? 1 : 0) | (chunk < f->nbounds ? 2 : 0);
+	PlannedStmt *stmt = kyber_range_stmt(f->plan, q->kept->plan, q->nptypes, bounds);
+	FeedExec	e;
+	StringInfoData body;
+	uint64		xor = 0;
+	uint64		order = KYBER_ROW_HASH_START;
+	int			r;
+	FeedBody   *b;
+
+	if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, rels))
+	{
+		probe_met_invalidation = true;
+		elog(ERROR, "kyber: a relation the feed reads, or the catalog, changed since the batch's snapshot");
+	}
+	feed_exec_begin(&e, q, stmt, true, cxt);
+	e.dest.max_bytes = 0;
+	if (chunk > 0)
+		feed_set_bound(&e, f, 0, chunk - 1);
+	if (chunk < f->nbounds)
+		feed_set_bound(&e, f, f->nsort + nkeys, chunk);
+	feed_exec_run(&e, 0, cxt);
+	for (r = 0; r < e.dest.result->nrows; r++)
+	{
+		xor ^= e.dest.result->digests[r];
+		/* Its keys in order, hashed as a row's values are: what a client that placed a row wrong holds otherwise. */
+		order = fnv_value(order, e.dest.result->keys[r]);
+	}
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"check\":{\"chunk\":");
+	kyber_append_int(&body, chunk);
+	appendStringInfoString(&body, ",\"rows\":");
+	kyber_append_int(&body, e.dest.result->nrows);
+	appendStringInfoString(&body, ",\"xor\":\"");
+	kyber_append_hex16(&body, xor);
+	appendStringInfoString(&body, "\",\"order\":\"");
+	kyber_append_hex16(&body, order);
+	appendStringInfoString(&body, "\"},");
+	feed_exec_end(&e);
+	b = feed_body('c', body.data);
+	b->chunk = chunk;
+	return b;
+}
+
+/*
+ * What a feed's client loaded, read whole again at the batch's snapshot, in its order: each row in the
+ * chunk whose bounds it falls between, written in parts no larger than a result may be, which its
+ * client applies as one state. A result Postgres returned, as a read is, so it needs no check.
+ */
+static List *
+feed_refill(LiveQuery *q, MemoryContext cxt, List **rels)
+{
+	FeedQuery  *f = q->feed;
+	int			nkeys = f->nkeys;
+	PlannedStmt *stmt = kyber_range_stmt(f->plan, q->kept->plan, q->nptypes, f->all ? 0 : 2);
+	FeedExec	e;
+	StringInfoData body;
+	List	   *bodies = NIL;
+	List	   *held = NIL;
+	int			chunks = feed_chunks(f);
+	int			chunk = 0;
+	int			n = 0;
+	int			r;
+	FeedBody   *b;
+
+	if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, rels))
+	{
+		probe_met_invalidation = true;
+		elog(ERROR, "kyber: a relation the feed reads, or the catalog, changed since the batch's snapshot");
+	}
+	feed_exec_begin(&e, q, stmt, true, cxt);
+	/* Larger than the delta path's changes may be, what is loaded is read again by its client instead, at its own pace. */
+	e.dest.max_bytes = DELTA_MAX_BYTES;
+	if (!f->all)
+		feed_set_bound(&e, f, f->nsort + nkeys, f->nbounds - 1);
+	feed_exec_run(&e, 0, cxt);
+	if (e.dest.over)
+		elog(ERROR, "kyber: what the feed's client loaded is larger than a turn reads whole");
+	initStringInfo(&body);
+	appendStringInfoString(&body, "{\"feed\":[");
+	for (r = 0; r < e.dest.result->nrows; r++)
+	{
+		const Datum *sort = f->nsort > 0 ? &e.dest.result->sort[r * f->nsort] : NULL;
+		const bool *nulls = f->nsort > 0 ? &e.dest.result->sortnull[r * f->nsort] : NULL;
+		const char *key = e.dest.result->keys[r];
+		Datum		keyvals[INDEX_MAX_KEYS];
+
+		if (r > 0 && strcmp(key, e.dest.result->keys[r - 1]) == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("a live feed's statement gives at most one row for each row of its table")));
+		if (!kyber_delta_decode_key(f->plan, key, keyvals))
+			elog(ERROR, "kyber: a feed's row has a key that cannot be read back");
+		while (chunk < f->nbounds && feed_bound_cmp(f, sort, nulls, keyvals, chunk) > 0)
+			chunk++;
+		if (chunk >= chunks)
+			elog(ERROR, "kyber: a feed's read of what is loaded returned a row past it");
+		if (n > 0 && body.len >= (q->max_bytes > 0 ? q->max_bytes : FEED_BODY_BYTES))
+		{
+			appendStringInfoString(&body, "],\"refill\":");
+			kyber_append_int(&body, chunks);
+			appendStringInfoString(&body, ",\"part\":true,");
+			b = feed_body('e', body.data);
+			b->rows = n;
+			b->held = held;
+			b->refill = true;
+			b->clear = bodies == NIL;
+			bodies = lappend(bodies, b);
+			held = NIL;
+			n = 0;
+			initStringInfo(&body);
+			appendStringInfoString(&body, "{\"feed\":[");
+		}
+		feed_row_json(&body, chunk, key, e.dest.result->rows[r], n == 0, false, NULL);
+		if (f->nsort > 0)
+			held = lappend(held, feed_held_change(key, chunk));
+		n++;
+	}
+	feed_exec_end(&e);
+	appendStringInfoString(&body, "],\"refill\":");
+	kyber_append_int(&body, chunks);
+	appendStringInfoChar(&body, ',');
+	b = feed_body('e', body.data);
+	b->rows = n;
+	b->held = held;
+	b->refill = true;
+	b->clear = bodies == NIL;
+	return lappend(bodies, b);
+}
+
+/*
+ * A feed's turn, at the batch's snapshot: its changes probed, its reads run and its chunks checked,
+ * each written in that order. A commit the snapshot does not show waits, with its changes, as a run
+ * waits; a read or a check does not wait for it, since what it returns shows only what the snapshot
+ * shows, and that commit's changes reach the feed after it, through the bounds the read set.
+ */
+static bool
+feed_turn(LiveQuery *q, Snapshot snap, MemoryContext batch, bool *wrote)
+{
+	FeedQuery  *f = q->feed;
+	DeltaQuery *d;
+	MemoryContext old = CurrentMemoryContext;
+	ResourceOwner owner = CurrentResourceOwner;
+	bool		was_read_only = XactReadOnly;
+	MemoryContext cxt;
+	List	   *visible = NIL;
+	List	   *waiting = NIL;
+	List	   *named = NIL;
+	List	   *unnamed = NIL;
+	List	   *volatile bodies = NIL;
+	volatile int phase = 0;
+	volatile bool blocked = false;
+	ErrorData  *volatile error = NULL;
+	Bitmapset  *volatile touched = NULL;
+	XLogRecPtr	pending = InvalidXLogRecPtr;
+	ListCell   *lc;
+	instr_time	started;
+	bool		check;
+	bool		short_of_room = false;
+	volatile bool rounds = false;
+	volatile int round_to = 0;
+	bool		refill = false;
+	int64		rows_before = feed_rows(f);
+
+	q->last_batch = batch_number;
+	probe_met_invalidation = false;
+	/* A standby's worker decodes no WAL of its own, and its batches take no subtransactions: a feed is the primary's. */
+	if (in_recovery || dctx == NULL)
+	{
+		fail_query(q, "a live feed runs on the primary, whose worker decodes the WAL itself", ERRCODE_FEATURE_NOT_SUPPORTED);
+		*wrote = true;
+		return true;
+	}
+	/* Decoding did not reach every commit the snapshot shows: the feed waits for the next batch, whose catch-up does. */
+	if (!feed_caught_up)
+		return false;
+	INSTR_TIME_SET_CURRENT(started);
+	d = q->delta;
+	/*
+	 * What only a run answers (DDL, a change not handed over, too many changes, a classification an
+	 * invalidation made stale) starts the feed again, once the snapshot shows every commit it was told
+	 * of: classified again, with nothing loaded, and a start body that says so. Its client reads again
+	 * what it had loaded, and holds what it had until then.
+	 */
+	if (f->ready && (d == NULL || d->rerun))
+	{
+		if (d)
+		{
+			foreach(lc, q->txids)
+				if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+					return false;
+			delta_forget(q);
+			d->rerun = false;
+		}
+		if (feed_loaded(f))
+			feed_resets++;
+		feed_clear(f);
+		f->ready = false;
+	}
+	if (!f->ready)
+	{
+		StringInfoData body;
+
+		if (!feed_setup(q, snap, batch))
+		{
+			*wrote |= q->dead;
+			return q->dead;
+		}
+		d = q->delta;
+		{
+			MemoryContext o = MemoryContextSwitchTo(q->cxt);
+
+			foreach(lc, q->txids)
+				if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+					unnamed = lappend_int(unnamed, lfirst_int(lc));
+				else
+					named = lappend_int(named, lfirst_int(lc));
+			MemoryContextSwitchTo(o);
+		}
+		initStringInfo(&body);
+		appendStringInfoString(&body, "{\"feed\":\"start\",\"cols\":");
+		appendStringInfoString(&body, f->cols);
+		appendStringInfoChar(&body, ',');
+		txids_json(&body, named);
+		(void) feed_deliver(q, body.data, false);
+		pfree(body.data);
+		foreach(lc, q->members)
+			((Sub *) lfirst(lc))->fresh = false;
+		list_free(q->txids);
+		list_free(named);
+		q->txids = unnamed;
+		named = unnamed = NIL;
+		f->probation = kyber_delta_probation;
+		*wrote = true;
+		/* The registration reported a commit it holds no change of: the feed starts again once the snapshot shows it. */
+		if (d->rerun)
+			return true;
+	}
+	check = d->check;
+	{
+		/* The changes still waiting stay the feed's after this turn, so their list is the delta path's, as the changes are. */
+		MemoryContext o = MemoryContextSwitchTo(delta_cxt);
+
+		foreach(lc, d->changes)
+		{
+			KyberChange *c = lfirst(lc);
+
+			if (XidInMVCCSnapshot(c->xid, snap))
+			{
+				waiting = lappend(waiting, c);
+				if (XLogRecPtrIsInvalid(pending) || c->lsn < pending)
+					pending = c->lsn;
+			}
+			else
+				visible = lappend(visible, c);
+		}
+		MemoryContextSwitchTo(o);
+	}
+	/* Its changes let go, from a commit the snapshot shows, or more of them than half the rows its client holds: what is loaded is read whole again, which answers for every commit the snapshot shows. */
+	if (feed_loaded(f))
+	{
+		foreach(lc, f->refill_xids)
+			if (!XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+				refill = true;
+		if (list_length(visible) >= Max(FEED_REFILL_MIN, feed_rows(f) / 2))
+			refill = true;
+	}
+	/* Nothing to work out: the commits it shows are answered for, by how far the worker has gotten, and those it does not wait. */
+	if (visible == NIL && f->reads == NIL && !check && !refill)
+	{
+		MemoryContext o = MemoryContextSwitchTo(q->cxt);
+
+		foreach(lc, q->txids)
+			if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+				unnamed = lappend_int(unnamed, lfirst_int(lc));
+		MemoryContextSwitchTo(o);
+		list_free(q->txids);
+		q->txids = unnamed;
+		list_free(d->changes);
+		d->changes = waiting;
+		q->pending = pending;
+		/* Changes let go whose commits it shows, with nothing loaded: a read from now on shows them. */
+		feed_keep_owed(q, snap);
+		feed_as_of(q, snap);
+		if (waiting == NIL && unnamed == NIL)
+			clear_dirty(q);
+		return false;
+	}
+	cxt = AllocSetContextCreate(batch, "kyber feed", ALLOCSET_DEFAULT_SIZES);
+	XactReadOnly = true;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(cxt);
+	PG_TRY();
+	{
+		Oid			save_user;
+		int			save_sec;
+		CachedPlan *cplan;
+		DeltaEval  *ev;
+		KyberProbed *keys = NULL;
+		int			nprobed = 0;
+		int			nkeys = f->nkeys;
+		int			i;
+		List	   *rels = NIL;
+
+		rerun_query = q;
+		rerun_started = GetCurrentTimestamp();
+		enter_role(q, &save_user, &save_sec);
+		apply_settings(q);
+		arm_rerun_limits(q);
+		kyber_capture_begin();
+		kyber_capture_reset();
+		AcceptInvalidationMessages();
+		if (!kept_verified(q->kept))
+			verify_kept_types(q, cxt, invalidations);
+		prepare_kept_plan(q);
+		cplan = SPI_plan_get_cached_plan(q->kept->plan);
+		/* Its classification is the plan's analysis still, or what it loaded is read again under the new one. */
+		if (cplan == NULL || !kyber_delta_tie(f->plan, q->kept->plan))
+		{
+			if (cplan)
+				ReleaseCachedPlan(cplan, CurrentResourceOwner);
+			probe_met_invalidation = true;
+			elog(ERROR, "kyber: the feed's classification is not current");
+		}
+		ev = kyber_delta_eval_begin(f->plan, q->nptypes, q->ptypes);
+
+		/*
+		 * The changes: each key they name probed, and where its row is within what is loaded, written
+		 * after the row it follows. In the key's order a key past what is loaded is let be unprobed; in
+		 * the statement's, a row's place comes from its probe, and a row past what is loaded is let go
+		 * where its client holds it. Removals come first, then rows in their order, so that the row each
+		 * follows is one its client holds already or one this turn wrote before it.
+		 */
+		phase = 1;
+		if (refill)
+			bodies = feed_refill(q, cxt, &rels);
+		else if (visible != NIL)
+			nprobed = kyber_probe_keys(ev, visible, &keys);
+		if (nprobed < 0)
+			elog(ERROR, "kyber: a change does not hold its row's key");
+		if (nprobed > 0)
+		{
+			PlannedStmt *stmt = kyber_probe_stmt(f->plan, q->kept->plan, q->nptypes);
+			FeedExec	e;
+			FeedExec	before[2];
+			FeedExec	upto[2];
+			bool		begun[2] = {false, false};
+			bool		upbegun[2] = {false, false};
+			FeedChange *changes = palloc0(sizeof(FeedChange) * nprobed);
+			FeedChange **placed = palloc(sizeof(FeedChange *) * nprobed);
+			int			nchanges = 0;
+			int			nplaced = 0;
+			StringInfoData body;
+			bool		first = true;
+			int			n = 0;
+			int			width = f->nsort + nkeys;
+			List	   *held = NIL;
+			int			v;
+
+			foreach(lc, stmt->rtable)
+			{
+				RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+				if ((rte->rtekind == RTE_RELATION || (rte->rtekind == RTE_SUBQUERY && OidIsValid(rte->relid))) && rte->rellockmode != NoLock)
+					LockRelationOid(rte->relid, rte->rellockmode);
+			}
+			if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
+			{
+				probe_met_invalidation = true;
+				elog(ERROR, "kyber: a relation the feed reads, or the catalog, changed since the batch's snapshot");
+			}
+			feed_exec_begin(&e, q, stmt, false, cxt);
+			for (i = 0; i < nprobed; i++)
+			{
+				FeedChange *c = &changes[nchanges];
+				int			chunk = -1;
+
+				if (f->nsort == 0)
+				{
+					chunk = feed_chunk_of(f, NULL, NULL, keys[i].values);
+					if (chunk < 0)
+						continue;
+				}
+				feed_set_key(&e, 0, nkeys, keys[i].values);
+				feed_exec_run(&e, 2, cxt);
+				probes++;
+				if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
+				{
+					probe_met_invalidation = true;
+					elog(ERROR, "kyber: an invalidation that reaches the feed arrived during its probe");
+				}
+				if (e.dest.over)
+					ereport(ERROR,
+							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							 errmsg("a live feed's row is larger than kyber.max_result_bytes (%d bytes)", q->max_bytes)));
+				if (e.dest.result->nrows > 1)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("a live feed's statement gives at most one row for each row of its table")));
+				c->key = keys[i].key;
+				c->keyvals = keys[i].values;
+				if (e.dest.result->nrows == 1)
+				{
+					if (strcmp(e.dest.result->keys[0], keys[i].key) != 0)
+						elog(ERROR, "kyber: a feed's probe returned a row of another key");
+					c->row = e.dest.result->rows[0];
+					c->sort = e.dest.result->sort;
+					c->nulls = e.dest.result->sortnull;
+					if (f->nsort > 0)
+						chunk = feed_chunk_of(f, c->sort, c->nulls, c->keyvals);
+				}
+				/* Where its client holds it, in the statement's order: the chunk a check of its going looks at. */
+				c->was = feed_held_chunk(f, c->key);
+				/* Gone, or past what is loaded: a removal, which a client that holds no such row lets be. */
+				if (chunk < 0)
+				{
+					c->row = NULL;
+					if (f->nsort > 0 && c->was < 0)
+						continue;
+				}
+				c->chunk = chunk;
+				if (c->row != NULL)
+					placed[nplaced++] = c;
+				nchanges++;
+			}
+			feed_exec_end(&e);
+			if (nplaced > 1)
+				qsort_arg(placed, nplaced, sizeof(FeedChange *), feed_change_cmp, f);
+			/*
+			 * Where each goes: the row before it in its chunk, as the statement returns its rows. A chunk
+			 * with one row placed reads backward from it; one with more reads its rows up to the last of
+			 * them once, each placed row following the row the read returned before it.
+			 */
+			for (i = 0; i < nplaced;)
+			{
+				FeedChange *c = placed[i];
+				int			j = i + 1;
+
+				while (j < nplaced && placed[j]->chunk == c->chunk)
+					j++;
+				v = c->chunk > 0;
+				if (j - i == 1)
+				{
+					FeedExec   *x = &before[v];
+
+					if (!begun[v])
+					{
+						PlannedStmt *bstmt = kyber_range_stmt(f->plan, q->kept->plan, q->nptypes, (v ? 1 : 0) | 2 | 4);
+
+						if (probe_invalidated(batch_invalidations, bstmt, q->ptypes, q->nptypes, false, &rels))
+						{
+							probe_met_invalidation = true;
+							elog(ERROR, "kyber: a relation the feed reads, or the catalog, changed since the batch's snapshot");
+						}
+						feed_exec_begin(x, q, bstmt, true, cxt);
+						x->dest.max_bytes = 0;
+						x->params->params[x->base + 2 * width].isnull = false;
+						x->params->params[x->base + 2 * width].value = Int64GetDatum(1);
+						begun[v] = true;
+					}
+					if (c->chunk > 0)
+						feed_set_bound(x, f, 0, c->chunk - 1);
+					feed_set_pos(x, f, width, c->sort, c->nulls, c->keyvals);
+					feed_exec_run(x, 1, cxt);
+					if (x->dest.result->nrows > 0)
+						c->after = x->dest.result->keys[0];
+				}
+				else
+				{
+					FeedExec   *x = &upto[v];
+					FeedChange *end = placed[j - 1];
+					char	   *prev = NULL;
+					int			at = i;
+					int			r;
+
+					if (!upbegun[v])
+					{
+						PlannedStmt *ustmt = kyber_range_stmt(f->plan, q->kept->plan, q->nptypes, (v ? 1 : 0) | 2);
+
+						if (probe_invalidated(batch_invalidations, ustmt, q->ptypes, q->nptypes, false, &rels))
+						{
+							probe_met_invalidation = true;
+							elog(ERROR, "kyber: a relation the feed reads, or the catalog, changed since the batch's snapshot");
+						}
+						feed_exec_begin(x, q, ustmt, true, cxt);
+						x->dest.max_bytes = 0;
+						upbegun[v] = true;
+					}
+					if (c->chunk > 0)
+						feed_set_bound(x, f, 0, c->chunk - 1);
+					feed_set_pos(x, f, width, end->sort, end->nulls, end->keyvals);
+					feed_exec_run(x, 0, cxt);
+					for (r = 0; r < x->dest.result->nrows && at < j; r++)
+					{
+						if (strcmp(x->dest.result->keys[r], placed[at]->key) == 0)
+							placed[at++]->after = prev;
+						prev = x->dest.result->keys[r];
+					}
+					/* A row its probe found within the chunk, which a read of the chunk at the same snapshot did not return. */
+					if (at < j)
+						elog(ERROR, "kyber: a feed's chunk read did not return a row its probe placed in it");
+				}
+				i = j;
+			}
+			for (v = 0; v < 2; v++)
+			{
+				if (begun[v])
+					feed_exec_end(&before[v]);
+				if (upbegun[v])
+					feed_exec_end(&upto[v]);
+			}
+			initStringInfo(&body);
+			appendStringInfoString(&body, "{\"feed\":[");
+			for (i = 0; i < nchanges + nplaced; i++)
+			{
+				FeedChange *c;
+
+				/* The removals, then the rows placed, in their order. */
+				if (i < nchanges)
+				{
+					c = &changes[i];
+					if (c->row != NULL)
+						continue;
+				}
+				else
+					c = placed[i - nchanges];
+				/* A body at most as large as a result may be: the rest go in the next, in order. */
+				if (n > 0 && body.len >= (q->max_bytes > 0 ? q->max_bytes : FEED_BODY_BYTES))
+				{
+					FeedBody   *b;
+
+					/* A part: its client applies it with the rest of the turn's, as one state. */
+					appendStringInfoString(&body, "],\"part\":true,");
+					b = feed_body('e', body.data);
+					b->rows = n;
+					b->held = held;
+					bodies = lappend(bodies, b);
+					held = NIL;
+					initStringInfo(&body);
+					appendStringInfoString(&body, "{\"feed\":[");
+					first = true;
+					n = 0;
+				}
+				feed_row_json(&body, c->chunk >= 0 ? c->chunk : c->was, c->key, c->row, first, c->row != NULL, c->after);
+				if (f->nsort > 0)
+					held = lappend(held, feed_held_change(c->key, c->row != NULL ? c->chunk : -1));
+				first = false;
+				n++;
+				if (c->chunk >= 0)
+					touched = bms_add_member(touched, c->chunk);
+				if (c->was >= 0)
+					touched = bms_add_member(touched, c->was);
+			}
+			appendStringInfoString(&body, "],");
+			if (n > 0)
+			{
+				FeedBody   *b = feed_body('e', body.data);
+
+				b->rows = n;
+				b->held = held;
+				bodies = lappend(bodies, b);
+				held = NIL;
+			}
+		}
+
+		/* The reads: each from the last bound on, in the feed's order, the bounds they set applied once their bodies are queued. */
+		phase = 2;
+		if (f->reads != NIL)
+		{
+			FeedPos    *lower = NULL;
+			bool		at_end = f->all;
+			int			chunk = f->nbounds;
+			int			width = f->nsort + nkeys;
+
+			if (f->nbounds > 0)
+			{
+				int			last = f->nbounds - 1;
+
+				lower = palloc(sizeof(FeedPos));
+				/* In its key's order a feed has no sort values, and no arrays for them. */
+				if (f->nsort > 0)
+				{
+					memcpy(lower->sort, &f->boundsort[last * f->nsort], sizeof(Datum) * f->nsort);
+					memcpy(lower->nulls, &f->boundnull[last * f->nsort], sizeof(bool) * f->nsort);
+				}
+				memcpy(lower->key, &f->boundvals[last * nkeys], sizeof(Datum) * nkeys);
+			}
+
+			foreach(lc, f->reads)
+			{
+				FeedRead   *rd = lfirst(lc);
+				int64		limit = rd->limit > 0 ? rd->limit : (q->max_rows > 0 ? q->max_rows : 10000);
+				StringInfoData body;
+				char	   *cursor = NULL;
+				bool		more = false;
+				bool		skip;
+				int			got = 0;
+				FeedPos		until;
+				List	   *held = NIL;
+				FeedBody   *b;
+				instr_time	now;
+
+				INSTR_TIME_SET_CURRENT(now);
+				INSTR_TIME_SUBTRACT(now, started);
+				if (foreach_current_index(lc) > 0 && INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
+					break;
+				if (q->max_rows > 0)
+					limit = Min(limit, q->max_rows);
+				initStringInfo(&body);
+				appendStringInfoString(&body, "{\"read\":{\"id\":");
+				kyber_append_int(&body, rd->id);
+				appendStringInfoString(&body, ",\"rows\":[");
+				/* A read up to a place at or before what is loaded, or after the end, adds no chunk. */
+				skip = at_end;
+				if (!skip && rd->until)
+				{
+					if (!feed_pos_read(f, rd->until, &until))
+						ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("a live feed's read names a bound it cannot read")));
+					skip = lower != NULL && kyber_delta_pos_cmp(f->plan, until.sort, until.nulls, until.key, lower->sort, lower->nulls, lower->key) <= 0;
+				}
+				if (!skip)
+				{
+					int			bounds = (lower ? 1 : 0) | (rd->until ? 2 : 0);
+					PlannedStmt *stmt = kyber_range_stmt(f->plan, q->kept->plan, q->nptypes, bounds);
+					FeedExec	e;
+					int			r;
+
+					if (probe_invalidated(batch_invalidations, stmt, q->ptypes, q->nptypes, false, &rels))
+					{
+						probe_met_invalidation = true;
+						elog(ERROR, "kyber: a relation the feed reads, or the catalog, changed since the batch's snapshot");
+					}
+					feed_exec_begin(&e, q, stmt, true, cxt);
+					if (lower)
+						feed_set_pos(&e, f, 0, lower->sort, lower->nulls, lower->key);
+					if (rd->until)
+						feed_set_pos(&e, f, width, until.sort, until.nulls, until.key);
+					e.params->params[e.base + 2 * width].isnull = false;
+					e.params->params[e.base + 2 * width].value = Int64GetDatum(limit + 1);
+					feed_exec_run(&e, 0, cxt);
+					got = e.dest.result->nrows;
+					more = e.dest.over || got > limit;
+					if (got > limit)
+						got = (int) limit;
+					if (more && got == 0)
+						ereport(ERROR,
+								(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+								 errmsg("a live feed's row is larger than kyber.max_result_bytes (%d bytes)", q->max_bytes)));
+					for (r = 0; r < got; r++)
+					{
+						if (r > 0 && strcmp(e.dest.result->keys[r], e.dest.result->keys[r - 1]) == 0)
+							ereport(ERROR,
+									(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+									 errmsg("a live feed's statement gives at most one row for each row of its table")));
+						feed_row_json(&body, chunk, e.dest.result->keys[r], e.dest.result->rows[r], r == 0, false, NULL);
+						if (f->nsort > 0)
+							held = lappend(held, feed_held_change(e.dest.result->keys[r], chunk));
+					}
+					if (got > 0)
+						cursor = feed_pos_text(f, &e.dest.result->sort[(got - 1) * f->nsort], &e.dest.result->sortnull[(got - 1) * f->nsort], e.dest.result->keys[got - 1]);
+					feed_exec_end(&e);
+				}
+				b = feed_body('r', NULL);
+				b->rows = got;
+				b->chunk = chunk;
+				b->held = held;
+				/* The new chunk's bound: the last row's place while there may be more, else the read's own bound, else the end. */
+				if (!skip && (more || rd->until))
+				{
+					b->bound = more ? cursor : rd->until;
+					lower = palloc(sizeof(FeedPos));
+					if (!feed_pos_read(f, b->bound, lower))
+						elog(ERROR, "kyber: a feed's bound could not be read back");
+				}
+				else if (!skip)
+				{
+					b->all = true;
+					at_end = true;
+				}
+				appendStringInfoString(&body, "],\"chunk\":");
+				kyber_append_int(&body, chunk);
+				appendStringInfoString(&body, more ? ",\"more\":true,\"bound\":" : ",\"more\":false,\"bound\":");
+				if (b->bound)
+					escape_json(&body, b->bound);
+				else
+					appendStringInfoString(&body, "null");
+				appendStringInfoString(&body, b->all ? ",\"end\":true}," : ",\"end\":false},");
+				b->text = body.data;
+				bodies = lappend(bodies, b);
+				if (!skip)
+					chunk++;
+			}
+		}
+
+		/*
+		 * The checks: on probation, the chunks its changes reached, in this turn; at a check turn, those
+		 * owed, and the rounds, which take every chunk, a few milliseconds a turn, once a check period
+		 * after a change reached what is loaded.
+		 */
+		phase = 3;
+		if (feed_loaded(f))
+		{
+			Bitmapset  *checks = NULL;
+			int			nchunks = feed_chunks(f);
+			int			j = -1;
+
+			if (f->probation > 0 && touched != NULL)
+			{
+				checks = bms_copy(touched);
+				f->probation = Max(0, f->probation - list_length(visible));
+			}
+			if (check)
+				checks = bms_add_members(checks, f->to_check);
+			while ((j = bms_next_member(checks, j)) >= 0)
+				if (j < nchunks)
+					bodies = lappend(bodies, feed_check_chunk(q, j, cxt, &rels));
+			if (check && kyber_delta_check_seconds > 0 &&
+				(f->sweeping || (f->changed && GetCurrentTimestamp() >= TimestampTzPlusMilliseconds(f->swept, kyber_delta_check_seconds * (int64) 1000))))
+			{
+				instr_time	round_started;
+
+				INSTR_TIME_SET_CURRENT(round_started);
+				round_to = Min(f->next_round, nchunks);
+				while (round_to < nchunks)
+				{
+					instr_time	now;
+
+					INSTR_TIME_SET_CURRENT(now);
+					INSTR_TIME_SUBTRACT(now, round_started);
+					if (INSTR_TIME_GET_MILLISEC(now) >= FEED_ROUNDS_MS)
+						break;
+					if (!bms_is_member(round_to, checks))
+						bodies = lappend(bodies, feed_check_chunk(q, round_to, cxt, &rels));
+					round_to++;
+				}
+				rounds = true;
+			}
+			bms_free(checks);
+		}
+		kyber_delta_eval_end(ev);
+		ReleaseCachedPlan(cplan, CurrentResourceOwner);
+		disarm_rerun_limits();
+		kyber_capture_reset();
+		leave_role();
+		SetUserIdAndSecContext(save_user, save_sec);
+		RollbackAndReleaseCurrentSubTransaction();
+		CurrentResourceOwner = owner;
+		rerun_query = NULL;
+		reset_session_state(q);
+	}
+	PG_CATCH();
+	{
+		ErrorData  *e;
+
+		hold_cancel();
+		kyber_capture_count_starts(false);
+		MemoryContextSwitchTo(batch);
+		e = CopyErrorData();
+		FlushErrorState();
+		blocked = met_lock_timeout(e, rerun_started);
+		disarm_rerun_limits();
+		kyber_capture_reset();
+		leave_role();
+		RollbackAndReleaseCurrentSubTransaction();
+		CurrentResourceOwner = owner;
+		rerun_query = NULL;
+		reset_session_state(q);
+		if (!blocked)
+			error = e;
+	}
+	PG_END_TRY();
+	XactReadOnly = was_read_only;
+	MemoryContextSwitchTo(old);
+	if (blocked)
+	{
+		defer_rerun(q, Min(LOCK_RETRY_MS << Min(q->lock_waits, 10), LOCK_RETRY_MAX_MS));
+		q->lock_waits++;
+		q->lock_deferred = true;
+		MemoryContextDelete(cxt);
+		return true;
+	}
+	q->lock_waits = 0;
+	if (error != NULL)
+	{
+		/* A probe that cannot say what a key holds, or a classification an invalidation made stale: what is loaded is read again, which says what is so. A read's or a check's own error is the statement's, as a run's is. */
+		if (phase <= 1 || probe_met_invalidation)
+		{
+			d->rerun = true;
+			if (probe_met_invalidation)
+				delta_revalidations++;
+			list_free(visible);
+			list_free(waiting);
+			MemoryContextDelete(cxt);
+			return true;
+		}
+		fail_query(q, error->message, error->sqlerrcode);
+		MemoryContextDelete(cxt);
+		*wrote = true;
+		return true;
+	}
+
+	/* What the turn answers for: every commit its snapshot shows. */
+	{
+		MemoryContext o = MemoryContextSwitchTo(q->cxt);
+
+		foreach(lc, q->txids)
+			if (XidInMVCCSnapshot((TransactionId) lfirst_int(lc), snap))
+				unnamed = lappend_int(unnamed, lfirst_int(lc));
+			else
+				named = lappend_int(named, lfirst_int(lc));
+		MemoryContextSwitchTo(o);
+	}
+	{
+		bool		named_yet = false;
+		Bitmapset  *unchecked = NULL;
+
+		foreach(lc, visible)
+			kyber_change_release(lfirst(lc));
+		list_free(d->changes);
+		d->changes = waiting;
+		f->near = list_length(waiting);
+		f->dropping = false;
+		/* What this turn probed is what its client holds now; the changes still waiting name the keys still pending. */
+		if (f->pending)
+		{
+			feedkeys_reset(f->pending);
+			foreach(lc, waiting)
+				feed_note_pending(q, lfirst(lc));
+		}
+		/* The commits whose changes were let go that a read whole again answered for, or that nothing loaded needs. */
+		feed_keep_owed(q, snap);
+		/* Every body of the turn, in order, the commits named on the first. A read waits for room as a first result does: one that finds none goes again in a later turn, as do the checks after it. */
+		foreach(lc, bodies)
+		{
+			FeedBody   *b = lfirst(lc);
+			StringInfoData body;
+
+			if (short_of_room)
+			{
+				if (b->kind == 'c')
+					unchecked = bms_add_member(unchecked, b->chunk);
+				continue;
+			}
+			initStringInfo(&body);
+			appendStringInfoString(&body, b->text);
+			if (!named_yet)
+				txids_json(&body, named);
+			else
+				appendStringInfoString(&body, "\"txids\":[]");
+			if (!feed_deliver(q, body.data, b->kind == 'r'))
+			{
+				short_of_room = true;
+				defer_rerun(q, LOCK_RETRY_MS);
+				continue;
+			}
+			named_yet = true;
+			*wrote = true;
+			if (b->clear)
+			{
+				if (f->held)
+					feedkeys_reset(f->held);
+				f->loaded_rows = 0;
+				feed_refills++;
+			}
+			feed_held_apply(q, b->held);
+			if (b->refill)
+				f->loaded_rows += b->rows;
+			else if (b->kind == 'e')
+				feed_events += b->rows;
+			else if (b->kind == 'r')
+			{
+				if (b->bound)
+					feed_add_bound(q, b->bound);
+				else if (b->all)
+					f->all = true;
+				f->reads = list_delete_first(f->reads);
+				f->loaded_rows += b->rows;
+				feed_reads++;
+				feed_read_rows += b->rows;
+			}
+			else if (b->kind == 'c')
+			{
+				f->to_check = bms_del_member(f->to_check, b->chunk);
+				feed_checks++;
+			}
+		}
+		if (touched != NULL)
+			f->changed = true;
+		if (touched != NULL || unchecked != NULL)
+			feed_owe_check(q, bms_union(touched, unchecked));
+		/* The rounds go on in the next turn, or are done until the next change's check period. */
+		if (rounds && !short_of_room)
+		{
+			f->next_round = round_to;
+			f->sweeping = round_to < feed_chunks(f);
+			if (!f->sweeping)
+			{
+				f->next_round = 0;
+				f->changed = touched != NULL;
+				f->swept = GetCurrentTimestamp();
+			}
+		}
+		/* A change since the rounds last began owes them a turn, a check period from now at most. */
+		if (f->changed && !f->sweeping && feed_loaded(f))
+			feed_owe_check(q, NULL);
+	}
+	list_free(q->txids);
+	q->txids = unnamed;
+	q->pending = pending;
+	d->check = f->sweeping && feed_loaded(f);
+	feed_as_of(q, snap);
+
+	/*
+	 * What it holds is counted as a query's is, once its reads are applied: its places, and in a statement's order a key's hash per loaded row. A feed whose reads take the worker past the budget is told and ends, as a query that grows does; one that loaded nothing this turn runs on.
+	 */
+	budget_charge(q);
+	if (feed_rows(f) > rows_before && budget_limit() > 0 && budget_used() > budget_limit())
+	{
+		fail_query(q, psprintf("the live feed would take kyber's worker past kyber.max_worker_memory (%zu kB, %zu kB in use): raise the setting, close other live queries, or load fewer rows", budget_limit() / 1024, budget_used() / 1024), ERRCODE_CONFIGURATION_LIMIT_EXCEEDED);
+		*wrote = true;
+		list_free(visible);
+		MemoryContextDelete(cxt);
+		return true;
+	}
+	if (!delta_has_changes(d) && f->reads == NIL && !d->rerun && !d->check && unnamed == NIL)
+		clear_dirty(q);
+	{
+		instr_time	ended;
+
+		INSTR_TIME_SET_CURRENT(ended);
+		INSTR_TIME_SUBTRACT(ended, started);
+		charge_probe(q, INSTR_TIME_GET_MILLISEC(ended));
+	}
+	list_free(visible);
+	MemoryContextDelete(cxt);
+	return true;
+}
+
 /*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
@@ -11566,8 +14085,13 @@ run_batch(void)
 	{
 		LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
 
+		/* A feed that failed outside its turn goes with this batch. */
 		if (q->dead)
+		{
+			if (q->feed)
+				dirty = lappend(dirty, q);
 			continue;
+		}
 		/* A check is held to the scrub's share or to its period, not to kyber.rerun_max_share: it is not the query's turn, and a probe's charge would otherwise part the checks of one plan that came due together. */
 		if (!check_turn(q) && rerun_deferred(q, now))
 		{
@@ -11628,6 +14152,12 @@ run_batch(void)
 
 			if (n++ >= KYBER_BATCH_MAX_QUERIES)
 				break;
+			/* A feed takes its own turn, never a family's, at a snapshot every commit it shows has been decoded for. */
+			if (q->feed)
+			{
+				will_probe |= !q->dead;
+				continue;
+			}
 			if (q->kept)
 			{
 				if (q->kept->family_batch != batch_number)
@@ -11695,16 +14225,18 @@ run_batch(void)
 		MemoryContextSwitchTo(old);
 	}
 	/* A probe shows what the snapshot shows: every commit it shows must have reached its queries, or a state would hold half of one. */
+	feed_caught_up = false;
 	if (will_probe && !in_recovery)
 	{
 		bool		advanced = false;
 
-		if (!probe_catch_up(&advanced, InvalidXLogRecPtr))
+		feed_caught_up = probe_catch_up(&advanced, InvalidXLogRecPtr);
+		if (!feed_caught_up)
 			foreach(lc, dirty)
 			{
 				DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
 
-				if (d == NULL)
+				if (d == NULL || ((LiveQuery *) lfirst(lc))->feed)
 					continue;
 				/* A catalog change on its way through decoding costs each query it sends to a run what an invalidation costs. */
 				if (!d->rerun && delta_has_changes(d))
@@ -11722,7 +14254,7 @@ run_batch(void)
 		int			n;
 
 		/* It ran in its family's turn. */
-		if (q->last_batch == batch_number)
+		if (q->last_batch == batch_number || q->dead)
 			continue;
 		/*
 		 * A commit is decoded once its record is flushed, which can be before it is visible (while
@@ -11731,7 +14263,7 @@ run_batch(void)
 		 * without the preload its next look; unless a subscription that has no result yet needs its
 		 * first.
 		 */
-		if (q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q))
+		if (q->feed == NULL && q->txids != NIL && !shows_any(snap, q->txids) && !has_fresh(q))
 			continue;
 		if (!can_run(q))
 		{
@@ -11774,6 +14306,27 @@ run_batch(void)
 		{
 			defer_rerun(q, LOCK_RETRY_MS);
 			q->lock_deferred = true;
+			continue;
+		}
+		if (q->feed)
+		{
+			if (q->recheck)
+			{
+				q->recheck = false;
+				if (!recheck_subscribers(q))
+				{
+					wrote = true;
+					q->dead = true;
+					continue;
+				}
+			}
+			MemoryContextReset(run);
+			MemoryContextSwitchTo(run);
+			if (feed_turn(q, snap, batch, &wrote))
+			{
+				runs++;
+				ran = true;
+			}
 			continue;
 		}
 		runs++;
@@ -12176,6 +14729,10 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			if (k->delta)
 				free_delta_plan(k->delta);
 			k->delta = NULL;
+			/* Its feeds keep theirs until they start over, which this sweep makes them do. */
+			if (k->feed)
+				feed_plan_release(k->feed);
+			k->feed = NULL;
 		}
 	}
 	hash_seq_init(&seq, queries);
@@ -12487,6 +15044,14 @@ publish_progress(XLogRecPtr decoded)
 	my_db->delta_checks = delta_checks;
 	my_db->delta_mismatches = delta_mismatches;
 	my_db->delta_revalidations = delta_revalidations;
+	my_db->nfeeds = nfeeds;
+	my_db->feed_events = feed_events;
+	my_db->feed_reads = feed_reads;
+	my_db->feed_read_rows = feed_read_rows;
+	my_db->feed_checks = feed_checks;
+	my_db->feed_resets = feed_resets;
+	my_db->feed_mismatches = feed_mismatches;
+	my_db->feed_refills = feed_refills;
 	my_db->probation_passes = probation_passes;
 	my_db->scrubs = scrubs;
 	my_db->batches = batch_number;
@@ -12652,7 +15217,7 @@ recycle_if_due(void)
 	/* Memory that no context holds, which no walk sees: malloc's, past every context and the larger of the budget and 256 MB, once malloc has given back what it can. Read once a second. */
 	if (outside == 0 && TimestampDifferenceExceeds(checked, now, 1000))
 	{
-		Size		contexts = rest + held + decoding;
+		Size		contexts = budget_used() + decoding;
 		Size		line = limit > 0 ? Max(limit, RECYCLE_ANON_FLOOR) : RECYCLE_NO_LIMIT;
 		Size		anon;
 
@@ -12688,7 +15253,7 @@ recycle_if_due(void)
 				 errdetail("Time zones, custom settings' names and compiled functions a rerun used are kept for good. Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now.", RECYCLE_EVERY_MS / 60000)));
 	else
 		ereport(WARNING,
-				(errmsg("kyber's worker ends: it holds %zu kB outside any memory context, past the %zu kB its contexts hold", unaccounted / 1024, (rest + held + decoding) / 1024),
+				(errmsg("kyber's worker ends: it holds %zu kB outside any memory context, past the %zu kB its contexts hold", unaccounted / 1024, (budget_used() + decoding) / 1024),
 				 errdetail("Its clients subscribe again, each result delivered whole; another worker ends this way no sooner than %d minutes from now. Its memory contexts follow in this log.", RECYCLE_EVERY_MS / 60000)));
 	SpinLockAcquire(&shared->mutex);
 	my_db->recycles++;
@@ -13002,6 +15567,7 @@ kyber_worker_main(Datum arg)
 	TimestampTz last_expire = 0;
 	TimestampTz idle_since = 0;
 	long		retry_ms = 1;
+	long		finishing_ms = 1;
 
 	pqsignal(SIGTERM, die);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -13062,6 +15628,7 @@ kyber_worker_main(Datum arg)
 	kyber_delta_faults_left = kyber_delta_faults;
 	probe_faults_left = kyber_probe_faults;
 	sec_probe_faults_left = kyber_sec_probe_faults;
+	feed_faults_left = kyber_feed_faults;
 #endif
 	delta_cxt = AllocSetContextCreate(worker_cxt, "kyber delta queries", ALLOCSET_DEFAULT_SIZES);
 	ctl.keysize = sizeof(int64);
@@ -13110,9 +15677,16 @@ kyber_worker_main(Datum arg)
 	my_db->sweep = false;
 	my_db->processed = InvalidXLogRecPtr;
 	my_db->processed_free = InvalidXLogRecPtr;
-	my_db->progress = (Progress) {0};
 	my_db->floors_gen = pg_atomic_fetch_add_u64(&shared->next_id, 1);
 	my_db->floors_writing = false;
+	/*
+	 * A proof of no commit, there before any result is sealed: a result's wake comes before the pass's proof, and the
+	 * first reply a client reads tells it that this worker sends proofs, which it waits for before it nudges.
+	 */
+	visible_commits = (Progress) {0};
+	visible_commits.serial = 1;
+	visible_commits.floors = my_db->floors_gen;
+	my_db->progress = visible_commits;
 	/* The last worker's floors would be read under this one's generation, which they are not of: it has none until it writes its first. */
 	my_db->nsub_floors = 0;
 	my_db->sub_floors_all = true;
@@ -13181,6 +15755,7 @@ kyber_worker_main(Datum arg)
 			kyber_delta_faults_left = kyber_delta_faults;
 			probe_faults_left = kyber_probe_faults;
 			sec_probe_faults_left = kyber_sec_probe_faults;
+			feed_faults_left = kyber_feed_faults;
 #endif
 			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
 			catalog_changed = true;
@@ -13324,6 +15899,18 @@ kyber_worker_main(Datum arg)
 				wait = Min(wait, retry_ms);
 				retry_ms = Min(retry_ms * 2, 64);
 			}
+			/*
+			 * A commit decoded before its backend let go of its lock counts in a proof once it has (collect_progress), and
+			 * nothing wakes the worker for that: the commit's wake comes before the release. It looks again soon, for as
+			 * long as a synchronous standby holds the lock.
+			 */
+			if (dctx && kyber_decoder_pending(dctx)->n > 0)
+			{
+				wait = Min(wait, finishing_ms);
+				finishing_ms = Min(finishing_ms * 2, 64);
+			}
+			else
+				finishing_ms = 1;
 			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
 		}
 		ResetLatch(MyLatch);
