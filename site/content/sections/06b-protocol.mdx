@@ -34,7 +34,7 @@ select * from kyber.next(42, 4, 2000, 850540149151332);
 
 ### SQL functions
 
-A client implements six SQL functions in the `kyber` schema (`kybersql/src/live.ts` is the reference implementation):
+A client implements six SQL functions in the `kyber` schema (implemented by `kybersql` for TypeScript in `kybersql/src/live.ts` and the [Python preview](#python) in `python/`):
 
 | Function | Returns | Purpose |
 | --- | --- | --- |
@@ -65,4 +65,4 @@ Deliveries arrive as JSON strings tagged by `sub` (a subscription ID, `0` for ch
 
 ### Conformance vectors
 
-The full specification (including `sync()`, `awaitTxId()`, standby split-routing, optional transaction proofs, and live feeds) lives in [`docs/protocol.md`](https://github.com/reylosql/kyber/blob/main/docs/protocol.md). Every client implementation can verify its parser, edit application, and FNV-1a row digest against the server-generated test vectors in [`conformance/`](https://github.com/reylosql/kyber/tree/main/conformance).
+The full specification (including `sync()`, `awaitTxId()`, standby split-routing, and optional proofs) lives in [`docs/protocol.md`](https://github.com/reylosql/kyber/blob/main/docs/protocol.md). Every client implementation can verify its parser, edit application, and FNV-1a row digest against the server-generated test vectors in [`conformance/`](https://github.com/reylosql/kyber/tree/main/conformance).

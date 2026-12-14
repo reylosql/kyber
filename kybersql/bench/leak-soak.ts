@@ -11,7 +11,7 @@ import { getEventListeners } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import v8 from "node:v8";
-import { postgres, watchPages } from "../src/index.ts";
+import { postgres } from "../src/index.ts";
 import { Postgres } from "../test/reference/index.ts";
 import type { LiveQuery } from "../src/index.ts";
 
@@ -166,26 +166,6 @@ const longWatch = (name: string, rows: number, perRound: number, open: (c: Ctx, 
 });
 
 const scenarios: Scenario[] = [
-  {
-    name: "page-churn",
-    async setup(c, st) {
-      await table(c, "lk_pages", 200);
-      st.c = c.client({ max: 2 });
-    },
-    async round(_c, st) {
-      const pages = await watchPages<{ id: number }>(5, ({ after, limit, watch }) =>
-        st.c.watch("select id from lk_pages where id > $1 order by id limit $2", [after?.id ?? 0, limit], watch));
-      try {
-        await pages.loadMore();
-        for (let i = 0; i < 36; i++) {
-          if (!await pages.nextPage()) throw Error("page traversal stopped early");
-        }
-      } finally {
-        await pages.close();
-      }
-      return 38;
-    },
-  },
   longWatch("watch-list-handlers", 100, 50, (c, st, text) => {
     st.seen = 0;
     return (st.c ??= c.client({ max: 2 })).watch(text, [], {
@@ -513,6 +493,33 @@ const scenarios: Scenario[] = [
     st.seen = 0;
     return st.sql.unsafe(text).watch({ key: (r: { id: number }) => r.id, onChanged: () => void st.seen++ });
   }),
+  {
+    // One long-lived handle and signal. Repeatedly add watches and stop idle change streams.
+    name: "compat-shared-readers",
+    async setup(c, st) {
+      await table(c, "lk_readers", 20);
+      st.sql = postgres(c.url, { max: 4, onnotice: () => {} });
+      st.query = st.sql`select id, n from lk_readers order by id`;
+      st.live = await st.query.watch();
+      st.signal = new AbortController().signal;
+    },
+    async round(_c, st) {
+      await Promise.all(Array.from({ length: 8 }, async () => {
+        const stream = st.query.changes({ signal: st.signal })[Symbol.asyncIterator]();
+        const pending = stream.next();
+        await using watch = await st.query.watch({ signal: st.signal });
+        await watch.sync();
+        await stream.return();
+        if (!(await pending).done) throw new Error("Unexpected change on an idle stream");
+      }));
+      if (getEventListeners(st.signal, "abort").length) throw new Error("An abort listener outlived its handle");
+      return 16;
+    },
+    async done(_c, st) {
+      await st.live.close();
+      await st.sql.end();
+    },
+  },
   {
     // The postgres.js-compatible sql: live queries with typed parameters, started and closed, whose texts are cast where postgres.js types a value.
     name: "compat-churn",
