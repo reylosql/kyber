@@ -150,22 +150,28 @@ describe("live queries shared within a client", { skip }, () => {
     await subscriptions(0);
   });
 
-  test("a reserved query's change stream shares its watch", { timeout: 15000 }, async () => {
+  test("leaving both loops on a reserved query closes only the stream's watch", { timeout: 15000 }, async () => {
     await using sql = postgres(dbUrl("kyber_test_share"));
     const reserved = await sql.reserve();
     try {
       const q = reserved<Message[]>`select id, body from chat where room = 1 order by id`;
       await using live = await q.watch();
+      const fromHandle = (async () => {
+        for await (const e of live) return e;
+      })();
       using start = starting();
-      const one = (async () => {
+      const fromQuery = (async () => {
         for await (const e of q.changes()) return e;
       })();
       await start.ready;
       await subscriptions(1);
       await db.query("insert into chat values (4, 1, 'd')");
-      assert.deepEqual((await one)?.row, { id: 4, body: "d" });
-      assert.equal(live.data[2]!.id, 4);
-      assert.equal(live.status, "live");
+      const [a, b] = await Promise.all([fromHandle, fromQuery]);
+      assert.deepEqual(a?.row, { id: 4, body: "d" });
+      assert.deepEqual(a, b);
+      await db.query("insert into chat values (5, 1, 'e')");
+      await live.sync();
+      assert.deepEqual(live.data.map((r) => r.id), [1, 2, 4, 5]);
     } finally {
       reserved.release();
     }
