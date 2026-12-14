@@ -11,7 +11,7 @@ import { getEventListeners } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import v8 from "node:v8";
-import { Postgres, postgres } from "../src/index.ts";
+import { Postgres, postgres, watchPages } from "../src/index.ts";
 import type { LiveQuery } from "../src/index.ts";
 
 const { values: args } = parseArgs({
@@ -160,10 +160,31 @@ const longWatch = (name: string, rows: number, perRound: number, open: (c: Ctx, 
   async done(_c, st) {
     await st.live.close();
     await st.reader;
+    await st.sql?.end();
   },
 });
 
 const scenarios: Scenario[] = [
+  {
+    name: "page-churn",
+    async setup(c, st) {
+      await table(c, "lk_pages", 200);
+      st.c = c.client({ max: 2 });
+    },
+    async round(_c, st) {
+      const pages = await watchPages<{ id: number }>(5, ({ after, limit, watch }) =>
+        st.c.watch("select id from lk_pages where id > $1 order by id limit $2", [after?.id ?? 0, limit], watch));
+      try {
+        await pages.loadMore();
+        for (let i = 0; i < 36; i++) {
+          if (!await pages.nextPage()) throw Error("page traversal stopped early");
+        }
+      } finally {
+        await pages.close();
+      }
+      return 38;
+    },
+  },
   longWatch("watch-list-handlers", 100, 50, (c, st, text) => {
     st.seen = 0;
     return (st.c ??= c.client({ max: 2 })).watch(text, [], {
@@ -486,6 +507,13 @@ const scenarios: Scenario[] = [
     },
     extra: (st) => ({ handlesAfterEnd: st.handlesAfterEnd ?? 0 }),
   },
+  longWatch("drizzle-watch", 100, 50, async (c, st) => {
+    const { drizzle } = await import("drizzle-orm/postgres-js");
+    const { pgTable, integer, text } = await import("drizzle-orm/pg-core");
+    const t = pgTable(st.t, { id: integer(), n: integer(), title: text() });
+    st.sql = postgres(c.url, { max: 2 });
+    return st.sql.watch(drizzle(st.sql).select().from(t).orderBy(t.id), { ordered: true });
+  }),
   longWatch("compat-watch-list", 100, 50, async (c, st, text) => {
     st.sql = postgres(c.url, { max: 2, transform: postgres.camel, onnotice: () => {} });
     st.seen = 0;
@@ -534,6 +562,45 @@ const scenarios: Scenario[] = [
       );
       await Promise.all(lives.map((l: LiveQuery<any>) => l.close()));
       return 40;
+    },
+    async done(_c, st) {
+      await st.sql.end();
+    },
+  },
+  {
+    // Drizzle and Kysely selects built anew each round, as a request handler builds them: a decoder function and an alias made fresh, a count, and a Kysely client with a plugin of its own, each watched five times at once and closed. What they share a subscription through is held only while a live query holds it.
+    name: "orm-churn",
+    async setup(c, st) {
+      await table(c, "lk_orm", 50);
+      const { drizzle } = await import("drizzle-orm/postgres-js");
+      const { pgTable, integer, text, alias } = await import("drizzle-orm/pg-core");
+      const { sql: d, eq, lt } = await import("drizzle-orm");
+      const { Kysely, CamelCasePlugin } = await import("kysely");
+      const { PostgresJSDialect } = await import("kysely-postgres-js");
+      const { liveQueries } = await import("../src/kysely.ts");
+      st.sql = postgres(c.url, { max: 4, onnotice: () => {} });
+      st.t = pgTable("lk_orm", { id: integer().primaryKey(), n: integer().notNull(), title: text().notNull() });
+      st.db = drizzle(st.sql);
+      st.kysely = new Kysely<any>({ dialect: new PostgresJSDialect({ postgres: st.sql }) });
+      Object.assign(st, { d, eq, lt, alias, CamelCasePlugin, liveQueries });
+    },
+    async round(c, st) {
+      const { t, db, d, eq, lt, alias } = st;
+      const id = 1 + (c.next() % 50);
+      const k = st.liveQueries(st.kysely.withPlugin(new st.CamelCasePlugin()));
+      const lives = await Promise.all(
+        Array.from({ length: 5 }, () => {
+          const p = alias(t, "p");
+          const label = d<string>`upper(${t.title})`.mapWith((v: string) => v.toLowerCase());
+          return [
+            st.sql.watch(db.select({ id: t.id, label, parent: p.id }).from(t).leftJoin(p, eq(p.id, t.n)).where(lt(t.id, id)).orderBy(t.id), { ordered: true }),
+            st.sql.watch(db.$count(t, lt(t.id, id))),
+            st.sql.watch(k.selectFrom("lk_orm").select(["id", "title as row_title"]).where("id", "<", id).orderBy("id"), { ordered: true }),
+          ];
+        }).flat(),
+      );
+      await Promise.all(lives.map((l: LiveQuery<any>) => l.close()));
+      return lives.length;
     },
     async done(_c, st) {
       await st.sql.end();

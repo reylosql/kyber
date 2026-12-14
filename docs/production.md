@@ -10,10 +10,12 @@ Most of Kyber's settings can stay at their defaults. These seven are the ones to
 | --- | --- | --- | --- |
 | `kyber.rerun_timeout` | 10 s | How long one run of a live query may take. One past it ends that live query with an error naming the setting | Lower it to what the slowest live query needs. Each database's worker runs one query at a time, so one slow query holds back every other live query in its database for as long as it runs. At 0 there is no limit. It can also be set per role ([per-role limits](#per-role-limits)) |
 | `kyber.max_worker_memory` | A sixteenth of the server's memory | What one database's worker may hold: read sets, a hash per row of each result, plans and caches. Past it, a new live query is refused and one that grows ends, each with an error naming the setting | Lower it when several databases run live queries, since each database's worker takes a sixteenth ([sizing](#sizing-and-memory)) |
-| `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | Raise them for larger results. Each run holds its rows' text while it runs, and a whole result goes to each new subscriber |
+| `kyber.max_result_rows` and `kyber.max_result_bytes` | 10,000 rows, 8 MB | The size of one live query's result. A result past either ends its live query with an error naming the setting | [Page through the result](../kybersql/README.md#paging-through-a-live-query) or raise the limits. During a page change, budget for both windows. Each must fit separately |
 | `kyber.delivery_memory` | 64 MB | Shared memory for results waiting to be read, across the server. A client that falls more than a quarter of it behind is told, and subscribes again | Raise it when `evictions` in `kyber.server()` grows |
 | `kyber.rerun_max_share` | 10% | How much of the worker's time one live query may take. At 10, a run of 100 ms runs again no sooner than 900 ms later, however many commits reach it | Lower it to keep one busy query from crowding out the rest; raise it to let a query stay closer to its commits |
 | `kyber.delta_path` | on | Whether a query whose rows each come from one table's row is answered by running it for the changed rows alone ([below](#delivered-states)) | Turn it off to have every change run the whole query |
+| `kyber.delta_aggregates` | maintain | How a change reaches an aggregate query: `maintain` keeps each group's aggregates, `probe` reads the changed groups through the statement, and `off` runs the query | Set `probe` or `off` to rule the kept aggregates out while looking into a result |
+| `kyber.delta_members` | 100,000 rows | For an aggregate query on a table whose replica identity is neither `FULL` nor holds the grouping columns, how many rows the worker remembers the group of, so that an update or a delete changes its group alone | Raise it for larger tables, or set `REPLICA IDENTITY FULL` on the table, which needs no memory and lets an update move the kept aggregates without reading the group |
 
 Only a superuser may change them. Set one for the server with `ALTER SYSTEM` and a reload, which reaches a running worker:
 
@@ -213,8 +215,9 @@ Each state a live query delivers comes from Postgres in one of two ways:
 
 - **A run.** The worker ran the whole statement, as the subscriber's role and settings, and the state is the result Postgres returned.
 - **A probe, on the delta path.** For a statement whose rows each come from one row of one table, the worker runs the statement for the keys of the rows a commit changed, and merges the rows Postgres returned for those keys into the last state. Rows no commit changed are carried over.
+- **A group, for an aggregate.** For a statement that groups one table's rows by its columns, a commit names the groups its rows left and joined, and only those groups' rows are replaced. The worker keeps each group's `count`, `sum`, `avg`, `min`, and `max` as Postgres's own aggregate states, moved by Postgres's own functions, and reads a group's rows again where those cannot say what is left. Other aggregates are read through the statement, one group at a time ([the design](design.md#the-delta-path)).
 
-Probed states are checked against runs. A statement new to the delta path runs as well as probes for its first 64 changes (`kyber.delta_probation`), and the run's result is the one delivered. After that, a query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed, and sooner while the worker has nothing else to do (`kyber.delta_scrub_share`). Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
+Probed and kept states are checked against runs. A statement new to the delta path runs as well as probes for its first 64 changes (`kyber.delta_probation`), and the run's result is the one delivered. After that, a query that took changes is run and compared once `kyber.delta_check_seconds` (60) have passed, and sooner while the worker has nothing else to do (`kyber.delta_scrub_share`). Any difference is logged as a `WARNING` naming the statement, counted in `kyber.server()`, repaired by a run, and takes that statement off the delta path until the server restarts.
 
 ## Loss windows
 
@@ -258,7 +261,7 @@ SELECT kyber.expiry('sessions', 'expires_at');
 
 ## Unlogged tables
 
-A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows, and a transaction that writes only such tables commits without waiting for the disk.
+A table whose rows need not outlive a crash, such as presence, can be unlogged and still read live ([the rules](../extension/README.md#unlogged-tables)). It writes no WAL for its rows. Where kyber is preloaded, a transaction that writes only such tables commits without waiting for the disk.
 
 ```sql
 CREATE UNLOGGED TABLE presence (user_id int PRIMARY KEY, room int NOT NULL);
@@ -268,7 +271,7 @@ SELECT kyber.track('presence');
 - **What a crash takes back:** every row, as Postgres empties the table at recovery. Clients subscribe again and read it empty.
 - **What it writes to the WAL:** 136 bytes for a transaction that upserts one row, its commit and a message naming the table, against 190 bytes for the same row in a logged table, on Postgres 18.
 - **What the worker spends:** the matching of a logged table, and a flush of each commit's WAL, as the writer did not wait for it. At 1,000 one-row commits a second on Postgres 18, that came to 86 to 104 µs a row, against 71 to 76 µs for a logged table. Ticks of 1,000 rows cost 3.7 to 4.0 µs a row either way.
-- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table.
+- **What it takes:** the preload, so that a write reaches only the queries whose rows it changes, and shared memory for the rows waiting for the worker, up to `kyber.tracked_memory` (64 MB) across the server. Without the preload, or past the limit, each write runs every live query on the table. Without the preload, each commit also waits for its flush, as a commit to a logged table does.
 - **A file in the data directory:** `kyber_track.key`, the key that signs each transaction's message, made by the first write to a tracked table.
 - **A standby:** Postgres reads no unlogged table there, so a live query that reads one can run only on the primary.
 
@@ -285,20 +288,27 @@ From Postgres 16, live queries can run on a physical standby instead of the prim
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-The driver's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to reach it. With `hot_standby_feedback`, a slow run on the standby holds vacuum back on the primary while it runs, and the worker's slot keeps WAL it has not decoded on the standby's disk, which `max_slot_wal_keep_size` on the standby bounds. A restart, a promotion or a lost slot on the standby makes each live query subscribe again. [The design](design.md#on-a-standby) has the details.
+The driver's `sync()` takes its position from the primary, then waits for the standby to reach it. So does `awaitTxId()`, unless the standby has already shown that commit in a delivery or a [proof](design.md#catching-up). Families and the delta path run on the standby as on a primary. What else to know:
+
+- **Conflicts:** one past `max_standby_streaming_delay` cancels the worker's transaction, never the worker, and its queries run again.
+- **Vacuum:** with `hot_standby_feedback`, a slow run holds it back on the primary. The primary's `pg_replication_slots` shows the standby's `xmin` and `catalog_xmin`, which the worker holds until it exits, a minute after the last subscription.
+- **Disk:** on the standby, `max_slot_wal_keep_size` bounds the WAL the worker's slot keeps.
+- **Restarts:** a restart, a promotion or a lost slot on the standby makes each live query subscribe again.
+
+[The design](design.md#on-a-standby) has the details.
 
 ## Sizing and memory
 
-Each database with live queries has one worker, which runs on one core. A live query's memory in the worker grows with its result's rows. Measured on Postgres 18.6, for a query over rows of about 100 bytes:
+Each database with live queries has one worker, which runs on one core. A live query's memory in the worker grows with its result's rows. Measured on Postgres 18.7, for a query over rows of about 100 bytes:
 
 | Rows in each result | Per live query, delta path off | On it | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
-| 1 | 6.6 KB | 7.8 KB | 10,100, 8,600 |
-| 20 | 12.9 KB | 15.2 KB | 5,200, 4,400 |
-| 100 | 31.1 KB | 40.4 KB | 2,200, 1,700 |
-| 10,000 | 505 KB | 1,005 KB | 130, 67 |
+| 1 | 6.6 KB | 8.6 KB | 10,000, 7,600 |
+| 20 | 9.7 KB | 14.7 KB | 6,800, 4,500 |
+| 100 | 12.7 KB | 30.8 KB | 5,100, 2,100 |
+| 10,000 | 201 KB | 764 KB | 325, 86 |
 
-Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
+Subscriptions to the same statement, parameters, role and settings share one query, so a thousand clients watching one result cost one query. Queries that read the same rows, such as one per user under row-level security, share the worker's index of those rows' keys: 24 queries of the same 10,000 rows hold 223 KB each. A worker's resident memory is about 1.5 times what `kyber.max_worker_memory` counts, before the shared buffers it has touched. One run in progress is outside the limit: it holds its rows' text, up to `kyber.max_result_bytes`, and the bodies it writes, at most about four times that.
 
 By default the limit is a sixteenth of the server's memory, and at least 16 MB: 256 MB on a machine with 4 GB. The server's memory is the machine's, or a container's or systemd unit's limit below it, read when the worker starts and at each reload. `max_memory` in `kyber.server()` shows the limit in force. The limit is per database, so three databases with live queries can hold three times it. [The design](design.md#what-the-worker-holds) has the measurements, and what Postgres keeps in a worker for good, which the worker gives back by ending and starting again.
 
@@ -354,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests` and `delta_returns` came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
 
 The fields to watch:
 
@@ -366,7 +376,9 @@ The fields to watch:
 | `coarse`, `coarse_queries` | Queries whose last run read a table whole, so that every write to it runs them, and the commonest of their statements. Without its index on `owner`, the quickstart's query counts here |
 | `undelivered_bytes`, `evictions` | Results waiting to be read, and clients dropped for falling behind |
 | `delta_mismatches`, `probation_failures`, `off_path` | Probed states that differed from a run, and the statements taken off the delta path for it. Each should stay at 0 |
+| `feeds`, `feed_reads`, `feed_refills`, `feed_resets`, `feed_mismatches` | Live feeds open now; their reads, and the reads that loaded a feed whole again after a commit changed more rows than it held; the times a feed started over, its client reading again what it had; and chunks a client found to differ from a run, which take the statement off the delta path. `feed_mismatches` should stay at 0 |
 | `recycles`, `last_recycle` | Times the worker ended to give back memory Postgres keeps for good |
+| `conflicts`, `replay_waits`, `replay_misses` | On a standby: transactions a recovery conflict cancelled, whose queries ran again; probes that waited for replay to finish a record their snapshot may show; and of those, the ones it did not finish in time, whose queries ran |
 | `loss_windows` | When preloaded: `commits` that did not wait for their flush, the flusher's `flushes`, and its pid, `flusher`, null while none runs |
 | `expiry` | When preloaded: this database's sweeper, `sweeper`, null while none runs, and the rows it has deleted since it started, `swept` |
 | `coalesced` | When preloaded: the bytes of coalesced writes `waiting` across the server, and the writes `written` and `dropped` since it started |

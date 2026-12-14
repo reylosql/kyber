@@ -5,7 +5,8 @@
 // names, with the writes on KYBER_TEST_PG.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { Postgres } from "../src/index.ts";
+import { standbyFor } from "./standby.ts";
+import postgres, { Postgres, watchPages } from "../src/index.ts";
 import { apply, dropWithWorker, liveSkip, randomFrom, Reader, replacer, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -34,6 +35,160 @@ describe("the live oracle", { skip }, () => {
   });
   after(() => sql.end());
 
+  test("every published page is one committed version, never an older one", async () => {
+    type Row = { id: number; version: number };
+    await sql.query("drop table if exists oracle_pages");
+    await sql.query("create table oracle_pages(id int primary key, version int not null)");
+    await sql.query("insert into oracle_pages select g,0 from generate_series(1,$1::int) g", [10 * (rounds + 1)]);
+    let last = 0;
+    const seen: Row[][] = [];
+    const inspect = (rows: readonly Row[]) => seen.push([...rows]);
+    await using pages = await watchPages<Row>(5, ({after, limit, watch}) =>
+      sql.watch<Row>("select * from oracle_pages where id > $1 order by id limit $2", [after?.id ?? 0,limit], watch),
+      { onValue: inspect });
+    inspect(pages.data);
+    for (let i = 1; i <= rounds; i++) {
+      const writer = async () => {
+        for (let j = 0; j < 8; j++) await sql.query("update oracle_pages set version = version + 1");
+      };
+      await Promise.all([writer(), i % 2 ? pages.loadMore() : pages.nextPage()]);
+      await pages.sync();
+      assert.equal(pages.data[0]!.version, i * 8);
+      assert.equal(pages.data[0]!.id, Math.floor(i / 2) * 10 + 1);
+      assert.equal(pages.data.length, i % 2 ? 10 : 5);
+      for (const rows of seen.splice(0)) {
+        const { id, version } = rows[0]!;
+        assert.ok(version >= last && version <= i * 8);
+        assert.deepEqual(rows, Array.from({length: rows.length}, (_, j) => ({id: id+j, version})));
+        last = version;
+      }
+    }
+  });
+
+  test("every state a feed shows is one committed version of what it loaded, and versions only go forward", async () => {
+    type Row = { id: number; version: number };
+    // Version v holds every id from 1 to n but those with id % 7 = v % 7, each at version v: one transaction makes each version from the last.
+    const n = 70 * (rounds + 2);
+    const present = (id: number, v: number) => id % 7 !== v % 7;
+    const db = postgres(url!, { max: 4 });
+    await db`drop table if exists oracle_feed`;
+    await db`create table oracle_feed(id int primary key, version int not null)`;
+    await db`insert into oracle_feed select g, 0 from generate_series(1, ${n}::int) g where g % 7 <> 0`;
+    let version = 0;
+    const write = async () => {
+      const v = ++version;
+      await db.begin(async (tx) => {
+        await tx`update oracle_feed set version = ${v}`;
+        await tx`delete from oracle_feed where id % 7 = ${v % 7}`;
+        await tx`insert into oracle_feed select g, ${v} from generate_series(1, ${n}::int) g where g % 7 = ${(v - 1) % 7}`;
+      });
+    };
+    const seen: Row[][] = [];
+    let last = 0;
+    try {
+      await using feed = await db<Row[]>`select id, version from oracle_feed`.feed({ pageSize: 25, onValue: (rows) => seen.push([...rows]) });
+      seen.push([...feed.data]);
+      const audit = (final?: number) => {
+        for (const rows of seen.splice(0)) {
+          if (rows.length === 0) continue;
+          const v = rows[0]!.version;
+          assert.ok(v >= last, `version ${v} after ${last}`);
+          last = v;
+          // One version: every row at it, and every id it holds up to the last row shown, in order.
+          const top = rows[rows.length - 1]!.id;
+          const ids = Array.from({ length: top }, (_, i) => i + 1).filter((id) => present(id, v));
+          assert.deepEqual(rows.map((r) => r.id), ids, `the ids at version ${v}`);
+          assert.ok(rows.every((r) => r.version === v), `one version in a state at ${v}`);
+        }
+        if (final !== undefined) assert.equal(last, final);
+      };
+      for (let i = 1; i <= rounds; i++) {
+        // Loads land among the commits, wherever their snapshots fall.
+        const writers = (async () => {
+          for (let j = 0; j < 6; j++) await write();
+        })();
+        await Promise.all([writers, feed.loadMore(), feed.loadMore(10)]);
+        await feed.sync();
+        audit(version);
+        assert.ok(feed.data.length >= Math.min(n - n / 7 - 1, 30 * i), `${feed.data.length} rows loaded after round ${i}`);
+      }
+      await feed.loadAll();
+      await feed.sync();
+      seen.push([...feed.data]);
+      audit(version);
+      assert.equal(feed.data.length, Array.from({ length: n }, (_, i) => i + 1).filter((id) => present(id, version)).length);
+    } finally {
+      await db.end();
+    }
+  });
+
+  test("every state a feed in its statement's order shows is a prefix of one committed version, and versions only go forward", async () => {
+    type Row = { id: number; version: number; rank: number };
+    // Each version reorders every row: a row's rank is a function of its id and the version, ties broken by the id.
+    const n = 70 * (rounds + 2);
+    const present = (id: number, v: number) => id % 7 !== v % 7;
+    const rank = (id: number, v: number) => (id * (v + 3)) % 101;
+    const orders = new Map<number, number[]>();
+    const order = (v: number) => {
+      let ids = orders.get(v);
+      if (!ids) {
+        ids = Array.from({ length: n }, (_, i) => i + 1).filter((id) => present(id, v));
+        ids.sort((a, b) => rank(a, v) - rank(b, v) || a - b);
+        orders.set(v, ids);
+      }
+      return ids;
+    };
+    const db = postgres(url!, { max: 4 });
+    await db`drop table if exists oracle_feed_ranked`;
+    await db`create table oracle_feed_ranked(id int primary key, version int not null, rank int not null)`;
+    await db`insert into oracle_feed_ranked select g, 0, g * 3 % 101 from generate_series(1, ${n}::int) g where g % 7 <> 0`;
+    let version = 0;
+    const write = async () => {
+      const v = ++version;
+      await db.begin(async (tx) => {
+        await tx`update oracle_feed_ranked set version = ${v}, rank = id * ${v + 3} % 101`;
+        await tx`delete from oracle_feed_ranked where id % 7 = ${v % 7}`;
+        await tx`insert into oracle_feed_ranked select g, ${v}, g * ${v + 3} % 101 from generate_series(1, ${n}::int) g where g % 7 = ${(v - 1) % 7}`;
+      });
+    };
+    const seen: Row[][] = [];
+    let last = 0;
+    try {
+      await using feed = await db<Row[]>`select id, version, rank from oracle_feed_ranked order by rank`.feed({ pageSize: 25, onValue: (rows) => seen.push([...rows]) });
+      seen.push([...feed.data]);
+      const audit = (final?: number) => {
+        for (const rows of seen.splice(0)) {
+          if (rows.length === 0) continue;
+          const v = rows[0]!.version;
+          assert.ok(v >= last, `version ${v} after ${last}`);
+          last = v;
+          assert.ok(rows.every((r) => r.version === v && r.rank === rank(r.id, v)), `one version in a state at ${v}`);
+          // What is loaded is every row of that version up to the last one shown, in the statement's order.
+          const ids = order(v);
+          const end = ids.indexOf(rows[rows.length - 1]!.id);
+          assert.deepEqual(rows.map((r) => r.id), ids.slice(0, end + 1), `the rows at version ${v}`);
+        }
+        if (final !== undefined) assert.equal(last, final);
+        for (const v of orders.keys()) if (v < last) orders.delete(v);
+      };
+      for (let i = 1; i <= rounds; i++) {
+        const writers = (async () => {
+          for (let j = 0; j < 6; j++) await write();
+        })();
+        await Promise.all([writers, feed.loadMore(), feed.loadMore(10)]);
+        await feed.sync();
+        audit(version);
+      }
+      await feed.loadAll();
+      await feed.sync();
+      seen.push([...feed.data]);
+      audit(version);
+      assert.deepEqual(feed.data.map((r) => r.id), order(version));
+    } finally {
+      await db.end();
+    }
+  });
+
   test(`${rounds} rounds of concurrent writes`, async () => {
     const statements: { text: string; params?: unknown[]; key?: (r: Record<string, unknown>) => unknown }[] = [
       { text: `select id, title, done from ${p}_tasks where project = 3 order by id`, key: (r) => r.id },
@@ -44,6 +199,9 @@ describe("the live oracle", { skip }, () => {
       { text: `select id, title from ${p}_tasks where not done order by due desc, id limit 5`, key: (r) => r.id },
       { text: `select p.id, ${p}_open(p.id) as open from ${p}_projects p where p.id in (1, 4) order by p.id` },
       { text: `select count(*)::int4 as n from ${p}_tasks where project = 5 and due is null` },
+      // A UNION ALL of two tables whose keys collide: a probe for one key reads both arms.
+      { text: `select id, title as label, 't' as src from ${p}_tasks where project = 2 and not done union all select id, name, 'p' from ${p}_projects where not archived order by src, id` },
+      { text: `select id, title as label, 't' as src from ${p}_tasks where project < 4 union all select id, name, 'p' from ${p}_projects where not archived order by label, src, id limit 6` },
     ];
     // The same statements with other parameters: these rerun as families, one executor state run again for each, so that each node of each shape has to start over.
     const family = (text: string, ...each: unknown[][]) => each.map((params) => ({ text, params }));
@@ -54,6 +212,8 @@ describe("the live oracle", { skip }, () => {
       ...family(`select project, count(*)::int4 as n from ${p}_tasks where due >= $1::date group by project order by project`, ["2026-01-20"], ["2026-02-10"]),
       ...family(`select id, (select count(*)::int4 from ${p}_projects where archived) as archived from ${p}_tasks where project = $1 order by id`, [2], [7]),
       ...family(`select id, row_number() over (order by due, id)::int4 as r from ${p}_tasks where project = $1 order by id`, [3], [8]),
+      ...family(`select id, project, rn from (select id, project, row_number() over (partition by project order by due, id) as rn from ${p}_tasks) s where rn <= $1 order by project, rn`, [1], [3]),
+      { text: `select id, project, count(*) filter (where done) over (partition by project) as finished from ${p}_tasks order by finished, id`, key: (r) => r.id },
       ...family(`with x as materialized (select id, project from ${p}_tasks where project = $1) select x.id, m.member from x left join ${p}_members m on m.project = x.project order by 1, 2`, [1], [5]),
       ...family(`select t.id, g from ${p}_tasks t, generate_series(1, $1::int) g where t.project = 2 order by t.id, g`, [1], [2]),
       ...family(`select id from ${p}_tasks where project = $1 union select id from ${p}_tasks where project = $2 order by 1`, [1, 2], [3, 4]),
@@ -147,8 +307,10 @@ describe("the live oracle", { skip }, () => {
     }
     // A clean stream: no result was found to differ from the worker's.
     assert.deepEqual(lives.map((l) => l.repairCount), lives.map(() => 0));
-    if (!standby) {
-      const [{ s }] = (await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+    {
+      const worker = standby ? new Postgres(standby, { max: 1 }) : sql;
+      const [{ s }] = (await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }];
+      if (standby) await worker.end();
       assert.ok(JSON.parse(s).families > 0, "the statements with other parameters ran as families");
     }
     await Promise.all(lives.map((l) => l.close()));
@@ -160,15 +322,18 @@ describe("the live oracle", { skip }, () => {
 // that order leaves them, and the statement run on it. So a state is right only if Postgres itself
 // returns it from the commits up to some point, and those points only move forward. Then writers with
 // no order among them, for the races, the results checked against the tables as they end.
-describe("the live oracle, the delta path", { skip: skip || (standby ? "the delta path oracle runs on the primary" : false) }, () => {
+describe("the live oracle, the delta path", { skip }, () => {
     const db = Object.assign(new URL(url!), { pathname: "/kyber_test_delta_oracle" }).href;
     const admin = new Postgres(url!, { max: 1 });
-    const sql = new Postgres(db, { max: 8 });
+    const replica = standbyFor(db);
+    const sql = new Postgres(db, { max: 8, ...(replica && { watchUrl: replica.url }) });
+    const worker = replica?.worker ?? sql;
+    const control = standby ? new Postgres(standby, { max: 1 }) : admin;
     // One connection, whose temporary tables are the shadows.
     const shadow = new Postgres(db, { max: 1 });
     const drop = async () => {
-      await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta_oracle' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
+      await control.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta_oracle' and backend_type = 'kyber worker'");
+      for (let i = 0; i < 100 && (await control.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
       await dropWithWorker(admin, "kyber_test_delta_oracle");
     };
     const tables: Record<string, string[]> = { items: ["id"], full_rows: ["id"], pairs: ["a", "b"], rev: ["a", "b"], uidx: ["c", "d"], full_rev: ["a", "b"] };
@@ -184,18 +349,18 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await sql.query("create index on items (at)");
       await sql.query("create table full_rows (id int primary key, owner int not null, v text)");
       await sql.query("alter table full_rows replica identity full");
-      // Two tables unlogged and tracked, whose rows reach the path through kyber.track's triggers, in transactions that write logged tables too.
-      await sql.query("create unlogged table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
+      // A standby never sees unlogged rows. On a primary, two tables unlogged and tracked, whose rows reach the path through kyber.track's triggers, in transactions that write logged tables too.
+      await sql.query("create " + (standby ? "" : "unlogged ") + "table pairs (a int, b int, owner int not null, v text, primary key (a, b))");
       await sql.query("create index on pairs (owner)");
       // Keys whose index lists its columns against their numbers, one of them after a dropped column; a stored generated column; a column added with a default after the rows were written.
       // Few rows, so that the writes keep reaching the one row a statement reads.
       await sql.query("create table rev (a int, gone text, b int, owner int not null, v text, s int generated always as (owner * 2) stored, primary key (b, a))");
       await sql.query("create index on rev (owner)");
-      await sql.query("create unlogged table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
+      await sql.query("create " + (standby ? "" : "unlogged ") + "table uidx (id int, c text collate \"C\" not null, d int not null, owner int not null, v text)");
       await sql.query("create unique index uidx_key on uidx (d, c)");
       await sql.query("alter table uidx replica identity using index uidx_key");
       await sql.query("create index on uidx (owner)");
-      await sql.query("select kyber.track('pairs'), kyber.track('uidx')");
+      if (!standby) await sql.query("select kyber.track('pairs'), kyber.track('uidx')");
       await sql.query("create table full_rev (a int, b int, owner int not null, v text, primary key (b, a))");
       await sql.query("alter table full_rev replica identity full");
       await sql.query("create index on full_rev (owner)");
@@ -224,17 +389,19 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
     });
     after(async () => {
       try {
+        await replica?.worker.end();
         await sql.end();
         await shadow.end();
         await drop();
       } finally {
+        if (standby) await control.end();
         await admin.end();
       }
     });
 
     test(`${rounds} rounds, every delivered state a real query's`, { timeout: 1_800_000 }, async (t) => {
       // `runs`: at most one row by a unique index, which a run answers as a probe would.
-      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> }; runs?: boolean }[] = [
+      const statements: { table: string; text: string; params?: unknown[]; as?: { settings: Record<string, string> }; runs?: boolean; bag?: boolean }[] = [
         { table: "items", text: "select * from {} where id = 7", runs: true },
         { table: "items", text: "select id, owner, rank, title, at, flag from {} where id = $1", params: [8], runs: true },
         { table: "items", text: "select id, owner, rank from {} where owner = $1 order by rank, id", params: [3] },
@@ -260,13 +427,30 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         { table: "items", text: "select id, owner, rank from {}_owned($1) order by rank, id", params: [2] },
         { table: "items", text: "select id, rank, title from {}_owned($1) where rank > 3 order by rank desc nulls last, id limit 3", params: [7] },
         { table: "pairs", text: "select a, b, v from {}_owned(2) order by b, a" },
+        // With no ORDER BY a result is a multiset, held against Postgres's as one; the last two show no key, so equal rows repeat.
+        { table: "items", text: "select id, owner, rank from {} where owner = $1", params: [3], bag: true },
+        { table: "pairs", text: "select a, b, v from {} where owner = 1", bag: true },
+        { table: "items", text: "select owner, rank from {} where flag", bag: true },
+        { table: "items", text: "select rank, title from {}_owned($1)", params: [5], bag: true },
+        // Windows, a partition's probe each: by the rows the worker remembers, the log's whole old rows, a tracked table's, an identity index's.
+        { table: "items", text: "select id, owner, rank, row_number() over (partition by owner order by rank nulls first, id) as rn from {} where owner <= 3 order by owner, rn" },
+        { table: "items", text: "select id, owner, r from (select id, owner, rank() over (partition by owner order by rank desc nulls last) as r from {}) s where r <= 2 order by owner, r, id" },
+        { table: "full_rows", text: "select id, owner, count(*) over (partition by owner) as n, min(v) over (partition by owner) as least from {} order by owner, id" },
+        { table: "pairs", text: "select a, b, owner, dense_rank() over (partition by owner order by v) as r from {} order by owner, r, b, a" },
+        { table: "full_rev", text: "select a, b, owner, lag(v) over (partition by owner order by b, a) as prev from {} order by owner, b, a" },
+        { table: "uidx", text: "select c, d, owner, sum(d) over (partition by owner) as total from {} order by owner, d, c" },
+        { table: "rev", text: "select a, b, owner, count(*) over (partition by owner order by s groups between 1 preceding and 1 following) as near from {} order by owner, s, b, a" },
+        // Windows with no ORDER BY, as Neon writes them: a partition's rows a multiset, the first of each by a subquery's row number.
+        { table: "items", text: "select id, owner, rank, row_number() over (partition by owner order by rank nulls first, id) as rn from {} where owner <= 3", bag: true },
+        { table: "full_rows", text: "select id, owner, rn from (select id, owner, row_number() over (partition by owner order by id desc) as rn from {}) s where rn <= 2", bag: true },
       ];
       const on = (s: { text: string; table: string }) => s.text.replaceAll("{}", s.table);
-      const before = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
+      await replica?.replayed(sql);
+      const before = JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
       const lives = await Promise.all(statements.map((s) => (s.as ? sql.as(s.as) : sql).watch<Record<string, unknown>>(on(s), (s.params ?? []) as never)));
       const readers = lives.map((l) => new Reader(l));
       await Promise.all(lives.map((l) => l.sync()));
-      const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number; probation_passes: number; probation_failures: number };
+      const server = async () => JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_queries: number; probation_passes: number; probation_failures: number };
       assert.equal((await server()).delta_queries - before.delta_queries, statements.filter((s) => !s.runs).length, "every statement but those of one row is on the path");
 
       const rand = randomFrom(987654321);
@@ -358,6 +542,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         return map;
       };
       const json = (v: unknown) => JSON.stringify(v, replacer);
+      const look = (i: number, v: unknown) => (statements[i]!.bag ? json((v as unknown[]).map(json).sort()) : json(v));
 
       let checked = 0;
       // Every state a statement delivered since `base`: Postgres's answer on the rows as some point of the commits' order leaves them.
@@ -379,13 +564,13 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         const real = async () => {
           await shadow.query(`delete from shadow_${s.table}`);
           await shadow.query(`insert into shadow_${s.table} select * from jsonb_populate_recordset(null::shadow_${s.table}, $1::jsonb)`, [JSON.stringify([...state.values()])]);
-          return json(await shadow.query(on({ text: s.text, table: `shadow_${s.table}` }), (s.params ?? []) as never));
+          return look(i, await shadow.query(on({ text: s.text, table: `shadow_${s.table}` }), (s.params ?? []) as never));
         };
         for (const b of readers[i]!.drain()) {
           checked++;
           for (const x of b.txids) if (place.has(x)) advance(place.get(x)!);
           // A rerun can show commits it does not name yet: only a later point can be its answer, never an earlier one.
-          const got = json(b.value);
+          const got = look(i, b.value);
           let expected = await real();
           while (expected !== got && point < order.length - 1) {
             advance(point + 1);
@@ -415,7 +600,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
         // No order among the commits now: each result must still come to be its statement's.
         await Promise.all([writer(false, 15), writer(false, 15), writer(false, 15), writer(false, 15)]);
         await Promise.all(lives.map((l) => l.sync()));
-        for (let i = 0; i < statements.length; i++) assert.equal(json(lives[i]!.data), json(await sql.query(on(statements[i]!), (statements[i]!.params ?? []) as never)), `round ${round}: ${statements[i]!.text}`);
+        for (let i = 0; i < statements.length; i++) assert.equal(look(i, lives[i]!.data), look(i, await sql.query(on(statements[i]!), (statements[i]!.params ?? []) as never)), `round ${round}: ${statements[i]!.text}`);
         if (round % 3 === 0) await sql.query("analyze items");
       }
       const state = await server();
@@ -466,7 +651,7 @@ describe("the live oracle, the delta path", { skip: skip || (standby ? "the delt
       await Promise.all(writers);
       await Promise.all(lives.map((l) => l.sync()));
       for (const [g, l] of lives.entries()) assert.deepEqual(l.data, await sql.query("select id, bal from transfers where grp = $1 order by id", [g]));
-      const state = JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { probes: number };
+      const state = JSON.parse(((await worker.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { probes: number };
       t.diagnostic(`${states} states, ${state.probes} probes`);
       assert.deepEqual(torn.slice(0, 3), [], `${torn.length} of ${states} states were half of a commit`);
       assert.ok(state.probes > 0, "the transfers went through probes");

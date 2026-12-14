@@ -4,6 +4,13 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
+/** A callback and the promise it resolves, also on Node versions before Promise.withResolvers. */
+export function gate<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => (resolve = r));
+  return { promise, resolve };
+}
+
 /** Why the live tests skip on the test database: unless kyber is created in it. */
 export async function liveSkip(url: string | undefined): Promise<string | false> {
   if (!url) return "KYBER_TEST_PG names no test database";

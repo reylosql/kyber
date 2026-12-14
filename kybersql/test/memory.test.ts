@@ -5,7 +5,7 @@ import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { LiveError, Postgres } from "../src/index.ts";
+import postgres, { LiveError, Postgres } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
 
@@ -346,6 +346,25 @@ describe("kyber.max_worker_memory", { skip }, () => {
     }
   });
 
+  test("a live feed whose loaded rows take the worker past the limit is told, and ends", async () => {
+    // In a statement's order the worker keeps a hash of each loaded key, 16 bytes a row before its table's slack: 300,000 of them pass what this worker has left.
+    await sql.query("create table feed_many (id int primary key, v int not null)");
+    await sql.query("insert into feed_many select g, g % 997 from generate_series(1, 300000) g");
+    const there = postgres(db, { max: 2 });
+    try {
+      const feed = await there`select id, v from feed_many order by v, id`.feed({ pageSize: 20000 });
+      await assert.rejects(feed.loadAll(), (e) => named(e) && /live feed/.test((e as Error).message));
+      assert.equal(feed.status, "error");
+      await heldBelow(atRest);
+      // A feed that loads less runs on.
+      await using small = await there`select id, v from feed_many order by v, id`.feed({ pageSize: 100 });
+      assert.equal(small.data.length, 100);
+    } finally {
+      await there.end();
+      await sql.query("drop table feed_many");
+    }
+  });
+
   test("the worker's use and its limit are in kyber.server()", async () => {
     const live = await sql.watch("select id from grow", []);
     await live.sync();
@@ -440,6 +459,46 @@ describe("kyber.max_worker_memory", { skip }, () => {
     } finally {
       await free.end();
       await sql.query("delete from grow where id > 1");
+    }
+  });
+
+  test("a query on the delta path whose rows' keys and sort values would take the worker past the limit lets them go, and runs on", { timeout: 300_000 }, async () => {
+    type Counts = State & { delta_queries: number; reruns: number; deltas: number };
+    const counts = async () => (await server()) as Counts;
+    // A sort value of 8 kB a row, compressed on disk, which the delta path holds whole and a run does not: a run holds a hash a row.
+    const add = (from: number, to: number) => sql.query(`insert into sorted select g, repeat(md5(g::text), 256) from generate_series(${from}, ${to}) g`);
+    const all = () => sql.query<{ id: number; pad: string }>("select id, pad from sorted order by pad, id");
+    await sql.query("create table sorted (id int primary key, pad text)");
+    try {
+      await heldBelow(atRest);
+      let rows = 100;
+      await add(1, rows);
+      const live = await sql.watch<{ id: number; pad: string }>("select id, pad from sorted order by pad, id", [], { key: (r) => r.id });
+      const { worker, delta_queries } = await counts();
+      assert.equal(delta_queries, 1);
+      // Four rows a commit, which probes answer sooner than a run, until their sort values fill what is left.
+      while ((await counts()).delta_queries === 1) {
+        assert.ok(rows < limit / 8192, `${rows} rows of 8 kB, still on the delta path`);
+        await add(rows + 1, rows + 4);
+        rows += 4;
+        await live.sync();
+      }
+      const left = await counts();
+      assert.equal(left.worker, worker, "the worker lived through it");
+      assert.deepEqual(live.data, await all());
+      assert.equal(live.repairCount, 0);
+      // A run answers the next commit, off the delta path for good.
+      await sql.query("update sorted set pad = '0' where id = 2");
+      await live.sync();
+      assert.deepEqual(live.data, await all());
+      assert.deepEqual(live.data[0], { id: 2, pad: "0" });
+      const after = await counts();
+      assert.ok(after.reruns > left.reruns, `${after.reruns} reruns`);
+      assert.equal(after.delta_queries, 0);
+      await heldBelow(limit);
+      await live.close();
+    } finally {
+      await sql.query("drop table sorted");
     }
   });
 

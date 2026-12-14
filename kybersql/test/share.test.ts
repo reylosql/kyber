@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { liveChannel, LiveError, type LiveQuery, type LiveTrace, Postgres, postgres, type RowEvent, type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, gate, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -43,12 +43,6 @@ describe("live queries shared within a client", { skip }, () => {
     assert.equal((await server()).subscriptions, n);
   };
   const text = "select id, body from chat where room = $1 order by id";
-
-  function gate() {
-    let resolve!: () => void;
-    const promise = new Promise<void>((r) => (resolve = r));
-    return { promise, resolve };
-  }
 
   /** Wait for an event-only consumer's initial result without introducing a second live query. */
   function starting() {
@@ -148,6 +142,24 @@ describe("live queries shared within a client", { skip }, () => {
     assert.ok(first.runCount > second.runCount || first.runCount === second.runCount + 1);
     await Promise.all([first.close(), second.close()]);
     await subscriptions(0);
+  });
+
+  test("a reserved query's feed pages independently of its full watch and subscriber", async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const reserved = await sql.reserve();
+    try {
+      const q = reserved<Message[]>`select id, body from chat where room = 1 order by id`;
+      await using feed = await q.feed({ pageSize: 1 });
+      await using live = await q.watch();
+      await using sub = await q.subscribe(() => {});
+      assert.deepEqual(feed.data.map((r) => r.id), [1]);
+      assert.deepEqual(live.data.map((r) => r.id), [1, 2]);
+      assert.deepEqual(sub.data, live.data);
+      await feed.loadMore();
+      assert.deepEqual(feed.data, live.data);
+    } finally {
+      reserved.release();
+    }
   });
 
   test("a change stream, subscription and late watch share one checkpoint, even with the listener stopped", { timeout: 30000 }, async () => {
@@ -510,7 +522,8 @@ describe("live queries shared within a client", { skip }, () => {
     await closer.sync();
     assert.equal(target.status, "closed");
     assert.equal(late, 0);
-    assert.deepEqual(target.data.map((r) => r.id), [1, 2]);
+    // Every handle has the snapshot's data before any handler runs, the closed one too.
+    assert.deepEqual(target.data.map((r) => r.id), [1, 2, 14]);
     const runs = target.runCount;
     await db.query("insert into chat values (15, 1, 'o')");
     await closer.sync();
