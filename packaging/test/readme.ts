@@ -188,10 +188,11 @@ try {
     const batch = await batches;
     check(!!batch && batch.events.length >= 1 && Array.isArray(batch.value), "for await (const b of live.batches()) reads deliveries");
     await sql`update todos set title = 'Shipped' where title = 'Ship'`;
+    await live.sync(); // In one batch the removal would come before the change.
     await sql`delete from todos where title = 'Write'`;
     await live.sync();
     check(live.data.map((t) => t.title).join() === "Shipped,Test,Live", "live.sync() reflects every commit before it");
-    check(seen.join("; ") === "added Live at 3; changed Ship to Shipped; removed Write at 0" && values >= 1 && values <= 3, `the handlers saw: ${seen.join("; ")}, onValue ${values} times`);
+    check(seen.join("; ") === "added Live at 3; changed Ship to Shipped; removed Write at 0" && values === 3, `the handlers saw: ${seen.join("; ")}, onValue ${values} times`);
     await live2.sync();
     check(live2.data.length === 3 && live.runCount >= 1 && live.status === "live" && live.repairCount === 0, `live.runCount ${live.runCount}, live.status ${live.status}, live.repairCount ${live.repairCount}`);
     await live.close();
