@@ -262,19 +262,14 @@ export async function live() {
 // The client, postgres(): a Standard Query in and out, and live by the same rules as the class's.
 export async function factory() {
   const query = pg<Todo[]>`select id, title from todos order by id`;
-  await using sub = await query.subscribe((rows) => rows satisfies Todo[], { key: (row) => row.id, signal });
-  sub.data satisfies Todo[];
-  await sub.unsubscribe();
-  for await (const change of query.changes({ key: (row) => row.id })) {
+  for await (const change of query.changes({ key: (row) => row.id, signal })) {
     change.row.title satisfies string;
     if (change.kind === "changed") change.previous.id satisfies string;
   }
-  // @ts-expect-error: callbacks receive the entire result
-  query.subscribe((row: Todo) => {});
+  // @ts-expect-error: callbacks belong on watch()
+  query.changes({ onValue: () => {} });
   // @ts-expect-error: not a row field
   query.changes({ key: (row) => row.nope });
-  // @ts-expect-error: a subscription requires a listener
-  query.subscribe();
   const todos = await pg.query(ordered, { owner: "ada" });
   same<typeof todos, Todo[]>(true);
   const live = await pg.watch(ordered, { owner: "ada" }, { key: (t) => t.id, onAdded: (e) => e.row.title satisfies string });

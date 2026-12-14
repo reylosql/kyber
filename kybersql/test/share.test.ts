@@ -150,25 +150,29 @@ describe("live queries shared within a client", { skip }, () => {
     await subscriptions(0);
   });
 
-  test("a reserved query's feed pages independently of its full watch and subscriber", async () => {
+  test("a reserved query's change stream shares its watch", { timeout: 15000 }, async () => {
     await using sql = postgres(dbUrl("kyber_test_share"));
     const reserved = await sql.reserve();
     try {
       const q = reserved<Message[]>`select id, body from chat where room = 1 order by id`;
-      await using feed = await q.feed({ pageSize: 1 });
       await using live = await q.watch();
-      await using sub = await q.subscribe(() => {});
-      assert.deepEqual(feed.data.map((r) => r.id), [1]);
-      assert.deepEqual(live.data.map((r) => r.id), [1, 2]);
-      assert.deepEqual(sub.data, live.data);
-      await feed.loadMore();
-      assert.deepEqual(feed.data, live.data);
+      using start = starting();
+      const one = (async () => {
+        for await (const e of q.changes()) return e;
+      })();
+      await start.ready;
+      await subscriptions(1);
+      await db.query("insert into chat values (4, 1, 'd')");
+      assert.deepEqual((await one)?.row, { id: 4, body: "d" });
+      assert.equal(live.data[2]!.id, 4);
+      assert.equal(live.status, "live");
     } finally {
       reserved.release();
     }
+    await subscriptions(0);
   });
 
-  test("a change stream, subscription and late watch share one checkpoint, even with the listener stopped", { timeout: 30000 }, async () => {
+  test("a late watch catches up to a change stream even with the listener stopped", { timeout: 30000 }, async () => {
     await using sql = postgres(dbUrl("kyber_test_share"));
     const q = sql<Message[]>`select id, body from chat where room = ${1} order by id`;
     const key = (row: Message) => row.id;
@@ -187,29 +191,30 @@ describe("live queries shared within a client", { skip }, () => {
       await db.query("insert into chat values (4, 1, 'd')");
       const before = await server();
       const seen: number[][] = [];
-      await using sub = await q.subscribe((rows) => seen.push(rows.map((r) => r.id)), { key });
-      await sub.sync();
+      await using watch = await q.watch({ key, onValue: (rows) => seen.push(rows.map((r) => r.id)) });
+      await watch.sync();
       assert.equal((await first).value.row.id, 4);
-      assert.deepEqual(seen, [[1, 2, 4]]);
+      assert.deepEqual(watch.initialData.map((r) => r.id), [1, 2, 4]);
+      assert.deepEqual(seen, []);
       const caught = await server();
       await using late = await q.watch({ key });
       const changes = late[Symbol.asyncIterator]();
       await subscriptions(1);
       assert.equal(before.subscriptions, 1);
-      assert.deepEqual(late.initialData, sub.data);
+      assert.deepEqual(late.initialData, watch.data);
       assert.equal(late.runCount, 1);
       assert.equal(typeof caught.reruns, "number");
       assert.equal((await server()).reruns, caught.reruns);
       await db.query("insert into chat values (5, 1, 'e')");
       await late.sync();
       assert.equal((await changes.next()).value.row.id, 5);
-      assert.deepEqual(seen, [[1, 2, 4], [1, 2, 4, 5]]);
-      await sub.unsubscribe();
+      assert.deepEqual(seen, [[1, 2, 4, 5]]);
+      await watch.close();
       await events.return!();
       await db.query("insert into chat values (6, 1, 'f')");
       await late.sync();
       assert.equal((await changes.next()).value.row.id, 6);
-      assert.equal(seen.length, 2);
+      assert.equal(seen.length, 1);
       assert.equal(late.repairCount, 0);
     } finally {
       faults.listen = undefined;
@@ -226,7 +231,18 @@ describe("live queries shared within a client", { skip }, () => {
     const histories: number[][] = [];
     const additions: number[][] = [];
     const delivered: number[] = [];
-    await using first = await q.subscribe((rows) => delivered.push(rows.length));
+    await using first = await q.watch({ onValue: (rows) => delivered.push(rows.length) });
+    using start = starting();
+    const streamed = (async () => {
+      const ids: number[] = [];
+      for await (const e of q.changes()) {
+        assert.equal(e.kind, "added");
+        ids.push(e.row.id);
+        if (e.row.id === 34) break;
+      }
+      return ids;
+    })();
+    await start.ready;
     try {
       for (let i = 0; i < 24; i++) {
         const write = db.query("insert into chat values ($1, 1, 'x')", [10 + i]);
@@ -234,7 +250,7 @@ describe("live queries shared within a client", { skip }, () => {
         const ids: number[] = [];
         histories.push(sizes);
         additions.push(ids);
-        readers.push(q.subscribe((rows) => sizes.push(rows.length)), q.watch({ onAdded: (e) => ids.push(e.row.id) }));
+        readers.push(q.watch({ onValue: (rows) => sizes.push(rows.length) }), q.watch({ onAdded: (e) => ids.push(e.row.id) }));
         await write;
       }
       const handles = await Promise.all(readers);
@@ -243,6 +259,7 @@ describe("live queries shared within a client", { skip }, () => {
       await Promise.all(handles.map((h) => h.sync()));
       await subscriptions(1);
       const expected = Array.from({ length: 25 }, (_, j) => j + 10);
+      assert.deepEqual(await streamed, expected);
       for (const [i, h] of handles.entries()) {
         const round = Math.floor(i / 2);
         const seed = h.initialData.length;
@@ -250,7 +267,7 @@ describe("live queries shared within a client", { skip }, () => {
         assert.deepEqual(h.initialData.map((r) => r.id), expected.slice(0, seed));
         // One delivery may cover several commits. Every row still belongs to exactly one side of the join.
         if (i % 2) assert.deepEqual(additions[round], expected.slice(seed));
-        else assert.deepEqual(histories[round], delivered.filter((size) => size >= seed));
+        else assert.deepEqual(histories[round], delivered.filter((size) => size > seed));
         assert.deepEqual(h.data.map((r) => r.id), expected);
         assert.equal(h.repairCount, 0);
       }
@@ -283,12 +300,29 @@ describe("live queries shared within a client", { skip }, () => {
     await subscriptions(0);
   });
 
+  test("aborting a separate change stream wakes a pending read and leaves the watch open", { timeout: 15000 }, async () => {
+    await using sql = postgres(dbUrl("kyber_test_share"));
+    const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
+    await using live = await q.watch();
+    const cancel = new AbortController();
+    using start = starting();
+    const stream = q.changes({ share: false, signal: cancel.signal })[Symbol.asyncIterator]();
+    const pending = stream.next();
+    await start.ready;
+    await subscriptions(2);
+    cancel.abort();
+    assert.equal((await pending).done, true);
+    await subscriptions(1);
+    await db.query("insert into chat values (4, 1, 'd')");
+    await live.sync();
+    assert.deepEqual(live.data.map((r) => r.id), [1, 2, 4]);
+  });
+
   test("abort before opening, return while opening and a slow reader release only their own handles", { timeout: 15000 }, async () => {
     await using sql = postgres(dbUrl("kyber_test_share"));
     const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
     await using active = await q.watch();
     const signal = AbortSignal.abort(Error("cancelled"));
-    await assert.rejects(q.subscribe(() => {}, { signal }), /cancelled/);
     await assert.rejects(q.changes({ signal })[Symbol.asyncIterator]().next(), /cancelled/);
     const opening = q.changes()[Symbol.asyncIterator]();
     const pending = opening.next();
@@ -320,8 +354,8 @@ describe("live queries shared within a client", { skip }, () => {
     const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
     const key = (row: Message) => row.id;
     const seen: string[][] = [];
-    await using sub = await q.subscribe((rows) => seen.push(rows.map((r) => r.body)), { key });
-    const batches = sub.batches()[Symbol.asyncIterator]();
+    await using watch = await q.watch({ key, onValue: (rows) => seen.push(rows.map((r) => r.body)) });
+    const batches = watch.batches()[Symbol.asyncIterator]();
     using start = starting();
     const changes = q.changes({ key })[Symbol.asyncIterator]();
     const pending = changes.next();
@@ -351,7 +385,7 @@ describe("live queries shared within a client", { skip }, () => {
       await late.sync();
       assert.equal((await next.next()).value.row.id, 4);
       assert.equal((await changes.next()).value.row.id, 4);
-      assert.deepEqual(seen, [["a", "b"], ["B"], ["B", "d"]]);
+      assert.deepEqual(seen, [["B"], ["B", "d"]]);
       await subscriptions(1);
     } finally {
       resume.resolve();
@@ -360,26 +394,27 @@ describe("live queries shared within a client", { skip }, () => {
     }
   });
 
-  test("one subscriber throwing on its first result does not stop another; no callback after disposal", async () => {
+  test("a throwing watch callback does not stop the query's change stream", { timeout: 15000 }, async () => {
     await using sql = postgres(dbUrl("kyber_test_share"));
     const q = sql<Message[]>`select id, body from chat where room = 1 order by id`;
     const errors: unknown[] = [];
-    const seen: Message[][] = [];
-    await using good = await q.subscribe((rows) => seen.push(rows));
-    await using bad = await q.subscribe(() => { throw Error("first"); }, { onError: (e) => errors.push(e) });
-    await assert.rejects(bad.sync(), /first/);
-    assert.equal(errors.length, 1);
-    assert.equal(bad.status, "error");
-    let calls = 0;
-    {
-      await using disposed = await q.subscribe(() => calls++);
+    await using bad = await q.watch({ onValue: () => { throw Error("callback"); }, onError: (e) => errors.push(e) });
+    using start = starting();
+    const events = q.changes()[Symbol.asyncIterator]();
+    try {
+      const next = events.next();
+      await start.ready;
+      await db.query("insert into chat values (4, 1, 'd')");
+      assert.equal((await next).value.row.id, 4);
+      await assert.rejects(bad.sync(), /callback/);
+      assert.equal(errors.length, 1);
+      assert.equal(bad.status, "error");
+      await db.query("insert into chat values (5, 1, 'e')");
+      assert.equal((await events.next()).value.row.id, 5);
+    } finally {
+      await events.return!();
     }
-    await db.query("insert into chat values (4, 1, 'd')");
-    await good.sync();
-    assert.equal(calls, 0);
-    assert.deepEqual(seen.map((rows) => rows.length), [2, 3]);
-    assert.equal(good.data.length, 3);
-    await subscriptions(1);
+    await subscriptions(0);
   });
 
   test("handles whose keys differ get the events of their own key", async () => {

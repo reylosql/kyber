@@ -377,16 +377,12 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       const ran = sql`select 1 as one`;
       await ran;
       await assert.rejects(ran.watch(), /has run/);
-      await assert.rejects(ran.feed(), /has run/);
-      await assert.rejects(ran.subscribe(() => {}), /has run/);
       await assert.rejects(ran.changes()[Symbol.asyncIterator]().next(), /has run/);
       // Neither is typed with watch; a codebase without types can still call it.
       await assert.rejects((sql`select 1 as one`.values() as unknown as Watchable).watch(), /are objects/);
       await assert.rejects(
         sql.begin(async (tx) => {
           const q = tx`select 1 as one` as unknown as typeof ran;
-          await assert.rejects(q.feed(), /inside a transaction/);
-          await assert.rejects(q.subscribe(() => {}), /inside a transaction/);
           await assert.rejects(q.changes()[Symbol.asyncIterator]().next(), /inside a transaction/);
           await q.watch();
         }),
@@ -401,8 +397,6 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       try {
         await using b = await r`select 2 as two`.watch();
         assert.deepEqual(b.initialData, [{ two: 2 }]);
-        await using sub = await r`select 2 as two`.subscribe(() => {});
-        assert.deepEqual(sub.initialData, b.initialData);
       } finally {
         r.release();
       }

@@ -12,7 +12,7 @@
 //   await sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims } })`select * from todos`;
 //
 // kybersql changes no prototype of postgres.js's. Each `sql` it hands out is a function of its own
-// that calls postgres.js's and gives each query its own `watch`, `subscribe`, `changes` and `feed` methods.
+// that calls postgres.js's and gives each query its own `watch`, `changes` and `feed` methods.
 // A query that has to run somewhere postgres.js would not send it (on a replica, or behind an
 // identity's role and settings) gets a handler of kybersql's before it runs, and a copy of it runs
 // there: the same text, values and modifiers, made by the postgres.js instance it runs on, whose
@@ -30,7 +30,7 @@ import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
 import type { FeedOptions, LiveFeed } from "./feed.ts";
-import { type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, queryReader, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
+import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
@@ -65,7 +65,6 @@ interface Query extends Promise<any> {
   cancel?: () => Promise<void>;
   watch?: WatchFn;
   feed?: FeedFn;
-  subscribe?: typeof subscribe;
   changes?: typeof changes;
   build(): Built;
   resolve(x: unknown): void;
@@ -146,8 +145,6 @@ export type PendingQuery<T extends readonly pg.MaybeRow[]> = pg.PendingQuery<T> 
    * instance's parsers, `types` and `transform`.
    */
   watch(options?: WatchOptions<T>): Promise<LiveQuery<T>>;
-  /** The first result, then the result after each change. The handle owns this callback. */
-  subscribe(listener: (rows: T) => void, options?: LiveQueryOptions<T>): Promise<LiveQuery<T>>;
   /** Row changes after the first result. Each loop starts on its first read and closes on exit. */
   changes(options?: LiveQueryOptions<T>): AsyncIterable<LiveEvent<T>>;
   /**
@@ -633,18 +630,12 @@ type LiveFn<T> = (this: Query, options?: object) => Promise<T>;
 type WatchFn = LiveFn<LiveQuery<unknown>>;
 type FeedFn = LiveFn<LiveFeed<unknown>>;
 
-/** subscribe and changes use the query's watch. A feed loads its rows separately, a page at a time. */
+/** A change stream uses the query's watch, including its routing and transaction checks. */
 function watchable<Q extends Query>(q: Q, watch: WatchFn, feed: FeedFn): Q {
   q.watch = watch;
   q.feed = feed;
-  q.subscribe = subscribe;
   q.changes = changes;
   return q;
-}
-
-async function subscribe(this: Query, listener: (rows: never) => void, options?: object): Promise<LiveQuery<unknown>> {
-  if (typeof listener !== "function") throw new TypeError("subscribe needs a listener");
-  return this.watch!({ ...options, [queryReader]: "subscribe", onValue: listener });
 }
 
 function changes(this: Query, options?: { signal?: AbortSignal }): AsyncIterable<unknown> {
@@ -657,7 +648,7 @@ function changes(this: Query, options?: { signal?: AbortSignal }): AsyncIterable
       async function* read() {
         const signal = options?.signal ? AbortSignal.any([options.signal, cancel.signal]) : cancel.signal;
         try {
-          live = await query.watch!({ ...options, [queryReader]: "changes", signal });
+          live = await query.watch!({ ...options, [closeOnOverflow]: true, signal });
           yield* live;
         } catch (error) {
           if (error !== cancel.signal.reason || !cancel.signal.aborted) throw error;

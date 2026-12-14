@@ -156,9 +156,9 @@ try {
     const todos = sql<Todo[]>`select id, title from todos where owner = ${owner} order by id`;
     const key = (row: Todo) => row.id;
     const snapshots: Todo[][] = [];
-    await using sub = await todos.subscribe((rows) => snapshots.push(rows), { key });
-    await using live = await todos.watch({ key });
-    const batches = live.batches()[Symbol.asyncIterator]();
+    await using live = await todos.watch({ key, onValue: (rows) => snapshots.push(rows) });
+    const changes = live[Symbol.asyncIterator]();
+    check(live.initialData[0]!.title === "Write", "watch() gives the first result");
     // The loop omits its seed. Wait for its start before writing the first change.
     let ready!: () => void;
     const started = new Promise<void>((resolve) => (ready = resolve));
@@ -170,13 +170,12 @@ try {
     await started;
     diagnostics.unsubscribe("kybersql:live", onStart);
     await sql`update todos set title = 'Draft' where title = 'Write'`;
-    await sub.sync();
-    check(sub.data[0]!.title === "Draft" && snapshots.map((r) => r[0]!.title).join() === "Write,Draft", "subscribe() gives the first and changed rows");
-    check((await first)?.kind === "changed" && (await batches.next()).value.events[0].kind === "changed", "changes() and watch() see the same edit");
-    await sub.unsubscribe();
+    await live.sync();
+    check(live.data[0]!.title === "Draft" && snapshots.map((r) => r[0]!.title).join() === "Draft", "onValue sees only changed results");
+    check((await first)?.kind === "changed" && (await changes.next()).value.kind === "changed", "changes() and watch() see the same edit");
     await sql`update todos set title = 'Write' where title = 'Draft'`;
     await live.sync();
-    check(sub.status === "closed" && live.data[0]!.title === "Write" && snapshots.length === 2, "unsubscribe() leaves the watch running");
+    check(live.data[0]!.title === "Write" && snapshots.length === 2, "leaving the changes() loop keeps the watch running");
   }
   {
     const seen: string[] = [];

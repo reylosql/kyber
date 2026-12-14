@@ -513,7 +513,7 @@ const scenarios: Scenario[] = [
     return st.sql.unsafe(text).watch({ key: (r: { id: number }) => r.id, onChanged: () => void st.seen++ });
   }),
   {
-    // One long-lived handle and signal. Repeatedly add callbacks and stop idle change streams.
+    // One long-lived handle and signal. Repeatedly add watches and stop idle change streams.
     name: "compat-shared-readers",
     async setup(c, st) {
       await table(c, "lk_readers", 20);
@@ -526,8 +526,8 @@ const scenarios: Scenario[] = [
       await Promise.all(Array.from({ length: 8 }, async () => {
         const stream = st.query.changes({ signal: st.signal })[Symbol.asyncIterator]();
         const pending = stream.next();
-        await using sub = await st.query.subscribe(() => {}, { signal: st.signal });
-        await sub.sync();
+        await using watch = await st.query.watch({ signal: st.signal });
+        await watch.sync();
         await stream.return();
         if (!(await pending).done) throw new Error("Unexpected change on an idle stream");
       }));

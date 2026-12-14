@@ -288,17 +288,12 @@ The third argument takes `signal`, `onValue(rows)` and `onError(error)`. The han
 
 ## Live queries
 
-Use the same query for the current rows, a callback, or a change stream:
+For row changes alone, use `.changes()`:
 
 ```ts
 type Todo = { id: number; title: string };
 const todos = sql<Todo[]>`select id, title from todos where owner = ${owner} order by id`;
 const key = (row: Todo) => row.id;
-
-await using sub = await todos.subscribe(rows => console.log(rows), { key });
-sub.data;                                         // current rows, even outside the callback
-await using live = await todos.watch({ key });    // joins the same subscription
-await sub.unsubscribe();                          // live keeps running
 
 for await (const change of todos.changes({ key })) {
   console.log(change.kind, change.row);
@@ -306,18 +301,19 @@ for await (const change of todos.changes({ key })) {
 }
 ```
 
-The callback receives the first result after the handle resolves, then a shallow list snapshot per changed result. Several commits can appear in one result. Use `await using`, `await sub.unsubscribe()`, or `await sub.close()`. The query's `.subscribe()` is separate from postgres.js's `sql.subscribe()` for logical replication.
+Each loop starts on its first read and skips the initial result. A write during startup can already be in that result.
 
-The change stream starts on its first read. A write during startup can be part of the initial result, which the stream omits. To read the result and all subsequent changes, start the iterator immediately after awaiting the watch:
+For the current rows and every change after the first result, use one watch:
 
 ```ts
-await using live = await todos.watch({ key });
-const changes = live.batches()[Symbol.asyncIterator]();
-console.log(live.initialData);                     // includes commits before the watch, even on a late join
-const next = await changes.next();                 // the following delivery, including a resync
+await using live = await todos.watch({ key, onValue: rows => console.log(rows) });
+console.log(live.initialData);                     // the callback only sees later changes
+for await (const change of live) {
+  console.log(change.kind, live.data);             // current rows
+}
 ```
 
-All three methods take an unexecuted query. After awaiting the SQL itself, build a new query to start a live one.
+Start the loop before the next `await`. A separate call to `.changes()` starts from its own snapshot.
 
 ### Watch options
 
@@ -389,7 +385,7 @@ The worker's first slot in a database waits for every transaction running then t
 
 ### Shared subscriptions
 
-Within a client, `.watch()`, `.subscribe()`, and `.changes()` share one subscription for the same query, parameters, and identity:
+Within a client, `.watch()` and `.changes()` share one subscription for the same query, parameters and identity:
 
 ```ts
 // one per socket: one subscription for the room, however many sockets watch it

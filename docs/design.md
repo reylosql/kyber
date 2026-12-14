@@ -512,13 +512,13 @@ const snapshot = live.initialData;
 const next = await batches.next();
 ```
 
-The client already holds the latest rows, even if the first reader asked only for `.changes()`. A late `.watch()` or `.subscribe()` waits for the subscription to catch up to a fresh WAL position. Readers arriving during that wait join the next round. If the worker restarts, the client waits for the replacement result.
+The client already holds the latest rows, even if the first reader asked only for `.changes()`. A late reader waits for the subscription to catch up to a fresh WAL position. Readers arriving during that wait join the next round. If the worker restarts, the client waits for the replacement result.
 
 The driver decodes the rows and attaches the reader without yielding. Concurrent commits may already be in the snapshot. A normal join needs no rerun or edit history.
 
 | Reader | First result | After a lost stream |
 | --- | --- | --- |
-| `query.subscribe(fn)` | Available on the handle, then passed to `fn` | Calls `fn` if the result changed |
+| `query.watch({ onValue })` | On the handle as `initialData` | Calls `onValue` if the result changed |
 | `query.changes()` | Omitted, including writes visible at startup | Emits the edits from the last result to the recovered one |
 | `live.batches()` | On the handle as `initialData` | Delivers a batch with `resynced: true`, even without edits |
 
