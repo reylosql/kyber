@@ -379,26 +379,6 @@ Every other statement stays on the primary. A live query's `sync()` takes its po
 
 A server in front of Postgres can route live queries to a standby itself, so the app keeps one URL. When no `watchUrl` is given and the startup reply of this client's connection carries the parameter `kyber.live = routed`, the client runs live queries as if given `{ watchUrl: <the same URL> }`, on connections whose startup packet adds the setting `kyber.live = on`, for that server to route. The setting goes only to a server that announced it, since a pooler such as PgBouncer refuses startup settings it does not know.
 
-## The `Postgres` class
-
-The class kybersql had before `postgres()` is deprecated. Each of its choices is an option of `postgres()`:
-
-| The class | `postgres()` |
-| --- | --- |
-| `new Postgres(url, { max: 10 })` | `postgres(url, { max: 10 })` |
-| `connectTimeoutMs: 5000` | `connect_timeout: 5` |
-| `applicationName: "app"` | `connection: { application_name: "app" }` |
-| `tls: { ca }` | `ssl: { ca }` |
-| TLS where the server offers it, by default | `ssl: "prefer"` |
-| `db.query(listTodos, { owner })` | `sql.query(listTodos, { owner })` |
-| `db.query("select … where owner = $1", [owner])` | `` sql`select … where owner = ${owner}` ``, or `sql.unsafe("select … where owner = $1", [owner])` |
-| `db.watch(listTodos, { owner }, options)` | `sql.watch(listTodos, { owner }, options)` |
-| `db.transaction(fn, { isolationLevel: "Serializable" })` | `sql.begin("isolation level serializable", fn)` |
-| `db.as(identity)` | `sql.as(identity)` |
-| Its values | `types: exact`, for six built-in types and their arrays |
-| A write with parameters parsed afresh | `prepareWrites: false` |
-| A statement with a signal on a connection of its own | `isolateCancels: true` |
-
 ## Tests
 
 ```sh

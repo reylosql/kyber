@@ -2,7 +2,7 @@
 //
 //   DATABASE_URL=postgres://… node readme.ts
 import diagnostics from "node:diagnostics_channel";
-import postgres, { exact, type LiveEvent, type LiveTrace, Postgres, PostgresError, type StandardQueryV1 } from "kybersql";
+import postgres, { exact, type LiveEvent, type LiveTrace, PostgresError, type StandardQueryV1 } from "kybersql";
 
 type Todo = { id: number; title: string };
 
@@ -200,23 +200,6 @@ try {
   const refused = await sql.watch(listTodos, { owner: "ada" }, { signal: AbortSignal.abort() }).then(() => false, () => true);
   check(refused, "an aborted signal refuses a live query");
 
-  // The Postgres class
-  {
-    const db = new Postgres(url, { max: 10 });
-    try {
-      const rows = await db.query<{ n: bigint }>("select count(*) as n from todos where owner = $1", ["ada"]);
-      check(rows[0]!.n === 3n, "the class's db.query(text, params) reads int8 as a BigInt");
-      await db.transaction(async (tx) => {
-        await tx.query(addTodo, { owner: "ada", title: "Old" });
-      }, { isolationLevel: "Serializable" });
-      await using live = await db.watch(listTodos, { owner: "ada" });
-      check(live.initialData.some((t) => t.title === "Old"), "the class's db.transaction() and db.watch() still run");
-      const [me] = await db.as({ role: "readme_user" }).query<{ role: string }>("select current_user::text as role");
-      check(me!.role === "readme_user", "the class's db.as(identity) runs as that user");
-    } finally {
-      await db.end();
-    }
-  }
   await sql`drop table todos`;
 } catch (e) {
   if (e instanceof PostgresError) console.error(e.code, e.message);

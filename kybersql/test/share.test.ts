@@ -1,7 +1,8 @@
 // Live queries of one client with the same statement, parameters and identity share one subscription, and each handle is still its own: its data, events, readers, counts and end. A database of its own, whose worker these tests restart.
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, test } from "node:test";
-import { LiveError, type LiveQuery, Postgres, type RowEvent, type StandardQueryV1 } from "../src/index.ts";
+import { LiveError, type LiveQuery, type RowEvent, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 

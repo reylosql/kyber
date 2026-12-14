@@ -21,7 +21,8 @@
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import postgres, { LiveError, Postgres, type LiveFeed, type LiveQuery } from "../../../kybersql/src/index.ts";
+import postgres, { LiveError, type LiveFeed, type LiveQuery } from "../../../kybersql/src/index.ts";
+import { Postgres } from "../../../kybersql/test/reference/index.ts";
 import { apply, Reader, replacer, sleep } from "../../../kybersql/test/helpers.ts";
 import { scanServer } from "./report.ts";
 

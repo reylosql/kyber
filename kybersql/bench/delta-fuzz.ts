@@ -5,7 +5,8 @@
 // Up to twelve of the statements are live feeds too, on the primary: one with an ORDER BY, which ends with the key, loads a few pages and holds a prefix of a fresh run; one with none loads every row and holds them as a multiset.
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
-import postgres, { type LiveFeed, Postgres, watchPages } from "../src/index.ts";
+import postgres, { type LiveFeed, watchPages } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 import { standbyFor } from "../test/standby.ts";
 
 const base = process.env.FUZZ_PG;

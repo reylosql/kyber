@@ -6,7 +6,8 @@
 // FUZZ_PG names a server with kyber installed, preloaded or not; it makes and drops a database of its own. It exits nonzero on a difference.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
-import postgres, { type LiveFeed, Postgres } from "../src/index.ts";
+import postgres, { type LiveFeed } from "../src/index.ts";
+import { Postgres } from "../test/reference/index.ts";
 
 const base = process.env.FUZZ_PG;
 if (!base) throw new Error("FUZZ_PG names no server");

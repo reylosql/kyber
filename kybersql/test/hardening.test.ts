@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import tls from "node:tls";
-import postgres, { ConnectionError, Postgres, PostgresError, type StandardQueryV1, type Transaction } from "../src/index.ts";
-import { Types } from "../src/values.ts";
+import postgres, { ConnectionError, PostgresError, type StandardQueryV1 } from "../src/index.ts";
+import { Postgres, type Transaction } from "./reference/index.ts";
+import { Types } from "./reference/types.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 import { auth, certificates, error, fakeServer, ready } from "./fake-server.ts";
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import postgres, { Postgres, type LiveFeed } from "../src/index.ts";
+import postgres, { type LiveFeed } from "../src/index.ts";
+import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
 
