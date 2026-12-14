@@ -305,13 +305,15 @@ describe("a rerun's limits", { skip: server }, () => {
       await sql.query("update a set v = 1 where id = 5");
       await slow.sync({ timeout: 10_000 });
       const cheap = await one.watch<{ v: number }>("select v from b where id = 5");
-      await sql.query("update a set v = 2 where id = 5");
+      const [write] = await sql.query<{ x: string }>("update a set v = 2 where id = 5 returning pg_current_xact_id()::text as x");
       await sql.query("update b set v = 2 where id = 5");
       const started = Date.now();
       await cheap.sync({ timeout: 10_000 });
       const waited = Date.now() - started;
       assert.deepEqual(cheap.data, [{ v: 2 }]);
       assert.ok(waited < 1500, `the cheap query's sync() waited ${waited} ms, behind its own client's query put off for 3.6 s`);
+      await slow.awaitTxId(write!.x, { timeout: 10_000 });
+      assert.equal(slow.data[0]?.v, 2, "progress excluded the query put off");
       await slow.sync({ timeout: 10_000 });
       assert.equal(slow.data[0]?.v, 2, "the query put off still shows the commit once its own sync() returns");
       await cheap.close();
@@ -687,6 +689,38 @@ describe("a rerun's limits", { skip: server }, () => {
     } finally {
       stop = true;
       await writer;
+    }
+    await limits({ "kyber.rerun_max_share": "10" });
+  });
+
+  test("a new query's first result does not wait for commits to other queries' tables to stop", { timeout: 60_000 }, async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    // Eight cheap queries of 4 ms that every commit to b makes dirty: a batch of them takes longer than commits are apart, so while the commits go on they are dirty in every batch, and the new query, of no known cost, comes after them.
+    const busy: Awaited<ReturnType<typeof sql.watch>>[] = [];
+    for (let i = 0; i < 8; i++) busy.push(await sql.watch(`select busy(0.004), count(*) + ${i} as n, sum(v) as s from b`, []));
+    // Six writers, so that no batch's time passes without a commit: two left gaps a batch with none dirty could fall in.
+    const writers = new Postgres(db, { max: 6 });
+    let stop = false;
+    const writing = Promise.all(
+      Array.from({ length: 6 }, async (_, w) => {
+        while (!stop) await writers.query("update b set v = v + 1 where id = $1", [1 + w]);
+      }),
+    );
+    try {
+      await sleep(1000);
+      const started = Date.now();
+      // A statement no query has run yet: one that ran before has a cost known, and is cheap.
+      const live = await new Live().subscribe(`select id, ${started} as at from a where id = 3`);
+      const body = await live.next(10_000);
+      const waited = Date.now() - started;
+      await live.close();
+      assert.deepEqual(body?.rows, [["3", String(started)]], `no first result in ${waited} ms while b's commits went on`);
+      assert.ok(waited < 5000, `the first result took ${waited} ms`);
+    } finally {
+      stop = true;
+      await writing;
+      await writers.end();
+      await Promise.all(busy.map((l) => l.close()));
     }
     await limits({ "kyber.rerun_max_share": "10" });
   });

@@ -287,7 +287,7 @@ A watched list needs a total order, so that each row's position is the result's 
 
 Live queries need the [kyber](../extension/README.md) extension, created in the database (`CREATE EXTENSION kyber`, with `wal_level = logical` before Postgres 19); without it, one refuses to start and says what to do. The extension's worker reruns each live query inside Postgres and sends only the edits of each changed result: one `kyber.subscribe` per distinct query and one connection waiting in `kyber.next`, an ordinary connection each.
 
-Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default).
+Read-your-writes: after a write commits, `await live.awaitTxId(txid)` (or `live.sync()`) resolves once `live.data` reflects it, whether the write changed the result, changed nothing in it, or touched nothing it read. It rejects for a transaction that rolled back, and after `timeout` (10 seconds by default). `sync()` costs one round trip. `awaitTxId()` usually costs none, since the server reports which commits its results show; otherwise it costs one.
 
 A warning the worker sends about a live query, that its reruns take long or that its share of the worker holds it back, is a process warning (`KyberWarning`), at most once a minute for each, and the query goes on.
 
@@ -298,6 +298,61 @@ A live query runs under the settings a query on this client would have: what the
 A live query is one `SELECT`, and refuses what no commit can report, with the reason: the clock (`now()`, `CURRENT_TIMESTAMP`, and the literals `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` cast to a date or time) and `random()`, in the statement, a view, a SQL function or a PL/pgSQL function's body; sequences, system catalogs, temporary tables, unlogged tables that are not [tracked](../extension/README.md#unlogged-tables), materialized views, foreign tables. What it cannot see goes stale silently: a clock read by PL/Python and its like, and a column's text cast to a time at run time, such as `label::timestamptz` where `label` is `'now'`.
 
 The worker's first slot in a database waits for every transaction running then to end. `onWaiting` hears what it waits for while that lasts, with the blockers it may name; without it, the wait is a process warning.
+
+### Drizzle and Kysely
+
+Pass a Drizzle select to `sql.watch`, built with `drizzle(sql)` on the same client:
+
+```ts
+import { drizzle } from "drizzle-orm/postgres-js";
+
+const db = drizzle(sql);
+const open = db
+  .select({ id: todos.id, title: todos.title, list: lists.name })
+  .from(todos)
+  .innerJoin(lists, eq(lists.id, todos.listId))
+  .where(eq(todos.done, false))
+  .orderBy(todos.id)
+  .limit(10);
+await using page = await sql.watch(open, { ordered: true });     // LiveQuery<{ id: number; title: string; list: string }[]>
+```
+
+Each row is what `await open` returns, nested selections, `.mapWith()`, custom column types and a left-joined table's `null` included. Relational queries, counts and prepared selects work the same way:
+
+```ts
+await using home = await sql.watch(db.query.lists.findFirst({ where: eq(lists.id, 1), with: { todos: true } }));
+await using left = await sql.watch(db.$count(todos, eq(todos.done, false)));   // LiveQuery<number>
+
+const inList = db.select().from(todos).where(eq(todos.listId, placeholder("list"))).orderBy(todos.id).prepare("in_list");
+await using mine = await sql.watch(inList, { ordered: true, placeholders: { list: 1 } });
+```
+
+Like any `drizzle(sql)`, it makes the client read dates and times as strings, which Drizzle's columns then map. Give queries that expect a `Date` a client of their own.
+
+For Kysely, build the select with `liveQueries(db)`:
+
+```ts
+import { liveQueries } from "kybersql/kysely";
+
+const ky = liveQueries(new Kysely<Database>({ dialect: new PostgresJSDialect({ postgres: sql }), plugins: [new CamelCasePlugin()] }));
+await using latest = await sql.watch(ky.selectFrom("todos").select(["id", "listId"]).orderBy("id", "desc").limit(1), { ordered: true });
+```
+
+A plain Kysely select hides its plugins, and `liveQueries` records them. A watch applies them to the first result and every change, one row at a time:
+
+| Plugin | In a watch |
+| --- | --- |
+| `CamelCasePlugin`, `ParseJSONResultsPlugin` | Maps each row |
+| `WithSchemaPlugin`, `DeduplicateJoinsPlugin`, `HandleEmptyInListsPlugin`, `SafeNullComparisonPlugin` | Changes only the SQL |
+| Any other, and `ParseJSONResultsPlugin` with a `shouldParse` of its own | Refused, naming the plugin: build the select from `liveQueries(db.withoutPlugins())` |
+
+A list whose order matters passes `ordered: true`, and a watch refuses it unless the statement has an `ORDER BY` of its own. Neither ORM knows whether that order is total, so end it with a unique column. A list without it is watched as SQL written by hand is, and one with no `ORDER BY` comes in no particular order. The query runs as the identity of the client that watches it:
+
+```ts
+await using theirs = await sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims } }).watch(open, { ordered: true });
+```
+
+Drizzle 0.45 (from 0.45.2) and Kysely 0.28.17 through 0.29 are optional peers. Drizzle 1.0 reads its rows through codecs of its own, so a watch refuses its queries, with the reason. A watch also refuses an insert, update or delete, `db.execute()`, and a subquery on its own.
 
 ### Shared subscriptions
 
@@ -310,7 +365,7 @@ socket.on("close", () => live.close());           // the last close() unsubscrib
 await sql.watch(roomMessages, { room }, { share: false });   // a subscription of its own
 ```
 
-Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
+Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, SQL written by hand with the same text and values, and a Drizzle or Kysely select with the same columns and plugins, however often it is built. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
 
 ### On a standby
 
@@ -320,7 +375,7 @@ From Postgres 16, live queries can run on a physical standby, with kyber's files
 const sql = postgres(primaryUrl, { watchUrl: standbyUrl });
 ```
 
-Every other statement stays on the primary. A live query's `sync()` and `awaitTxId()` take their position from the primary, then wait for the standby to get there, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
+Every other statement stays on the primary. A live query's `sync()` takes its position from the primary, then waits for the standby to get there, and so does an `awaitTxId()` the standby has not already answered, so a standby that falls behind makes them wait, and time out, while the result stays one Postgres returned. A restart, a promotion or a lost slot on the standby makes each live query subscribe again, delivered as a resync, not an error ([../docs/design.md](../docs/design.md#on-a-standby)).
 
 A server in front of Postgres can route live queries to a standby itself, so the app keeps one URL. When no `watchUrl` is given and the startup reply of this client's connection carries the parameter `kyber.live = routed`, the client runs live queries as if given `{ watchUrl: <the same URL> }`, on connections whose startup packet adds the setting `kyber.live = on`, for that server to route. The setting goes only to a server that announced it, since a pooler such as PgBouncer refuses startup settings it does not know.
 

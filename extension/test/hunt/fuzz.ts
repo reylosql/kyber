@@ -188,7 +188,7 @@ const predicate = (r: Rng, p: string, a: string, depth = 0): string => {
   return one;
 };
 
-/** A statement that reads, ordered by every column it returns. */
+/** A statement that reads, ordered by every column it returns, or now and then with no ORDER BY, whose result is then a multiset. */
 const query = (r: Rng, p: string): string => {
   const where = () => (r.chance(0.85) ? ` where ${predicate(r, p, "a")}` : "");
   const limit = () => (r.chance(0.25) ? ` limit ${1 + r.int(20)}` : "");
@@ -240,7 +240,8 @@ const query = (r: Rng, p: string): string => {
     () => `select 1 as one`,
     () => `select $$constant$$ as t where false`,
   ];
-  return r.pick(shapes)();
+  const text = r.pick(shapes)();
+  return r.chance(0.25) ? text.replace(/ order by [^)]*$/i, "") : text;
 };
 
 /** A write. */
@@ -310,8 +311,10 @@ const ddl = (r: Rng, p: string, seq: number): string[] =>
   ])();
 
 const canon = (rows: unknown): string => JSON.stringify(rows, replacer);
+/** A statement with no ORDER BY returns its rows in no order: its result compares as a multiset. */
+const canonBag = (rows: unknown): string => (Array.isArray(rows) ? JSON.stringify(rows.map((x) => JSON.stringify(x, replacer)).sort()) : canon(rows));
 
-type Tracked = { text: string; settings: string; live: LiveQuery<Record<string, unknown>[]>; reader: Reader<Record<string, unknown>[]>; state: Record<string, unknown>[]; fresh: () => Promise<unknown> };
+type Tracked = { text: string; settings: string; live: LiveQuery<Record<string, unknown>[]>; reader: Reader<Record<string, unknown>[]>; state: Record<string, unknown>[]; fresh: () => Promise<unknown>; look: (rows: unknown) => string };
 type Watchable = { text: string; params?: unknown[]; role?: string; identity?: string; settings?: Record<string, string> };
 
 /** Statements a seed holds many times over, with other parameters and identities: what makes a family, and what the delta path takes. */
@@ -441,7 +444,7 @@ const runSeed = async (seed: number): Promise<number> => {
     try {
       const live = await client.as({ ...(role ? { role } : {}), settings: asSettings }).watch<Record<string, unknown>>(text, params as never);
       stats.watched++;
-      lives.push({ text, settings, live, reader: new Reader(live), state: live.initialData as Record<string, unknown>[], fresh });
+      lives.push({ text, settings, live, reader: new Reader(live), state: live.initialData as Record<string, unknown>[], fresh, look: / order by [^)]*$/i.test(text) ? canon : canonBag });
     } catch (e) {
       if (e instanceof LiveError) {
         stats.refused++;
@@ -491,7 +494,7 @@ const runSeed = async (seed: number): Promise<number> => {
       try {
         await replayed();
         await t.live.sync({ timeout: Number(args["sync-timeout"]) });
-        fresh = canon(await t.fresh());
+        fresh = t.look(await t.fresh());
       } catch (e) {
         // The statement fails now, after DDL: a fresh run failing says the live query may too.
         if (t.reader.error || transient(e as Error) || /does not exist|cannot|type|column|Live|division/.test((e as Error).message)) continue;
@@ -505,17 +508,17 @@ const runSeed = async (seed: number): Promise<number> => {
         if (!b.resynced && rebuilt !== canon(b.value)) fail("a batch's events do not rebuild its value", t, { when, before: t.state, events: b.events, value: b.value, txids: b.txids, earlier: t.reader.batches.slice(-6).map((x) => ({ events: x.events, txids: x.txids, resynced: x.resynced, value: x.value })) });
         t.state = b.value;
       }
-      if (canon(t.live.data) === fresh) continue;
+      if (t.look(t.live.data) === fresh) continue;
       // Not equal right after sync(): either sync() is early, or a commit was missed.
       const deadline = Date.now() + 4_000;
-      while (Date.now() < deadline && canon(t.live.data) !== fresh) {
+      while (Date.now() < deadline && t.look(t.live.data) !== fresh) {
         await sleep(50);
-        fresh = canon(await t.fresh());
+        fresh = t.look(await t.fresh());
       }
-      if (canon(t.live.data) === fresh) {
+      if (t.look(t.live.data) === fresh) {
         stats.lateSync++;
         fail("sync() resolved before the result caught up", t, when);
-      } else fail("the result is not a fresh run's", t, `${when}: live ${canon(t.live.data).slice(0, 600)} fresh ${fresh.slice(0, 600)}`);
+      } else fail("the result is not a fresh run's", t, `${when}: live ${t.look(t.live.data).slice(0, 600)} fresh ${fresh.slice(0, 600)}`);
     }
     for (const t of lives) if (t.live.repairCount > 0) fail("the stream needed a repair", t, `${when}: ${t.live.repairCount} repairs`);
   };
@@ -537,7 +540,7 @@ const runSeed = async (seed: number): Promise<number> => {
     const savepoint = r.chance(0.5);
     writes.push(`tx: ${plan.join("; ")}${rollback ? "; rollback" : ""}`);
     stats.writes += 3;
-    await admin
+    const committed = await admin
       .transaction(async (tx) => {
         await tx.query(plan[0]!);
         await tx.query("savepoint s");
@@ -545,8 +548,18 @@ const runSeed = async (seed: number): Promise<number> => {
         if (savepoint) await tx.query("rollback to savepoint s");
         await tx.query(plan[2]!);
         if (rollback) throw new Error("rolled back");
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
       })
       .catch(writeFailed);
+    // Keep the snapshot comparison in settle; also race progress against the other writers.
+    const first = lives[0];
+    if (first && committed && !args.standby && !args.crash) {
+      try {
+        await first.live.awaitTxId(committed, { timeout: Number(args["sync-timeout"]) });
+      } catch (e) {
+        if (first.live.status !== "error" && lives.includes(first)) fail("transaction wait failed", first, String(e));
+      }
+    }
   };
 
   const serverUp = async () => {
@@ -610,11 +623,11 @@ const runSeed = async (seed: number): Promise<number> => {
       }
       await settle(`round ${round}, after ${steps.join("; ")}`);
     }
-    const workerPid = async () => ((await admin.query<{ pid: number }>("select coalesce((kyber.server()::json->>'worker')::int, 0) as pid")) as [{ pid: number }])[0].pid;
+    const workerPid = async () => ((await reader.query<{ pid: number }>("select coalesce((kyber.server()::json->>'worker')::int, 0) as pid")) as [{ pid: number }])[0].pid;
     if (args.chaos && r.chance(0.5)) {
       stats.kills++;
       const pid = await workerPid();
-      if (pid) await admin.query(`select pg_terminate_backend(${pid})`).catch(() => {});
+      if (pid) await reader.query(`select pg_terminate_backend(${pid})`).catch(() => {});
       await Promise.all([transaction(), transaction()]);
       await settle(`round ${round}, after the worker was terminated`);
     }
@@ -624,7 +637,7 @@ const runSeed = async (seed: number): Promise<number> => {
       for (let i = 0; i < 4; i++) {
         stats.cancels++;
         const pid = await workerPid();
-        if (pid) await admin.query(`select pg_cancel_backend(${pid})`).catch(() => {});
+        if (pid) await reader.query(`select pg_cancel_backend(${pid})`).catch(() => {});
         await sleep(r.int(30));
       }
       await writing;

@@ -56,6 +56,7 @@
 #include "fmgr.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "parser/parse_coerce.h"
 #include "port/pg_bswap.h"
 #include "replication/logical.h"
@@ -80,6 +81,7 @@
 #include "utils/syscache.h"
 #include "utils/timeout.h"
 #include "utils/typcache.h"
+#include "utils/wait_event.h"
 
 #include "kyber.h"
 
@@ -140,6 +142,7 @@ typedef struct DRel
 	 */
 	bool		keyed;
 	int			nkeys;
+	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
 	char	  **keys;
 	List	   *pending;		/* the keys while the read set is parsed */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
@@ -155,6 +158,7 @@ typedef struct DSub
 	List	   *depends;		/* Oid: every relation its plans depended on */
 	uint64		hit_xid;		/* the transaction it was last reached by, in 64 bits: it can stay the last for longer than 32 can compare */
 	uint64		noted_stamp;	/* last change stamp handed over to the delta worker, to avoid duplicate KyberChange notes across multiple DRels */
+	bool		grouped;		/* on the delta path by group: its result's keys are not its rows' */
 	bool		delta;			/* on the worker's delta path: every change that reaches it is handed over */
 	bool		hit_delta;		/* the worker holds every change of hit_xid that reached it */
 	List	   *watchers;		/* its entries in the index by relation */
@@ -332,6 +336,7 @@ typedef struct State
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
 	uint64		checks;			/* the read sets changes were checked against one by one */
 	uint64		commits;		/* the transactions with changes decoded */
+	KyberPending pending;		/* decoded commits the worker has not yet seen finish (collect_progress) */
 	ReorderBufferTXN *txn;		/* the transaction being replayed */
 	StringInfo	new_key;		/* a change's new row's key, for a read set on the delta path */
 	dlist_head	all;			/* read sets that watch everything */
@@ -1481,6 +1486,12 @@ kyber_decoder_commits(LogicalDecodingContext *ctx)
 	return ((State *) ctx->output_plugin_private)->commits;
 }
 
+KyberPending *
+kyber_decoder_pending(LogicalDecodingContext *ctx)
+{
+	return &((State *) ctx->output_plugin_private)->pending;
+}
+
 /* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
 Size
 kyber_decoder_bytes(LogicalDecodingContext *ctx, int64 id)
@@ -1532,7 +1543,7 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 			if (lfirst(oc) != rel && ((DRel *) lfirst(oc))->driving && ((DRel *) lfirst(oc))->relid == rel->relid)
 				found = -1;
 		/* Each partition's key is the classification's: the same columns, by the same numbers. */
-		if (rel->mode == 'K' &&
+		if (nkeys >= 0 && rel->mode == 'K' &&
 			(rel->nkeyatts != nkeys || memcmp(rel->keyatts, keyatts, sizeof(AttrNumber) * nkeys) != 0 || memcmp(rel->keytypes, keytypes, sizeof(Oid) * nkeys) != 0))
 			found = -1;
 		if (found < 0)
@@ -1544,6 +1555,7 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 		foreach(lc, e->sub->rels)
 			((DRel *) lfirst(lc))->driving = false;
 	e->sub->delta = found > 0;
+	e->sub->grouped = found > 0 && nkeys < 0;
 	return e->sub->delta;
 }
 
@@ -2551,6 +2563,12 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 		return true;
 	if (!compute_key(st, v, st->new_key, true, rel->nkeyatts, rel->keyatts, rel->keytypes, rel->keysend, &rel->keysend_ready))
 		return false;
+	/*
+	 * A statement on the path by group holds groups, not rows, so nothing says which of these rows have left its range, and their keys stay (kyber_decoder_drop_key is for a result of rows).
+	 * Once they are as many again as a run read, a run reads them anew.
+	 */
+	if (w->sub->grouped && rel->nlearned > rel->nkeys - rel->nlearned + 4096)
+		return false;
 	probe = st->new_key->data;
 	while (lo < hi)
 	{
@@ -2571,6 +2589,10 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 	memmove(rel->keys + lo + 1, rel->keys + lo, sizeof(char *) * (rel->nkeys - lo));
 	rel->keys[lo] = key;
 	rel->nkeys++;
+	rel->nlearned++;
+	/* No run's read set is these keys with one of them gone, unless the row is: the next run's is parsed, whatever its text. */
+	if (w->sub->grouped)
+		w->sub->has_text = false;
 	if (w->indexed)
 	{
 		KeyKey		kk;
@@ -2592,7 +2614,7 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 	if (w->sub->noted_stamp == st->stamp)
 		return true;
 	if (v->change == NULL)
-		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, st->xid, st->txn->end_lsn);
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL, st->xid, st->txn->end_lsn);
 	if (w->rel->driving)
 	{
 		if (!kyber_delta_note(w->sub->id, v->change, v->desc))
@@ -2802,6 +2824,21 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 {
 	State	   *st = ctx->output_plugin_private;
 
+#ifdef KYBER_FAULTS
+	/* A test's stop, on a standby, inside the subtransaction a commit's changes are handed over in when the worker decodes inside a batch's transaction: a recovery conflict that meets it must not end the worker (decode_record_held). */
+	if (kyber_decode_pause > 0 && IsSubTransaction() && RecoveryInProgress())
+	{
+		TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_decode_pause);
+
+		while (GetCurrentTimestamp() < until)
+		{
+			pgstat_report_wait_start(PG_WAIT_EXTENSION);
+			pg_usleep(10000L);
+			pgstat_report_wait_end();
+			CHECK_FOR_INTERRUPTS();
+		}
+	}
+#endif
 	note_written(st, RelationGetRelid(relation));
 	match_change(st, relation, CHANGE_NEW(change), CHANGE_OLD(change), change->action == REORDER_BUFFER_CHANGE_INSERT, false);
 }
@@ -3050,9 +3087,16 @@ note_commit(State *st, TransactionId xid, XLogRecPtr end_lsn)
 	Recent	   *r;
 	uint64		full;
 
+	full = full_xid(xid);
+	/* Only a commit callback adds one, never a streamed block or a message. A commit left out is named by no proof. */
+	if (st->pending.n == KYBER_PROOF_PENDING)
+	{
+		memmove(&st->pending.xids[0], &st->pending.xids[1], sizeof(uint64) * (KYBER_PROOF_PENDING - 1));
+		st->pending.n--;
+	}
+	st->pending.xids[st->pending.n++] = full;
 	if (st->nrels == 0)
 		return;
-	full = full_xid(xid);
 	r = &st->recent[st->recent_next];
 	if (st->recent_count == RECENT)
 	{

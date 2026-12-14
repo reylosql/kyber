@@ -407,6 +407,10 @@ class LiveHandle<T> implements LiveQuery<T> {
     return this.#data as T;
   }
 
+  get opening(): Promise<void> | undefined {
+    return this.#out;
+  }
+
   get runCount(): number {
     return this.#ended?.runs ?? this.#sub.runs - this.#runsAt;
   }
@@ -526,6 +530,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#apply(batch, rows);
     if (this.#consumers.size > 0) this.#enqueue(batch, texts);
     if (batch.events.length === 0) return;
+    this.#manager.notify(() => this.#notify(batch));
+  }
+
+  #notify(batch: LiveBatch<T>): void {
+    if (this.#closed || this.#error !== undefined) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
@@ -620,7 +629,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     if (told) return;
     const { onError } = this.#options;
     // What onError itself throws has nowhere left to go.
-    if (onError) call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning"));
+    if (onError) this.#manager.notify(() => call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning")));
     else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
   }
 
@@ -778,9 +787,37 @@ async function lockedOut(e: unknown, query: (text: string) => Promise<Result>): 
   return new LiveError(`This client's role may not use live queries: permission denied for kyber.${m[1]}(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO ${role} allows it.`, { cause: e });
 }
 
+/** The transactions a proof of progress names, the newest and those just before it: the extension's KYBER_PROOF_BITS. */
+const PROOF_BITS = 64;
+/** Proofs a listener is woken for with no await in progress before it stops being woken for them. */
+const WARM_PROOFS = 2;
+/** How long after an await a listener not woken for proofs reads again within 100 ms, rather than 5 s. */
+const AWAITED_LATELY_MS = 60_000;
+/** How long an await waits for a proof with none arriving, or for one to name a transaction a newer one skipped, before it asks the server. */
+const PROOF_WAIT_MS = 20;
+
 const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
 
 export class LiveManager {
+  #notifications: (() => void)[] | undefined;
+
+  notify(handler: () => void): void {
+    if (this.#notifications) this.#notifications.push(handler);
+    else handler();
+  }
+
+  /** No user handler runs between two handles installing results from one worker snapshot. */
+  #publish(install: () => void): void {
+    const notifications: (() => void)[] = [];
+    this.#notifications = notifications;
+    try {
+      install();
+    } finally {
+      this.#notifications = undefined;
+    }
+    for (const notify of notifications) notify();
+  }
+
   readonly #link: Link;
   /** Where live queries go when not where everything else does: a standby. */
   #elsewhere: Link | undefined;
@@ -871,7 +908,8 @@ export class LiveManager {
    */
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    const target = await this.#persist(sub, () => this.#position(), deadline, timeout);
+    // A separate watch route can lag the writer. Only on the same server may next take its own target.
+    const target = this.#elsewhere ? await this.#persist(sub, () => this.#position(), deadline, timeout) : undefined;
     await this.#persist(sub, () => this.#reach(sub, target, deadline, timeout), deadline, timeout);
   }
 
@@ -889,14 +927,16 @@ export class LiveManager {
         if (sub.closed) throw new LiveError("The live query closed before it caught up");
         if (!retriable(e)) throw e;
         const left = deadline - Date.now();
-        if (left <= 0) throw timeout === undefined ? e : new LiveError(`The live query did not catch up within ${timeout} ms: ${(e as Error).message}`, { cause: e });
-        await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
+        if (left > 0) await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
+        // The delay itself can spend the last millisecond. Preserve the refusal rather than
+        // entering #reach once more with an expired deadline and no cause.
+        if (Date.now() >= deadline) throw timeout === undefined ? e : new LiveError(`The live query did not catch up within ${timeout} ms: ${(e as Error).message}`, { cause: e });
       }
     }
   }
 
   /** Resolves once a subscription's result has caught up with `target`, by `deadline`. */
-  async #reach(sub: Subscription<any>, target: bigint, deadline: number, timeout: number): Promise<void> {
+  async #reach(sub: Subscription<any>, target: bigint | undefined, deadline: number, timeout: number, nudge = false): Promise<void> {
     const server = await this.#start();
     let reached = false;
     for (;;) {
@@ -907,8 +947,11 @@ export class LiveManager {
       if (current && reached) return;
       if (left <= 0) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
-      if (current) reached = await server.wait(target, Math.min(left, 5000), sub);
-      else {
+      if (current) {
+        reached = await server.wait(target, Math.min(left, 5000), sub, nudge);
+        // A truncated reply or a restart: pin a target for all further reads.
+        if (!reached && target === undefined) target = await this.#position();
+      } else {
         // Made again since: its new result is what has to reach the target.
         reached = false;
         await this.#progress(Math.min(left, 50));
@@ -926,18 +969,84 @@ export class LiveManager {
     return !sub.resync && this.#server?.reading !== false;
   }
 
-  /** Resolves once a subscription's result reflects one transaction, after it commits. */
+  /**
+   * Resolves once a subscription's result reflects one transaction, after it commits. A delivery that
+   * names it, or a proof of the worker's, answers with no request of its own. A proof comes to the
+   * listener only while it is woken for one, so an await that finds it not woken, or that no proof
+   * answers in time, asks the server in one trip (`awaitCommit`).
+   */
   async awaitTxId(sub: Subscription<any>, txid: string, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
-    for (;;) {
-      if (sub.named.has(txid)) return;
-      const status = (await this.#persist(sub, () => this.#query("select pg_xact_status($1::xid8)", [txid]), deadline, timeout)).rows[0]![0];
-      if (status === "committed") return this.sync(sub, Math.max(1, deadline - Date.now()));
-      if (status === "aborted") throw new LiveError(`Transaction ${txid} rolled back`);
-      if (status === null) throw new LiveError(`The server no longer knows whether transaction ${txid} committed`);
-      if (Date.now() >= deadline) throw new LiveError(`Transaction ${txid} did not commit within ${timeout} ms`);
-      await this.#progress(5);
+    const shown = () => !sub.resync && (sub.named.has(txid) || this.#server?.standing(sub, txid) === "shown");
+    const server = this.#server;
+    if (shown()) return server?.used();
+    const done = server?.awaiting();
+    try {
+      // The listener's read in flight returns for a proof: wait for one, while they keep coming.
+      if (server?.woken) {
+        let since = Date.now();
+        let serial = server.serial;
+        let skipped = 0;
+        while (this.#server === server && server.woken && Date.now() - since < PROOF_WAIT_MS && deadline - Date.now() > 2) {
+          await this.#progress(Math.max(1, Math.min(PROOF_WAIT_MS - (Date.now() - since), deadline - Date.now() - 2)));
+          if (shown()) return;
+          const standing = server.standing(sub, txid);
+          if (standing === "behind") break;
+          if (server.serial !== serial) {
+            serial = server.serial;
+            since = Date.now();
+            // A newer proof without it: its commit may still be finishing, or it rolled back.
+            if (server.passed(txid) && ++skipped > 2) break;
+          }
+        }
+      }
+      for (;;) {
+        if (shown()) return;
+        faults.status?.(txid);
+        const left = Math.max(1, deadline - Date.now());
+        if (this.#elsewhere) {
+          // Another route: the status and the position from the writer, then the wait where live queries are read.
+          const [status, goal] = (await this.#persist(sub, () => this.#query("select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid]), deadline, timeout)).rows[0]! as [string | null, string | null];
+          if (status === "committed") return this.#persist(sub, () => this.#reach(sub, parseLsn(goal!), deadline, timeout, true), deadline, timeout);
+          this.#settle(txid, status);
+        } else {
+          const current = sub.started && !sub.resync;
+          const trip = current ? this.#persist(sub, async () => (await this.#start()).awaitCommit(txid, Math.min(left, 5000), sub), deadline, timeout) : undefined;
+          // The listener, nudged, can bring a proof before the trip returns.
+          const answer = trip && (await Promise.race([trip, this.#shownBy(shown, trip)]));
+          if (answer === "shown") return;
+          if (answer !== undefined) {
+            if (answer.status === "committed") {
+              if (answer.reached || shown()) return;
+              // A reply cut short, a restart or a lease lost: the ordinary wait, from a position of its own.
+              return this.sync(sub, Math.max(1, deadline - Date.now()));
+            }
+            this.#settle(txid, answer.status);
+          } else if (Date.now() >= deadline) throw new LiveError(`The live query did not catch up within ${timeout} ms`);
+        }
+        if (Date.now() >= deadline) throw new LiveError(`Transaction ${txid} did not commit within ${timeout} ms`);
+        await this.#progress(5);
+      }
+    } finally {
+      done?.();
     }
+  }
+
+  /** Resolves "shown" once `shown()` holds, checked at each sign of progress, unless `trip` settles first. */
+  async #shownBy(shown: () => boolean, trip: Promise<unknown>): Promise<"shown" | undefined> {
+    let settled = false;
+    trip.then(() => (settled = true), () => (settled = true));
+    while (!settled) {
+      if (shown()) return "shown";
+      await this.#progress(50);
+    }
+    return undefined;
+  }
+
+  /** What a transaction's status other than committed means for an await of it: an error, or nothing while it runs. */
+  #settle(txid: string, status: string | null): void {
+    if (status === "aborted") throw new LiveError(`Transaction ${txid} rolled back`);
+    if (status === null) throw new LiveError(`The server no longer knows whether transaction ${txid} committed`);
   }
 
   /**
@@ -1064,6 +1173,7 @@ export class LiveManager {
           stream,
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced) => this.#receive(sub, run, txids, resynced),
+          (install) => this.#publish(install),
           () => this.#wake(),
           this.#elsewhere && !this.#onMain ? nudge : undefined,
         );
@@ -1432,6 +1542,8 @@ interface Held {
  * it is applied, and may return it altered, or null to lose it. Never set outside the tests.
  */
 export const faults: {
+  status?: ((txid: string) => void) | undefined;
+  progress?: ((newest: bigint, mask: bigint) => void) | undefined;
   body?: ((sub: number, body: Record<string, unknown>) => Record<string, unknown> | null) | undefined;
   /** Called each time this client asks a primary to log what a standby's new slot waits for. */
   nudged?: (() => void) | undefined;
@@ -1522,6 +1634,8 @@ function listener(link: Link): PgClient {
  * rows the client holds.
  */
 class Server {
+  readonly #publish: (install: () => void) => void;
+  #partial: [string, string, Record<string, unknown>][] = [];
   readonly #link: Link;
   readonly #fail: (sub: Subscription<any>, e: unknown) => void;
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void;
@@ -1531,6 +1645,19 @@ class Server {
   #stream: Stream | undefined;
   #epoch = "0";
   #after = "0";
+  #serial = 0n;
+  #newest = 0n;
+  #mask = 0n;
+  #except = new Set<string>();
+  /** Awaits in progress, and proofs that arrived since the last with none: a listener woken by every proof costs every commit a round trip. */
+  #awaiting = 0;
+  #idleProofs = WARM_PROOFS;
+  #lastAwait = -Infinity;
+  /** Whether the listener's read in flight returns for a proof. */
+  #woken = false;
+  /** Whether this worker has sent a proof, and so takes a nudge (awaitCommit). */
+  #proving = false;
+  readonly #admitted = new WeakMap<Subscription<any>, bigint>();
   #byId = new Map<string, Subscription<any>>();
   #ids = new Map<Subscription<any>, string>();
   /** Each subscription's result as rebuilt from the bodies, the number of the last body, and its rows' digest. */
@@ -1566,6 +1693,7 @@ class Server {
     stream: Stream | undefined,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean) => void,
+    publish: (install: () => void) => void,
     wake: () => void,
     nudge?: () => Promise<unknown>,
   ) {
@@ -1578,6 +1706,7 @@ class Server {
     this.#nudge = nudge;
     this.#fail = fail;
     this.#deliver = deliver;
+    this.#publish = publish;
     this.#wake = wake;
   }
 
@@ -1586,7 +1715,7 @@ class Server {
    * pass, applying the results it returns. The listener may read the same rows; each is applied once.
    * Returns whether it passed.
    */
-  async wait(target: bigint, ms: number, sub?: Subscription<any>): Promise<boolean> {
+  async wait(target: bigint | undefined, ms: number, sub?: Subscription<any>, nudge = false): Promise<boolean> {
     const deadline = Date.now() + ms;
     const h = await this.#link.sql.reserve();
     try {
@@ -1594,16 +1723,19 @@ class Server {
       const id = sub && this.#ids.get(sub);
       const stream = this.#stream;
       // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
-      const r = await execute(h, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)", [
+      const statement = target === undefined
+        ? "select seq::text, sub::text, body, goal::text from (select kyber.position() as goal) g, lateral kyber.next($1, $2, $3, $4, goal, $5::int8)"
+        : "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)";
+      const r = await execute(h, statement, [
         this.channel,
         this.#after,
         String(Math.max(1, Math.round(ms))),
         epoch,
-        formatLsn(target),
-        id ?? null,
+        ...(target === undefined ? [] : [formatLsn(target)]),
+        this.#named(sub, nudge),
       ]);
       const rows = r.rows as [string, string, string][];
-      await this.#apply(rows, h);
+      await this.#apply(rows, h, epoch);
       const last = rows[rows.length - 1];
       if (last === undefined || last[1] !== "-1") return false;
       // A position of a worker this client has since left says nothing of the next one's results, and its lease may be another server's, whose numbers start over.
@@ -1611,14 +1743,55 @@ class Server {
       const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
       // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
       if (this.#expired(told)) return false;
-      if (parseLsn(processed) < target) return false;
+      if (parseLsn(processed) < (target ?? parseLsn(r.rows.at(-1)![3]!))) return false;
       if (stream && stream.first.subscription[0] === id && !(await stream.confirm(deadline - Date.now()))) return false;
-      return !sub || this.#ids.get(sub) === id;
+      return epoch === this.#epoch && (!sub || this.#ids.get(sub) === id);
     } catch (e) {
-      // Recovery cancelled the wait, or the server restarted: the caller looks again, within its own deadline.
-      if (!retriable(e)) throw e;
-      await new Promise((r) => setTimeout(r, 50).unref());
-      return false;
+      // #persist owns the deadline and the reason for a failed attempt, including a lost reserve.
+      throw await lockedOut(e, (t) => execute(h, t, []));
+    } finally {
+      h.release();
+    }
+  }
+
+  /** A subscription named to kyber.next with a position: negative to a worker that sends proofs, when an await also wants the listener to return and read again woken for them. */
+  #named(sub: Subscription<any> | undefined, nudge: boolean): string | null {
+    const id = sub && this.#ids.get(sub);
+    if (id === undefined) return null;
+    return nudge && this.#proving && !this.#woken ? `-${id}` : id;
+  }
+
+  /**
+   * One trip for an await no proof answered: the transaction's status, then, once it has committed, a
+   * position taken after it and kyber.next waiting for the worker to pass it, for this subscription.
+   * The position is taken only after the status says committed, so it is past the commit record.
+   */
+  async awaitCommit(txid: string, ms: number, sub: Subscription<any>): Promise<{ status: string | null; reached: boolean }> {
+    const h = await this.#link.sql.reserve();
+    try {
+      const epoch = this.#epoch;
+      const r = await execute(h, `select s.status, n.seq::text, n.sub::text, n.body, s.goal::text
+        from (select status, case when status = 'committed' then kyber.position() end as goal
+              from (select pg_xact_status($1::xid8) as status offset 0) x) s
+        left join lateral kyber.next($2, $3, case when s.status = 'committed' then $4::int else 0 end, $5, s.goal, $6::int8) n on true`, [
+        txid,
+        this.channel,
+        this.#after,
+        String(Math.max(1, Math.round(ms))),
+        epoch,
+        this.#named(sub, true),
+      ]);
+      const status = (r.rows[0]?.[0] ?? null) as string | null;
+      const rows = (r.rows as (string | null)[][]).filter((row) => row[1] !== null).map((row) => [row[1], row[2], row[3]] as [string, string, string]);
+      await this.#apply(rows, h, epoch);
+      if (status !== "committed") return { status, reached: false };
+      const last = rows[rows.length - 1];
+      if (last === undefined || last[1] !== "-1" || epoch !== this.#epoch) return { status, reached: false };
+      const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
+      if (this.#expired(told)) return { status, reached: false };
+      return { status, reached: parseLsn(processed) >= parseLsn(r.rows[0]![4] as string) };
+    } catch (e) {
+      throw await lockedOut(e, (t) => execute(h, t, []));
     } finally {
       h.release();
     }
@@ -1630,8 +1803,9 @@ class Server {
    * query whose type could not be learned fails with the reason, since its values would otherwise
    * be text now and decoded later, which would read as changed rows.
    */
-  #apply(rows: [string, string, string][], h: PgHandle): Promise<void> {
+  #apply(rows: [string, string, string][], h: PgHandle, epoch: string): Promise<void> {
     const next = this.#applying.then(async () => {
+      if (epoch !== this.#epoch) return;
       // The worker can write a subscription's first body before this client reads the reply to the
       // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
       // being made, rather than being taken for a dropped one's and lost: within a bound, so that
@@ -1657,20 +1831,105 @@ class Server {
         }
       }
       for (const [seq, id, original] of bodies) {
-        if (id === "-1") continue;
-        if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
-        // The tests' faults: a body lost or altered on its way.
-        const body = id !== "0" && faults.body ? faults.body(Number(id), original) : original;
-        if (body === null) {
-          if (BigInt(seq) > BigInt(this.#after)) this.#after = seq;
+        // Type loading and a handle's first turn can both yield to a subscription on a
+        // replacement worker. Its sequence and publication start over.
+        if (epoch !== this.#epoch) return;
+        if (id === "-1") {
+          if (original.epoch === this.#epoch && typeof original.serial === "string" && !this.#expired(original.told as number) && original.told === this.#told && BigInt(original.serial) > this.#serial) {
+            this.#serial = BigInt(original.serial);
+            this.#newest = BigInt(original.newest as string);
+            this.#mask = BigInt(original.mask as string);
+            this.#except = new Set(original.except as string[]);
+            this.#proving = true;
+            if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
+            faults.progress?.(this.#newest, this.#mask);
+          }
           continue;
         }
-        this.#receive(seq, id, body);
+        if (id !== "0" && BigInt(seq) <= BigInt(this.#after)) continue;
+        if (id === "0") {
+          this.#receive(seq, id, original);
+          continue;
+        }
+        // A publication can span several reads. Acknowledge each page, but install nothing
+        // until the worker's last body for this channel under that snapshot.
+        this.#after = seq;
+        this.#partial.push([seq, id, original]);
+        if (original.continues === true) continue;
+        const publication = this.#partial;
+        this.#partial = [];
+        // A handle still returning its initialData holds back the whole publication, not just
+        // its own handlers. A handler on another handle can read its data too.
+        const opening: Promise<void>[] = [];
+        for (const [, key] of publication) {
+          const sub = this.#byId.get(key);
+          if (sub) for (const handle of sub.handles()) if (handle.opening) opening.push(handle.opening);
+        }
+        if (opening.length) await Promise.all(opening);
+        if (epoch !== this.#epoch) return;
+        this.#publish(() => {
+          for (const [number, key, raw] of publication) {
+            const body = faults.body ? faults.body(Number(key), raw) : raw;
+            if (body !== null) this.#receive(number, key, body);
+          }
+        });
       }
       this.#wake();
     });
     this.#applying = next.catch(() => {});
     return next;
+  }
+
+  /** An await begins: from the listener's next read, until a few proofs have come with none, a proof is a reason to return. */
+  awaiting(): () => void {
+    this.used();
+    this.#awaiting++;
+    let done = false;
+    return () => {
+      if (!done) this.#awaiting--;
+      done = true;
+    };
+  }
+
+  /** An await a proof answered, or one beginning: the next few proofs are worth a wake. */
+  used(): void {
+    this.#idleProofs = 0;
+    this.#lastAwait = Date.now();
+  }
+
+  /** Whether a proof newer than this transaction has arrived. */
+  passed(txid: string): boolean {
+    return /^[1-9]\d{0,19}$/.test(txid) && this.#newest > BigInt(txid);
+  }
+
+  /** Whether the listener's read in flight returns for the next proof. */
+  get woken(): boolean {
+    return this.reading && this.#woken;
+  }
+
+  /** The proofs so far, for an await deciding whether to wait for the next. */
+  get serial(): bigint {
+    return this.#serial;
+  }
+
+  /**
+   * What the proofs say of a transaction for a subscription: `"shown"`, `"behind"` when no proof can
+   * name it any more (a proof skipped it, or the subscription is put off), else `"wait"`: newer
+   * than every proof, or one may yet name it.
+   */
+  standing(sub: Subscription<any>, txid: string): "shown" | "behind" | "wait" {
+    if (this.proved(sub, txid)) return "shown";
+    const id = this.#ids.get(sub);
+    if (id !== undefined && this.#except.has(id)) return "behind";
+    if (!/^[1-9]\d{0,19}$/.test(txid)) return "behind";
+    return this.#newest - BigInt(txid) >= BigInt(PROOF_BITS) ? "behind" : "wait";
+  }
+
+  proved(sub: Subscription<any>, txid: string): boolean {
+    const id = this.#ids.get(sub);
+    if (!this.reading || !id || this.#except.has(id) || sub.resync || !sub.started || (this.#admitted.get(sub) ?? this.#serial) >= this.#serial || !/^[1-9]\d{0,19}$/.test(txid)) return false;
+    const bit = this.#newest - BigInt(txid);
+    return bit >= 0n && bit < BigInt(PROOF_BITS) && (this.#mask & (1n << bit)) !== 0n;
   }
 
   async subscribe(sub: Subscription<any>): Promise<void> {
@@ -1778,6 +2037,10 @@ class Server {
     this.#told = 0;
     this.#heard = false;
     this.#after = "0";
+    this.#serial = this.#newest = this.#mask = 0n;
+    this.#except.clear();
+    this.#proving = false;
+    this.#partial = [];
     this.#byId.clear();
     this.#ids.clear();
     for (const sub of again) {
@@ -1803,6 +2066,7 @@ class Server {
    * of the lost.
    */
   #renew(): void {
+    this.#partial = [];
     const held = [...this.#ids];
     this.#byId.clear();
     this.#ids.clear();
@@ -1839,7 +2103,7 @@ class Server {
         while (!this.#stopped && this.#epoch === epoch && this.#ids.get(owner) === id) {
           // A sync may hold the pool's only connection while waiting for this batch.
           // Use the idle listener for type lookups, just as on the wire.
-          await this.#apply(batch, this.#conn!);
+          await this.#apply(batch, this.#conn!, epoch);
           if (this.#stopped || this.#epoch !== epoch || this.#ids.get(owner) !== id) break;
           batch = (await stream.next()).rows;
         }
@@ -1867,9 +2131,15 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)", [this.channel, this.#after, this.reading ? "5000" : "250", this.#epoch]));
+        const epoch = this.#epoch;
+        // A proof newer than the last rides on every reply. Woken for one only while it can answer an await.
+        this.#woken = this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS;
+        const known = -1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n));
+        // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
+        const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
+        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ms), epoch, String(known)]));
         this.reading = true;
-        await this.#apply(r.rows as [string, string, string][], conn);
+        await this.#apply(r.rows as [string, string, string][], conn, epoch);
       } catch (e) {
         if (this.#stopped) break;
         if (!retriable(e)) {
@@ -1960,6 +2230,10 @@ class Server {
     }
     sub.wholeMismatches = 0;
     this.#rows.set(sub, held);
+    if (!sub.started || sub.resync) {
+      sub.named.clear();
+      this.#admitted.set(sub, this.#serial);
+    }
     const resynced = sub.resync;
     sub.resync = false;
     this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced);

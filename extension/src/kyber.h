@@ -63,6 +63,11 @@ extern int kyber_rerun_delay_warn_after;
 extern bool kyber_delta_path;
 extern int kyber_delta_check_seconds;
 extern int kyber_delta_probation;
+/* kyber.delta_aggregates: whether an aggregate statement takes the delta path, by its groups' probes or by states kept for them. */
+#define KYBER_AGGREGATES_OFF 0
+#define KYBER_AGGREGATES_PROBE 1
+#define KYBER_AGGREGATES_MAINTAIN 2
+extern int	kyber_delta_aggregates;
 extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
 extern char *kyber_core_mode;
@@ -73,10 +78,16 @@ extern bool kyber_core_hooks_available(void);
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
+/* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
+extern int kyber_progress_faults;
 /* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */
 extern int kyber_memory_faults;
 /* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */
 extern int kyber_probe_pause;
+/* How long standby probes and families stop with their locks taken, from kyber.standby_pause, so that a test can make replay conflict with them. */
+extern int kyber_standby_pause;
+/* How long, on a standby, the worker stops before each batch transaction's snapshot and inside each change decoded in a subtransaction, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and make replay conflict with that decoding. */
+extern int kyber_decode_pause;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
 extern int kyber_probe_faults;
 /* How many secondary probes raise an error while the nested capture frame is pushed, from kyber.sec_probe_faults. */
@@ -153,6 +164,16 @@ extern void kyber_decoder_set(struct LogicalDecodingContext *ctx, int64 id, cons
 extern void kyber_decoder_drop(struct LogicalDecodingContext *ctx, int64 id);
 extern uint64 kyber_decoder_checks(struct LogicalDecodingContext *ctx);
 extern uint64 kyber_decoder_commits(struct LogicalDecodingContext *ctx);
+/* A proof names commits by full xid, bit i for newest - i. */
+#define KYBER_PROOF_BITS 64
+/* Decoded commits not yet in a proof, at most this many: past it the oldest is left out, and its waiter asks the server. */
+#define KYBER_PROOF_PENDING 1024
+typedef struct KyberPending
+{
+	int			n;
+	uint64		xids[KYBER_PROOF_PENDING];
+} KyberPending;
+extern KyberPending *kyber_decoder_pending(struct LogicalDecodingContext *ctx);
 extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
@@ -171,6 +192,7 @@ extern XLogRecPtr kyber_insert_end(void);
 extern void kyber_refuse_in_worker(void);
 extern bool kyber_is_worker(void);
 extern bool kyber_worker_running(void);
+extern bool kyber_flushes_async_commits(void);
 
 /* tick.c: loss windows, and the flusher that keeps them */
 extern void kyber_tick_init(void);
@@ -283,7 +305,7 @@ extern void kyber_session_run_begin(KyberSessionRun *run, Oid role);
 extern void kyber_session_run_end(KyberSessionRun *run);
 
 /*
- * Settings a subscriber's array does not change in worker, watch_exec, or ivm_sql:
+ * Settings a subscriber's array does not change in worker or watch_exec:
  * kyber.* are server limits, role/session_authorization are governed by as_role,
  * client_encoding changes text/binary forms across sessions, and transaction_timeout /
  * exit_on_error terminate the shared backend process.
@@ -347,6 +369,8 @@ extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *e
 extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell, uint64 *lease);
 extern uint64 kyber_channel_told(int64 channel, Oid owner);
 extern ConditionVariable *kyber_channel_cv(KyberChannel *c);
+extern void kyber_channel_nudge(KyberChannel *c);
+extern uint64 kyber_channel_nudges(KyberChannel *c);
 extern int kyber_channel_read(KyberChannel *c, int64 channel, Oid owner, int64 after, int limit, Tuplestorestate *store, TupleDesc desc, int64 *last, bool *more);
 extern uint64 kyber_channel_lease(int64 channel, Oid owner);
 extern KyberRoom kyber_channel_room(int64 channel, Oid owner, uint64 lease, Size need);
@@ -354,7 +378,7 @@ extern KyberQueued kyber_channel_queue(int64 channel, Oid owner, uint64 lease, i
 extern void kyber_text_release(dsa_pointer p, Size len);
 extern void kyber_text_let_go(dsa_pointer p, Size len);
 extern void kyber_texts_let_go_all(void);
-extern void kyber_channels_wake(void);
+extern bool kyber_channels_wake(void);
 extern void kyber_channel_set_floor(int64 channel, Oid owner, uint64 gen, XLogRecPtr floor);
 extern bool kyber_channel_floor(KyberChannel *c, uint64 gen, XLogRecPtr *floor);
 extern int kyber_channels_max(void);
@@ -373,6 +397,7 @@ typedef struct KyberChange
 	bool		insert;
 	HeapTuple	newt;			/* whole but for unchanged TOASTed values, which stay pointers; NULL for a deletion */
 	HeapTuple	oldt;			/* the replica identity of the row it replaced; NULL when that is the new row's */
+	bool		whole_old;		/* oldt is the row whole, by REPLICA IDENTITY FULL or a tracked table's trigger */
 	Size		size;
 } KyberChange;
 
@@ -413,7 +438,7 @@ extern uint64 kyber_row_append(StringInfo s, uint64 hash, const char *value, boo
 extern bool kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc);
 extern bool kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc);
 
-extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, TransactionId xid, XLogRecPtr lsn);
+extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, TransactionId xid, XLogRecPtr lsn);
 extern void kyber_change_release(KyberChange *change);
 extern Size kyber_change_bytes(void);
 extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);
@@ -443,6 +468,66 @@ extern void kyber_delta_sec_unprobeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
 extern bool kyber_delta_has_limit(DeltaPlan *plan);
+extern bool kyber_delta_grouped(DeltaPlan *plan);
+extern bool kyber_delta_old_keyed(DeltaPlan *plan);
+extern bool kyber_equal_is_identical(Oid type, Oid collation);
+extern bool kyber_expr_equal_is_identical(Node *expr);
+
+/* Which group each of a change's rows is of, for a statement whose key is its group (delta.c, kyber_delta_change_keys). */
+#define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the members do not hold */
+#define KYBER_OLD_KEY 'k'		/* its key is known, its values are not */
+#define KYBER_OLD_WHOLE 'w'		/* the change holds it whole */
+#define KYBER_OLD_UNKNOWN 'u'	/* nothing says which group it was in */
+typedef struct KyberChangeKeys
+{
+	int			n;
+	char	   *old;			/* one of the above for each change */
+	char	  **oldkey;			/* NULL but for KEY and WHOLE */
+	char	  **newkey;			/* NULL for a change with no new row, or one whose key cannot be made */
+} KyberChangeKeys;
+typedef struct KyberMembers KyberMembers;
+extern int	kyber_delta_members;
+extern const KyberChangeKeys *kyber_delta_change_keys(DeltaEval *ev, List *changes);
+extern void kyber_delta_eval_members(DeltaEval *ev, KyberMembers *members);
+extern bool kyber_delta_eval_missed(DeltaEval *ev);
+extern bool kyber_delta_remembers(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_members_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+struct TupleTableSlot;
+extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struct TupleTableSlot *slot);
+extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
+extern KyberMembers *kyber_members_make(MemoryContext parent);
+extern void kyber_members_free(KyberMembers *members);
+extern long kyber_members_count(KyberMembers *members);
+extern void kyber_members_take(KyberMembers *members, const char *row);
+extern bool kyber_members_put(KyberMembers *members, const char *row, const char *group);
+extern const char *kyber_members_group(KyberMembers *members, const char *row);
+
+/* Aggregates kept for a statement's groups (maintain.c). */
+typedef struct KyberMaintain KyberMaintain;
+typedef struct KyberMaintEval KyberMaintEval;
+typedef struct KyberGroups KyberGroups;
+struct Query;
+struct TupleTableSlot;
+struct ParamListInfoData;
+extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc);
+extern List *kyber_maintain_input(KyberMaintain *m, TupleDesc desc);
+extern KyberMaintain *kyber_delta_maintain(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_maintain_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, uint32 nulls);
+extern uint32 kyber_key_nulls(const char *key);
+extern bool kyber_agg_order_free(Oid fnoid, List *args, bool distinct);
+extern KyberGroups *kyber_groups_make(MemoryContext parent);
+extern void kyber_groups_free(KyberGroups *groups);
+extern void kyber_groups_reset(KyberGroups *groups);
+extern Size kyber_groups_bytes(KyberGroups *groups);
+extern long kyber_groups_count(KyberGroups *groups);
+extern void kyber_groups_attempt(KyberMaintain *m, KyberGroups *groups);
+extern void kyber_groups_commit(KyberGroups *groups);
+extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDesc result, struct ParamListInfoData *params);
+extern void kyber_maintain_end(KyberMaintEval *ev);
+extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, const KyberChangeKeys *keys);
+extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
+extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
+extern struct TupleTableSlot *kyber_maintain_row(KyberMaintEval *ev, KyberGroups *groups, const char *key, Datum *values);
 extern bool kyber_delta_is_toast(DeltaPlan *plan, Oid relid);
 extern bool kyber_delta_decode_key(DeltaPlan *plan, const char *key, Datum *values_out);
 extern uint64 kyber_delta_gen(DeltaPlan *plan);
@@ -470,7 +555,6 @@ typedef struct KyberProbed
 	Datum	   *sort;
 	bool	   *sortnull;
 	char	  **sec_keys;
-	bool		same;
 } KyberProbed;
 
 extern struct PlannedStmt *kyber_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);

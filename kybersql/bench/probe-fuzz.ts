@@ -1,8 +1,10 @@
-// A fuzz of the shapes a probe reaches beyond one table: joins, sublinks, row-level security, several rows per driving row, windows on them, a view, a partitioned table, and the shapes that must stay on runs (a self join, a function that reads the driving table). After each round every result must equal the statement run in a fresh transaction as the same role and settings. Probation and scrubbing are off in its database, so that what it holds against a run is the probe's work alone.
+// A fuzz of the shapes a probe reaches beyond one table: joins, sublinks, row-level security, several rows per driving row, windows on them, a view, a partitioned table, each ordered or as a multiset, and the shapes that must stay on runs (a self join, a function that reads the driving table). After each round every result must equal the statement run in a fresh transaction as the same role and settings. Probation and scrubbing are off in its database, so that what it holds against a run is the probe's work alone.
 //
 //   FUZZ_PG=postgres://… env -u NODE_COMPAT nub bench/probe-fuzz.ts <seed> <rounds>
 //
 // FUZZ_PG names a server with kyber installed, preloaded or not; it makes and drops a database of its own. It exits nonzero on a difference.
+// KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
+import { standbyFor } from "../test/standby.ts";
 import { Postgres } from "../src/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -38,7 +40,8 @@ async function dropDatabase(admin: Postgres): Promise<void> {
   await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
   await admin.end();
 }
-const db: any = new Postgres(dbUrl(name), { max: 6 });
+const replica = standbyFor(dbUrl(name));
+const db: any = new Postgres(dbUrl(name), { max: 6, ...(replica && { watchUrl: replica.url }) });
 await db.query("create extension kyber");
 const pg18 = Number((await db.query("select current_setting('server_version_num') as v"))[0].v) >= 180000;
 await db.query("do $$ begin if not exists (select from pg_roles where rolname = 'pf_user') then create role pf_user nologin; end if; end $$");
@@ -100,14 +103,18 @@ const statements: (() => { text: string; as?: any; onPath?: boolean })[] = [
   () => ({ text: `select p.owner, p.id, p.title, o.name from parts p left join orgs o on o.id = p.n where p.title >= 't${rnd(9)}' order by p.id, p.owner${lim()}` }),
   () => ({ text: `select owner, id, n from parts where owner = ${o()} order by n desc nulls last, id${lim()}` }),
 ];
-const lives: { text: string; as?: any; live: any }[] = [];
+await replica?.replayed(db);
+// A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
+const lives: { text: string; as?: any; live: any; bag: boolean }[] = [];
 const seen = new Set<string>();
 for (let i = 0; i < 60; i++) {
   const st = pick(statements)();
+  const bag = maybe(0.3);
+  if (bag) st.text = st.text.replace(/ order by .*$/, "");
   const k = st.text + J(st.as ?? null);
   if (seen.has(k)) continue;
   seen.add(k);
-  try { lives.push({ text: st.text, as: st.as, live: await (st.as ? db.as(st.as) : db).watch(st.text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
+  try { lives.push({ text: st.text, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, []) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
 }
 let nextItem = 1000, nextMsg = 1000, nextNote = 1000;
 const anyItem = () => 1 + rnd(150);
@@ -138,7 +145,7 @@ const write = () => {
     default: return pick([`insert into parts values (${o()}, ${nextItem++}, 't${rnd(9)}', ${rnd(9)}) on conflict do nothing`, `update parts set title = 't${rnd(9)}', n = ${rnd(9)} where id = ${1 + rnd(100)}`, `update parts set owner = ${o()} where id = ${1 + rnd(100)}`, `delete from parts where id = ${1 + rnd(100)}`]);
   }
 };
-const server = async () => JSON.parse((await db.query("select kyber.server() as s"))[0].s);
+const server = async () => JSON.parse((await (replica?.worker ?? db).query("select kyber.server() as s"))[0].s);
 const fresh = async (l: { text: string; as?: any }) => {
   if (!l.as) return db.query(l.text);
   return db.transaction(async (tx: any) => {
@@ -151,19 +158,26 @@ let bad = 0;
 const before = await server();
 const hist: string[] = [];
 for (let r = 0; r < rounds; r++) {
+  let last: string | undefined;
   const n = 1 + rnd(4);
   for (let t = 0; t < n; t++) {
     const m = 1 + rnd(4);
     const list: string[] = [];
     for (let j = 0; j < m; j++) list.push(write());
     hist.push(list.join(" ;; "));
-    try { await db.transaction(async (tx: any) => { for (const q of list) await tx.query(q); }); } catch { /* a violated key rolls it back */ }
+    try {
+      last = await db.transaction(async (tx: any) => {
+        for (const q of list) await tx.query(q);
+        return (await tx.query("select pg_current_xact_id()::text as x"))[0].x;
+      });
+    } catch { /* a violated key rolls it back */ }
   }
-  await Promise.all(lives.map((l) => l.live.sync({ timeout: 60000 }).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
+  await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 60000 }) : l.live.sync({ timeout: 60000 })).catch((e: Error) => { if (l.live.status !== "error") throw e; })));
   for (const l of [...lives]) {
     if (l.live.status === "error") continue;
     const want = await fresh(l);
-    if (J(l.live.data) !== J(want)) {
+    const rows = (x: any[]) => (l.bag ? J(x.map((r) => J(r)).sort()) : J(x));
+    if (rows(l.live.data) !== rows(want)) {
       bad++;
       console.log(`BAD round ${r}: ${l.text} ${J(l.as ?? null)}\n  live : ${J(l.live.data).slice(0, 500)}\n  fresh: ${J(want).slice(0, 500)}\n  last writes: ${hist.slice(-n).join(" | ").slice(0, 700)}`);
       lives.splice(lives.indexOf(l), 1);
@@ -176,6 +190,7 @@ const failed = lives.filter((l) => l.live.status === "error");
 console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} mismatches ${after.delta_mismatches} on path ${after.delta_queries} repairs ${lives.reduce((n, l) => n + (l.live.repairs ?? 0), 0)}`);
 for (const f of failed.slice(0, 3)) console.log("failed:", f.text, f.live.error?.message);
 for (const l of lives) await l.live.close().catch(() => {});
+await replica?.worker.end();
 await db.end().catch(() => {});
 {
   const a = new Postgres(base, { max: 1 });
