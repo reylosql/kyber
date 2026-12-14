@@ -1,11 +1,11 @@
-// The postgres.js-compatible client, kybersql's default export: `postgres(url, options)` makes a
+// The postgres.js-compatible client, also exported as default: `postgres(url, options)` makes a
 // postgres.js instance from the options as postgres.js reads them, and hands it back with four
 // additions: `.watch()` on every query, `sql.as(identity)`, Standard Queries through `sql.query()` and
 // `sql.watch()`, and `replicas`, which sends a read to a read replica once that replica has what the
 // primary had. Everything else is postgres.js's own code, so a codebase written for postgres.js
 // changes its import and nothing else.
 //
-//   import postgres from "kybersql";                                  // was: import postgres from "postgres"
+//   import { postgres } from "kybersql";
 //   const sql = postgres(process.env.DATABASE_URL, { transform: postgres.camel });
 //   const todos = await sql`select id, title from todos where owner = ${me} order by id`;
 //   await using live = await sql`select id, title from todos where owner = ${me} order by id`.watch({ onAdded(e) {} });

@@ -5,7 +5,7 @@ A Postgres client whose queries can also be read live.
 It is part of [Kyber](../README.md), a preview for self-hosted Postgres 14 to 19, and runs in a server process, on Node 18.18 or later in the 18 line and 20.4 or later. A file that uses `await using`, as these examples do, needs Node 24 to run as written; for older Node, compile it with TypeScript to ES2022 or lower. Live queries need the [kyber](../extension/README.md) extension in the database; every other query runs on any Postgres.
 
 ```ts
-import postgres from "kybersql";
+import { postgres } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);                      // postgres.js's options, as it reads them
 
@@ -17,7 +17,7 @@ await using live = await sql`select id, title from todos where owner = ${owner} 
 });
 ```
 
-The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgres()`, with live queries. A codebase on postgres.js changes its import and nothing else.
+The client is [postgres.js](https://github.com/porsager/postgres) 4.1's `postgres()`, with live queries. The default export is the same function, so existing postgres.js imports only need a new package name.
 
 ## What kybersql adds
 
@@ -61,7 +61,7 @@ For existing connection strings, `requiressl=1` requires encryption but does not
 The `exact` types read six built-in types, and their arrays, exactly, in awaited and live rows alike. A type the database creates, such as `hstore` or a domain, is read as postgres.js reads it.
 
 ```ts
-import postgres, { exact } from "kybersql";
+import { postgres, exact } from "kybersql";
 
 const sql = postgres(url, { types: exact });                         // or { ...exact, ...yourTypes }
 // int8         a BigInt, not a string

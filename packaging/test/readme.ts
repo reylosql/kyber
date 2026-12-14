@@ -2,7 +2,7 @@
 //
 //   DATABASE_URL=postgres://… node readme.ts
 import diagnostics from "node:diagnostics_channel";
-import postgres, { exact, type LiveEvent, type LiveTrace, PostgresError, type StandardQueryV1 } from "kybersql";
+import { postgres, exact, type LiveEvent, type LiveTrace, PostgresError, type StandardQueryV1 } from "kybersql";
 
 type Todo = { id: number; title: string };
 
