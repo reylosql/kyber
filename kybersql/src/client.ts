@@ -2,10 +2,10 @@
 // sockets, TLS, authentication, the pool, pipelining and the protocol. What kybersql keeps is how a
 // live query goes in and how its rows come out.
 //
-//   Every parameter is text the server reads as whatever the statement makes it, as libpq binds
-//   one: each is declared `unknown` (oid 705), which the server resolves as it would an undeclared
-//   parameter, and which postgres.js sends as the text it is given. Left undeclared, postgres.js
-//   would describe the statement first and write each value for the type the server named.
+// Every parameter is text the server reads as whatever the statement makes it. Each is declared
+// `unknown` (oid 705), which the server resolves as it would an undeclared parameter, and which
+// postgres.js sends as the text it is given. Left undeclared, postgres.js would describe the
+// statement first and write each value for the type the server named.
 //
 // A `Link` is a postgres.js client and what kybersql needs of it: the pool, a way to open a
 // connection of its own (the live queries' listener) and an end.
