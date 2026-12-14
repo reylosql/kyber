@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import { after, before, beforeEach, describe, test } from "node:test";
-import postgres, { Postgres } from "../src/index.ts";
+import postgres, { Postgres, type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { liveSkip } from "./helpers.ts";
 
@@ -26,12 +26,28 @@ describe("independent live handles and readers", { skip }, () => {
   });
 
   test("a duplicate and a literal NUL key stay distinct after sync", async () => {
+    // A Standard Query decodes the whole result, so the driver compares the two lists
+    // even when the worker sent just the removal.
+    const q: StandardQueryV1<{}, Row[], "postgres"> & { "~standard": { query: { ordered: true } } } = {
+      "~standard": {
+        version: 1,
+        vendor: "test",
+        query: {
+          dialect: "postgres",
+          text,
+          ordered: true,
+          cardinality: "many",
+          encode: () => [],
+          decode: (rows) => rows.map(([id]) => ({ id: Number(id) })),
+        },
+      },
+    };
     const removed: number[] = [];
-    await using a = await db.watch<Row>(text, [], {
+    await using a = await db.watch(q, undefined, {
       key: (row) => row.id === 3 ? "a\u00001" : "a",
       onRemoved: (e) => removed.push(e.row.id),
     });
-    await using b = await db.watch<Row>(text);
+    await using b = await db.watch(q);
     assert.equal(a.initialData, b.initialData, "plain frozen rows still share a snapshot");
     await db.query("delete from live_readers where id = 2");
     await a.sync();
