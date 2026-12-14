@@ -420,17 +420,21 @@ extern KyberRowHash kyber_row_hash(const char *text, size_t len);
 /* Maximum number of secondary (joined) tables whose changes are probed instead of rerunning whole. */
 #define KYBER_DELTA_MAX_SEC 4
 
-/* The rows of a result, in order, with what a change needs to place itself among them; never their text, which the clients hold. */
+/*
+ * The rows of a result, with what a change needs to place itself among them; never their text, which the clients hold. Each row is in a slot of the arrays below. While `index` is NULL, slot i is the result's row i and there are nrows slots; once a change is merged (kyber_delta_index), a row keeps its slot while it is held, a slot let go has a NULL key until a row takes it, and the index says each slot's place (delta.c). kyber_delta_flatten puts them back in order.
+ */
 typedef struct DeltaRows
 {
 	int			nrows;
+	int			nslots;			/* slots in use, rows and slots let go */
 	KyberRowHash *keyed;		/* each row's keyed hash */
 	uint64	   *hashes;			/* each row's FNV-1a, which the digest is made of */
 	char	  **keys;			/* each row's replica identity key */
-	uint64	   *keyhash;		/* a hash of each, so that finding a row reads one flat array */
+	uint64	   *keyhash;		/* a hash of each, as the core ring's index takes it */
 	Datum	   *sort;			/* each row's sort columns' values */
 	bool	   *sortnull;
-	char	  **sec_keys;		/* when nsec > 0: [row * nsec + j], NULL if unmatched LEFT JOIN */
+	char	  **sec_keys;		/* when nsec > 0: [slot * nsec + j], NULL if unmatched LEFT JOIN */
+	struct DeltaIndex *index;
 	uint64		xor;
 	uint64		first;
 	uint64		last;
@@ -479,6 +483,7 @@ extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
 extern bool kyber_delta_has_limit(DeltaPlan *plan);
 extern bool kyber_delta_grouped(DeltaPlan *plan);
+extern bool kyber_delta_keyless(DeltaPlan *plan);
 extern bool kyber_delta_old_keyed(DeltaPlan *plan);
 extern bool kyber_equal_is_identical(Oid type, Oid collation);
 extern bool kyber_expr_equal_is_identical(Node *expr);
@@ -519,6 +524,12 @@ extern struct PlannedStmt *kyber_members_stmt(DeltaPlan *plan, SPIPlanPtr spi, i
 struct TupleTableSlot;
 extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struct TupleTableSlot *slot);
 extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
+extern void kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr);
+extern bool kyber_delta_eval_corr_missed(DeltaEval *ev);
+extern bool kyber_delta_sec_mappable(DeltaPlan *plan, int sec_idx);
+extern struct PlannedStmt *kyber_corr_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
+extern bool kyber_corr_seed_row(DeltaPlan *plan, int sec_idx, KyberMembers *map, struct TupleTableSlot *slot);
+extern bool kyber_corr_change(DeltaPlan *plan, int sec_idx, KyberMembers *map, KyberChange *change);
 extern KyberMembers *kyber_members_make(MemoryContext parent);
 extern void kyber_members_free(KyberMembers *members);
 extern long kyber_members_count(KyberMembers *members);
@@ -537,13 +548,21 @@ extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, i
 extern List *kyber_maintain_input(KyberMaintain *m, TupleDesc desc);
 extern KyberMaintain *kyber_delta_maintain(DeltaPlan *plan);
 extern struct PlannedStmt *kyber_maintain_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, uint32 nulls);
+extern struct PlannedStmt *kyber_maintain_whole_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+typedef struct KyberWholeFold KyberWholeFold;
+extern KyberWholeFold *kyber_whole_fold_begin(DeltaPlan *plan, KyberMaintEval *ev, KyberGroups *groups, long max_groups, Size max_bytes);
+extern bool kyber_whole_fold_row(KyberWholeFold *fold, struct TupleTableSlot *slot);
+extern bool kyber_whole_fold_end(KyberWholeFold *fold);
 extern uint32 kyber_key_nulls(const char *key);
 extern bool kyber_agg_order_free(Oid fnoid, List *args, bool distinct);
 extern KyberGroups *kyber_groups_make(MemoryContext parent);
 extern void kyber_groups_free(KyberGroups *groups);
 extern void kyber_groups_reset(KyberGroups *groups);
+extern void kyber_groups_whole(KyberGroups *groups);
 extern Size kyber_groups_bytes(KyberGroups *groups);
 extern long kyber_groups_count(KyberGroups *groups);
+extern bool kyber_groups_has(KyberGroups *groups, const char *key);
+extern bool kyber_groups_reads(KyberGroups *groups, const char *key);
 extern void kyber_groups_attempt(KyberMaintain *m, KyberGroups *groups);
 extern void kyber_groups_commit(KyberGroups *groups);
 extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDesc result, struct ParamListInfoData *params);
@@ -551,6 +570,8 @@ extern void kyber_maintain_end(KyberMaintEval *ev);
 extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, const KyberChangeKeys *keys);
 extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
+extern void *kyber_maintain_whole_group(KyberMaintEval *ev, KyberGroups *groups, const char *key);
+extern void kyber_maintain_whole_row(KyberMaintEval *ev, KyberGroups *groups, void *group, struct TupleTableSlot *slot);
 extern struct TupleTableSlot *kyber_maintain_row(KyberMaintEval *ev, KyberGroups *groups, const char *key, Datum *values);
 extern bool kyber_delta_is_toast(DeltaPlan *plan, Oid relid);
 extern bool kyber_delta_decode_key(DeltaPlan *plan, const char *key, Datum *values_out);
@@ -560,7 +581,8 @@ extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **k
 extern bool kyber_delta_rows_ordered(DeltaPlan *plan, int nrows, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
 extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes);
-extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes);
+extern int kyber_delta_count_keys_unheld(DeltaPlan *plan, List *changes, KyberGroups *groups);
+extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes, bool mapped);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
 extern void kyber_delta_copy_seed(DeltaPlan *plan, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, char ***keys_out, uint64 **keyhash_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out);
 extern DeltaEval *kyber_delta_eval_begin(DeltaPlan *plan, int nptypes, Oid *ptypes);
@@ -627,11 +649,12 @@ typedef struct DeltaAdd
 	char	  **sec_keys;
 } DeltaAdd;
 
-/* What a probe's rows do to the result held, worked out without touching it: the rows held that go, ascending, and the rows that come, by where they go. */
+/* What a probe's rows do to the result held, worked out without touching it: the rows held that go, by their places ascending and their slots, and the rows that come, by where they go. */
 typedef struct DeltaMerge
 {
 	int			nremove;
 	int		   *remove;
+	int		   *remove_slot;
 	int			nadd;
 	DeltaAdd   *add;
 	int			nrows;
@@ -643,6 +666,11 @@ typedef struct DeltaMerge
 extern bool kyber_probe_merge(DeltaEval *ev, int nparams, char **params, int nkeys, KyberProbed *keys, const DeltaRows *held, DeltaMerge *out, StringInfo edits, List **touched);
 extern void kyber_delta_apply(DeltaPlan *plan, const DeltaMerge *merge, DeltaRows *rows, int *capacity);
 extern void kyber_delta_merged(const DeltaMerge *merge, const DeltaRows *rows, KyberRowHash *keyed, uint64 *hashes, int *from);
+extern void kyber_delta_index(DeltaPlan *plan, DeltaRows *rows, MemoryContext cxt, int capacity);
+extern void kyber_delta_flatten(DeltaRows *rows, int capacity);
+extern void kyber_delta_keyed_in_order(const DeltaRows *rows, KyberRowHash *out);
+extern bool kyber_delta_holds(const DeltaRows *rows, const char *key);
+extern int kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *key, int **slots);
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
 extern void kyber_delta_reprobe(DeltaPlan *plan);

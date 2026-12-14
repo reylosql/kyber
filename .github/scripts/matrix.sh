@@ -107,6 +107,8 @@ psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built|the openssl command makes no ML-DSA keys before 3.5'
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
 [ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
+# The tests the build with faults planted runs: by name, in every file a test of which skips without that build. A test that skips for want of the build and whose name does not say so would run nowhere, as feed.test.ts's planted decoding error ran nowhere, broken, until 2026-12-13: the runs on a release build fail on one.
+faults_names='built wrong|late cleanup|KYBER_FAULTS'
 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
 #
@@ -114,17 +116,17 @@ allowed_skip='KYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before 
 run_tests() { # <output file> <node --test options and files>
   local out="$1"
   shift
-  # KYBER_TEST_PG_LOG is the server's log, which a test can read for what a process said. A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so.
-  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$server_log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1020 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$out" 2>&1)
+  # KYBER_TEST_PG_LOG is the server's log, which a test can read for what a process said. A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so. The suite took 14 minutes in December 2026, and over 17 on a build with assertions.
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$server_log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1800 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$out" 2>&1)
   local status=$?
   if [ "$status" = 124 ] || [ "$status" = 137 ]; then
-    echo "did not end in 17 minutes; it last printed:"
+    echo "did not end in 30 minutes; it last printed:"
     tail -5 "$out" | cut -c1-200
   fi
   return "$status"
 }
 tests() { # <name> <node --test options and files>
-  local name="$1" status bad options=() failed_files failed_tests
+  local name="$1" status bad unnamed options=() failed_files failed_tests
   shift
   for arg in "$@"; do case "$arg" in --*) options+=("$arg") ;; esac; done
   run_tests "$logs/$name.log" "$@"
@@ -134,10 +136,13 @@ tests() { # <name> <node --test options and files>
   sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | cut -c1-300 | head -80
   bad="$(grep -E '^ *﹣ ' "$logs/$name.log" | grep -vE "$allowed_skip" | cut -c1-200)"
   [ -z "$bad" ] || { echo "skipped for a reason no build or version explains:"; echo "$bad"; }
+  unnamed="$(grep -E '^ *﹣ .* # .*KYBER_FAULTS' "$logs/$name.log" | sed -E 's/^ *﹣ //; s/ \([0-9.]+ms\) # .*$//' | grep -vE "$faults_names" | cut -c1-200)"
+  [ -z "$unnamed" ] || { echo "skipped for want of the build with faults planted, which runs only the tests whose names match '$faults_names':"; echo "$unnamed"; }
   : > "$logs/$name.verdict"
   if ! grep -qE '^ℹ tests [1-9]' "$logs/$name.log"; then echo "$name: no test ran" > "$logs/$name.verdict"; return; fi
   # A skip that fails the run still lets what failed run again, so that the run says which failures come back.
   [ -z "$bad" ] || echo "$name: a test skipped for no good reason" >> "$logs/$name.verdict"
+  [ -z "$unnamed" ] || echo "$name: a test that needs the build with faults planted is not one that build runs" >> "$logs/$name.verdict"
   [ "$status" = 0 ] && return
   failed_files="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -oE '^test at test/[a-z-]+\.test\.ts' | sed 's/^test at //' | sort -u)"
   failed_tests="$(sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | grep -E '^✖ ' | grep -v '^✖ failing tests:' | sed -E 's/^✖ //; s/ \([0-9.]+ms\)$//')"
@@ -239,7 +244,8 @@ if [ "$part" != own ]; then
   :
 elif build "-DKYBER_FAULTS" && restart; then
   allowed_skip='KYBER_FAULTS has no skip here'
-  tests faults --test-name-pattern="built wrong|late cleanup|KYBER_FAULTS" test/delta.test.ts test/tenants.test.ts
+  mapfile -t faulted < <(cd kybersql && grep -l 'KYBER_FAULTS' test/*.test.ts)
+  tests faults --test-name-pattern="$faults_names" "${faulted[@]}"
   finish faults "$(verdict faults)"
 else
   finish faults "the build with faults planted does not build or start"

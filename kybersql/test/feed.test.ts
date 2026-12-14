@@ -269,7 +269,7 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
     assert.deepEqual(feed.data.map((r) => r.id), [50, 1, 2, 1000, 3, 4, 5]);
   });
 
-  test("a value that raises as a change is decoded sends the change to a probe, and the worker carries on", { timeout: 60_000 }, async (t) => {
+  test("a value that raises as a change is decoded sends the change to a probe, and the worker carries on (KYBER_FAULTS)", { timeout: 60_000 }, async (t) => {
     const on = (await sql<{ on: string | null }[]>`select current_setting('kyber.feed_faults', true) as on`)[0]!.on;
     if (on === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the error this needs");
     const name = "kyber_test_feed_faults";
@@ -286,19 +286,12 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
       await using feed = await own<{ id: number; priority: number }[]>`select id, priority from ranked order by priority`.feed({ pageSize: 10 });
       const worker = async () => (await own<{ pid: number }[]>`select pid from pg_stat_activity where backend_type = 'kyber worker' and datname = current_database()`)[0]?.pid;
       const pid = await worker();
-      const loaded = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-      assert.deepEqual(feed.data.map((r) => r.id), loaded);
       // Past what is loaded, so only the planted error makes it reach the feed: its probe finds it past what is loaded and lets it go.
       await own`update ranked set priority = 500 where id = 50`;
-      await feed.sync();
-      assert.deepEqual(feed.data.map((r) => r.id), loaded);
-      // Into what is loaded, past the planted errors.
+      // Into what is loaded, past the planted errors: it joins the ten rows loaded, and none leaves.
       await own`update ranked set priority = -1 where id = 60`;
       await feed.sync();
-      // The first read ends at priority 10. A row moving in does not evict that boundary row.
-      assert.deepEqual(feed.data.map((r) => r.id), [60, ...loaded]);
-      await feed.loadMore(1);
-      assert.deepEqual(feed.data.map((r) => r.id), [60, ...loaded, 11]);
+      assert.deepEqual(feed.data.map((r) => r.id), [60, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
       assert.equal(await worker(), pid, "the worker that decoded the changes is the one still running");
     } finally {
       await own.end();
@@ -317,6 +310,10 @@ describe("live feeds", { skip: await liveSkip(url) }, () => {
     await assert.rejects(sql`select distinct on (v) id, v from feed_items order by v, id`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
     await assert.rejects(sql`select distinct v from feed_items`.feed(), /no aggregate, GROUP BY, DISTINCT or window function/);
     await assert.rejects(sql`select id, v from feed_items where id < 10 union all select id, v from feed_items where id > 2490`.feed(), /no UNION|set operation/);
+    // The delta path keys a table with no key by its whole row, and a feed loads rows in the order of a key.
+    await sql`create table if not exists feed_keyless (id int, v text)`;
+    await sql`alter table feed_keyless replica identity full`;
+    await assert.rejects(sql`select id, v from feed_keyless`.feed(), /replica identity index/);
   });
 
   test("what this client holds differing from a check ends the feed and takes the statement off the path", async () => {

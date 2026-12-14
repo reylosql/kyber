@@ -3,13 +3,19 @@ import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, test } from "node:test";
 import { liveChannel, LiveError, type LiveQuery, type LiveTrace, Postgres, postgres, type RowEvent, type StandardQueryV1 } from "../src/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, gate, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 const dbUrl = (name: string) => Object.assign(new URL(url!), { pathname: `/${name}` }).href;
 
 type Message = { id: number; body: string };
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => (resolve = r));
+  return { promise, resolve };
+}
 
 /** A Standard Query of one room's messages, as a query library would make it. */
 type Room = StandardQueryV1<{ room: number }, Message[], "postgres"> & { readonly "~standard": { readonly query: { readonly cardinality: "many"; readonly ordered: true } } };

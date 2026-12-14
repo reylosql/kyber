@@ -62,8 +62,8 @@ describe("awaitTxId's oracle", { skip }, () => {
       await sql.query("create table po_rows(owner int, k int, v int, primary key (owner, k))");
       await sql.query("create table po_side(owner int primary key, v int)");
       await sql.query(`insert into po_side select g, 0 from generate_series(1, ${options.writers}) g`);
-      // Costs a run about 10 ms or more: the worker defers it behind cheap ones to a later batch, and a low share puts it off.
-      const heavy = "(select count(*) > -1 from generate_series(1, 20000) g where md5(g::text) <> '')";
+      // Costs a run about 25 ms on an M-series Mac, past the 10 ms that makes a query expensive: the worker defers it behind cheap ones to a later batch, and a low share puts it off.
+      const heavy = "(select count(*) > -1 from generate_series(1, 100000) g where md5(g::text) <> '')";
       const shared = await sql.watch<{ owner: number; n: number; s: number }>("select owner, count(*)::int as n, coalesce(sum(v), 0)::int as s from po_rows group by owner order by owner");
       // Catalog changes the worker must take in. A dropped column keeps its number, of the 1,600 a table may have, so
       // most rounds set and drop a default, which invalidates the table and spends none.
@@ -221,7 +221,7 @@ describe("awaitTxId's oracle", { skip }, () => {
 
   // A build with -DKYBER_FAULTS plants each weakening of the proof the oracle must catch.
   for (const [fault, what, share] of [[2, "a proof while a deferred query still owes a run", 100], [3, "a proof that excepts no query put off", 10]] as const) {
-    test(`the oracle catches ${what}`, { timeout: 600_000 }, async (t) => {
+    test(`the oracle catches ${what} (KYBER_FAULTS)`, { timeout: 600_000 }, async (t) => {
       const [{ setting }] = (await admin.query<{ setting: string | null }>("select current_setting('kyber.progress_faults', true) as setting")) as [{ setting: string | null }];
       if (setting === null) return t.skip("kyber was built without -DKYBER_FAULTS, which plants the fault this needs");
       await admin.query(`alter database ${name} set kyber.progress_faults = ${fault}`);

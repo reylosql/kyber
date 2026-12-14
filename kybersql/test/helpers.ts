@@ -4,13 +4,6 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { Postgres, type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 
-/** A callback and the promise it resolves, also on Node versions before Promise.withResolvers. */
-export function gate<T = void>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((r) => (resolve = r));
-  return { promise, resolve };
-}
-
 /** Why the live tests skip on the test database: unless kyber is created in it. */
 export async function liveSkip(url: string | undefined): Promise<string | false> {
   if (!url) return "KYBER_TEST_PG names no test database";
@@ -345,11 +338,11 @@ export async function proxy(target: string, announce: boolean, oneFlight = false
   const toStandby = standby ? new URL(standby) : undefined;
   const seen: Record<string, string>[] = [];
   const sockets = new Set<net.Socket>();
-  const server = net.createServer((client) => {
+  const server = net.createServer({ noDelay: true }, (client) => {
     // Which server it goes to is known once its startup packet is read.
     let upstream!: net.Socket;
     const connect = (where: URL) => {
-      upstream = net.connect(Number(where.port || 5432), where.hostname);
+      upstream = net.connect({ port: Number(where.port || 5432), host: where.hostname, noDelay: true });
       for (const s of [client, upstream]) {
         sockets.add(s);
         s.on("error", () => {});

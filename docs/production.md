@@ -15,7 +15,7 @@ Most of Kyber's settings can stay at their defaults. These seven are the ones to
 | `kyber.rerun_max_share` | 10% | How much of the worker's time one live query may take. At 10, a run of 100 ms runs again no sooner than 900 ms later, however many commits reach it | Lower it to keep one busy query from crowding out the rest; raise it to let a query stay closer to its commits |
 | `kyber.delta_path` | on | Whether a query whose rows each come from one table's row is answered by running it for the changed rows alone ([below](#delivered-states)) | Turn it off to have every change run the whole query |
 | `kyber.delta_aggregates` | maintain | How a change reaches an aggregate query: `maintain` keeps each group's aggregates, `probe` reads the changed groups through the statement, and `off` runs the query | Set `probe` or `off` to rule the kept aggregates out while looking into a result |
-| `kyber.delta_members` | 100,000 rows | For an aggregate query on a table whose replica identity is neither `FULL` nor holds the grouping columns, how many rows the worker remembers the group of, so that an update or a delete changes its group alone | Raise it for larger tables, or set `REPLICA IDENTITY FULL` on the table, which needs no memory and lets an update move the kept aggregates without reading the group |
+| `kyber.delta_members` | 100,000 rows | For an aggregate query on a table whose replica identity is neither `FULL` nor holds the grouping columns, how many rows the worker remembers the group of, so that an update or a delete changes its group alone. For a query whose sublink equates a column outside its table's replica identity, how many of that table's rows it remembers the values of | Raise it for larger tables, or set `REPLICA IDENTITY FULL` on the table, which needs no memory and lets an update move the kept aggregates without reading the group |
 
 Only a superuser may change them. Set one for the server with `ALTER SYSTEM` and a reload, which reaches a running worker:
 
@@ -364,7 +364,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
+The probe and run timings (`probe_ms`, `run_ms` and their waits), `off_path_statements`, `pass_gap_ms`, `delta_rests`, `delta_returns`, `maintained`, `folds`, `member_seeds`, `whole_folds`, `replay_waits`, `replay_misses`, and the `feed_` counters came after this capture.
 
 The fields to watch:
 
