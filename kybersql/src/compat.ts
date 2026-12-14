@@ -26,9 +26,11 @@ import { readFile } from "node:fs";
 import pg from "postgres";
 import { type As, beginsTransaction, castParameters, control, endsTransaction, execute, type Field, type Link, type PgClient, type PgHandle, refuse, SESSION_RESET, statementsIn, writes } from "./client.ts";
 import { type Connection, Connections } from "./connections.ts";
+import { connectionUrl } from "./connection-url.ts";
 import { ConnectionError, translate } from "./errors.ts";
 import { close, type Identity, identityOf, putBack, settled } from "./identity.ts";
 import { Lanes } from "./lanes.ts";
+import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
 import type { FeedOptions, LiveFeed } from "./feed.ts";
 import { LiveManager, type LiveQuery, sameColumns, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
@@ -363,7 +365,7 @@ function elsewhere(o: Record<string, unknown>): Record<string, unknown> {
 
 /** A postgres.js instance from a URL and options, as postgres.js reads both. */
 function instance(url: string | undefined, options: Record<string, unknown>): PgSql {
-  return (url === undefined ? pg(options) : pg(url, options)) as unknown as PgSql;
+  return (url === undefined ? pg(options) : pg(...connectionUrl(url, options))) as unknown as PgSql;
 }
 
 /** A Link (client.ts) to a postgres.js instance kybersql makes from a URL and options. */
@@ -403,7 +405,8 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   if (typeof proxyLapse !== "number" || !(proxyLapse >= 1 && proxyLapse <= 86400)) throw new TypeError("proxyLapse is a number of seconds, from 1 to 86,400");
   // A host can advertise its live route in libpq's options, before the first connection.
   const query = new URLSearchParams(url?.split("?")[1]?.split("#")[0]);
-  const routed = query.getAll("options").at(-1) === "-c kyber.live=routed";
+  const route = query.getAll("options").at(-1);
+  const routed = route === "-c kyber.live=routed" || route === HTTPS_ROUTE;
   const primary = routed && !query.has("sslnegotiation") && !process.env.PGSSLNEGOTIATION ? { sslnegotiation: "direct", ...options } : options;
   const inner = instance(url, {
     ...primary,
@@ -421,7 +424,8 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   const watching = watchUrl ? linkOf(watchUrl, ownOptions(elsewhere(options), max), session) : undefined;
   const replicas = replicaUrls?.length ? new Replicas(own, replicaUrls.map((r) => linkOf(r, { ...elsewhere(options), max }, session))) : undefined;
   const lanes = new Lanes(inner as unknown as PgClient, max);
-  const manager = new LiveManager(own, watching);
+  const stream = route === HTTPS_ROUTE && !watchUrl ? endpoint(inner.options as unknown as HttpsOptions) : undefined;
+  const manager = new LiveManager(own, watching, { endpoint: stream });
   if (routed && !watchUrl) manager.warm();
   const probe = inner.unsafe("") as Query;
   const connections = new Connections(own.sql, proxyLapse);
@@ -885,6 +889,35 @@ function eitherFormat(parse: ((x: string) => unknown) | undefined): Parsed["pars
 /** A query's own parsers, as `.parsers()` gives them: a function of the column, or parsers by type oid. */
 type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefined) | Record<number, ((x: string) => unknown) | null | undefined>;
 
+type Column = { name: string; parser: ((x: string) => unknown) | null; table: number; number: number; type: number };
+
+/** What readRows made of a result's columns, by its fields: a live query's every delivery has the same. `unparsed` are the types it found no parser for. */
+const COLUMNS = new WeakMap<readonly Field[], { options: Parsed; own: unknown; unparsed: number[]; columns: Column[] }>();
+
+/** Whether a type the columns were read without has a parser now: postgres.js's registry only adds them, as it learns a type. */
+function learnedSince(unparsed: readonly number[], options: Parsed): boolean {
+  for (let i = 0; i < unparsed.length; i++) if (options.parsers[unparsed[i]!] !== undefined) return true;
+  return false;
+}
+
+/** Each column's name and parser, as readRows reads it: made again where the instance has learned a parser for a type it had none for. */
+function columnsOf(fields: Field[], options: Parsed, own: unknown): Column[] {
+  const kept = COLUMNS.get(fields);
+  if (kept && kept.options === options && kept.own === own && !learnedSince(kept.unparsed, options)) return kept.columns;
+  const toName = options.transform.column.from;
+  const bytea = ownsBytea(options) ? options.parsers[17] : eitherFormat(options.parsers[17]);
+  const columns: Column[] = fields.map((f) => {
+    const parser = f.type === 17 ? bytea : options.parsers[f.type];
+    return { name: toName ? toName(f.name) : f.name, parser: parser && !parser.identity ? parser : null, table: f.table, number: f.column, type: f.type };
+  });
+  if (own) {
+    const parsers = own as OwnParsers;
+    for (const c of columns) c.parser = (typeof parsers === "function" ? parsers(c) || null : c.type in parsers ? parsers[c.type] || null : c.parser) as typeof c.parser;
+  }
+  COLUMNS.set(fields, { options, own, unparsed: fields.filter((f) => options.parsers[f.type] === undefined).map((f) => f.type), columns });
+  return columns;
+}
+
 /**
  * Rows of the server's text read as postgres.js reads a row of an awaited query: each value by the
  * query's own parser for its column where `.parsers()` gave one, else the instance's for its type,
@@ -893,16 +926,7 @@ type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefin
  */
 function readRows(rows: (string | null)[][], fields: Field[], options: Parsed, own?: unknown): unknown[] {
   const { transform } = options;
-  const toName = transform.column.from;
-  const bytea = ownsBytea(options) ? options.parsers[17] : eitherFormat(options.parsers[17]);
-  const columns = fields.map((f) => {
-    const parser = f.type === 17 ? bytea : options.parsers[f.type];
-    return { name: toName ? toName(f.name) : f.name, parser: parser && !parser.identity ? parser : null, table: f.table, number: f.column, type: f.type };
-  });
-  if (own) {
-    const parsers = own as OwnParsers;
-    for (const c of columns) c.parser = (typeof parsers === "function" ? parsers(c) || null : c.type in parsers ? parsers[c.type] || null : c.parser) as typeof c.parser;
-  }
+  const columns = columnsOf(fields, options, own);
   const value = transform.value.from;
   const row = transform.row.from;
   const out = new Array<unknown>(rows.length);

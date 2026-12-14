@@ -44,6 +44,18 @@ A live query's rows are read as the awaited query's are, with the instance's par
 - a query with `.values()` or `.raw()`;
 - a batch, a cursor, `forEach()`, a stream and `describe()`.
 
+### TLS in connection URLs
+
+To check the server's certificate and require TLS 1.3:
+
+```ts
+const sql = postgres("postgres://db.example.com/app?sslmode=verify-full&ssl_min_protocol_version=TLSv1.3");
+```
+
+The URL's `ssl_min_protocol_version` and `ssl_max_protocol_version` narrow the range in Node's `ssl` options. A limit requires TLS and defaults to `verify-full` when no mode is set. It cannot be combined with `prefer`, `allow`, `disable`, a custom socket, or a prebuilt TLS context.
+
+For existing connection strings, `requiressl=1` requires encryption but does not by itself check the server's identity. Kybersql accepts `gssencmode=disable` because postgres.js uses no GSS encryption.
+
 ### Exact values
 
 The `exact` types read six built-in types, and their arrays, exactly, in awaited and live rows alike. A type the database creates, such as `hstore` or a domain, is read as postgres.js reads it.
@@ -297,7 +309,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>`
 await using live2 = await sql.watch<{ id: number; title: string }[]>(
   "select id, title from todos where owner = $1 order by id",
   ["ada"],
-  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, onAdded/onChanged/onRemoved/onValue/onError
+  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, onAdded/onChanged/onRemoved/onValue/onError
 );
 await using live3 = await sql.watch(listTodos, { owner: "ada" }, { // a Standard Query; resolves once its first result is in
   onAdded(e) {},                                                   // { row, newIndex, key, txids }
@@ -321,6 +333,12 @@ await live.close();                               // or `await using`, or the si
 
 A `watch()` rejects with the query's error, or with a refusal (below). Then every commit that changes the result is delivered, in order, to the handlers, to `data`, and to the handle's readers; the first result is no event. Nothing is delivered before the handle is out, so a handler can use it, and a reader started on it misses no change. With several `watch()`es awaited together (`Promise.all`), a handler can run before the others resolve.
 
+The live queries of one client that a commit reached deliver it together, so its handlers see the commit in all of them at once. A cheap query waits for a slower one, up to 50 ms, and one whose runs take 10 ms or more delivers on its own. A commit whose queries on one client take longer than 50 ms to run between them can arrive in more than one delivery ([../docs/design.md](../docs/design.md#delivery)). To deliver each commit as soon as one query has it:
+
+```ts
+await using unread = await sql`select count(*)::int as n from messages where to_id = ${me} and not read`.watch({ together: false });
+```
+
 A live query that fails after that (its statement fails or is refused, a typed query's columns change, or its connection cannot read its results, as when its role loses the right or the extension is dropped) ends: `status` becomes `error`, `onError` is called, and every reader's next step, `sync()` and `awaitTxId()` throw the `LiveError`. With no `onError` and no reader, the client emits a process warning. A handler that throws, or returns a promise that rejects, ends its live query the same way, with what it threw. A connection that is lost is not a failure: it connects again, and what it missed is read again as a resync, for as long as that takes.
 
 | `status` | When |
@@ -334,7 +352,7 @@ A worker that ends takes every result's upkeep with it, and the next one starts 
 
 A reader that stops reading holds what it has not read, so that a `for await` stuck on an `await` of its own, or an iterator asked for and never read, cannot fill the process: at about 256 MB behind, its changes are dropped and its next read throws a `LiveError`. The live query goes on, and `data` with it; a new loop reads the changes from there. A handler has no queue, since it runs as each change arrives.
 
-A result that is a list gets row events, in Firestore's shape, each index counted as if the events before it in its batch had been applied: `added` (`row`, `newIndex`), `removed` (`row`, `oldIndex`), `changed` (`row`, `previous`, `oldIndex`, `newIndex`), a row that changed in place or moved. No more rows move than must: one row moved past a thousand others is one `changed`. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added; an event's `key` is that identity, the `key` option's value or the key columns' values as an object (`{ id: 7 }`). Any other result (an object, `null`, a count) gets `changed` alone, with its `value` and `previous`; row handlers on it are a type error. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
+A result that is a list gets row events, in Firestore's shape, each index counted as if the events before it in its batch had been applied: `added` (`row`, `newIndex`), `removed` (`row`, `oldIndex`), `changed` (`row`, `previous`, `oldIndex`, `newIndex`), a row that changed in place or moved. No more rows move than must: one row moved past a thousand others is one `changed`. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added; an event's `key` is that identity, the `key` option's value or the key columns' values as an object (`{ id: 7 }`). Any other result (an object, `null`, a count) gets `changed` alone, with its `value` and `previous`; row handlers on it are a type error. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them). Under a steady stream of DDL (`CREATE TEMP TABLE` counts), or on a standby that replays faster than it decodes, a transaction can be decoded only after the run that shows it. No batch names that one, and `.awaitTxId()` still hears of it.
 
 A Standard Query's `cardinality` says whether its result is a list: `many` is a list of rows, with row events, and `one`, `maybeOne` and `none` are one value, with a `changed` event, even where that value is an array (`select array_agg(id) from t`). A query with no `cardinality`, and a query of postgres.js's, is a list where its output is an array.
 

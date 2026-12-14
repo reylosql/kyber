@@ -77,6 +77,13 @@ Postgres keeps some things for a process's whole life: the time zones it loaded,
   - For each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
   - For each list of Kyber's that a commit adds to, name what removes from it, or what bounds it (`DRel.nlearned`).
 
+### Shared memory an area keeps after a free
+
+When the last piece of a size class's superblock is freed, Postgres keeps that superblock mapped for the next piece of that size (`dsa_free`). It holds nothing that Kyber's byte counts see, so no eviction frees it, yet it pins its segment.
+
+- **Taught by:** four channels filled most of an 8 MB `kyber.delivery_memory` with 4 kB results, then read them all. The empty superblocks left behind pinned their segments, so no run of pages was long enough for a 7 MB result. With nothing queued anywhere, the worker evicted that result's channel, then refused the result made again as larger than shared memory. An audit found it, and the fix added this rule.
+- **Check:** every allocation from one of Kyber's areas goes through `kyber_area_allocate`, which gives those superblocks back (`dsa_trim`) and tries once more before saying no.
+
 ## Errors and interrupts
 
 Almost any Postgres call can raise an ERROR, and `ereport` at any level can check for interrupts. These rules are about what Kyber's own state looks like when that happens.
@@ -97,10 +104,13 @@ Mark a structure ready only after every call that fills it has returned. Some of
 
 A catch block runs after work that stopped partway, on a path tests seldom reach. Read what it walks through the same checks the work used: a list gathered before the work can hold members that the work, or an earlier turn, took apart.
 
-- **Taught by:** a probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+- **Taught by:**
+  - A probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+  - The sweeper's catch copied a table's error with `pstrdup` after `AbortCurrentTransaction`, which leaves `TopMemoryContext` current. Each sweep that passed a locked table over kept 72 bytes there for good, about one a second for as long as the lock lasted. A soak that held rows locked found it.
 - **Check:**
   - For each list a `PG_CATCH` walks, name what can have freed or detached its members since the list was made, and read each member through the check the `PG_TRY` uses (`delta_usable`, not a bare `m->delta`).
   - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
+  - After `AbortCurrentTransaction`, `TopMemoryContext` is current. Whatever the catch allocates afterward goes in a named context (`MemoryContextStrdup(sweep_cxt, …)`), never with a bare `palloc` or `pstrdup`.
   - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test.
 
 ### Errors raised in the output plugin
@@ -149,9 +159,12 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
   - A cancel outside a rerun ended the worker for every subscriber (cd82fcb).
   - With cancels held while a standby's worker made its slot, recovery could not cancel it, and replay stopped for good (1e77c59).
   - A SIGTERM while waiting on a lock outside any transaction left the worker's PGPROC in the lock's queue (4305dec).
+  - The catch around an allocation from a shared memory area swallowed a full device's error without restoring the cancel holdoff that the error had zeroed. A worker whose area could not grow would then have taken a cancel outside a rerun, and ended. A review found it beside the rule above on an area's superblocks.
+  - The same in `sql_body_folds`, which reads a SQL function's body to learn whether the planner folds it, again after the run (`keep_types`). A body naming a table since dropped raised there, so a `pg_cancel_backend` on the idle worker ended it, for every live query of the database. The check below found it.
 - **Check:**
   - For each new wait (a latch, a lock, a condition variable, WAL), name what ends it and whether cancels are held there.
   - For each new exit path, note whether it runs outside a transaction.
+  - A catch that swallows an error leaves `InterruptHoldoffCount` and `QueryCancelHoldoffCount` as they were before its `PG_TRY`: it puts them back, or, in the worker, holds cancels off again (`hold_cancel`).
 
 ## Catalog, invalidations and snapshots
 
@@ -243,6 +256,13 @@ A commit's record is flushed, and decoded, before the commit shows in any snapsh
   - A new mark for what only a run can answer is kept where a query not yet on the delta path still sees it, or is set again when the query joins the path (`delta_register`).
 - **Taught by** (the same when a change is let go): a live feed let go of a change to a row past what it had loaded, while an earlier change it held, which its snapshot did not show yet, would bring that row in. The turn applied the earlier change and not the later one, and the row stayed as it was (997f80dc, found by the delta soak).
 - **Check:** a decision at decode time that a change reaches nothing counts the changes held and not yet probed (`feed_tuple_pending`).
+
+### What a probe reads
+
+A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, a run's WatchLocks cover what that run read, and a probe records none.
+
+- **Taught by:** on the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
+- **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
 
 ## Values and arguments
 

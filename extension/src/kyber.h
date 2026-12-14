@@ -27,7 +27,7 @@
 #include "varatt.h"
 #endif
 
-/* The longest row key, its columns' binary forms in hex: a longer one watches the table whole. */
+/* The longest row key a read set holds whole, its columns' binary forms in hex: a longer one it holds as a digest (packed.h). */
 #define KYBER_KEY_SIZE 320
 
 /*
@@ -72,6 +72,7 @@ extern int kyber_delta_scrub_share;
 extern int kyber_pass_gap_ms;
 extern char *kyber_core_mode;
 extern bool kyber_qual_capture;
+extern bool kyber_deliver_together;
 extern bool kyber_core_hooks_available(void);
 #ifdef KYBER_FAULTS
 /* A build for tests only (-DKYBER_FAULTS): how many values the delta path builds wrong, from kyber.delta_faults. */
@@ -80,6 +81,8 @@ extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
 /* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
 extern int kyber_progress_faults;
+/* After how many runs a batch ends, as at its cap, from kyber.batch_faults. */
+extern int kyber_batch_faults;
 /* How many MB the worker loses outside any memory context each second, from kyber.memory_faults, so that a test sees it notice. */
 extern int kyber_memory_faults;
 /* How long the worker waits after a batch's snapshot before its probes look at the catalog, from kyber.probe_pause, so that a test can commit in between. */
@@ -88,6 +91,8 @@ extern int kyber_probe_pause;
 extern int kyber_standby_pause;
 /* How long, on a standby, the worker stops before each batch transaction's snapshot and at the first change of each transaction it decodes to catch up with a probe's snapshot, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. */
 extern int kyber_decode_pause;
+/* How long a primary's worker stops before each batch transaction's snapshot, from kyber.snapshot_pause, so that a test can commit after decoding and before the snapshot. */
+extern int kyber_snapshot_pause;
 /* Whether a standby's worker decodes to catch up with a probe's snapshot, for kyber.decode_pause. */
 extern bool kyber_catching_up;
 /* How many probes of two or more queries find one of them off the path and give way, from kyber.probe_faults. */
@@ -114,6 +119,7 @@ extern char *kyber_clock_literal(Query *parse, const char *source);
 extern char *kyber_sql_body_clock_literal(const char *source);
 extern void kyber_capture_snapshot(StringInfo readset);
 extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving);
+extern List *kyber_capture_relids(const Oid *except, int nexcept);
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
 extern void kyber_capture_count_starts(bool on);
 extern int	kyber_capture_hold_starts(void);
@@ -137,6 +143,7 @@ extern bool kyber_turn_tainted;
 extern bool kyber_plan_probes_alone(struct PlannedStmt *stmt);
 extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptypes, int nptypes);
 extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);
+extern List *kyber_query_calls(List *queries, bool *open);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
 extern char *kyber_capture_coarse(MemoryContext cxt);
 
@@ -188,6 +195,7 @@ extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
+extern int kyber_decoder_novel(struct LogicalDecodingContext *ctx, int64 id, StringInfo readset);
 extern bool kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern void kyber_decoder_forget_text(struct LogicalDecodingContext *ctx, int64 id);
 extern void kyber_decoder_settle(struct LogicalDecodingContext *ctx, TransactionId xmin, XLogRecPtr lsn);
@@ -217,6 +225,7 @@ extern bool kyber_any_coalesced(void);
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);
 extern void kyber_want_sweeper(Oid dboid);
+extern bool kyber_error_passes(ErrorData *e);
 
 /* coalesce.c: a coalesced table's writes, held and written once per window by its database's sweeper */
 extern bool kyber_in_sweeper;
@@ -375,6 +384,7 @@ extern dsa_pointer kyber_request_allocate(Size size);
 extern void kyber_request_free(dsa_pointer p, Size size);
 extern void *kyber_delivery_address(dsa_pointer p);
 extern dsa_pointer kyber_delivery_allocate_fixed(Size size);
+extern dsa_pointer kyber_area_allocate(dsa_area *a, Size size, const char *what);
 extern void kyber_delivery_stats(uint64 *bytes, uint64 *request_bytes, uint64 *evictions);
 extern KyberChannel *kyber_channel_touch(int64 channel, int64 after, Oid owner, bool reading, bool *tell, uint64 *lease);
 extern uint64 kyber_channel_told(int64 channel, Oid owner);
@@ -464,6 +474,7 @@ extern void kyber_delta_unprobeable(DeltaPlan *plan);
 extern bool kyber_delta_probeable(DeltaPlan *plan);
 extern bool kyber_delta_same(DeltaPlan *a, DeltaPlan *b);
 extern void kyber_delta_succeed(DeltaPlan *fresh, DeltaPlan *old);
+extern void kyber_delta_take_marks(DeltaPlan *to, DeltaPlan *from);
 extern void kyber_delta_free(DeltaPlan *plan);
 extern Oid kyber_delta_relid(DeltaPlan *plan);
 extern int kyber_delta_driving(DeltaPlan *plan, const Oid **relids);
@@ -486,6 +497,11 @@ extern void kyber_delta_sec_unprobeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_sec_probeable(DeltaPlan *plan, int sec_idx);
 extern bool kyber_delta_tuple_key(DeltaPlan *plan, int sec_idx, HeapTuple tuple, StringInfo key);
 extern bool kyber_delta_has_limit(DeltaPlan *plan);
+extern bool kyber_delta_edge_unknown(DeltaPlan *plan);
+extern int64 kyber_delta_limit_const(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_delta_edge_stmt(DeltaPlan *plan, SPIPlanPtr spi, bool kept, bool *safe);
+struct TupleTableSlot;
+extern bool kyber_delta_edge_tied(DeltaPlan *plan, struct TupleTableSlot *slot, const Datum *sort, const bool *sortnull);
 extern bool kyber_delta_grouped(DeltaPlan *plan);
 extern bool kyber_delta_keyless(DeltaPlan *plan);
 extern bool kyber_delta_old_keyed(DeltaPlan *plan);
@@ -530,6 +546,7 @@ extern bool kyber_members_seed_row(DeltaPlan *plan, KyberMembers *members, struc
 extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
 extern void kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr);
 extern bool kyber_delta_eval_corr_missed(DeltaEval *ev);
+extern bool kyber_delta_eval_image_moved(DeltaEval *ev);
 extern bool kyber_delta_sec_mappable(DeltaPlan *plan, int sec_idx);
 extern struct PlannedStmt *kyber_corr_stmt(DeltaPlan *plan, int sec_idx, SPIPlanPtr spi, int nparams);
 extern bool kyber_corr_seed_row(DeltaPlan *plan, int sec_idx, KyberMembers *map, struct TupleTableSlot *slot);
@@ -601,6 +618,7 @@ typedef struct KyberProbed
 {
 	char	   *key;
 	Datum		values[INDEX_MAX_KEYS];
+	uint32		nulls;			/* which of a joined table's values (kyber_sec_probe_keys) are null, a bit each */
 	int			nrows;
 	char	  **rows;
 	KyberRowHash *keyed;
@@ -623,6 +641,7 @@ extern void kyber_keyset_init(KyberKeySet *s);
 extern bool kyber_keyset_add(KyberKeySet *s, const char *key);
 extern bool kyber_keyset_has(const KyberKeySet *s, const char *key);
 extern struct PlannedStmt *kyber_probe_batch_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams);
+extern struct PlannedStmt *kyber_family_probe_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, const Oid *ptypes, bool batch);
 extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
 /* A live feed's (delta.c): its classification, its statement over a range of keys, and its keys compared as their index orders them */
 extern const char *kyber_delta_feed_refusal(DeltaPlan *plan);
@@ -682,6 +701,10 @@ extern int kyber_delta_sec_held(const DeltaRows *rows, int sec_idx, const char *
 extern int kyber_delta_on_probation(DeltaPlan *plan);
 extern void kyber_delta_passed(DeltaPlan *plan);
 extern void kyber_delta_reprobe(DeltaPlan *plan);
+extern int	kyber_delta_family_on_probation(DeltaPlan *plan);
+extern void kyber_delta_family_passed(DeltaPlan *plan);
+extern bool kyber_delta_family_usable(DeltaPlan *plan);
+extern void kyber_delta_family_unusable(DeltaPlan *plan);
 extern void kyber_delta_must_capture(DeltaPlan *plan);
 extern bool kyber_delta_captures(DeltaPlan *plan);
 

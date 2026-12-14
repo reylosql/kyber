@@ -47,9 +47,14 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_description.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_shdepend.h"
 #include "catalog/pg_statistic.h"
+#include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
@@ -67,6 +72,7 @@
 #include "storage/latch.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
@@ -145,6 +151,7 @@ typedef struct DRel
 	bool		keyed;
 	KeySet		keys;
 	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
+	int			nstale;			/* digests of long keys whose rows left the result, which it keeps (kyber_decoder_drop_key) */
 	List	   *pending;		/* the keys while the read set is parsed, in the parse's own memory */
 	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
@@ -1741,6 +1748,169 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 	return e->sub->delta;
 }
 
+/*
+ * What a probe's read set says that its query's does not already: `readset` cut down to that, under its snapshot, and how many bytes of it are left past the snapshot. A group's probe reads its joined tables' rows by their indexes, a key for each row, where the run that read every row of those tables holds each key already: a table whose every change reaches the read set (coarse, or one that logs old rows whole under a range with no term) is left out whole, a keyed table under a range with no term keeps no range, every new row being in that one, and no key the read set holds is said again. A text this cannot read is left as it is, for the parse to refuse.
+ */
+int
+kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
+{
+	State	   *st = ctx->output_plugin_private;
+	SubEntry   *e = hash_search(st->subs, &id, HASH_FIND, NULL);
+	const char *p = readset->data;
+	const char *end = readset->data + readset->len;
+	Snap		snap = {0};
+	StringInfoData out;
+	MemoryContext old;
+	char		line[1024];
+	const char *head = NULL;	/* the table's own line, written before the first thing kept under it */
+	int			headlen = 0;
+	bool		whole = false;	/* the read set takes every change to this table */
+	bool		open = false;	/* and every new row of it */
+	bool		range = false;	/* the range being read is kept */
+	List	   *holders = NIL;	/* the read set's entries for this table that hold keys of its shape */
+	int			body;
+	bool		bad = false;
+
+	if (e == NULL || e->sub->all || !read_snapshot(&p, end, &snap))
+		return readset->len;
+	list_free(snap.xip);
+	body = (int) (p - readset->data);
+	initStringInfo(&out);
+	appendBinaryStringInfo(&out, readset->data, body);
+	MemoryContextReset(st->parse_cxt);
+	old = MemoryContextSwitchTo(st->parse_cxt);
+	while (p < end && !bad)
+	{
+		const char *start = p;
+		bool		keep = true;
+
+		next_line(&p, end, line, sizeof(line));
+		if (line[0] == '\0')
+			continue;
+		switch (line[0])
+		{
+			case 'R':
+				{
+					unsigned int relid;
+					char		mode;
+					int			off = 0;
+					int			nkeyatts = 0;
+					AttrNumber	keyatts[INDEX_MAX_KEYS];
+					Oid			keytypes[INDEX_MAX_KEYS];
+					ListCell   *lc;
+
+					if (sscanf(line, "R %u %c%n", &relid, &mode, &off) < 2)
+					{
+						bad = true;
+						break;
+					}
+					if (mode == 'K')
+					{
+						char	   *s = line + off;
+
+						while (*s == ' ')
+							s++;
+						while (*s && nkeyatts < INDEX_MAX_KEYS && !bad)
+						{
+							keyatts[nkeyatts] = (AttrNumber) strtol(s, &s, 10);
+							if (*s != ':')
+								bad = true;
+							else
+								keytypes[nkeyatts++] = (Oid) strtoul(s + 1, &s, 10);
+							if (*s == ',')
+								s++;
+						}
+					}
+					whole = open = range = false;
+					holders = NIL;
+					foreach(lc, e->sub->rels)
+					{
+						DRel	   *held = lfirst(lc);
+						bool		all = false;
+						ListCell   *rc;
+
+						if (held->relid != relid)
+							continue;
+						foreach(rc, held->ranges)
+							all |= ((DRange *) lfirst(rc))->nterms == 0;
+						whole |= held->coarse || (all && held->mode == 'F');
+						open |= all && held->mode == 'K' && mode == 'K';
+						if (held->mode == 'K' && mode == 'K' && held->keyed && !held->coarse && held->nkeyatts == nkeyatts &&
+							memcmp(held->keyatts, keyatts, sizeof(AttrNumber) * nkeyatts) == 0 && memcmp(held->keytypes, keytypes, sizeof(Oid) * nkeyatts) == 0)
+							holders = lappend(holders, held);
+					}
+					head = start;
+					headlen = (int) (p - start);
+					/* A table read whole says so in its own line, with nothing under it. */
+					keep = mode == 'C' && !whole;
+					if (keep)
+						head = NULL;
+					break;
+				}
+			case 'G':
+				range = !whole && !open;
+				keep = range;
+				break;
+			case 'T':
+				{
+					int			att;
+					unsigned int coltype,
+								fn,
+								coll,
+								type;
+					char		kind;
+					size_t		len;
+
+					if (sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &kind, &len) < 7 || read_value(&p, end, len) == NULL)
+						bad = true;
+					keep = range;
+					break;
+				}
+			case 'I':
+				{
+					size_t		len;
+					char	   *key;
+					PackedKey	k;
+					ListCell   *lc;
+
+					if (sscanf(line, "I %zu", &len) < 1 || (key = read_value(&p, end, len)) == NULL)
+					{
+						bad = true;
+						break;
+					}
+					keep = !whole;
+					if (keep && pack_key(key, len, &k))
+						foreach(lc, holders)
+							if (keyset_has(&((DRel *) lfirst(lc))->keys, &k))
+								keep = false;
+					break;
+				}
+			default:
+				break;
+		}
+		if (bad || !keep)
+			continue;
+		if (head != NULL && line[0] != 'R')
+		{
+			appendBinaryStringInfo(&out, head, headlen);
+			head = NULL;
+		}
+		appendBinaryStringInfo(&out, start, (int) (p - start));
+	}
+	MemoryContextSwitchTo(old);
+	MemoryContextReset(st->parse_cxt);
+	if (bad)
+	{
+		pfree(out.data);
+		return readset->len;
+	}
+	body = out.len - body;
+	resetStringInfo(readset);
+	appendBinaryStringInfo(readset, out.data, out.len);
+	pfree(out.data);
+	return body;
+}
+
 /* Marks a secondary joined table's relations on a delta-path read set so its changes are probed too. */
 bool
 kyber_decoder_delta_sec(LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes)
@@ -1806,13 +1976,34 @@ kyber_decoder_drop_key(LogicalDecodingContext *ctx, int64 id, const char *key)
 	ListCell   *lc;
 	bool		dropped = false;
 	PackedKey	k;
+	char		digest[KEY_DIGEST_LEN + 1];
+	size_t		len;
 
 	if (e == NULL || !e->sub->delta)
 		return false;
 	/* What it holds is no longer what its text says: the next run's read set is registered whatever it says. */
 	e->sub->has_text = false;
+	/*
+	 * A key too long to hold whole is held as its digest, which another key the result still holds may
+	 * share: it stays, so that a change to that key still reaches the query, and is counted (learn_key).
+	 */
+	len = strlen(key);
+	if (len >= KYBER_KEY_SIZE)
+	{
+		key_digest(key, len, digest);
+		if (!pack_key(digest, KEY_DIGEST_LEN, &k))
+			return false;
+		foreach(lc, e->sub->rels)
+		{
+			DRel	   *rel = lfirst(lc);
+
+			if (rel->driving && !rel->coarse && rel->keyed && keyset_has(&rel->keys, &k))
+				rel->nstale++;
+		}
+		return false;
+	}
 	/* A key no read set can hold is in none. */
-	if (!pack_key(key, strlen(key), &k))
+	if (!pack_key(key, len, &k))
 		return false;
 	/* Drop from every driving DRel (the initial one and any extended by secondary probes). */
 	foreach(lc, e->sub->rels)
@@ -2236,7 +2427,7 @@ view_row(ChangeView *v, bool old, Datum **values, bool **nulls)
 	*nulls = *np;
 }
 
-/* The change's row key on these columns, as keyed read sets keep them, into st->key: false when it cannot be compared. */
+/* The change's row key on these columns, as keyed read sets keep them, into `out`, its digest where it is long (key_fit): false when it cannot be compared. */
 static bool
 compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const AttrNumber *atts, const Oid *types, Oid *send, bool *send_ready)
 {
@@ -2289,7 +2480,8 @@ compute_key(State *st, ChangeView *v, StringInfo out, bool new_row, int n, const
 		hex[hex_encode(VARDATA(b), len, hex)] = '\0';
 		kyber_append_key_part(out, hex);
 	}
-	return out->len < KYBER_KEY_SIZE;
+	key_fit(out);
+	return true;
 }
 
 /* The change's row key on these columns, made once per change, in st->key and packed in st->change_key: false when it cannot be compared. */
@@ -2436,6 +2628,243 @@ wrote_only_statistics(ReorderBufferTXN *txn)
 			return false;
 	}
 	return true;
+}
+
+/* Whether two versions of a catalog's row agree on every column but those in `skip`. */
+static bool
+same_row_but(Relation catalog, HeapTuple a, HeapTuple b, const AttrNumber *skip, int nskip)
+{
+	TupleDesc	desc = RelationGetDescr(catalog);
+	AttrNumber	att;
+
+	for (att = 1; att <= desc->natts; att++)
+	{
+		Form_pg_attribute fa = TupleDescAttr(desc, att - 1);
+		bool		null_a;
+		bool		null_b;
+		Datum		da;
+		Datum		db;
+		int			k;
+
+		for (k = 0; k < nskip && skip[k] != att; k++)
+			;
+		if (k < nskip || fa->attisdropped)
+			continue;
+		da = heap_getattr(a, att, desc, &null_a);
+		db = heap_getattr(b, att, desc, &null_b);
+		/* A value moved out of line compares as different, which costs a rerun and hides nothing. */
+		if (null_a != null_b || (!null_a && !datumIsEqual(da, db, fa->attbyval, fa->attlen)))
+			return false;
+	}
+	return true;
+}
+
+static bool written_row(Relation catalog, BlockNumber blocks, ReorderBufferChange *change, HeapTuple row, Buffer *buf);
+
+/* A table's user_catalog_table option as its options spell it, or NULL for none: decoding reads such a table's rows as it reads a catalog's. */
+static char *
+user_catalog_option(Relation catalog, HeapTuple row)
+{
+	bool		isnull;
+	Datum		options = heap_getattr(row, Anum_pg_class_reloptions, RelationGetDescr(catalog), &isnull);
+	Datum	   *elems;
+	bool	   *nulls;
+	int			n;
+	int			i;
+	char	   *found = NULL;
+
+	if (isnull)
+		return NULL;
+	deconstruct_array(DatumGetArrayTypeP(options), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+	for (i = 0; i < n && found == NULL; i++)
+		if (!nulls[i])
+		{
+			char	   *option = TextDatumGetCString(elems[i]);
+
+			if (strncmp(option, "user_catalog_table=", strlen("user_catalog_table=")) == 0)
+				found = option;
+			else
+				pfree(option);
+		}
+	pfree(elems);
+	pfree(nulls);
+	return found;
+}
+
+/* Whether two versions of a relation's row have the same user_catalog_table option. */
+static bool
+same_user_catalog(Relation catalog, HeapTuple a, HeapTuple b)
+{
+	char	   *x = user_catalog_option(catalog, a);
+	char	   *y = user_catalog_option(catalog, b);
+	bool		same = (x == NULL) == (y == NULL) && (x == NULL || strcmp(x, y) == 0);
+
+	if (x)
+		pfree(x);
+	if (y)
+		pfree(y);
+	return same;
+}
+
+/* A relation's or an index's catalog row this transaction wrote: the first version of it read, and how many versions it logged. */
+typedef struct WrittenRow
+{
+	Oid			oid;
+	HeapTuple	first;
+	int			n;
+} WrittenRow;
+
+static WrittenRow *
+written_version(List **rows, Oid oid, HeapTuple row)
+{
+	WrittenRow *w;
+	ListCell   *lc;
+
+	foreach(lc, *rows)
+	{
+		w = lfirst(lc);
+		if (w->oid == oid)
+		{
+			w->n++;
+			return w;
+		}
+	}
+	w = palloc(sizeof(WrittenRow));
+	w->oid = oid;
+	w->first = heap_copytuple(row);
+	w->n = 1;
+	*rows = lappend(*rows, w);
+	return w;
+}
+
+static bool
+written_index(List *indexes, Oid oid)
+{
+	ListCell   *lc;
+
+	foreach(lc, indexes)
+		if (((WrittenRow *) lfirst(lc))->oid == oid)
+			return true;
+	return false;
+}
+
+/*
+ * Whether this transaction's catalog rows change only how tables are stored and planned, which no
+ * query's result shows: a table's, a materialized view's or an index's storage parameters (ALTER
+ * TABLE … SET (fillfactor = 90)), the planner's counts, an index made, dropped or made valid that is
+ * not unique, the statistics and comments on any of them, and what depends on what. Such a commit
+ * reaches no query through a relation's invalidation: each plan is made again where the plan cache
+ * finds it stale, at its next run or probe. A unique index is more than storage: the replica
+ * identity, and the delta path's proofs that an order is total or a window's peers are told apart
+ * (delta.c, driving_unchanged), stand on one, so a commit that touches one reaches the table's
+ * queries as before. So does a view's option, which says whose rights it reads with, and a table's
+ * user_catalog_table, which says how decoding reads its rows. Every version
+ * of a changed row is read where the transaction wrote it (written_row), and versions of one row must
+ * agree but in those columns. A row of any other catalog, a row no place holds, or a relation's row or
+ * columns written alone (a relation made or dropped) that are not an index's this transaction made
+ * or dropped says a result may have changed, and the transaction reaches the queries as before. One
+ * pass over the transaction answers for every relation it invalidated.
+ */
+static bool
+changes_only_storage(ReorderBufferTXN *txn)
+{
+	static const Oid ids[3] = {RelationRelationId, AttributeRelationId, IndexRelationId};
+	static const AttrNumber class_storage[] = {
+		Anum_pg_class_relpages, Anum_pg_class_reltuples, Anum_pg_class_relallvisible,
+#if PG_VERSION_NUM >= 180000
+		Anum_pg_class_relallfrozen,
+#endif
+		Anum_pg_class_relhasindex, Anum_pg_class_relfrozenxid, Anum_pg_class_relminmxid, Anum_pg_class_reloptions,
+	};
+	static const AttrNumber index_state[] = {
+		Anum_pg_index_indisvalid, Anum_pg_index_indisready, Anum_pg_index_indislive, Anum_pg_index_indcheckxmin, Anum_pg_index_indisclustered,
+	};
+	Relation	catalogs[3] = {NULL, NULL, NULL};
+	BlockNumber blocks[3];
+	List	   *classes = NIL;
+	List	   *indexes = NIL;
+	List	   *attributes = NIL;	/* the relations whose columns it wrote */
+	bool		storage = true;
+	dlist_iter	iter;
+	ListCell   *lc;
+	int			i;
+
+	dlist_foreach(iter, &txn->tuplecids)
+	{
+		ReorderBufferChange *change = dlist_container(ReorderBufferChange, node, iter.cur);
+		Oid			catalog = written_catalog(change);
+		HeapTupleData row;
+		Buffer		buf;
+
+		if (catalog == DependRelationId || catalog == SharedDependRelationId || catalog == DescriptionRelationId ||
+			catalog == StatisticRelationId || catalog == StatisticExtRelationId || catalog == StatisticExtDataRelationId ||
+			catalog == PG_STATISTIC_TOAST || catalog == PG_STATISTIC_EXT_DATA_TOAST)
+			continue;
+		for (i = 0; i < lengthof(ids) && ids[i] != catalog; i++)
+			;
+		if (i == lengthof(ids))
+		{
+			storage = false;
+			break;
+		}
+		if (catalogs[i] == NULL)
+		{
+			catalogs[i] = table_open(catalog, AccessShareLock);
+			blocks[i] = RelationGetNumberOfBlocks(catalogs[i]);
+		}
+		if (!written_row(catalogs[i], blocks[i], change, &row, &buf))
+		{
+			storage = false;
+			break;
+		}
+		if (catalog == RelationRelationId)
+		{
+			Form_pg_class c = (Form_pg_class) GETSTRUCT(&row);
+			WrittenRow *w = written_version(&classes, c->oid, &row);
+
+			if (c->relkind != RELKIND_RELATION && c->relkind != RELKIND_PARTITIONED_TABLE && c->relkind != RELKIND_MATVIEW &&
+				c->relkind != RELKIND_TOASTVALUE && c->relkind != RELKIND_INDEX && c->relkind != RELKIND_PARTITIONED_INDEX)
+				storage = false;
+			else if (w->n > 1 && (!same_row_but(catalogs[i], w->first, &row, class_storage, lengthof(class_storage)) || !same_user_catalog(catalogs[i], w->first, &row)))
+				storage = false;
+		}
+		else if (catalog == AttributeRelationId)
+			attributes = list_append_unique_oid(attributes, ((Form_pg_attribute) GETSTRUCT(&row))->attrelid);
+		else
+		{
+			Form_pg_index ix = (Form_pg_index) GETSTRUCT(&row);
+
+			if (ix->indisunique || ix->indisprimary || ix->indisreplident)
+				storage = false;
+			else
+			{
+				WrittenRow *w = written_version(&indexes, ix->indexrelid, &row);
+
+				if (w->n > 1 && !same_row_but(catalogs[i], w->first, &row, index_state, lengthof(index_state)))
+					storage = false;
+			}
+		}
+		ReleaseBuffer(buf);
+		if (!storage)
+			break;
+	}
+	foreach(lc, classes)
+		if (((WrittenRow *) lfirst(lc))->n == 1 && !written_index(indexes, ((WrittenRow *) lfirst(lc))->oid))
+			storage = false;
+	foreach(lc, attributes)
+		if (!written_index(indexes, lfirst_oid(lc)))
+			storage = false;
+	for (i = 0; i < lengthof(ids); i++)
+		if (catalogs[i] != NULL)
+			table_close(catalogs[i], AccessShareLock);
+	foreach(lc, classes)
+		heap_freetuple(((WrittenRow *) lfirst(lc))->first);
+	foreach(lc, indexes)
+		heap_freetuple(((WrittenRow *) lfirst(lc))->first);
+	list_free_deep(classes);
+	list_free_deep(indexes);
+	list_free(attributes);
+	return storage;
 }
 
 /*
@@ -2596,12 +3025,13 @@ changes_a_type(ReorderBufferTXN *txn, XLogRecPtr after, OpenTxn *open)
  * The subscriptions that depend on a relation this transaction's DDL invalidated are reached, by the messages the transaction logged, from `from` on, all of them in its own record of them. Never by the messages this process executes: decoding runs every transaction's there, at any time, and other sessions' come in through the queue. None of those says anything of this commit.
  */
 static void
-reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from)
+reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from, bool whole)
 {
 	Oid		   *relids;
 	int			n = 0;
 	int			i;
 	uint32		m;
+	int			storage = -1;	/* whether it changed only how tables are stored, once a relation asks */
 
 	if (txn->ninvalidations <= from)
 		return;
@@ -2627,6 +3057,14 @@ reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from)
 		{
 			reach_everything(st);
 			break;
+		}
+		/* A whole transaction's rows are all there to read. */
+		if (whole)
+		{
+			if (storage < 0)
+				storage = changes_only_storage(txn);
+			if (storage)
+				continue;
 		}
 		/* A read set registered while this commit is not visible to its snapshot has to hear of its DDL too. */
 		note_written(st, relids[i]);
@@ -2725,6 +3163,9 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 	 * Once they are as many again as a run read, a run reads them anew.
 	 */
 	if (w->sub->grouped && rel->nlearned > (int64) rel->keys.n - rel->nlearned + 4096)
+		return false;
+	/* Nor what a result of rows let go but holds as digests, once they are as many again as it holds. */
+	if (rel->nstale > (int64) rel->keys.n - rel->nstale + 4096)
 		return false;
 	if (!keyset_add(&rel->keys, &st->learned_key, w->sub->cxt))
 		return true;
@@ -3339,7 +3780,7 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 
 	/* This transaction's DDL reaches the queries that depend on it. A stream never takes this short cut: an ANALYZE is never so large. */
 	if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))
-		reach_invalidated(st, txn, 0);
+		reach_invalidated(st, txn, 0, true);
 	if (st->unsettled)
 	{
 		reach_everything(st);
@@ -3473,7 +3914,7 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	/* DDL streamed in this block counts in the transaction; a subtransaction's rollback may leave it reaching a query it no longer changes, which costs a rerun. */
 	set_xid(st, t->xid);
 	st->stream_hits = NULL;
-	reach_invalidated(st, txn, t->invalidations_read);
+	reach_invalidated(st, txn, t->invalidations_read, false);
 	t->invalidations_read = txn->ninvalidations;
 	if (t->unsettled)
 	{
