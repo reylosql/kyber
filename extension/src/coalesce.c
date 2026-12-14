@@ -290,13 +290,10 @@ attach_area(void)
 	MemoryContextSwitchTo(old);
 }
 
-/* Memory from the area, or invalid. A shared memory device that is full raises an error with the area's lock held, and is the same answer. */
+/* Memory from the area, or invalid (kyber_area_allocate). */
 static dsa_pointer
 try_allocate(Size size)
 {
-	MemoryContext cxt = CurrentMemoryContext;
-	volatile dsa_pointer p = InvalidDsaPointer;
-
 	static Size limit = 0;
 
 	/* Twice the budget, as kyber.delivery_memory's area: its segments grow by doubling. */
@@ -305,23 +302,7 @@ try_allocate(Size size)
 		limit = memory_limit() * 2;
 		dsa_set_size_limit(area, limit);
 	}
-	PG_TRY();
-	{
-		p = dsa_allocate_extended(area, size, DSA_ALLOC_HUGE | DSA_ALLOC_NO_OOM);
-	}
-	PG_CATCH();
-	{
-		ErrorData  *e;
-
-		MemoryContextSwitchTo(cxt);
-		e = CopyErrorData();
-		FlushErrorState();
-		LWLockReleaseAll();
-		ereport(LOG, (errmsg("kyber: could not grow the shared memory of coalesced writes: %s", e->message)));
-		FreeErrorData(e);
-	}
-	PG_END_TRY();
-	return p;
+	return kyber_area_allocate(area, size, "the shared memory of coalesced writes");
 }
 
 /* A database's queue, or -1. Under the mutex. */
@@ -1852,7 +1833,6 @@ prepare_table(ApplyTable *t, Oid *opfamilies, Oid *opcintypes)
 	SPI_keepplan(t->remove);
 }
 
-static bool passing(ErrorData *e);
 
 /*
  * Prepares a table's statements, which a table can refuse, as one with rules does INSERT … ON
@@ -1895,7 +1875,7 @@ prepare_in_subtransaction(ApplyTable *t, Oid *opfamilies, Oid *opcintypes)
 			SPI_freeplan(t->remove);
 		t->upsert = NULL;
 		t->remove = NULL;
-		if (passing(e))
+		if (kyber_error_passes(e))
 		{
 			t->busy = true;
 			t->kept_why = MemoryContextStrdup(apply_cxt, e->message);
@@ -2245,17 +2225,6 @@ write_one(Applied *a)
 	}
 }
 
-/* An error that may pass, which is no refusal of the write: the write is kept for the sweeper's next try. */
-static bool
-passing(ErrorData *e)
-{
-	int			category = ERRCODE_TO_CATEGORY(e->sqlerrcode);
-
-	return category == ERRCODE_TRANSACTION_ROLLBACK || category == ERRCODE_OPERATOR_INTERVENTION ||
-		category == ERRCODE_INSUFFICIENT_RESOURCES || category == ERRCODE_SYSTEM_ERROR ||
-		e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || e->sqlerrcode == ERRCODE_QUERY_CANCELED;
-}
-
 /*
  * Writes the live writes from first to the end in one subtransaction, or only first's where alone.
  * Returns the error that rolled it back, or NULL.
@@ -2385,7 +2354,7 @@ write_all(Applied *writes, int n)
 			writes[i].state = W_WRITTEN;
 			continue;
 		}
-		if (passing(e))
+		if (kyber_error_passes(e))
 		{
 			writes[i].state = W_KEPT;
 			t->kept++;

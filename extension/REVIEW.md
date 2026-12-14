@@ -27,18 +27,9 @@ Put anything allocated per pass, per row or per commit in a context that is rese
   - The main loop allocated 32 KB a second in `TopMemoryContext`, and each query's list of commits grew for its whole life (bc85d80).
   - A capture kept a row key's text for every row its scans returned (ee85ccd).
   - TOAST values flattened for a change stayed in the changes' memory, 8 MB a second (3b3a164).
-  - A live feed's turn built the list of changes still waiting in the turn's own context, then kept it as the query's changes. The next turn read it after that context was reset: a segfault (997f80dc).
 - **Check:**
   - For each `palloc`, `lappend` or Postgres call that returns memory inside a loop, name the context and when it is reset.
-  - A list a turn keeps for the next is built in the context it is kept in: `delta_cxt` for a query's changes.
   - Run the leak soak (`test/hunt/leak.ts`) on any change that keeps something.
-
-### What a query keeps, against the budget
-
-`kyber.max_worker_memory` tells the query that grows past it, so each query's own memory is counted as it changes (`budget_charge`). The walk, once a second, counts everything else, and tells no query.
-
-- **Taught by:** a live feed's hash of its loaded keys grew with every read and was charged to no query. Only the walk saw it, so a feed loading a large table in its statement's order never met the check (de4ae9c8).
-- **Check:** every path that grows what a query keeps calls `budget_charge(q)` once it is done, and tells the query when it grew past the limit.
 
 ### Memory Postgres frees without telling Kyber
 
@@ -77,6 +68,13 @@ Postgres keeps some things for a process's whole life: the time zones it loaded,
   - For each value from a subscriber that Postgres looks up or loads (a zone, a setting, a function), name what bounds how many distinct values there can be.
   - For each list of Kyber's that a commit adds to, name what removes from it, or what bounds it (`DRel.nlearned`).
 
+### Shared memory an area keeps after a free
+
+When the last piece of a size class's superblock is freed, Postgres keeps that superblock mapped for the next piece of that size (`dsa_free`). It holds nothing that Kyber's byte counts see, so no eviction frees it, yet it pins its segment.
+
+- **Taught by:** four channels filled most of an 8 MB `kyber.delivery_memory` with 4 kB results, then read them all. The empty superblocks left behind pinned their segments, so no run of pages was long enough for a 7 MB result. With nothing queued anywhere, the worker evicted that result's channel, then refused the result made again as larger than shared memory. An audit found it, and the fix added this rule.
+- **Check:** every allocation from one of Kyber's areas goes through `kyber_area_allocate`, which gives those superblocks back (`dsa_trim`) and tries once more before saying no.
+
 ## Errors and interrupts
 
 Almost any Postgres call can raise an ERROR, and `ereport` at any level can check for interrupts. These rules are about what Kyber's own state looks like when that happens.
@@ -97,10 +95,13 @@ Mark a structure ready only after every call that fills it has returned. Some of
 
 A catch block runs after work that stopped partway, on a path tests seldom reach. Read what it walks through the same checks the work used: a list gathered before the work can hold members that the work, or an earlier turn, took apart.
 
-- **Taught by:** a probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+- **Taught by:**
+  - A probe's catch read `m->delta->outcome` for each query of its batch. One of them had run earlier in the batch and left the delta path, which frees its delta state, and the worker crashed with SIGSEGV (b006bde).
+  - The sweeper's catch copied a table's error with `pstrdup` after `AbortCurrentTransaction`, which leaves `TopMemoryContext` current. Each sweep that passed a locked table over kept 72 bytes there for good, about one a second for as long as the lock lasted. A soak that held rows locked found it.
 - **Check:**
   - For each list a `PG_CATCH` walks, name what can have freed or detached its members since the list was made, and read each member through the check the `PG_TRY` uses (`delta_usable`, not a bare `m->delta`).
   - After `RollbackAndReleaseCurrentSubTransaction`, the transaction's memory is current, not what was current before the subtransaction began. Switch back before keeping anything.
+  - After `AbortCurrentTransaction`, `TopMemoryContext` is current. Whatever the catch allocates afterward goes in a named context (`MemoryContextStrdup(sweep_cxt, …)`), never with a bare `palloc` or `pstrdup`.
   - A new error path that a test cannot reach without help gets a fault-build setting that plants the error (`kyber.probe_faults`, `kyber.delta_faults`), and a test.
 
 ### Errors raised in the output plugin
@@ -149,9 +150,12 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
   - A cancel outside a rerun ended the worker for every subscriber (cd82fcb).
   - With cancels held while a standby's worker made its slot, recovery could not cancel it, and replay stopped for good (1e77c59).
   - A SIGTERM while waiting on a lock outside any transaction left the worker's PGPROC in the lock's queue (4305dec).
+  - The catch around an allocation from a shared memory area swallowed a full device's error without restoring the cancel holdoff that the error had zeroed. A worker whose area could not grow would then have taken a cancel outside a rerun, and ended. A review found it beside the rule above on an area's superblocks.
+  - The same in `sql_body_folds`, which reads a SQL function's body to learn whether the planner folds it, again after the run (`keep_types`). A body naming a table since dropped raised there, so a `pg_cancel_backend` on the idle worker ended it, for every live query of the database. The check below found it.
 - **Check:**
   - For each new wait (a latch, a lock, a condition variable, WAL), name what ends it and whether cancels are held there.
   - For each new exit path, note whether it runs outside a transaction.
+  - A catch that swallows an error leaves `InterruptHoldoffCount` and `QueryCancelHoldoffCount` as they were before its `PG_TRY`: it puts them back, or, in the worker, holds cancels off again (`hold_cancel`).
 
 ## Catalog, invalidations and snapshots
 
@@ -241,8 +245,13 @@ A commit's record is flushed, and decoded, before the commit shows in any snapsh
 - **Check:**
   - Whatever `finish_run` creates or resets after `kyber_decoder_set` reads `q->txids`, which holds the commits that call reported.
   - A new mark for what only a run can answer is kept where a query not yet on the delta path still sees it, or is set again when the query joins the path (`delta_register`).
-- **Taught by** (the same when a change is let go): a live feed let go of a change to a row past what it had loaded, while an earlier change it held, which its snapshot did not show yet, would bring that row in. The turn applied the earlier change and not the later one, and the row stayed as it was (997f80dc, found by the delta soak).
-- **Check:** a decision at decode time that a change reaches nothing counts the changes held and not yet probed (`feed_tuple_pending`).
+
+### What a probe reads
+
+A later change to anything a probe read must reach its query, as a change to what its last run read does. On logical decoding, the probe's capture extends the query's read set. On the commit ring, a run's WatchLocks cover what that run read, and a probe records none.
+
+- **Taught by:** on the commit ring, three changes went unheard and left a stale result: a join partner inserted after a probe found it missing, a sublink's row under a value only a probe had read, and the table a policy's sublink reads (26b6b3e).
+- **Check:** each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it registers what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
 
 ## Values and arguments
 
@@ -257,7 +266,7 @@ Check a value before reading it whenever it may be unset. A SQL argument or a no
   - `CREATE DATABASE … TEMPLATE = DEFAULT` gave the utility hook a NULL argument (435dcda).
   - A BitmapAnd stopped before its later children computed their keys (b9e5f9c).
   - An empty or NULL array left a hash index's scan key unset (76a85a7).
-  - A `memcpy` read from a snapshot's NULL `xip` (fdefdf1), and again in a live feed, with a key-order feed's absent sort arrays beside it: UBSan in the crash hunt's corpus (794924fb).
+  - A `memcpy` read from a snapshot's NULL `xip` (fdefdf1), and twice more in code since removed: UBSan in the crash hunt's corpus (794924fb).
   - An `as_role` of 0 reached an assertion (1b78820).
   - Dropping a read set took the address of its relation's keys before the guard that a watcher never posted has no relation: UBSan at the end of fuzz seeds on Postgres 19.
 - **Check:**
@@ -288,20 +297,6 @@ A statement is put on the delta path by facts read from the catalog once: a uniq
   - Nothing reads `attnotnull` for a proof: `kyber_att_never_null` says whether a column holds no NULL.
   - A unique index proves two rows differ under its own equality. Code that sorts or compares by an operator names that operator's class, or takes only the type's default.
   - Every catalog fact a classification read has its line in `driving_unchanged`, with a test that takes the fact away under a watched statement and sees it run.
-
-### Columns a decoded tuple does not hold
-
-A decoded tuple holds a virtual generated column (Postgres 18) as NULL, since Postgres computes it when it is read, and an unchanged TOASTed value as a pointer the log does not resolve. Neither says what the row holds.
-
-- **Taught by:** a live feed ordered by a virtual generated column compared that NULL with where its loaded rows ended, and let go of changes that moved rows into them (997f80dc, found by the delta fuzz).
-- **Check:** anything that reads a value off a decoded tuple, a sort value or a term's, tests `attgenerated` for `ATTRIBUTE_GENERATED_VIRTUAL` and `VARATT_IS_EXTERNAL_ONDISK`, and treats either as unknown: the change goes to a probe or a run.
-
-### Sort clauses built by hand
-
-From Postgres 18, a `SortGroupClause` says itself whether its operator sorts descending (`reverse_sort`). Without it, the planner sorts by the operator family's less-than, whatever `sortop` names.
-
-- **Taught by:** a live feed's backward read, which finds the row a changed row follows, came back ascending on Postgres 18 and placed rows after the wrong keys (997f80dc).
-- **Check:** every `SortGroupClause` made in `delta.c` sets `reverse_sort` with `sortop`, under `#if PG_VERSION_NUM >= 180000`.
 
 ### Equal values and their bytes
 

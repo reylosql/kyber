@@ -54,6 +54,7 @@ int			kyber_rerun_delay_warn_after = 5000;
 
 /* The most of the worker's time one query's reruns may take, in percent; 100 for no limit. */
 int			kyber_rerun_max_share = 10;
+bool		kyber_deliver_together = true;
 
 /* Whether the worker may apply changes to results it holds, and how often it holds one against a run. */
 bool		kyber_delta_path = true;
@@ -73,16 +74,19 @@ int			kyber_delta_faults = 0;
 int			kyber_exit_delay = 0;
 /* Which part of a proof of progress the worker leaves out: 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off. */
 int			kyber_progress_faults = 0;
+/* After how many runs a batch ends, as at its cap: the queries one commit reached, made certain to span two. */
+int			kyber_batch_faults = 0;
 /* How many MB the worker loses outside any memory context each second, so that a test sees it notice. */
 int			kyber_memory_faults = 0;
 /* How long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog: a commit that lands in between, made certain. */
 int			kyber_probe_pause = 0;
 int			kyber_standby_pause = 0;
 int			kyber_decode_pause = 0;
+/* How long, in ms, a primary's worker stops before each batch transaction's snapshot: a commit that lands after decoding and before the snapshot, made certain. */
+int			kyber_snapshot_pause = 0;
 bool		kyber_catching_up = false;
 /* How many probes, after the worker starts or reloads, find a query they were to work out off the path, as a run earlier in the batch can leave it, and give way. */
 int			kyber_probe_faults = 0;
-int			kyber_feed_faults = 0;
 /* How many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed. */
 int			kyber_sec_probe_faults = 0;
 /* How long, in ms, a check waits after it counts the invalidations it has taken in, before its run: an invalidation that meets the check, made certain. */
@@ -154,6 +158,10 @@ _PG_init(void)
 							"The most of the worker's time one live query's reruns may take, in percent; 100 for no limit.",
 							"After a rerun, the query waits until this share holds: at 10, a rerun that took 100 ms runs again no sooner than 900 ms later, however many commits reached it. The worker reads it when it starts and at a reload.",
 							&kyber_rerun_max_share, 10, 1, 100, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.deliver_together",
+							 "Whether a live query subscribed under it waits for the other live queries one commit reached on its client, so that the client sees the commit in all of them at once.",
+							 "Read as kyber.subscribe runs, from its session or from its settings. Off, the query delivers each commit as soon as its result is ready, and no other query waits for it.",
+							 &kyber_deliver_together, true, PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.delta_path",
 							 "Whether the worker applies a change to a result it holds, where a query's plan allows, instead of running the query.",
 							 "Read by the worker: per database with ALTER DATABASE, then a new worker; or in the configuration file, then a reload.",
@@ -200,6 +208,10 @@ _PG_init(void)
 							"A build for tests only: which part of a proof of progress the worker leaves out, 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off.",
 							"Makes awaitTxId() resolve before a live query shows the transaction, so that a test sees its oracle notice. Never in a release build.",
 							&kyber_progress_faults, 0, 0, 3, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.batch_faults",
+							"A build for tests only: after how many runs a batch ends, as at its cap, 0 for its own limits.",
+							"Makes the queries one commit reached span batches, so that a test sees each client get them together. Never in a release build.",
+							&kyber_batch_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.exit_delay",
 							"A build for tests only: how long, in ms, a worker that is ending sleeps once it has given up its pid.",
 							NULL,
@@ -216,6 +228,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a standby's worker stops before each batch transaction's snapshot, and at the first change of each transaction it decodes to catch up with a probe's snapshot.",
 							"Lets a test have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. Never in a release build.",
 							&kyber_decode_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.snapshot_pause",
+							"A build for tests only: how long, in ms, a primary's worker stops before each batch transaction's snapshot.",
+							"Lets a test commit something after the worker last decoded and before the batch's snapshot, which its runs then show. Never in a release build.",
+							&kyber_snapshot_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.probe_pause",
 							"A build for tests only: how long, in ms, the worker waits after a batch's snapshot before its probes look at the catalog.",
 							"Lets a test commit something between the two, as a busy server can. Never in a release build.",
@@ -224,10 +240,6 @@ _PG_init(void)
 							"A build for tests only: how many probes of two or more queries, after the worker starts or reloads, find one of them off the path and give way.",
 							"Takes a query off the delta path in the middle of a batch on purpose, as a run that keeps no seed does. Never in a release build.",
 							&kyber_probe_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
-	DefineCustomIntVariable("kyber.feed_faults",
-							"A build for tests only: how many changes, after the worker starts or reloads, a live feed's decoding test raises an error on, as a value that no longer reads would.",
-							"Exercises the error a feed's decoding stops, which no test can raise otherwise. Never in a release build.",
-							&kyber_feed_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.sec_probe_faults",
 							"A build for tests only: how many secondary probes, after the worker starts or reloads, raise an error while the nested capture frame is pushed.",
 							"Exercises nested capture unwinding on secondary-probe error. Never in a release build.",

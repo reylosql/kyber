@@ -70,10 +70,17 @@
 
 /* How long a sweeper the postmaster was asked for may take to connect before it is taken as failed. */
 #define SWEEPER_START_MS 10000
+/* How many rows in a row whose deletes meet another session's lock end a sweep's pass over a table. */
+#define LOCKED_IN_A_ROW 10
+/* How long a database waits for a slot before the launcher logs it. */
+#define WAITING_LOG_MS 10000
 /* How long a statement that needs its database empty holds sweepers off, at most, and waits for one to end. */
 #define HOLD_MARK_MS 60000
 #define HOLD_WAIT_MS 10000
-/* How many expired rows of a table a sweep deletes one at a time, the newest first, once a row has held the whole delete back. */
+/*
+ * How many expired rows of a table a sweep deletes one at a time, the newest first, once a row has
+ * held the whole delete back. The next sweep goes on from where it stopped.
+ */
 #define SWEEP_ROWS 1000
 
 typedef struct SweepSlot
@@ -605,6 +612,89 @@ database_takes_sweeper(Oid dboid)
 }
 
 /*
+ * Logs the databases that have waited WAITING_LOG_MS for a slot, once each begins to, and then once a
+ * minute while any still waits: each database with expiry or proxies keeps its sweeper, so with every
+ * slot held one may wait for good. Which of them have any is for a sweeper to find, so the log names
+ * them all. A database that got a slot is forgotten.
+ */
+static void
+log_waiting(List *left, TimestampTz now)
+{
+	typedef struct Waiting
+	{
+		Oid			dboid;
+		TimestampTz since;
+		bool		named;
+	}			Waiting;
+	static Waiting *waiting = NULL;
+	static int	nwaiting = 0;
+	static int	waiting_cap = 0;
+	static TimestampTz logged = 0;
+	MemoryContext cxt = CurrentMemoryContext;
+	StringInfoData names;
+	bool		due = false;
+	int			kept = 0;
+	int			long_waiting = 0;
+	int			i;
+	ListCell   *lc;
+
+	for (i = 0; i < nwaiting; i++)
+		if (list_member_oid(left, waiting[i].dboid))
+			waiting[kept++] = waiting[i];
+	nwaiting = kept;
+	foreach(lc, left)
+	{
+		Oid			dboid = lfirst_oid(lc);
+
+		for (i = 0; i < nwaiting && waiting[i].dboid != dboid; i++)
+			;
+		if (i < nwaiting)
+			continue;
+		if (nwaiting == waiting_cap)
+		{
+			waiting_cap = Max(8, waiting_cap * 2);
+			waiting = waiting ? repalloc(waiting, sizeof(Waiting) * waiting_cap) : MemoryContextAlloc(launcher_cxt, sizeof(Waiting) * waiting_cap);
+		}
+		waiting[nwaiting].dboid = dboid;
+		waiting[nwaiting].since = now;
+		waiting[nwaiting].named = false;
+		nwaiting++;
+	}
+	for (i = 0; i < nwaiting; i++)
+		if (TimestampDifferenceExceeds(waiting[i].since, now, WAITING_LOG_MS) &&
+			(!waiting[i].named || TimestampDifferenceExceeds(logged, now, 60 * 1000)))
+			due = true;
+	if (!due)
+		return;
+	logged = now;
+	StartTransactionCommand();
+	initStringInfo(&names);
+	for (i = 0; i < nwaiting; i++)
+	{
+		char	   *name;
+
+		if (!TimestampDifferenceExceeds(waiting[i].since, now, WAITING_LOG_MS))
+			continue;
+		waiting[i].named = true;
+		if (++long_waiting > 20)
+			continue;
+		name = get_database_name(waiting[i].dboid);
+		appendStringInfo(&names, "%s\"%s\"", long_waiting > 1 ? ", " : "", name ? name : "?");
+	}
+	if (long_waiting > 20)
+		appendStringInfo(&names, " and %d more", long_waiting - 20);
+	ereport(LOG,
+			(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+			 errmsg_plural("database %s has no kyber sweeper: kyber.max_databases (%d) databases with expiry or proxies hold every slot",
+						   "databases %s have no kyber sweeper: kyber.max_databases (%d) databases with expiry or proxies hold every slot",
+						   long_waiting, names.data, kyber_max_databases),
+			 errdetail("Any rows whose time has passed there, and any proxies that lapsed, stay until a slot comes free."),
+			 errhint("Raise kyber.max_databases and restart.")));
+	CommitTransactionCommand();
+	MemoryContextSwitchTo(cxt);
+}
+
+/*
  * Gives each database asked about a slot while there are slots, and starts a sweeper for each slot
  * that wants one. A database left over waits for a slot that comes free.
  */
@@ -672,6 +762,7 @@ start_sweepers(List **asking)
 	list_free(*asking);
 	*asking = left;
 	pfree(placed);
+	log_waiting(left, now);
 
 	for (i = 0; i < nstart; i++)
 	{
@@ -756,12 +847,22 @@ kyber_launcher_main(Datum arg)
 			ProcessConfigFile(PGC_SIGHUP);
 		}
 		SpinLockAcquire(&sweep->mutex);
-		rescan = sweep->rescan && asking == NIL;
-		if (rescan)
-			sweep->rescan = false;
+		rescan = sweep->rescan;
+		sweep->rescan = false;
 		SpinLockRelease(&sweep->mutex);
+		/* Those already waiting keep their place. */
 		if (rescan)
-			asking = every_database();
+		{
+			List	   *all = every_database();
+			ListCell   *lc;
+			MemoryContext old = MemoryContextSwitchTo(launcher_cxt);
+
+			foreach(lc, all)
+				if (!list_member_oid(asking, lfirst_oid(lc)))
+					asking = lappend_oid(asking, lfirst_oid(lc));
+			list_free(all);
+			MemoryContextSwitchTo(old);
+		}
 		start_sweepers(&asking);
 		/* Each second as well: a sweeper that never came up is let go, and one with no room is tried again. */
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000, PG_WAIT_EXTENSION);
@@ -776,6 +877,24 @@ typedef struct Expiring
 	Oid			relid;
 	NameData	attname;
 } Expiring;
+
+/*
+ * Where a table's one-at-a-time deletes go on from at its next sweep: the last row a sweep tried, by
+ * its time, its partition and its place, the order the rows are tried in. A sweep that tries fewer
+ * rows than it may has reached the oldest, and the next starts again from the newest. Kept for the
+ * tables part way through, and only while they expire.
+ */
+typedef struct SweepCursor
+{
+	Oid			relid;
+	TimestampTz at;
+	Oid			tableoid;
+	ItemPointerData tid;
+} SweepCursor;
+
+static SweepCursor *cursors = NULL;
+static int	ncursors = 0;
+static int	cursors_cap = 0;
 
 static SweepSlot *my_slot = NULL;
 static MemoryContext sweep_cxt = NULL;
@@ -972,20 +1091,30 @@ log_due(Oid relid)
 	return true;
 }
 
-/* A row's own refusal, which holds that row alone: a foreign key that does not cascade, a constraint, a trigger that raises. */
-static bool
-refused_row(ErrorData *edata)
+/*
+ * An error that may pass, which no row or write of the sweeper's brought about: the table is tried
+ * again, or the write kept, for the next sweep. Any other is that row's or that write's refusal,
+ * which holds it alone: a foreign key that does not cascade, a constraint, a trigger that fails,
+ * whatever its SQLSTATE.
+ */
+bool
+kyber_error_passes(ErrorData *e)
 {
-	return ERRCODE_TO_CATEGORY(edata->sqlerrcode) == ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION || edata->sqlerrcode == ERRCODE_RAISE_EXCEPTION;
+	int			category = ERRCODE_TO_CATEGORY(e->sqlerrcode);
+
+	return category == ERRCODE_TRANSACTION_ROLLBACK || category == ERRCODE_OPERATOR_INTERVENTION ||
+		category == ERRCODE_INSUFFICIENT_RESOURCES || category == ERRCODE_SYSTEM_ERROR ||
+		e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || e->sqlerrcode == ERRCODE_QUERY_CANCELED;
 }
 
 /*
- * Runs one statement of the delete in a subtransaction, and returns the rows it deleted. A row's own
- * refusal is returned in *refusal, the subtransaction rolled back; any other error is raised, as it
- * holds back every row alike (a cancel, a lock timeout, a privilege).
+ * Runs one statement of a sweep in a subtransaction, and returns the rows it reached. A row's own
+ * refusal is returned in *refusal, the subtransaction rolled back; an error that may pass is raised,
+ * as it holds back every row alike (a cancel, a lock timeout, a deadlock), except a lock timeout where
+ * locks_refuse is set, which is returned as a refusal too.
  */
 static uint64
-delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, ErrorData **refusal)
+sweep_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, int expect, bool locks_refuse, ErrorData **refusal)
 {
 	MemoryContext cxt = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
@@ -999,8 +1128,8 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 	MemoryContextSwitchTo(cxt);
 	PG_TRY();
 	{
-		if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0) != SPI_OK_DELETE)
-			elog(ERROR, "kyber: deleting expired rows failed");
+		if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0) != expect)
+			elog(ERROR, "kyber: a statement of the sweep failed: %s", sql);
 		deleted = SPI_processed;
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(cxt);
@@ -1019,7 +1148,7 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 		CurrentResourceOwner = owner;
 	}
 	PG_END_TRY();
-	if (edata != NULL && !refused_row(edata))
+	if (edata != NULL && kyber_error_passes(edata) && !(locks_refuse && edata->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE))
 		ReThrowError(edata);
 	*refusal = edata;
 	return deleted;
@@ -1028,46 +1157,165 @@ delete_in_subtransaction(const char *sql, int nargs, Oid *types, Datum *values, 
 /*
  * Deletes a table's expired rows: all at once, or, where a row refuses and holds the whole delete
  * back, one at a time, each in a subtransaction of its own, up to SWEEP_ROWS of them, the newest
- * first, so that the rows that can go do. The first refusal is kept in *failure for the log.
+ * first, so that the rows that can go do. Those tried go on from *from where it is set, past the
+ * rows the sweeps before tried; where SWEEP_ROWS were tried, *next is where the next sweep goes on
+ * from, so that rows past the first SWEEP_ROWS that refuse are tried too. The first refusal is kept
+ * in *failure for the log.
+ *
+ * A delete that waited out the lock timeout on a row another session holds, the table's own or one
+ * its delete cascades to, goes one row at a time too: the rows locked are passed by, a row whose
+ * delete meets a lock gives up at once and stays until the next sweep, and after LOCKED_IN_A_ROW of
+ * those in a row, as when a table the deletes cascade to is locked, the rest wait for the next sweep,
+ * which goes on from there. A lock on the table itself passes it over, as before.
  */
 static uint64
-delete_expired(const char *name, const char *column, char *volatile *failure)
+delete_expired(const char *name, const char *column, const SweepCursor *from, SweepCursor *next, bool *more, char *volatile *failure)
 {
 	ErrorData  *refusal;
 	uint64		deleted;
 	Oid		   *relids;
 	ItemPointerData *tids;
+	TimestampTz *ats;
+	Oid			types[] = {TIMESTAMPTZOID, OIDOID, TIDOID};
+	Datum		values[3] = {0};
+	bool		locked;
+	int			nest = 0;
+	int			waits = 0;
 	uint64		n;
 	uint64		i;
 
-	deleted = delete_in_subtransaction(psprintf("DELETE FROM %s WHERE %s <= pg_catalog.now()", name, column), 0, NULL, NULL, &refusal);
+	*more = false;
+	deleted = sweep_in_subtransaction(psprintf("DELETE FROM %s WHERE %s <= pg_catalog.now()", name, column), 0, NULL, NULL, SPI_OK_DELETE, true, &refusal);
 	if (refusal == NULL)
 		return deleted;
+	locked = refusal->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE;
+	if (locked)
+	{
+		ErrorData  *table_locked;
+
+		(void) sweep_in_subtransaction(psprintf("LOCK TABLE %s IN ROW EXCLUSIVE MODE NOWAIT", name), 0, NULL, NULL, SPI_OK_UTILITY, true, &table_locked);
+		if (table_locked != NULL)
+		{
+			FreeErrorData(table_locked);
+			ReThrowError(refusal);
+		}
+	}
 	*failure = MemoryContextStrdup(sweep_cxt, refusal->message);
 	FreeErrorData(refusal);
-	if (SPI_execute(psprintf("SELECT tableoid, ctid FROM %s WHERE %s <= pg_catalog.now() ORDER BY %s DESC LIMIT %d", name, column, column, SWEEP_ROWS), true, 0) != SPI_OK_SELECT)
+	if (from != NULL)
+	{
+		values[0] = TimestampTzGetDatum(from->at);
+		values[1] = ObjectIdGetDatum(from->tableoid);
+		values[2] = PointerGetDatum(&from->tid);
+	}
+	/* A table's rows are told apart by their partition and their place, which partitions number alike. */
+	/* With a row locked, the rows read are locked by the sweep, and those another session holds are passed by. */
+	if (SPI_execute_with_args(psprintf("SELECT tableoid, ctid, %s FROM %s WHERE %s <= pg_catalog.now()%s ORDER BY %s DESC, tableoid DESC, ctid DESC LIMIT %d%s",
+									   column, name, column,
+									   from != NULL ? psprintf(" AND (%s, tableoid, ctid) < ($1, $2, $3)", column) : "",
+									   column, SWEEP_ROWS, locked ? " FOR UPDATE SKIP LOCKED" : ""),
+							  from != NULL ? 3 : 0, types, values, NULL, !locked, 0) != SPI_OK_SELECT)
 		elog(ERROR, "kyber: reading expired rows failed");
 	n = SPI_processed;
 	relids = palloc(sizeof(Oid) * Max(n, 1));
 	tids = palloc(sizeof(ItemPointerData) * Max(n, 1));
+	ats = palloc(sizeof(TimestampTz) * Max(n, 1));
 	for (i = 0; i < n; i++)
 	{
 		bool		isnull;
 
 		relids[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
 		ItemPointerCopy((ItemPointer) DatumGetPointer(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &isnull)), &tids[i]);
+		ats[i] = DatumGetTimestampTz(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3, &isnull));
 	}
 	SPI_freetuptable(SPI_tuptable);
+	/*
+	 * A session's value, which ranks above the sweeper's own and is undone with its nest level; one set
+	 * as an override would be taken for the default, and outlast the pass.
+	 */
+	if (locked)
+	{
+		nest = NewGUCNestLevel();
+		(void) set_config_option("lock_timeout", "1", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	}
 	for (i = 0; i < n; i++)
 	{
-		Oid			types[] = {OIDOID, TIDOID};
-		Datum		values[] = {ObjectIdGetDatum(relids[i]), PointerGetDatum(&tids[i])};
+		Oid			tid_types[] = {OIDOID, TIDOID};
+		Datum		tid_values[] = {ObjectIdGetDatum(relids[i]), PointerGetDatum(&tids[i])};
 
-		deleted += delete_in_subtransaction(psprintf("DELETE FROM %s WHERE tableoid = $1 AND ctid = $2", name), 2, types, values, &refusal);
+		deleted += sweep_in_subtransaction(psprintf("DELETE FROM %s WHERE tableoid = $1 AND ctid = $2", name), 2, tid_types, tid_values, SPI_OK_DELETE, locked, &refusal);
+		if (refusal == NULL || refusal->sqlerrcode != ERRCODE_LOCK_NOT_AVAILABLE)
+			waits = 0;
+		else if (++waits == LOCKED_IN_A_ROW)
+			n = i + 1;
 		if (refusal != NULL)
 			FreeErrorData(refusal);
 	}
+	if (locked)
+		AtEOXact_GUC(true, nest);
+	if (n == SWEEP_ROWS || waits == LOCKED_IN_A_ROW)
+	{
+		next->at = ats[n - 1];
+		next->tableoid = relids[n - 1];
+		ItemPointerCopy(&tids[n - 1], &next->tid);
+		*more = true;
+	}
 	return deleted;
+}
+
+/* A table's cursor, or NULL. */
+static SweepCursor *
+find_cursor(Oid relid)
+{
+	int			i;
+
+	for (i = 0; i < ncursors; i++)
+		if (cursors[i].relid == relid)
+			return &cursors[i];
+	return NULL;
+}
+
+/* Keeps a table's cursor, or drops it when next is NULL. */
+static void
+set_cursor(Oid relid, const SweepCursor *next)
+{
+	SweepCursor *c = find_cursor(relid);
+
+	if (next == NULL)
+	{
+		if (c != NULL)
+			*c = cursors[--ncursors];
+		return;
+	}
+	if (c == NULL)
+	{
+		if (ncursors == cursors_cap)
+		{
+			cursors_cap = Max(8, cursors_cap * 2);
+			cursors = cursors ? repalloc(cursors, sizeof(SweepCursor) * cursors_cap) : MemoryContextAlloc(TopMemoryContext, sizeof(SweepCursor) * cursors_cap);
+		}
+		c = &cursors[ncursors++];
+	}
+	*c = *next;
+	c->relid = relid;
+}
+
+/* Drops the cursors of tables that no longer expire. */
+static void
+prune_cursors(const Expiring *tables, int n)
+{
+	int			kept = 0;
+	int			i;
+	int			j;
+
+	for (i = 0; i < ncursors; i++)
+		for (j = 0; j < n; j++)
+			if (tables[j].relid == cursors[i].relid)
+			{
+				cursors[kept++] = cursors[i];
+				break;
+			}
+	ncursors = kept;
 }
 
 /*
@@ -1086,9 +1334,18 @@ sweep_table(Expiring e)
 	char	   *volatile name = NULL;
 	char	   *volatile failure = NULL;
 	uint64		deleted = 0;
+	SweepCursor *kept = find_cursor(e.relid);
+	SweepCursor from;
+	SweepCursor next;
+	bool		more = false;
+	bool		ran = false;
+	volatile bool committed = false;
 
 	if (got_sigterm)
 		return;
+	/* A copy: the cursors move as they are kept and dropped. */
+	if (kept != NULL)
+		from = *kept;
 	/* now(), which a background worker's transactions take from here: no client message sets it. */
 	SetCurrentStatementStartTimestamp();
 	StartTransactionCommand();
@@ -1119,11 +1376,20 @@ sweep_table(Expiring e)
 				if (SPI_connect() != SPI_OK_CONNECT)
 					elog(ERROR, "kyber: SPI_connect failed");
 				PushActiveSnapshot(GetTransactionSnapshot());
+
+				/*
+				 * Deferred constraints are checked at each delete: Postgres refuses to queue a deferred
+				 * trigger in a security-restricted operation, which would hold back every row of a table a
+				 * deferred foreign key references, and a row it holds then refuses as any other.
+				 */
+				if (SPI_execute("SET CONSTRAINTS ALL IMMEDIATE", false, 0) != SPI_OK_UTILITY)
+					elog(ERROR, "kyber: SET CONSTRAINTS failed");
 				/* A cancel that came while the sweeper slept was for nothing it is doing now; a SIGTERM's still stands. */
 				if (!got_sigterm)
 					QueryCancelPending = false;
 				RESUME_CANCEL_INTERRUPTS();
-				deleted = delete_expired(name, quote_identifier(NameStr(e.attname)), &failure);
+				deleted = delete_expired(name, quote_identifier(NameStr(e.attname)), kept != NULL ? &from : NULL, &next, &more, &failure);
+				ran = true;
 				HOLD_CANCEL_INTERRUPTS();
 				PopActiveSnapshot();
 				SPI_finish();
@@ -1136,6 +1402,7 @@ sweep_table(Expiring e)
 		if (HeapTupleIsValid(reltup))
 			ReleaseSysCache(reltup);
 		CommitTransactionCommand();
+		committed = ran;
 	}
 	PG_CATCH();
 	{
@@ -1149,11 +1416,15 @@ sweep_table(Expiring e)
 		FlushErrorState();
 		AbortCurrentTransaction();
 		deleted = 0;
-		failure = pstrdup(edata->message);
+		/* In the sweep's context: the abort left TopMemoryContext current, where it would stay for good. */
+		failure = MemoryContextStrdup(sweep_cxt, edata->message);
 		FreeErrorData(edata);
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(old);
+	/* Moved on only by a delete that committed: rows an error left untried are tried again. */
+	if (committed)
+		set_cursor(e.relid, more ? &next : NULL);
 	if (failure != NULL && !got_sigterm && log_due(e.relid))
 		ereport(LOG,
 				(errmsg("kyber's sweeper could not delete the expired rows of %s: %s", name ? name : "a table", failure),
@@ -1206,6 +1477,7 @@ sweep_once(void)
 		return true;
 	}
 	PG_END_TRY();
+	prune_cursors(tables, work ? n : 0);
 	for (i = 0; work && i < n; i++)
 		sweep_table(tables[i]);
 	return work;

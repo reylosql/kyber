@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; family_probes: number; family_probe_queries: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -414,7 +414,65 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot.
+  test("a standby probes the queries of one statement a commit reaches together in one pass, once its probations have run what it worked out", { timeout: 120_000 }, async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    const text = "select id, title from items where owner = 4 and id >= $1 order by id";
+    const params = [0, 100, 200, 300, 400, 500];
+    const lives = await Promise.all(params.map((p) => sql.watch<{ id: number; title: string }>(text, [p], { key: (r) => r.id })));
+    const before = await server(standby);
+    try {
+      // On a standby a change on the statement's probation is probed alone, and then a family probe on its own answers the turn's query alone, the one its run checks: a probe answers all six only after both.
+      let answered = 0;
+      for (let i = 0; i < 300 && answered < params.length; i++) {
+        const a = await server(standby);
+        await sql.query("update items set title = $1 where id = 994", [`f${i}`]);
+        await Promise.all(lives.map((l) => l.sync()));
+        answered = (await server(standby)).family_probe_queries - a.family_probe_queries;
+      }
+      assert.equal(answered, params.length, "one family probe answered all six");
+      const after = await server(standby);
+      assert.ok(after.family_probes > before.family_probes);
+      assert.equal(after.probation_failures, before.probation_failures);
+      assert.equal(after.delta_mismatches, before.delta_mismatches);
+      for (const [i, live] of lives.entries()) {
+        assert.deepEqual(live.data, await sql.query(text, [params[i]]), `query ${params[i]} is a run's`);
+        assert.equal(live.repairCount, 0);
+      }
+    } finally {
+      await Promise.all(lives.map((l) => l.close()));
+      await sql.end();
+    }
+  });
+
+  // A standby has no subtransaction to read past a window in, so it reads past only a statement whose filters cannot fail on a row's values.
+  test("a standby reads past a LIMIT whose ORDER BY can tie only where nothing it computes can fail on a row's values", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table edges (id int primary key, owner int not null, score int not null, d int not null, title text)");
+    await sql.query("create index on edges (owner, score)");
+    await sql.query("insert into edges select g, g % 20, 0, 1, 't' from generate_series(1, 2000) g");
+    // The row just past the window, 81, holds a zero no row the statements show holds.
+    await sql.query("update edges set score = case id when 21 then 10 when 41 then 9 when 61 then 8 when 81 then 5 else 0 end, d = case id when 81 then 0 else 1 end where owner = 1");
+    await sql.query("analyze edges");
+    const shown = "select id, 100 / d as q from edges where owner = 1 order by score desc limit 3";
+    const filtered = "select id from edges where owner = 1 and 100 / d > 0 order by score desc limit 3";
+    for (const [text, probed] of [[shown, true], [filtered, false]] as const) {
+      const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
+      await live.sync();
+      const before = await server(standby);
+      for (let i = 0; i < 4; i++) {
+        await sql.query("update edges set title = $1 where id = 41", [String(i)]);
+        await live.sync();
+        assert.deepEqual(live.data, await sql.query(text));
+      }
+      const after = await server(standby);
+      assert.equal(after.probes > before.probes, probed, `${text}: probed`);
+      await live.close();
+    }
+    await sql.query("drop table edges");
+    await sql.end();
+  });
+
+  // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot: right after the first, for a table this small.
   for (const identity of ["full", "default"])
   test(`a standby keeps an aggregate's groups under replica identity ${identity}: each change moves its group's row, and every result is a run's`, async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
@@ -422,8 +480,9 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     if (identity === "full") await sql.query("alter table tallies replica identity full");
     await sql.query("insert into tallies select g, g % 10, g from generate_series(1, 1000) g");
     const text = "select owner, count(*)::int4 as c, sum(n)::int4 as s, max(n) as hi from tallies where owner < $1 group by owner order by owner";
-    const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
+    // Read before the first run, after which the map can be made at once.
     const before = await server(standby);
+    const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
     for (let i = 0; i < 90; i++) {
       // A row joins a group, changes in it, moves to another and leaves, the group's maximum among them.
       const write = [`insert into tallies values (${2000 + i}, 3, ${5000 + i})`, `update tallies set n = n + 1 where id = ${2000 + i - 1}`, `update tallies set owner = 4 where id = ${2000 + i - 2}`, `delete from tallies where id = ${2000 + i - 3}`][i % 4]!;
@@ -454,8 +513,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.query("analyze sl_items, sl_notes");
     const text = "select id, g from sl_items i where owner = 1 and exists (select 1 from sl_notes n where n.g = i.g and n.v > 30) order by id";
     // Read whole, by a hash: the read set holds the rows the sublink's filter returned, and the map follows every change that reaches the query.
-    const live = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<{ id: number; g: number }>(text, []);
     const before = await server(standby);
+    const live = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<{ id: number; g: number }>(text, []);
     for (let i = 0; i < 100; i++) {
       // A row comes in, its value changes, it moves to another and leaves, and a row of the first load changes in and out of the filter.
       const write = [`insert into sl_notes values (${100 + i}, ${i % 10}, ${25 + (i % 20)})`, `update sl_notes set v = v + 7 where id = ${100 + i - 1}`, `update sl_notes set g = ${(i * 3) % 10} where id = ${100 + i - 2}`, `delete from sl_notes where id = ${100 + i - 3}`, `update sl_notes set v = 61 - v where id = ${1 + (i % 40)}`][i % 5]!;
@@ -650,8 +709,8 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       }
       configure(`set kyber.decode_pause = ${pause}`);
       await until("the pause is enabled", async () => (await standby.query(`select 1 where current_setting('kyber.decode_pause') = '${pause}'`)).length > 0);
-      // The reload reruns every query, in a batch that stops too.
-      await live.sync();
+      // The reload reruns every query, in a batch that stops too, and again at each snapshot it takes to catch up with replay.
+      await live.sync({ timeout: 60_000 });
       // The probe's turn stops before its snapshot, which then shows a large transaction replayed meanwhile and not decoded yet.
       await sql.query("update decode_live set v = v + 1 where id = 2");
       await until("the turn stops before its snapshot", async () => (await state())?.wait_event === "PgSleep", 30_000);
@@ -673,6 +732,50 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       await worker.end();
       await live.close();
       await sql.end();
+    }
+  });
+
+  // A standby's snapshot runs ahead of decoding, and a run names the commits that reached its query: so before it runs, decoding catches up with the snapshot, as for a probe. The fault build's pause before each batch's snapshot has a commit replayed then, which the run shows.
+  test("a commit a standby's run shows before decoding reaches it is named by the batch that shows it (KYBER_FAULTS)", { timeout: 180_000 }, async (t) => {
+    await standby.query("load 'kyber'");
+    if (!(await standby.query("select 1 where current_setting('kyber.decode_pause', true) is not null")).length)
+      return t.skip("needs KYBER_FAULTS to stop before a batch's snapshot");
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    const reset = () => configure("reset kyber.decode_pause", "reset kyber.delta_path", "reset kyber.rerun_max_share");
+    // Runs alone: a probe already catches up.
+    configure("set kyber.rerun_max_share = 100", "set kyber.delta_path = off");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table named_standby (id int primary key, v int not null) with (autovacuum_enabled = off)");
+    await sql.query("insert into named_standby values (1, 0)");
+    await replayed();
+    const text = "select id, v from named_standby where id = 1";
+    const live = await sql.watch<{ id: number; v: number }>(text, []);
+    const reader = new Reader(live);
+    const write = async (v: number) => (await sql.query<{ x: string }>("update named_standby set v = $1 where id = 1 returning pg_current_xact_id()::text as x", [v]))[0]!.x;
+    const worker = new Postgres(standbyUrl, { max: 1 });
+    const pausing = async () => (await worker.query("select 1 from pg_stat_activity where backend_type = 'kyber worker' and wait_event = 'PgSleep'")).length > 0;
+    try {
+      await live.sync();
+      configure("set kyber.decode_pause = 1000");
+      await until("the pause is enabled", async () => (await standby.query("select 1 where current_setting('kyber.decode_pause') = '1000'")).length > 0);
+      // The reload reruns every query, in a batch that stops too.
+      await live.sync();
+      const first = await write(1);
+      await until("the batch stops before its snapshot", pausing);
+      const second = await write(2);
+      await replayed();
+      await live.awaitTxId(second, { timeout: 30_000 });
+      await until("a batch names it", () => reader.batches.some((b) => b.txids.includes(second)), 10_000).catch(() => {});
+      const naming = reader.batches.filter((b) => b.txids.includes(second));
+      assert.equal(naming.length, 1, `${second} was named by ${naming.length} batches`);
+      assert.deepEqual(naming[0]!.value, [{ id: 1, v: 2 }], "the batch that names it is the one that shows it");
+      assert.deepEqual(naming[0]!.txids, [first, second]);
+    } finally {
+      reset();
+      await worker.end();
+      await live.close();
+      await reader.done;
+      await sql.query("drop table if exists named_standby");
     }
   });
 

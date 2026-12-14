@@ -7,9 +7,9 @@
 import { randomBytes } from "node:crypto";
 import diagnostics from "node:diagnostics_channel";
 import { type Cancel, execute, type Field, type Link, type PgClient, type PgHandle, type Result, type Typed } from "./client.ts";
+import type { Endpoint, Stream } from "./https.ts";
 import { Digest } from "./digest.ts";
 import { diff, type Edit, follow, type Script, script, splice, type Splice } from "./diff.ts";
-import { Feed, type FeedOptions, type LiveFeed } from "./feed.ts";
 import type { StandardQueryV1 } from "./standard.ts";
 import { encode } from "./values.ts";
 
@@ -83,6 +83,15 @@ function keyColumns(key: readonly string[] | undefined, fields: readonly Field[]
     positions.push(i);
   }
   return positions;
+}
+
+/** A row's text as JSON, by its text array, which nothing changes once it holds a row: one body delivered to many subscriptions is written out once. */
+const ROW_TEXT = new WeakMap<readonly (string | null)[], string>();
+
+function rowText(row: readonly (string | null)[]): string {
+  let text = ROW_TEXT.get(row);
+  if (text === undefined) ROW_TEXT.set(row, (text = JSON.stringify(row)));
+  return text;
 }
 
 /** Moves a list kept beside a result's rows as the worker's edits (`script`) move the rows, in place: `adds` are what it holds for the rows added. */
@@ -190,6 +199,12 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
    * reruns and delivers once, and each handle still has its own `data`, events and readers.
    */
   share?: boolean;
+  /**
+   * `false` delivers each commit to this live query as soon as its result is ready. By default, the
+   * live queries of one client that a commit reached deliver it together, so the client never shows
+   * the commit in one and not in another: a cheap one waits for a slower one, up to 50 ms.
+   */
+  together?: boolean;
 }
 
 /**
@@ -253,12 +268,16 @@ export class LiveError extends Error {
   override name = "LiveError";
 }
 
-/** Freezes a result deeply enough to stop an accidental edit: it, its rows, and their objects and arrays. */
-function deepFreeze<T>(value: T): T {
-  if (value === null || typeof value !== "object" || Object.isFrozen(value) || ArrayBuffer.isView(value)) return value;
+/** Freeze as before, but only share plain trees we froze ourselves. Freezing a Date does not
+ * freeze its time, and a view's bytes stay writable. Other decoders may have private state too. */
+function freezeForSharing(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return typeof value !== "function";
+  if (Object.isFrozen(value) || ArrayBuffer.isView(value)) return false;
   Object.freeze(value);
-  for (const v of Object.values(value as object)) deepFreeze(v);
-  return value;
+  const proto = Object.getPrototypeOf(value);
+  let share = proto === Object.prototype || proto === Array.prototype || proto === null;
+  for (const v of Object.values(value)) if (!freezeForSharing(v)) share = false;
+  return share;
 }
 
 /** A result as `data` keeps it: a list is changed in place, so one a decode froze is copied. */
@@ -283,7 +302,7 @@ interface Consumer {
   costs: number[];
   held: number;
   wake: (() => void) | undefined;
-  error: unknown;
+  failure: { reason: unknown } | undefined;
   done: boolean;
 }
 
@@ -337,8 +356,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   #sub: Subscription<T>;
   #consumers = new Set<Consumer>();
   #closed = false;
-  #error: unknown;
-  #failed = false;
+  // A handler can reject with any value, including undefined.
+  #failure: { reason: unknown; quietly: boolean } | undefined;
   #initial: T | undefined;
   #data: T | undefined;
   /** The subscription's runs and repairs before this handle's first result, which its counts start after. */
@@ -392,7 +411,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   get status(): LiveStatus {
     if (this.#closed) return "closed";
     // Ended with an error of its own, while its subscription goes on for other handles; the client's end() says closed.
-    if (this.#failed) return "error";
+    if (this.#failure && !this.#failure.quietly) return "error";
     const status = this.#sub.status;
     return status === "live" && !this.#manager.current(this.#sub) ? "connecting" : status;
   }
@@ -447,14 +466,14 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   sync(options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.sync(options));
-    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#failure) return Promise.reject(this.#failure.reason);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#own(this.#manager.sync(this.#sub, options.timeout ?? SYNC_TIMEOUT_MS));
   }
 
   awaitTxId(txid: string | bigint, options: SyncOptions = {}): Promise<void> {
     if (this.#out) return this.#out.then(() => this.awaitTxId(txid, options));
-    if (this.#error !== undefined) return Promise.reject(this.#error);
+    if (this.#failure) return Promise.reject(this.#failure.reason);
     if (this.#closed) return Promise.reject(new LiveError("The live query is closed"));
     return this.#own(this.#manager.awaitTxId(this.#sub, String(txid), options.timeout ?? SYNC_TIMEOUT_MS));
   }
@@ -464,37 +483,43 @@ class LiveHandle<T> implements LiveQuery<T> {
     try {
       await wait;
     } catch (e) {
-      throw this.#error ?? e;
+      throw this.#failure ? this.#failure.reason : e;
     }
-    if (this.#error !== undefined) throw this.#error;
+    if (this.#failure) throw this.#failure.reason;
     if (this.#closed) throw new LiveError("The live query closed before it caught up");
   }
 
   #iterate(mode: Consumer["mode"]): AsyncIterator<any> {
-    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, error: this.#error, done: this.#closed && this.#error === undefined };
-    if (!this.#closed) this.#consumers.add(consumer);
+    const consumer: Consumer = { mode, queue: [], costs: [], held: 0, wake: undefined, failure: this.#failure, done: this.#closed };
+    if (!this.#closed && !this.#failure) this.#consumers.add(consumer);
     const finish = async () => {
       consumer.done = true;
       this.#consumers.delete(consumer);
+      consumer.wake?.();
       return { done: true as const, value: undefined };
     };
+    // Only the oldest read waits on the consumer. Each subsequent read takes its turn even
+    // when the one before it threw: a terminal error is read once, then the iterator is done.
+    let followers: (() => void)[] | undefined;
     return {
       next: async () => {
-        for (;;) {
-          if (consumer.queue.length) {
-            consumer.held -= consumer.costs.shift()!;
-            return { done: false, value: consumer.queue.shift() };
-          }
-          if (consumer.error !== undefined) {
-            const e = consumer.error;
-            consumer.error = undefined;
-            consumer.done = true;
-            throw e;
-          }
-          if (consumer.done) return { done: true, value: undefined };
-          await new Promise<void>((r) => (consumer.wake = r));
-          consumer.wake = undefined;
+        if (consumer.wake) await new Promise<void>((resolve) => (followers ??= []).push(resolve));
+        while (!consumer.queue.length && !consumer.failure && !consumer.done) {
+          await new Promise<void>((resolve) => (consumer.wake = resolve));
         }
+        consumer.wake = followers?.shift();
+        consumer.wake?.();
+        if (consumer.queue.length) {
+          consumer.held -= consumer.costs.shift()!;
+          return { done: false, value: consumer.queue.shift() };
+        }
+        if (consumer.failure) {
+          const { reason } = consumer.failure;
+          consumer.failure = undefined;
+          consumer.done = true;
+          throw reason;
+        }
+        return { done: true, value: undefined };
       },
       return: finish,
       throw: async (e: unknown) => {
@@ -505,8 +530,8 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   /**
-   * Called by the subscription with this handle's first result: `initial`, frozen, which handles
-   * starting from one result share, and `own`, decoded for this handle alone, which is `data`.
+   * Called by the subscription with this handle's first result: `initial`, frozen, and `own`,
+   * decoded for this handle alone, which is `data`.
    * `runsAt` and `repairsAt` are the subscription's counts before it.
    */
   start(initial: T, own: T, list: boolean, runsAt: number, repairsAt: number): void {
@@ -548,20 +573,20 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 
   #notify(batch: LiveBatch<T>): void {
-    if (this.#closed || this.#error !== undefined) return;
+    if (this.#closed || this.#failure) return;
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;
       if (handler) call(handler as (e: unknown) => void, e, this.threw);
       // A handler that threw, or that closed the live query, gets nothing more of the batch.
-      if (this.#closed || this.#error !== undefined) return;
+      if (this.#closed || this.#failure) return;
     }
     if (o.onValue) call(o.onValue as (v: unknown) => void, batch.value, this.threw);
   }
 
   /** What a handler threw, or what a promise it returned rejected with: the live query ends with it, as with a statement's error, so `onError` and every reader hear of it. Other handles of its subscription go on. */
   readonly threw = (e: unknown): void => {
-    if (!this.#closed && this.#error === undefined) this.#manager.drop(this.#sub, this, e);
+    if (!this.#closed && !this.#failure) this.#manager.drop(this.#sub, this, e);
   };
 
   /** Queues a delivery for each reader, and ends one that holds too much. */
@@ -586,7 +611,7 @@ class LiveHandle<T> implements LiveQuery<T> {
         c.held = 0;
         const stream = this.#options[closeOnOverflow];
         const action = stream ? "Start a new watch for the current result." : "The live query goes on: its data is current, and a new loop reads the changes from there.";
-        c.error = new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. ${action}`);
+        c.failure = { reason: new LiveError(`This reader of the live query fell behind by more than ${Math.round(limit / (1024 * 1024))} MB of changes it had not read, so it ended and they were dropped. ${action}`) };
         this.#consumers.delete(c);
         // A changes() loop has no other owner. It may never ask for the error.
         if (stream) void this.close();
@@ -629,8 +654,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       return;
     }
     this.#stop();
-    this.#error = e;
-    this.#failed = !quietly;
+    this.#failure = { reason: e, quietly };
     this.#unlisten?.();
     // watch() rejecting says it, to whoever called it.
     const told = this.#settle !== undefined || quietly;
@@ -638,7 +662,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     this.#settle?.reject(e);
     this.#settle = undefined;
     for (const c of this.#consumers) {
-      c.error = e;
+      c.failure = this.#failure;
       c.wake?.();
     }
     this.#consumers.clear();
@@ -646,7 +670,7 @@ class LiveHandle<T> implements LiveQuery<T> {
     const { onError } = this.#options;
     // What onError itself throws has nowhere left to go.
     if (onError) this.#manager.notify(() => call(onError, e, (thrown) => process.emitWarning(`A live query's onError threw: ${thrown instanceof Error ? thrown.message : String(thrown)}`, "KyberWarning")));
-    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error).message}`, "KyberWarning");
+    else if (readers === 0) process.emitWarning(`A live query ended: ${(e as Error | undefined)?.message}`, "KyberWarning");
   }
 
   async close(): Promise<void> {
@@ -739,6 +763,8 @@ class Subscription<T> {
   readonly as: Subscribed<T>["as"];
   /** What it is shared by, where it is shared. */
   readonly key: string | undefined;
+  /** Whether it delivers each commit as soon as its result is ready, not with the client's other live queries. */
+  readonly apart: boolean;
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
@@ -764,18 +790,17 @@ class Subscription<T> {
   catching: Promise<void> | undefined;
   /** The handles it delivers to, by their `key`. */
   readonly groups = new Map<unknown, Group>();
-  /** The `initialData` of the handles that start from one result, frozen once for them all. */
-  frozen: { state: State<T>; value: T } | undefined;
+  /** The first decode can start one handle, or every handle if freezing made it safe to share. */
+  frozen: { state: State<T>; value: T; shared: boolean } | undefined;
   /** Its groups' identities by their text, for the result now, so that a group starting from it takes another's list where they agree. */
   canon: { state: State<T>; ids: Map<string, string[]> } | undefined;
-  /** A live feed's rows, which its bodies build: a feed has no handles and no result. */
-  feed: Feed<any> | undefined;
 
-  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined) {
+  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean) {
     this.id = id;
     this.statement = statement;
     this.as = as;
     this.key = key;
+    this.apart = apart;
   }
 
   saw(txids: readonly string[]): void {
@@ -898,10 +923,14 @@ export class LiveManager {
   #ended = false;
   #idle: NodeJS.Timeout | undefined;
 
-  constructor(link: Link, elsewhere?: Link, onMain = false) {
+  readonly #endpoint: Endpoint | undefined;
+  #request: AbortController | undefined;
+
+  constructor(link: Link, elsewhere?: Link, options: { onMain?: boolean; endpoint?: Endpoint | undefined } = {}) {
+    this.#endpoint = options.endpoint;
     this.#link = link;
     this.#elsewhere = elsewhere;
-    this.#onMain = onMain;
+    this.#onMain = options.onMain ?? false;
   }
 
   /** One statement on the shared pool. */
@@ -909,57 +938,6 @@ export class LiveManager {
     return execute(this.#link.sql, text, params, true);
   }
 
-
-  /**
-   * A live feed of `statement`, once it has started and loaded its first page. A server that routes
-   * live queries to a standby sends feeds to main, whose worker holds what a feed's reads stand on.
-   */
-  async feed<R>(statement: Statement<R[]>, options: FeedOptions<R> & Subscribed<R[]>): Promise<LiveFeed<R>> {
-    if (this.#ended) throw new LiveError("The client ended");
-    const feed = new Feed<R>(statement, options);
-    const server = await this.#start();
-    if (this.#routed && this.#link.with && !this.#onMain) return this.#mainManager().feed(statement, options);
-    const sub = new Subscription(this.#nextId++, statement, options.as, undefined);
-    sub.feed = feed;
-    this.#subs.set(sub.id, sub);
-    feed.attach({
-      read: async (id, limit, until) => (sub.closed ? false : (await this.#start()).feedRead(sub, id, limit, until)),
-      mismatch: async (chunk) => (await this.#start()).feedMismatch(sub, chunk),
-      sync: (o) => this.sync(sub, o?.timeout ?? SYNC_TIMEOUT_MS),
-      awaitTxId: (txid, o) => this.awaitTxId(sub, String(txid), o?.timeout ?? SYNC_TIMEOUT_MS),
-      close: () => this.#closeFeed(sub),
-      reloading: (on) => {
-        sub.resync = on;
-        if (!on) this.#wake();
-      },
-      saw: (txids) => sub.saw(txids),
-    });
-    const abort = () => void feed.close();
-    if (options.signal?.aborted) throw options.signal.reason;
-    options.signal?.addEventListener("abort", abort, { once: true });
-    void server.subscribe(sub).catch((e) => this.#fail(sub, e));
-    try {
-      await feed.started;
-      sub.started = true;
-      sub.status = "live";
-      await feed.loadMore();
-    } catch (e) {
-      options.signal?.removeEventListener("abort", abort);
-      await feed.close().catch(() => {});
-      throw e;
-    }
-    return feed;
-  }
-
-  async #closeFeed(sub: Subscription<any>): Promise<void> {
-    if (sub.closed) return;
-    sub.closed = true;
-    sub.status = "closed";
-    this.#subs.delete(sub.id);
-    if (!this.#server) return;
-    await this.#server.unsubscribe(sub);
-    if (this.#subs.size === 0) await this.#server.stop();
-  }
 
   /** A live query of `statement`, once its first result is in. */
   subscribe<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>): Promise<LiveQuery<T>> {
@@ -1161,7 +1139,7 @@ export class LiveManager {
     let source = this.#sources.get(statement.source);
     if (source === undefined) this.#sources.set(statement.source, (source = this.#nextSource++));
     const as = options.as;
-    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null]);
+    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null, options.together === false]);
   }
 
   open<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>, handle: LiveHandle<T>): Subscription<T> {
@@ -1175,11 +1153,11 @@ export class LiveManager {
       }
       return shared;
     }
-    const sub = new Subscription(this.#nextId++, statement, options.as, key);
+    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false);
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
-    void this.#start().then(
+    void this.#start(sub).then(
       (server) => (sub.closed ? undefined : server.subscribe(sub)),
       (e) => this.#fail(sub, e),
     );
@@ -1216,7 +1194,7 @@ export class LiveManager {
   warm(): void {
     if (this.#ended || this.#starting || this.#elsewhere) return;
     this.#route();
-    void this.#start(true).catch(() => {});
+    if (!this.#endpoint) void this.#start().catch(() => {});
   }
 
   #route(): void {
@@ -1224,7 +1202,8 @@ export class LiveManager {
   }
 
   /** One handshake for the checks, the first subscription and the listener. */
-  #start(warming = false): Promise<Server> {
+  #start(sub?: Subscription<any>): Promise<Server> {
+    const warming = !sub;
     clearTimeout(this.#idle);
     this.#starting ??= (async () => {
       // A proxy announces routing at startup, usually on the connection that described the query.
@@ -1232,7 +1211,30 @@ export class LiveManager {
       if (this.#link.sql.parameters["kyber.live"] === "routed") this.#route();
       let conn = (this.#opening = listener(this.#elsewhere ?? this.#link));
       try {
-        (await conn.reserve()).release();
+        let channel = newChannel();
+        const nudge = () => this.#query("select kyber.log_standby_snapshot()");
+        let stream: Stream | undefined;
+        if (sub && this.#endpoint && this.#routed && !faults.listen) {
+          this.#request = new AbortController();
+          sub.sent = true;
+          void nudgePrimary(this.#routed, nudge, () => !this.#request || sub.closed);
+          stream = await this.#endpoint({
+            ...subscription(sub, channel),
+            settings: Object.entries(this.#routed.session?.() ?? {}),
+            identity: Object.entries(sub.as?.settings ?? {}),
+          }, this.#request.signal).catch(() => undefined);
+          this.#request = undefined;
+          if (this.#ended || sub.closed) {
+            stream?.close();
+            stream = undefined;
+            if (this.#ended || !this.#subs.size) throw new LiveError("The live query closed");
+          }
+        }
+        // An ambiguous failure can leave a subscription in flight on the old channel.
+        if (!stream) {
+          if (this.#endpoint) channel = newChannel();
+          (await conn.reserve()).release();
+        }
         if (!this.#elsewhere && this.#link.with && conn.parameters["kyber.live"] === "routed") {
           // Waiting for the unreferenced discovery socket to close before opening the routed
           // connection would let a script with nothing but an awaited watch exit here.
@@ -1246,11 +1248,13 @@ export class LiveManager {
           this.#elsewhere ?? this.#link,
           conn,
           !!this.#routed,
+          channel,
+          stream,
           (sub, e) => this.#fail(sub, e),
           (sub, run, txids, resynced, read) => this.#receive(sub, run, txids, resynced, read),
           (install) => this.#publish(install),
           () => this.#wake(),
-          this.#elsewhere && !this.#onMain ? () => this.#query("select kyber.log_standby_snapshot()") : undefined,
+          this.#elsewhere && !this.#onMain ? nudge : undefined,
         );
         if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
         // A client that never watches should not keep a standby session for its lifetime.
@@ -1266,6 +1270,7 @@ export class LiveManager {
         await conn.end({ timeout: 0 });
         throw e;
       } finally {
+        this.#request = undefined;
         this.#opening = undefined;
       }
     })();
@@ -1301,9 +1306,23 @@ export class LiveManager {
     sub.status = "closed";
     this.#subs.delete(sub.id);
     this.#unshare(sub);
-    if (!this.#server) return;
+    if (!this.#server) {
+      if (!this.#subs.size) this.#request?.abort();
+      return;
+    }
     await this.#server.unsubscribe(sub);
-    if (this.#subs.size === 0) await this.#server.stop();
+    await this.#stopIfIdle();
+  }
+
+  #stopIfIdle(): Promise<void> | undefined {
+    if (this.#subs.size) return;
+    const server = this.#server;
+    // The next watch opens its own POST, even on a client that has watched before.
+    if (this.#endpoint && server) {
+      this.#server = undefined;
+      this.#starting = undefined;
+    }
+    return server?.stop();
   }
 
   #unshare(sub: Subscription<any>): void {
@@ -1321,7 +1340,6 @@ export class LiveManager {
 
   #fail(sub: Subscription<any>, e: unknown): void {
     if (this.#toMain(sub, e)) return;
-    sub.feed?.fail(e);
     sub.status = "error";
     sub.error = e;
     sub.closed = true;
@@ -1338,14 +1356,14 @@ export class LiveManager {
     }
     void this.#server?.unsubscribe(sub);
     // A handle that failed need never be closed: nothing else would let go of the listener's connection.
-    if (this.#subs.size === 0) void this.#server?.stop();
+    void this.#stopIfIdle();
   }
 
   /** Moves a routed live query its standby refused for reading an unlogged table to main, if nothing of it was delivered yet. */
   #toMain(sub: Subscription<any>, e: unknown): boolean {
-    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || sub.feed || !unloggedInRecovery(e)) return false;
+    if (!this.#routed || !this.#link.with || this.#ended || sub.closed || sub.runs > 0 || !unloggedInRecovery(e)) return false;
     this.#mainStatements.add(sub.statement.text);
-    this.#mainManager();
+    const main = this.#mainManager();
     const handles = [...sub.handles()];
     sub.closed = true;
     sub.status = "closed";
@@ -1355,8 +1373,8 @@ export class LiveManager {
     this.#subs.delete(sub.id);
     this.#unshare(sub);
     void this.#server?.unsubscribe(sub);
-    if (this.#subs.size === 0) void this.#server?.stop();
-    for (const h of handles) h.move(this.#main!.manager);
+    void this.#stopIfIdle();
+    for (const h of handles) h.move(main);
     return true;
   }
 
@@ -1364,7 +1382,7 @@ export class LiveManager {
   #mainManager(): LiveManager {
     if (!this.#main) {
       const link = this.#link.with!({ "kyber.live": "main" });
-      this.#main = { manager: new LiveManager(this.#link, link, true), link };
+      this.#main = { manager: new LiveManager(this.#link, link, { onMain: true }), link };
     }
     return this.#main.manager;
   }
@@ -1401,16 +1419,20 @@ export class LiveManager {
     return ids;
   }
 
-  /** Starts a handle from its subscription's result now: its own decode of it, and the frozen one handles starting from it share. */
+  /** Starts a handle from its subscription's result now, sharing the frozen snapshot where possible. */
   #begin<T>(sub: Subscription<T>, h: LiveHandle<T>, runsAt: number): void {
     const state = sub.state!;
     let group = sub.groups.get(h.key);
     let own: T;
     let initial = sub.frozen?.state === state ? sub.frozen.value : undefined;
+    if (sub.frozen && !sub.frozen.shared) sub.frozen = undefined;
     try {
       own = this.#decode(sub, state);
       if (!group) group = { ids: this.#canon(sub, state, this.#ids(sub, h.key, state, own)), handles: new Set() };
-      if (initial === undefined) sub.frozen = { state, value: (initial = deepFreeze(this.#decode(sub, state))) };
+      if (initial === undefined) {
+        initial = this.#decode(sub, state);
+        if (freezeForSharing(initial)) sub.frozen = { state, value: initial, shared: true };
+      }
     } catch (e) {
       // Its own `key` threw, or the decode: the caller lets the subscription go if no handle is left.
       h.fail(e);
@@ -1450,7 +1472,7 @@ export class LiveManager {
       // A list a Standard Query does not order totally is refused, since its rows' positions would not be the result's.
       if (sub.statement.ordered === false && list)
         throw new LiveError("A watched list needs a total order, so that each row's position is the result's: end the query's ORDER BY with a column, or columns, unique among its rows (a primary key)");
-      sub.frozen = { state: next, value: deepFreeze(value) };
+      sub.frozen = { state: next, value, shared: freezeForSharing(value) };
       const waiting = [...sub.waiting];
       sub.waiting.clear();
       for (const h of waiting) this.#begin(sub, h, sub.runs);
@@ -1511,8 +1533,8 @@ export class LiveManager {
    */
   #follow<T>(sub: Subscription<T>, prev: State<T>, run: Run, read: Script, txids: string[]): void {
     const added = read.added as Text[];
-    const addSigs = added.map((r) => prev.shape + JSON.stringify(r));
-    // Every row placed, a moved one decoded again as a changed row is, in their new order.
+    const addSigs = added.map((r) => prev.shape + rowText(r));
+    // Every row placed, in their new order. A moved one is decoded too, though its handles keep the object it was, since a move carries no new text (`same`).
     const fresh: Fresh = { rows: read.placed.map((p) => run.rows[p.at]!), at: new Map(read.placed.map((p, i) => [p.at, i])) };
     const decoded = sub.statement.decode(fresh.rows, run.fields);
     if (!Array.isArray(decoded) || decoded.length !== fresh.rows.length) throw new LiveError("A live query's decode returned a list whose length is not the number of rows");
@@ -1618,8 +1640,8 @@ export class LiveManager {
         : () => ({});
     const rows = h.current as unknown[];
     const events: LiveEvent<T>[] = [];
-    // The rows each edit adds, decoded in the edits' order, and then every splice at once.
-    const added = edits.map((e) => (e.kind === "removed" ? undefined : take(e.newIndex)));
+    // The rows each edit adds, decoded in the edits' order, and then every splice at once. A row that only moved keeps the object it was, but in a result read again, whose every row is new.
+    const added = edits.map((e) => (e.kind === "removed" ? undefined : e.kind === "changed" && e.same && !resynced ? rows[e.oldIndex] : take(e.newIndex)));
     const splices: Splice<unknown>[] = [];
     edits.forEach((e, i) => {
       if (e.kind === "removed") splices.push({ at: e.index, insert: false });
@@ -1655,6 +1677,7 @@ export class LiveManager {
     this.#shared.clear();
     this.#ended = true;
     clearTimeout(this.#idle);
+    this.#request?.abort();
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
     await this.#server?.stop();
@@ -1718,21 +1741,19 @@ async function check(conn: PgClient): Promise<void> {
 }
 
 const SUBSCRIBE = "select id::text, epoch::text, lease::text from kyber.subscribe($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
-const FEED = "select id::text, epoch::text, lease::text from kyber.feed($1, $2, $3::text[], $4::text[], quote_ident($5)::regrole)";
 // The argument depends on the check, so even a function named kyber.subscribe in a database
 // without the extension cannot run. At replica, Postgres 19 turns logical WAL on for the slot.
-function checkedSubscribe(epoch: string, fn = "subscribe"): string {
+function checkedSubscribe(epoch: string): string {
   return `with ready as materialized (
     select $1::bigint as channel from pg_catalog.pg_extension where extname = 'kyber'
       and (current_setting('wal_level') = 'logical' or
            (current_setting('wal_level') = 'replica' and current_setting('server_version_num')::int >= 190000))
   )
   select id::text, ${epoch}, lease::text from ready,
-    lateral kyber.${fn}(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
+    lateral kyber.subscribe(ready.channel, $2, $3::text[], $4::text[], quote_ident($5)::regrole)`;
 }
 
 const CHECKED = checkedSubscribe("epoch::text");
-const CHECKED_FEED = checkedSubscribe("epoch::text", "feed");
 // Only on the routed listener's private session. The two statements have separate Syncs in one
 // flight: the worker takes the request at commit, and the read needs that exact worker's epoch.
 // Without the setting (a refusal, or a new session), do not call next. The normal read follows.
@@ -1743,6 +1764,32 @@ const FIRST_READ = `with ready as materialized (
 )
 select seq::text, sub::text, body from ready,
   lateral kyber.next($1, 0, 5000, ready.epoch) where ready.epoch is not null`;
+
+function newChannel(): string {
+  return (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
+}
+
+function subscription(sub: Subscription<any>, channel: string) {
+  const role = sub.as?.role;
+  return { channel, query: sub.statement.text, params: encode([...sub.statement.params]), role: role === undefined || role === "none" ? null : role };
+}
+
+// A quiet primary must log its running transactions for the standby's new slot. Start
+// checking even before the first HTTP batch: the slot can be what holds that batch up.
+async function nudgePrimary(link: Link, nudge: () => Promise<unknown>, done: () => boolean): Promise<void> {
+  const deadline = Date.now() + NUDGE_MS;
+  while (!done() && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
+    if (done()) break;
+    const waiting = await execute(link.sql, "select kyber.server()", [], true).then(
+      (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
+      () => false,
+    );
+    if (!waiting || done()) continue;
+    faults.nudged?.();
+    await nudge().catch(() => {});
+  }
+}
 
 function listener(link: Link): PgClient {
   return link.open({ application_name: "kybersql live" });
@@ -1762,7 +1809,8 @@ class Server {
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void;
   readonly #wake: () => void;
   /** This client's channel: a random 63-bit number its results are written under. */
-  readonly channel = (BigInt.asUintN(63, BigInt(`0x${randomBytes(8).toString("hex")}`)) || 1n).toString();
+  readonly channel: string;
+  #stream: Stream | undefined;
   #epoch = "0";
   #after = "0";
   #serial = 0n;
@@ -1811,6 +1859,8 @@ class Server {
     link: Link,
     conn: PgClient,
     routed: boolean,
+    channel: string,
+    stream: Stream | undefined,
     fail: (sub: Subscription<any>, e: unknown) => void,
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined) => void,
     publish: (install: () => void) => void,
@@ -1819,7 +1869,9 @@ class Server {
   ) {
     this.#link = link;
     this.#conn = conn;
-    this.#reported = conn.parameters;
+    this.channel = channel;
+    this.#stream = stream;
+    this.#reported = stream ? { TimeZone: stream.first.TimeZone, DateStyle: stream.first.DateStyle } : conn.parameters;
     this.#routed = routed;
     this.#nudge = nudge;
     this.#fail = fail;
@@ -1834,9 +1886,12 @@ class Server {
    * Returns whether it passed.
    */
   async wait(target: bigint | undefined, ms: number, sub?: Subscription<any>, nudge = false): Promise<boolean> {
+    const deadline = Date.now() + ms;
     const h = await this.#link.sql.reserve();
     try {
       const epoch = this.#epoch;
+      const id = sub && this.#ids.get(sub);
+      const stream = this.#stream;
       // Named, the subscription is answered for alone: a query of this client's that the worker put off holds back only its own.
       const statement = target === undefined
         ? "select seq::text, sub::text, body, goal::text from (select kyber.position() as goal) g, lateral kyber.next($1, $2, $3, $4, goal, $5::int8)"
@@ -1858,7 +1913,9 @@ class Server {
       const { processed, told } = JSON.parse(last[2]) as { processed: string; told: number };
       // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
       if (this.#expired(told)) return false;
-      return parseLsn(processed) >= (target ?? parseLsn(r.rows.at(-1)![3]!));
+      if (parseLsn(processed) < (target ?? parseLsn(r.rows.at(-1)![3]!))) return false;
+      if (stream && stream.first.subscription[0] === id && !(await stream.confirm(deadline - Date.now()))) return false;
+      return epoch === this.#epoch && (!sub || this.#ids.get(sub) === id);
     } catch (e) {
       // #persist owns the deadline and the reason for a failed attempt, including a lost reserve.
       throw await lockedOut(e, (t) => execute(h, t, []));
@@ -1922,10 +1979,13 @@ class Server {
       // What an earlier read already brought (each read returns bodies in order, from the last it acknowledged) is left out.
       const fresh = rows.filter(([seq, id]) => id === "0" || id === "-1" || BigInt(seq) > BigInt(this.#after));
       const bodies: [string, string, Record<string, unknown>][] = [];
+      // Each body this page carried by its number, parsed once, for the aliases that name it.
+      const carried = new Map<string, Record<string, unknown>>();
       for (const [seq, id, text] of fresh) {
         const body = JSON.parse(text) as Record<string, unknown>;
         if (id !== "-2") {
           bodies.push([seq, id, body]);
+          if (id !== "0" && id !== "-1") carried.set(seq, body);
           continue;
         }
         // Subscriptions whose bodies were another's this publication carried, word for word but their numbers:
@@ -1940,19 +2000,23 @@ class Server {
         }
         if (bodies.length > at && body.continues !== true) delete bodies[bodies.length - 1]![2].continues;
       }
-      // Each gets a copy of its own of the body it names, on this page or one before it.
+      // Each gets the body it names, on this page or one before it, under its own number and with its own place in the
+      // publication. They share that body's values: nothing changes an edit's rows, and a whole result's rows are copied
+      // as #receive takes them, since the held rows are changed in place.
+      const named = new Map<string, Record<string, unknown> | undefined>();
       for (const [i, [seq, id, alias]] of bodies.entries()) {
         if (typeof alias.same !== "string") continue;
-        const here = fresh.find(([s, sid]) => s === alias.same && sid !== "-2");
-        const before = here ? undefined : this.#partial.find(([s]) => s === alias.same)?.[2];
-        const named = here ? (JSON.parse(here[2]) as Record<string, unknown>) : before && structuredClone(before);
-        const continues = alias.continues === true ? { continues: true } : {};
-        if (!named || typeof named.same === "string") {
-          bodies[i] = [seq, id, { lost: true, ...continues }];
-          continue;
+        let base = named.get(alias.same);
+        if (!named.has(alias.same)) {
+          const found = carried.get(alias.same) ?? this.#partial.find(([s]) => s === alias.same)?.[2];
+          if (found && typeof found.same !== "string") {
+            const { continues: _, ...rest } = found;
+            base = rest;
+          }
+          named.set(alias.same, base);
         }
-        delete named.continues;
-        bodies[i] = [seq, id, { ...named, n: alias.n, ...continues }];
+        const continues = alias.continues === true ? { continues: true } : {};
+        bodies[i] = [seq, id, base ? { ...base, n: alias.n, ...continues } : { lost: true, ...continues }];
       }
       // The worker can write a subscription's first body before this client reads the reply to the
       // kyber.subscribe that made it. A body for an id not known yet waits for the subscriptions
@@ -2097,18 +2161,7 @@ class Server {
   async #nudgePrimary(): Promise<void> {
     if (!this.#nudge || this.#nudging) return;
     this.#nudging = true;
-    const deadline = Date.now() + NUDGE_MS;
-    while (!this.#heard && !this.#stopped && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
-      if (this.#heard) break;
-      const waiting = await execute(this.#link.sql, "select kyber.server()", [], true).then(
-        (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
-        () => false,
-      );
-      if (!waiting) continue;
-      faults.nudged?.();
-      await this.#nudge().catch(() => {});
-    }
+    await nudgePrimary(this.#link, this.#nudge, () => this.#heard || this.#stopped);
     this.#nudging = false;
   }
 
@@ -2120,27 +2173,23 @@ class Server {
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
       // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
       const reported = this.#reported;
-      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings }).flat();
+      const settings = Object.entries({ TimeZone: reported.TimeZone ?? "UTC", ...this.#link.session?.(), ...(reported.DateStyle ? { DateStyle: reported.DateStyle } : {}), ...sub.as?.settings, ...(sub.apart ? { "kyber.deliver_together": "off" } : {}) }).flat();
       // The role by its exact name, as set_config('role', …) takes it for a query: left to regrole's own reading, Admin is the role admin, 16384 the role of that number and "-" no role at all. And `none` is no role, the client's own, as SET ROLE reads it.
-      const role = sub.as?.role;
+      const args = subscription(sub, this.channel);
       // From here a handle joining it is not in its first run's reach for certain, and catches up.
       sub.sent = true;
       // Until the first read, the listener is free. Once it waits in kyber.next, nothing else queues behind it.
       const first = this.#first && !!this.#conn;
       this.#first = false;
       const h = first && this.#conn ? this.#conn : this.#link.sql;
-      const params = [
-        this.channel,
-        sub.statement.text,
-        encode([...sub.statement.params]),
-        encode(settings),
-        role === undefined || role === "none" ? null : role,
-      ];
-      const pipeline = first && this.#routed && !faults.listen && !sub.feed;
-      const making = execute(h, pipeline ? PIPELINED : sub.feed ? (this.#checked ? FEED : CHECKED_FEED) : this.#checked ? SUBSCRIBE : CHECKED, params);
+      const params = [args.channel, args.query, args.params, encode(settings), args.role];
+      const stream = first ? this.#stream : undefined;
+      const pipeline = first && this.#routed && !faults.listen && !stream;
+      const statement = pipeline ? PIPELINED : this.#checked ? SUBSCRIBE : CHECKED;
+      const making = stream ? Promise.resolve({ rows: [stream.first.subscription] }) : execute(h, statement, params);
       const read = pipeline ? execute(h, FIRST_READ, [this.channel]) : undefined;
       read?.catch(() => {});
-      let r: Result;
+      let r: Pick<Result, "rows">;
       try {
         r = await making;
       } catch (e) {
@@ -2149,7 +2198,7 @@ class Server {
       }
       if (!r.rows.length) {
         await check(h);
-        r = await execute(h, sub.feed ? FEED : SUBSCRIBE, params);
+        r = await execute(h, SUBSCRIBE, params);
       }
       this.#checked = true;
       const [id, epoch, lease] = r.rows[0] as [string, string, string];
@@ -2174,7 +2223,7 @@ class Server {
       this.#ids.set(sub, id);
       // Closed while it was being made: nothing else would end it.
       if (sub.closed) return this.unsubscribe(sub);
-      this.#listening ??= this.#listen(read);
+      this.#listening ??= this.#listen(read, stream ? sub : undefined);
     } catch (e) {
       // The server restarted, or on a standby recovery cancelled the statement, and it can simply be made again: a live query it has served goes on waiting, as its listener does; a new one on a standby waits a while for it.
       // No room for its request yet is the same: a worker reads those waiting with each pass.
@@ -2241,21 +2290,6 @@ class Server {
     }
   }
 
-  /** Asks a feed for a read, numbered `read`; false while the feed is being made again, whose start asks for it. */
-  async feedRead(sub: Subscription<any>, read: number, limit: number | null, until: string | null): Promise<boolean> {
-    const id = this.#ids.get(sub);
-    if (id === undefined) return false;
-    await execute(this.#link.sql, "select kyber.feed_read($1, $2, $3::int4, $4)", [id, String(read), limit === null ? null : String(Math.min(limit, 2147483647)), until]);
-    return true;
-  }
-
-  /** Says what this client held of one of a feed's chunks differed from the worker's check of it. */
-  async feedMismatch(sub: Subscription<any>, chunk: number): Promise<void> {
-    const id = this.#ids.get(sub);
-    if (id === undefined) return;
-    await execute(this.#link.sql, "select kyber.feed_mismatch($1, $2)", [id, String(chunk)]);
-  }
-
   async unsubscribe(sub: Subscription<any>): Promise<void> {
     // Whatever else has gone: a live query that failed left the other two already, and this holds its rows and, through its key, its handle.
     this.#rows.delete(sub);
@@ -2263,10 +2297,42 @@ class Server {
     if (id === undefined) return;
     this.#ids.delete(sub);
     this.#byId.delete(id);
+    if (this.#stream?.first.subscription[0] === id) {
+      this.#stream.close();
+      return;
+    }
     await execute(this.#link.sql, "select kyber.unsubscribe($1)", [id]).catch(() => {});
   }
 
-  async #listen(first?: Promise<Result>): Promise<void> {
+  async #listen(first?: Promise<Result>, owner?: Subscription<any>): Promise<void> {
+    const stream = this.#stream;
+    if (stream && owner) {
+      const [id, epoch] = stream.first.subscription;
+      try {
+        let batch = stream.first.rows;
+        stream.first.rows = [];
+        while (!this.#stopped && this.#epoch === epoch && this.#ids.get(owner) === id) {
+          // A sync may hold the pool's only connection while waiting for this batch.
+          // Use the idle listener for type lookups, just as on the wire.
+          await this.#apply(batch, this.#conn!, epoch);
+          if (this.#stopped || this.#epoch !== epoch || this.#ids.get(owner) !== id) break;
+          batch = (await stream.next()).rows;
+        }
+      } catch {
+        // The box drops its subscription when the response ends. Rebuild it on the wire;
+        // other subscriptions on this channel resume from the last applied sequence.
+      } finally {
+        stream.close();
+        this.#stream = undefined;
+      }
+      if (!this.#stopped && this.#ids.get(owner) === id) {
+        this.reading = false;
+        owner.resync = true;
+        this.#ids.delete(owner);
+        this.#byId.delete(id);
+        void this.subscribe(owner);
+      }
+    }
     while (!this.#stopped) {
       try {
         await faults.listen?.();
@@ -2342,19 +2408,15 @@ class Server {
       this.#fail(sub, new LiveError(body.error));
       return;
     }
-    const n = typeof body.n === "number" ? body.n : undefined;
-    // A feed's rows are its own to build, chunk by chunk.
-    if (sub.feed) {
-      if (sub.feed.receive(body, n) === "repair") this.#repair(sub);
-      return;
-    }
     const txids = (body.txids as string[]) ?? [];
+    const n = typeof body.n === "number" ? body.n : undefined;
     let held = this.#rows.get(sub);
     let read: Script | undefined;
     let checked = false;
     if (Array.isArray(body.cols)) {
-      // A whole result: what came before it no longer matters, whatever its number.
-      const rows = body.rows as (string | null)[][];
+      // A whole result: what came before it no longer matters, whatever its number. Its rows are this subscription's own
+      // array, which later edits change in place: another subscription can have been given the same body.
+      const rows = (body.rows as (string | null)[][]).slice();
       held = { rows, fields: (body.cols as [string, number][]).map(([name, type]) => ({ name, type, table: 0, column: 0 })), n, digest: Digest.of(rows) };
     } else if (Array.isArray(body.edits)) {
       // Edits apply to the result the body before them left: one missed, or seen twice, and they do not.
@@ -2483,6 +2545,7 @@ class Server {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#stream?.close();
     const conn = this.#conn;
     this.#conn = undefined;
     // Its kyber.next waits up to five seconds: the connection is closed under it.

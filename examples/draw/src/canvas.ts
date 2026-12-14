@@ -9,7 +9,7 @@ import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, type ColorName, type D
 export * from './world.ts';
 
 const FADE_MS = 15_000;
-/** A press is a `clicked` until the pointer moves this many screen pixels. */
+/** A press sends no `drag_moved` until the pointer moves this many screen pixels, so a click stays a dot. */
 const DRAG_AFTER_PX = 4;
 const CURSOR_EVERY_MS = 50;
 const CURSOR_TTL_MS = 4500;
@@ -260,15 +260,13 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
   const seed = (first.x * 31 + first.y * 17 + stroke.width) % 997;
   const shapes: Path2D[] = [];
 
-  // A click, or a stroke too short to have a direction, is a dot: never thinner than a few pixels, so it reads.
+  // A click, or a stroke too short to have a direction, is a round dot: never thinner than a few pixels, so it reads.
   if (pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP)) {
     const p = pts[0]!;
-    const rx = Math.max(half, 3.2);
-    const ry = Math.max(half * 0.72, 2.6);
+    const r = Math.max(half * 0.86, 3);
     for (let k = 0; k < EDGES; k++) {
-      const n = noise(seed + k * 13);
       const dot = new Path2D();
-      dot.ellipse(p.x, p.y, rx * (0.92 + 0.22 * n(k)), ry * (0.85 + 0.22 * n(k + 3)), NIB_ANGLE, 0, Math.PI * 2);
+      dot.arc(p.x, p.y, r * (0.92 + 0.16 * noise(seed + k * 13)(k)), 0, Math.PI * 2);
       shapes.push(dot);
     }
   } else {
@@ -302,6 +300,14 @@ function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stro
       for (let m = right.length - 1; m >= 0; m--) ribbon.lineTo(right[m]!.x, right[m]!.y);
       ribbon.closePath();
       shapes.push(ribbon);
+      // Each end rounded across the ribbon's width there, so a short stroke is a rounded dash rather than a box.
+      for (const m of [0, pts.length - 1]) {
+        const a = left[m]!;
+        const b = right[m]!;
+        const cap = new Path2D();
+        cap.arc((a.x + b.x) / 2, (a.y + b.y) / 2, Math.hypot(a.x - b.x, a.y - b.y) / 2, 0, Math.PI * 2);
+        shapes.push(cap);
+      }
     }
   }
 
@@ -876,8 +882,6 @@ export class SharedCanvas {
     if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {
       p.dragging = true;
       p.lastPoint = stamp;
-      p.started = stamp;
-      this.#emit('drag_started', { ...p.down, color: this.color, width: this.width });
     } else if (p.dragging && stamp - p.lastPoint >= MOVE_EVERY_MS) {
       // On a fixed grid, so points are MOVE_EVERY_MS apart on average, as other pages time them.
       p.lastPoint = Math.max(p.lastPoint + MOVE_EVERY_MS, stamp - MOVE_EVERY_MS);
@@ -902,20 +906,20 @@ export class SharedCanvas {
     if (last && stroke.points.length > 1) last.t = this.#pen.stamp - this.#pen.started;
   }
 
+  /** A press starts a stroke at once, so every page and live query sees the pen go down. */
   #begin(by: 'pointer' | 'key') {
     const p = this.#pen;
-    Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen } });
+    Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen }, started: p.stamp });
+    this.#emit('drag_started', { ...p.down, color: this.color, width: this.width });
   }
 
-  /** A press that moved DRAG_AFTER_PX was a drag; one that didn't, a click, drawn as a dot. */
+  /** A press that moved DRAG_AFTER_PX ends where the pointer is; one that didn't, where it went down, as a dot. */
   #end() {
     const p = this.#pen;
     if (!p.drawing) return;
-    if (p.dragging) {
-      const own = this.#scene.pens.get(this.#clientId)?.stroke;
-      this.#emit('drag_ended', { ...p.world });
-      this.#retime(own);
-    } else this.#emit('clicked', { ...p.down, color: this.color, width: this.width });
+    const own = this.#scene.pens.get(this.#clientId)?.stroke;
+    this.#emit('drag_ended', p.dragging ? { ...p.world } : { ...p.down });
+    if (p.dragging) this.#retime(own);
     Object.assign(p, { drawing: null, dragging: false });
   }
 }

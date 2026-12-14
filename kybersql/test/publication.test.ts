@@ -141,6 +141,102 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
+test("a batch that ends between a commit's queries still brings them to their client together (KYBER_FAULTS)", { skip }, async (t) => {
+  const db = new Postgres(url!, { max: 4 });
+  const [{ setting, name }] = (await db.query<{ setting: string | null; name: string }>("select current_setting('kyber.batch_faults', true) as setting, current_database() as name")) as [{ setting: string | null; name: string }];
+  if (setting === null) {
+    await db.end();
+    return t.skip("kyber was built without -DKYBER_FAULTS, which ends batches early for this");
+  }
+  try {
+    await db.query("drop table if exists pub_a, pub_b, pub_c");
+    for (const table of ["pub_a", "pub_b", "pub_c"]) {
+      await db.query(`create table ${table}(id integer primary key, n integer)`);
+      await db.query(`insert into ${table} values (1, 0)`);
+    }
+    // Every batch ends after one run, so each of a commit's three queries is in a batch of its own unless they join.
+    // The worker reads the setting as it starts.
+    await db.query(`alter database "${name}" set kyber.batch_faults = 1`);
+    await db.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'");
+    for (let i = 0; i < 100 && (await db.query("select 1 from pg_replication_slots where database = current_database() and active")).length > 0; i++) await new Promise((r) => setTimeout(r, 50));
+    const seen: number[][] = [];
+    const handles: LiveQuery<{ n: number }[]>[] = [];
+    const read = () => seen.push(handles.map((h) => h.data[0]!.n));
+    for (const table of ["pub_a", "pub_b", "pub_c"]) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
+    seen.length = 0;
+    for (let i = 1; i <= 20; i++) {
+      const x = await db.transaction(async (tx) => {
+        for (const table of ["pub_a", "pub_b", "pub_c"]) await tx.query(`update ${table} set n = $1 where id = 1`, [i]);
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+      });
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+    }
+    assert.equal(seen.length, 60);
+    for (const values of seen) assert.ok(values.every((v) => v === values[0]), `a handler saw ${values.join(", ")}`);
+    await Promise.all(handles.map((h) => h.close()));
+  } finally {
+    await db.query(`alter database "${name}" reset kyber.batch_faults`);
+    await db.end();
+  }
+});
+
+test("a live query with together: false delivers a commit without waiting for a slower one, and shares with none that waits", { skip }, async () => {
+  const db = new Postgres(url!, { max: 4 });
+  try {
+    await db.query("drop table if exists pub_apart");
+    await db.query("create table pub_apart(id integer primary key, n integer)");
+    await db.query("insert into pub_apart values (1, 0)");
+    // A run of a millisecond or more, which kyber.rerun_max_share puts off for nine times as long: the commits below come faster.
+    const slow = "select max(a.n) as n from pub_apart a, generate_series(1, 30000) g where a.id = 1 and g > 0";
+    const cheap = "select n from pub_apart where id = 1";
+    const ahead: number[] = [];
+    let medium!: LiveQuery<{ n: number }[]>;
+    const fast = await db.watch<{ n: number }>(cheap, [], {
+      together: false,
+      onValue: (rows) => {
+        if (rows[0]!.n > medium.data[0]!.n) ahead.push(rows[0]!.n);
+      },
+    });
+    medium = await db.watch<{ n: number }>(slow, []);
+    const queries = async () => ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;
+    const before = await queries();
+    // The same statement, waiting: a query of its own in the worker.
+    const waits = await db.watch<{ n: number }>(cheap, []);
+    assert.equal(await queries(), before + 1);
+    for (let i = 1; i <= 20; i++) {
+      const [{ x }] = (await db.query<{ x: string }>("with w as (update pub_apart set n = $1 where id = 1 returning 1) select pg_current_xact_id()::text as x from (select count(*) from w) c", [i])) as [{ x: string }];
+      await fast.awaitTxId(x);
+    }
+    const [{ x }] = (await db.query<{ x: string }>("select pg_current_xact_id()::text as x")) as [{ x: string }];
+    await Promise.all([medium.awaitTxId(x), waits.awaitTxId(x)]);
+    assert.ok(ahead.length > 0, "the cheap query never delivered a commit before the slow one");
+    assert.deepEqual([fast.data, medium.data, waits.data], [[{ n: 20 }], [{ n: 20 }], [{ n: 20 }]]);
+    await Promise.all([fast.close(), medium.close(), waits.close()]);
+    // For every live query of a client, by the setting on its connections.
+    const apart = new Postgres(url!, { max: 2, connection: { "kyber.deliver_together": "off" } });
+    try {
+      const seen: number[] = [];
+      let other!: LiveQuery<{ n: number }[]>;
+      const one = await apart.watch<{ n: number }>(cheap, [], {
+        onValue: (rows) => {
+          if (rows[0]!.n > other.data[0]!.n) seen.push(rows[0]!.n);
+        },
+      });
+      other = await apart.watch<{ n: number }>(slow, []);
+      for (let i = 21; i <= 40; i++) {
+        const [{ x }] = (await db.query<{ x: string }>("with w as (update pub_apart set n = $1 where id = 1 returning 1) select pg_current_xact_id()::text as x from (select count(*) from w) c", [i])) as [{ x: string }];
+        await one.awaitTxId(x);
+      }
+      assert.ok(seen.length > 0, "with the setting off on its connections, the cheap query never delivered a commit before the slow one");
+      await Promise.all([one.close(), other.close()]);
+    } finally {
+      await apart.end();
+    }
+  } finally {
+    await db.end();
+  }
+});
+
 test("queries on one client whose results are the same text receive it once, and each has its own copy", { skip }, async () => {
   // The server's bytes to the watching client, counted on the way.
   const target = new URL(url!);
@@ -188,20 +284,21 @@ test("queries on one client whose results are the same text receive it once, and
       for (const [i, h] of handles.entries()) assert.deepEqual(h.data, all.slice(0, i < 30 ? 3 : 2), `query ${i}`);
     };
     // Every row, then one row of all forty, then one row of the thirty only: each a commit whose changes are the same for every query it reaches.
-    const writes: [string, number][] = [
-      ["update pub_same set title = repeat('y', 2000)", 40],
-      ["update pub_same set title = repeat('z', 2000) where id = 1", 40],
-      ["update pub_same set title = repeat('w', 2000) where id = 3", 30],
+    // Each with the bytes of the rows it changes, sent to every query it reaches.
+    const writes: [string, number, number][] = [
+      ["update pub_same set title = repeat('y', 2000)", 40, 30 * 3 * 2000 + 10 * 2 * 2000],
+      ["update pub_same set title = repeat('z', 2000) where id = 1", 40, 40 * 2000],
+      ["update pub_same set title = repeat('w', 2000) where id = 3", 30, 30 * 2000],
     ];
-    for (const [write, reached] of writes) {
+    for (const [write, reached, each] of writes) {
       heard = 0;
       const all = new Promise<void>((resolve) => (wake = () => heard === reached && resolve()));
       const before = received;
       const x = (await db.query<{ x: string }>(`with w as (${write} returning 1) select pg_current_xact_id()::text as x`))[0]!.x;
       await all;
       const bytes = received - before;
-      // Sent to each query, the thirty's changes are 30 × 6 kB and more: once, with twenty-nine names of it, is a small part of that.
-      assert.ok(bytes < 16_000, `${write} took ${bytes} bytes`);
+      // Shared, a body goes once for each batch the forty run in: a slow server's batch stops at its time cap partway through them, and the rest run in the next.
+      assert.ok(bytes < each / 4, `${write} took ${bytes} bytes, against ${each} sent to every query`);
       await Promise.all(handles.map((h) => h.awaitTxId(x)));
       await check();
     }
@@ -213,5 +310,41 @@ test("queries on one client whose results are the same text receive it once, and
     await watcher.end();
     await db.end();
     counter.close();
+  }
+});
+
+test("queries whose first results are the same text, then a commit that changes one: the others hold what they held", { skip }, async () => {
+  const db = new Postgres(url!, { max: 2 });
+  const watcher = new Postgres(url!, { max: 2 });
+  try {
+    await db.query("drop table if exists pub_apart");
+    await db.query("create table pub_apart(id integer primary key, title text not null)");
+    await db.query("insert into pub_apart select g, 't' || g from generate_series(1, 3) g");
+    // Twenty results of the same three rows, started together so that one publication can carry them all as one.
+    const text = "select id, title from pub_apart where id <= 3 or id = $1 order by id";
+    const handles = await Promise.all(Array.from({ length: 20 }, (_, i) => watcher.watch<{ id: number; title: string }>(text, [100 + i])));
+    // A held result another query's edits had changed would fail its digest at its next edits, and be run again: no repair.
+    const check = async (what: string) => {
+      for (const [i, h] of handles.entries()) {
+        assert.deepEqual(h.data, await db.query(text, [100 + i]), `${what}: query ${100 + i}`);
+        assert.equal(h.repairCount, 0, `${what}: query ${100 + i} needed no repair`);
+      }
+    };
+    await check("first results");
+    // A row only the first query reads, then a change to it, then one every query reads.
+    for (const [write, what] of [
+      ["insert into pub_apart values (100, 'only the first')", "a row comes into one"],
+      ["update pub_apart set title = 'changed' where id = 100", "it changes in that one"],
+      ["update pub_apart set title = 'all' where id = 2", "a row of every one changes"],
+      ["delete from pub_apart where id = 100", "the one's row goes"],
+    ] as const) {
+      const x = (await db.query<{ x: string }>(`with w as (${write} returning 1) select pg_current_xact_id()::text as x`))[0]!.x;
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+      await check(what);
+    }
+    await Promise.all(handles.map((h) => h.close()));
+  } finally {
+    await watcher.end();
+    await db.end();
   }
 });

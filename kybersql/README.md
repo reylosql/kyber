@@ -44,6 +44,18 @@ A live query's rows are read as the awaited query's are, with the instance's par
 - a query with `.values()` or `.raw()`;
 - a batch, a cursor, `forEach()`, a stream and `describe()`.
 
+### TLS in connection URLs
+
+To check the server's certificate and require TLS 1.3:
+
+```ts
+const sql = postgres("postgres://db.example.com/app?sslmode=verify-full&ssl_min_protocol_version=TLSv1.3");
+```
+
+The URL's `ssl_min_protocol_version` and `ssl_max_protocol_version` narrow the range in Node's `ssl` options. A limit requires TLS and defaults to `verify-full` when no mode is set. It cannot be combined with `prefer`, `allow`, `disable`, a custom socket, or a prebuilt TLS context.
+
+For existing connection strings, `requiressl=1` requires encryption but does not by itself check the server's identity. Kybersql accepts `gssencmode=disable` because postgres.js uses no GSS encryption.
+
 ### Exact values
 
 The `exact` types read six built-in types, and their arrays, exactly, in awaited and live rows alike. A type the database creates, such as `hstore` or a domain, is read as postgres.js reads it.
@@ -231,61 +243,6 @@ A replica that is not proven a standby of the primary is never read on, and a wa
 
 Each replica URL must reach one server for each connection. A transaction pooler in front of several standbys could run the check on one and the statement on another. Each replica has a pool of `max` connections. Live queries do not use `replicas`: they run where `watchUrl` says.
 
-## Live feeds
-
-Use `.feed()` to load a query's rows as you need them, each loaded row kept live, however large the table:
-
-```ts
-type Message = { id: number; body: string; sent_at: Date };
-await using messages = await sql<Message[]>`
-  select id, body, sent_at from messages
-  where room = ${room}
-  order by sent_at desc
-`.feed({ pageSize: 50 });
-
-messages.data;              // the newest 50, kept live
-await messages.loadMore();  // the next 50, kept live too
-await messages.loadAll();   // every row left
-```
-
-A feed is in the query's ORDER BY. Ties go to the table's key, in the direction of the last ORDER BY item, so an index on `(sent_at, id)` serves the feed above. With no ORDER BY, a feed is in its key's order.
-
-- **What is loaded** is always the first rows of that order. A commit that moves a row past the last one loaded takes it out of `data`, and one that moves a row in adds it where it goes.
-- **The worker** holds none of the rows: only where each read ended, and in a statement's own order a hash of each loaded key.
-- **`loadMore(rows)`** resolves `false` once nothing is left, and `complete` says the last row is loaded. From then on, a row added past it is loaded too.
-- **A feed reads one table**, each row a function of one of its rows, on the primary: no join, `UNION`, `LIMIT`, aggregate, `DISTINCT` or window function. Anything else is refused with the reason. To page through a join, use [`watchPages`](#paging-through-a-live-query).
-
-The options take `pageSize` (100 by default), `signal`, `onValue(rows)`, `onAdded`, `onChanged`, `onRemoved` and `onError`. The handle has `data`, `complete`, `status`, `sync()`, `awaitTxId()` and `close()`. `sql.feed` takes what `sql.watch` takes.
-
-## Paging through a live query
-
-Use `watchPages` to keep one window live, however large the table.
-
-```ts
-import { watchPages } from "kybersql";
-
-type Todo = { id: number; title: string };
-await using todos = await watchPages<Todo>(50, ({ after, limit, watch }) =>
-  sql<Todo[]>`
-    select id, title from todos
-    where owner = ${owner} and id > ${after?.id ?? 0}
-    order by id limit ${limit}
-  `.watch(watch),
-);
-
-todos.data;              // the first 50, kept live
-await todos.loadMore();  // the first 100, kept live
-await todos.nextPage();  // the next 50 instead
-```
-
-Pass `watch` to the query each time, or to `sql.watch(query, input, watch)` for a Standard Query. Use the same client and identity, a total order, and a strict cutoff in that order. Here the IDs are positive. For a tie on a date, order by the date and ID and compare both.
-
-`nextPage()` continues after the last row of the original full window, even if that row moves or disappears. A short window stays live and returns `false` until it fills. A deletion can pull a row from the next page into this one, so successive windows can overlap. This is a live view, not a scan of a fixed snapshot.
-
-`loadMore()` opens a wider watch from the same starting point. Each window must fit the server's row and byte limits. A failed load leaves the previous window live. During a switch `data` holds its last value, then changes once to the new result or the previous window's latest result. Concurrent calls to the same operation share a load.
-
-The third argument takes `signal`, `onValue(rows)` and `onError(error)`. The handle has `status`, `limit`, `sync()`, `awaitTxId()` and `close()`.
-
 ## Live queries
 
 For row changes alone, use `.changes()`:
@@ -326,7 +283,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>`
 await using live2 = await sql.watch<{ id: number; title: string }[]>(
   "select id, title from todos where owner = $1 order by id",
   ["ada"],
-  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, onAdded/onChanged/onRemoved/onValue/onError
+  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, onAdded/onChanged/onRemoved/onValue/onError
 );
 await using live3 = await sql.watch(listTodos, { owner: "ada" }, { // a Standard Query; resolves once its first result is in
   onAdded(e) {},                                                   // { row, newIndex, key, txids }
@@ -348,7 +305,25 @@ await live.awaitTxId(txid);                       // …and this one, once it co
 await live.close();                               // or `await using`, or the signal
 ```
 
+A list's `data` is one array for the life of the live query, edited in place. A row whose values a commit changes is a new object, and every other row keeps its own, even one that moved:
+
+```ts
+const list = live.data, row = list[3], other = list[0];
+// a commit changes row 3, and nothing else
+live.data === list;     // true: the list is edited in place
+live.data[3] === row;   // false: a changed row is a new object
+live.data[0] === other; // true
+```
+
+A one-row result, `null`, or a value such as a count is replaced when it changes. `onValue` gets a new array each time, and `initialData` never changes. A result read again (a batch's `resynced`) keeps its array, but every row in it is a new object.
+
 A watch rejects with the query's error or a refusal. The first result is not a change event. The driver delivers changes in order to the handlers, `data` and the handle's readers. Delivery waits until the handle is out, so a handler can use it. With several watches awaited together (`Promise.all`), a handler can run before the others resolve.
+
+The live queries of one client that a commit reached deliver it together, so its handlers see the commit in all of them at once. A cheap query waits for a slower one, up to 50 ms, and one whose runs take 10 ms or more delivers on its own. A commit whose queries on one client take longer than 50 ms to run between them can arrive in more than one delivery ([../docs/design.md](../docs/design.md#delivery)). To deliver each commit as soon as one query has it:
+
+```ts
+await using unread = await sql`select count(*)::int as n from messages where to_id = ${me} and not read`.watch({ together: false });
+```
 
 A live query that fails after that (its statement fails or is refused, a typed query's columns change, or its connection cannot read its results, as when its role loses the right or the extension is dropped) ends: `status` becomes `error`, `onError` is called, and every reader's next step, `sync()` and `awaitTxId()` throw the `LiveError`. With no `onError` and no reader, the client emits a process warning. A handler that throws, or returns a promise that rejects, ends its live query the same way, with what it threw. A connection that is lost is not a failure: it connects again, and what it missed is read again as a resync, for as long as that takes.
 
@@ -363,7 +338,7 @@ A worker that ends takes every result's upkeep with it, and the next one starts 
 
 A reader that stops reading holds what it has not read, so that a `for await` stuck on an `await` of its own, or an iterator asked for and never read, cannot fill the process: at about 256 MB behind, its changes are dropped and its next read throws a `LiveError`. The live query goes on, and `data` with it; a new loop reads the changes from there. A handler has no queue, since it runs as each change arrives.
 
-A result that is a list gets row events, in Firestore's shape, each index counted as if the events before it in its batch had been applied: `added` (`row`, `newIndex`), `removed` (`row`, `oldIndex`), `changed` (`row`, `previous`, `oldIndex`, `newIndex`), a row that changed in place or moved. No more rows move than must: one row moved past a thousand others is one `changed`. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added; an event's `key` is that identity, the `key` option's value or the key columns' values as an object (`{ id: 7 }`). Any other result (an object, `null`, a count) gets `changed` alone, with its `value` and `previous`; row handlers on it are a type error. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them).
+A result that is a list gets row events, in Firestore's shape, each index counted as if the events before it in its batch had been applied: `added` (`row`, `newIndex`), `removed` (`row`, `oldIndex`), `changed` (`row`, `previous`, `oldIndex`, `newIndex`), a row that changed in place or moved. No more rows move than must: one row moved past a thousand others is one `changed`. Rows are matched by the `key` option when given, else by the query's own key (a Reylo import's, which Reylo infers from the tables' unique keys: `id` for `select id, title from todos …`), else by their whole content, so a row with no key that changes is removed and added; an event's `key` is that identity, the `key` option's value or the key columns' values as an object (`{ id: 7 }`). Any other result (an object, `null`, a count) gets `changed` alone, with its `value` and `previous`; row handlers on it are a type error. Each batch names the transactions it is the first to show (`txids`, as `pg_current_xact_id()::text` prints them). Under a steady stream of DDL (`CREATE TEMP TABLE` counts), or on a standby that replays faster than it decodes, a transaction can be decoded only after the run that shows it. No batch names that one, and `.awaitTxId()` still hears of it.
 
 A Standard Query's `cardinality` says whether its result is a list: `many` is a list of rows, with row events, and `one`, `maybeOne` and `none` are one value, with a `changed` event, even where that value is an array (`select array_agg(id) from t`). A query with no `cardinality`, and a query of postgres.js's, is a list where its output is an array.
 
@@ -395,6 +370,48 @@ await sql.watch(roomMessages, { room }, { share: false });   // a subscription o
 ```
 
 Each handle has its own `data`, events, readers, `runCount`, `repairCount` and `close()`, and its rows are objects of its own. A handle that joins a subscription already running starts from a result that reflects every commit before its `watch()`, as `sync()` would. A query is the same where its text, parameters, `sql.as()` identity and decoder are: a Standard Query shares with the same query object, and SQL written by hand with the same text and values. Handles with different `key` functions share the subscription and get the events of their own key, so a key must be a function of the row alone.
+
+### Paging
+
+To keep the newest rows of a large result live, end an ordered query with a `LIMIT`:
+
+```ts
+type Message = { id: number; body: string; sent_at: Date };
+const newest = (rows: number) => sql<Message[]>`
+  select id, body, sent_at from messages
+  where room = ${room}
+  order by sent_at desc, id desc
+  limit ${rows}
+`.watch();
+
+let page = await newest(50);
+```
+
+Each commit edits the page by the rows it changed ([the delta path](../docs/design.md#the-delta-path)), and runs the query only to refill a page a row left.
+
+To load more, watch a wider page and swap to it once its first result is in:
+
+```ts
+const wider = await newest(100);
+await page.close();
+page = wider;
+```
+
+A later page starts after the last row of the one before it, and stays incremental too:
+
+```ts
+const last = page.data.at(-1)!;
+const older = await sql<Message[]>`
+  select id, body, sent_at from messages
+  where room = ${room} and (sent_at, id) < (${last.sent_at}, ${last.id})
+  order by sent_at desc, id desc
+  limit 50
+`.watch();
+```
+
+A query with `OFFSET` works as well, but runs again on every commit that reaches it.
+
+A result holds 10,000 rows and 8 MB at most by default. A superuser can raise `kyber.max_result_rows` and `kyber.max_result_bytes`, for the server or a role ([the settings](../docs/production.md#the-settings-to-know)).
 
 ### On a standby
 
