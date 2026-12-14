@@ -33,7 +33,7 @@ const initdb = (dir: string) => {
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
-type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number };
+type State = { preloaded: boolean; standby: boolean; enabled: boolean; worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; families: number; deltas: number; probes: number; probation_passes: number; probation_failures: number; delta_mismatches: number; delta_checks: number; conflicts: number; replay_waits: number; replay_misses: number; batches: number; turns: number; member_seeds: number };
 /** The worker's state; on a standby with a conflict going on, any statement may be cancelled, this one too. */
 const server = async (sql: Postgres): Promise<State> => {
   for (let i = 0; ; i++) {
@@ -291,6 +291,46 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("a standby's turn goes on across runs that leave it nothing, and a run calling a function of its own ends it: the cursor it opened reaches no other identity", async () => {
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    // Only the end of a transaction closes a cursor a function opened, so the next run that opens one under the same name finds it there, if it shares the transaction.
+    await sql.query(`create function open_cursor() returns text language plpgsql volatile as $$
+      declare c refcursor := 'kyber_turn_cursor';
+      begin
+        open c for select 1;
+        return 'ok';
+      exception when duplicate_cursor then return 'found another run''s cursor';
+      end $$`);
+    await replayed();
+    // Every query runs: no probe takes a turn of its own.
+    configure("set kyber.delta_path = off", "set kyber.rerun_max_share = 100");
+    const plain = ["select id, title from items where owner = 6 order by id", "select id from items where owner = 6 and id > 0 order by id", "select title from items where owner = 6 order by title"];
+    const lives = await Promise.all(plain.map((text) => sql.watch<Record<string, unknown>>(text, [])));
+    const own = await Promise.all(["a", "b", "c"].map((who) => sql.as({ settings: { "app.who": who } }).watch<{ seen: string }>("select open_cursor() as seen from items where id = 6", [])));
+    const all = () => Promise.all([...lives, ...own].map((l) => l.sync()));
+    try {
+      await all();
+      const before = await server(standby);
+      for (let i = 0; i < 20; i++) {
+        await sql.query("update items set title = $1 where id = 6", [`turn ${i}`]);
+        await all();
+      }
+      for (const live of own) assert.deepEqual(live.data, [{ seen: "ok" }]);
+      const after = await server(standby);
+      const runs = after.reruns - before.reruns, turns = after.turns - before.turns, batches = after.batches - before.batches;
+      // Each commit runs the six. A batch's turn goes on until a run opens a cursor, and the run after that takes another: at most one more turn than it has such runs, and more than one where it has two.
+      assert.ok(runs >= 6 * 20, JSON.stringify({ runs, turns, batches }));
+      assert.ok(turns <= batches * 4, `the plain runs shared a turn: ${JSON.stringify({ runs, turns, batches })}`);
+      assert.ok(turns > batches, `a run after one that opened a cursor took a turn of its own: ${JSON.stringify({ runs, turns, batches })}`);
+      for (const [i, live] of lives.entries()) assert.deepEqual(live.data, await sql.query(plain[i]!));
+    } finally {
+      configure("reset kyber.delta_path", "reset kyber.rerun_max_share");
+      await Promise.all([...lives, ...own].map((l) => l.close()));
+      await sql.end();
+    }
+  });
+
   test("a standby probes a plan calling a function of its own one query at a time, and what one identity's probe left in the session reaches no other's", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     // Each looks for what another identity left on entry, by SET or SET LOCAL, which a standby undoes at a nest level rather than with a subtransaction, then leaves its own.
@@ -374,10 +414,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("a standby keeps an aggregate's groups: each change moves its group's row, and every result is a run's", async () => {
+  // Under the default replica identity an update's or a delete's old row names only its key, so the worker finds its group in a map of rows to groups it makes after a run, at that run's snapshot.
+  for (const identity of ["full", "default"])
+  test(`a standby keeps an aggregate's groups under replica identity ${identity}: each change moves its group's row, and every result is a run's`, async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     await sql.query("create table tallies (id int primary key, owner int not null, n int not null)");
-    await sql.query("alter table tallies replica identity full");
+    if (identity === "full") await sql.query("alter table tallies replica identity full");
     await sql.query("insert into tallies select g, g % 10, g from generate_series(1, 1000) g");
     const text = "select owner, count(*)::int4 as c, sum(n)::int4 as s, max(n) as hi from tallies where owner < $1 group by owner order by owner";
     const live = await sql.watch<{ owner: number; c: number; s: number; hi: number }>(text, [8], { key: (r) => r.owner });
@@ -391,11 +433,44 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     }
     const after = await server(standby);
     assert.ok(after.deltas > before.deltas, "changes applied without a run");
+    if (identity === "default") assert.ok(after.member_seeds > before.member_seeds, "a map of rows to groups made on the standby");
     assert.equal(after.probation_failures, 0);
     assert.equal(after.delta_mismatches, 0);
     assert.equal(live.repairCount, 0);
     await live.close();
     await sql.query("drop table tallies");
+    await sql.end();
+  });
+
+  // A sublink's table correlated on a column outside its replica identity: an update's or a delete's old row names only its key, so the worker finds the value it had in a map of the table it makes after a run, at that run's snapshot.
+  test("a standby maps a sublink's table: an update or a deletion the log names by key alone probes, and every result is a run's", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    await sql.query("create table sl_items (id int primary key, owner int not null, g int)");
+    await sql.query("create index on sl_items (g)");
+    await sql.query("create table sl_notes (id int primary key, g int, v int not null)");
+    await sql.query("create index on sl_notes (g)");
+    await sql.query("insert into sl_items select x, x % 4, x % 10 from generate_series(1, 200) x");
+    await sql.query("insert into sl_notes select x, x % 10, x from generate_series(1, 40) x");
+    await sql.query("analyze sl_items, sl_notes");
+    const text = "select id, g from sl_items i where owner = 1 and exists (select 1 from sl_notes n where n.g = i.g and n.v > 30) order by id";
+    // Read whole, by a hash: the read set holds the rows the sublink's filter returned, and the map follows every change that reaches the query.
+    const live = await sql.as({ settings: { enable_nestloop: "off", enable_mergejoin: "off" } }).watch<{ id: number; g: number }>(text, []);
+    const before = await server(standby);
+    for (let i = 0; i < 100; i++) {
+      // A row comes in, its value changes, it moves to another and leaves, and a row of the first load changes in and out of the filter.
+      const write = [`insert into sl_notes values (${100 + i}, ${i % 10}, ${25 + (i % 20)})`, `update sl_notes set v = v + 7 where id = ${100 + i - 1}`, `update sl_notes set g = ${(i * 3) % 10} where id = ${100 + i - 2}`, `delete from sl_notes where id = ${100 + i - 3}`, `update sl_notes set v = 61 - v where id = ${1 + (i % 40)}`][i % 5]!;
+      await sql.query(write);
+      await live.sync();
+      assert.deepEqual(live.data, await sql.query(text), write);
+    }
+    const after = await server(standby);
+    assert.ok(after.deltas > before.deltas, "changes applied without a run");
+    assert.ok(after.member_seeds > before.member_seeds, "a map of the sublink's table made on the standby");
+    assert.equal(after.probation_failures, 0);
+    assert.equal(after.delta_mismatches, 0);
+    assert.equal(live.repairCount, 0);
+    await live.close();
+    await sql.query("drop table sl_notes, sl_items");
     await sql.end();
   });
 
@@ -481,6 +556,11 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
       // An aggregate takes the delta path, which would leave the family nothing to run.
       configure("set hot_standby_feedback = off", "set max_standby_streaming_delay = 0", "set kyber.rerun_max_share = 100", ...(path === "family" ? ["set kyber.delta_aggregates = off"] : []));
+      // Without hot_standby_feedback, a catalog row the primary removes while the standby's slot still needs it invalidates that slot and restarts the worker, which this test does not ask about. So the catalogs are vacuumed before its live queries start, and a logical slot on the primary holds their cleanup back, and only theirs, until it ends: the vacuum of a watched table still removes that table's rows.
+      await primary.query("vacuum pg_class, pg_attribute, pg_type, pg_depend, pg_statistic, pg_index, pg_constraint, pg_attrdef");
+      await primary.query("select pg_create_logical_replication_slot('kyber_test_catalogs', 'pgoutput')");
+      t.after(() => primary.query("select pg_drop_replication_slot('kyber_test_catalogs')"));
+      await replayed();
       const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
       const table = "interrupt_" + path;
       await sql.query(`create table ${table} (id int primary key, owner int, v int)`);
@@ -505,8 +585,13 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
         await sync(); // A reload invalidates the kept plan and runs every query alone.
         for (const cause of ["vacuum", "lock", "drop"]) {
           const before = await server(standby);
-          await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
-          await until(`inside the ${path} before ${cause}`, async () => (await standby.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [start.worker])).length > 0);
+          // For five seconds after a lock the worker runs no families, so a commit then runs the queries alone, past the family's pause: commits come until one stops inside.
+          const inside = async () => (await standby.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [start.worker])).length > 0;
+          await until(`inside the ${path} before ${cause}`, async () => {
+            await sql.query(`update ${table} set v = v + 1 where id in (1,2)`);
+            for (let i = 0; i < 20; i++) if (await inside()) return true; else await sleep(100);
+            return false;
+          }, 60_000);
           if (cause === "vacuum") {
             // The snapshot covers the database. Vacuuming the watched table
             // would invalidate its plan before the next lock conflict.

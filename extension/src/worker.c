@@ -378,6 +378,7 @@ typedef struct KyberDb
 	uint64		probation_failures;	/* and those it did not, each taking its statement off the path */
 	uint64		scrubs;			/* checks made before their time, while the worker had nothing else to do */
 	uint64		batches;		/* batches run: what a pass gap saves is batches */
+	uint64		turns;			/* the transactions they ran in: one a batch on a primary, more on a standby (batch_begin) */
 	int32		pass_gap_ms;	/* the gap in force, kyber.pass_gap_ms or the worker's choice */
 	/* The statements a result built wrong took off the path (found on probation, by a check or by the scrub), by a hash of their text: they stay on runs while the server is up, whatever worker runs them, the oldest replaced when it is full. The worker writes it, and reads it when it starts. */
 	int32		noff_path;
@@ -398,7 +399,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 5
+#define KYBER_SHARED_VERSION 6
 
 typedef struct KyberShared
 {
@@ -712,6 +713,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->probation_failures = 0;
 	db->scrubs = 0;
 	db->batches = 0;
+	db->turns = 0;
 	db->pass_gap_ms = 0;
 	db->noff_path = 0;
 	return db;
@@ -2077,12 +2079,12 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT ",\"feeds\":%d,\"feed_events\":" UINT64_FORMAT ",\"feed_reads\":" UINT64_FORMAT ",\"feed_read_rows\":" UINT64_FORMAT ",\"feed_checks\":" UINT64_FORMAT ",\"feed_resets\":" UINT64_FORMAT ",\"feed_mismatches\":" UINT64_FORMAT ",\"feed_refills\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.families, copy.family_queries, copy.nplans,
 					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
-					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, (int) copy.pass_gap_ms,
+					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, copy.turns, (int) copy.pass_gap_ms,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses,
@@ -2177,8 +2179,7 @@ typedef struct KeptResult
 	 */
 	MemoryContext seed_cxt;
 	uint64	   *digests;
-	char	  **keys;
-	uint64	   *keyhash;
+	DeltaKeys  *keys;
 	Datum	   *sort;
 	bool	   *sortnull;
 	char	  **sec_keys;
@@ -2309,6 +2310,7 @@ typedef struct DeltaQuery
 	KyberMembers *members;		/* which group each of its rows is in, where the log does not say an old row's (maintain.c); NULL for none held */
 	bool		want_members;	/* a change of its met an old row whose group nothing said: its next run is followed by the statement that makes them */
 	bool		seed_due;		/* that run was in this batch */
+	uint64		seed_snapshot;	/* the snapshot that run registered at (snapshot_number): on a standby, the seeding reads at it or not at all */
 	bool		members_full;	/* they passed kyber.delta_members, or met a row they could not hold: no more are made */
 	int			seed_failures;	/* times the statement that makes them failed */
 	DeltaPlan  *members_plan;	/* the classification they were made under */
@@ -2842,6 +2844,7 @@ ring_delta_reindex(LiveQuery *q)
 	const Oid  *rels;
 	int			nrels;
 	int			nsec;
+	StringInfoData text;
 	int			i,
 				j,
 				s;
@@ -2854,13 +2857,14 @@ ring_delta_reindex(LiveQuery *q)
 	ring_delta_ensure();
 	p = q->kept->delta;
 	nrels = kyber_delta_driving(p, &rels);
+	initStringInfo(&text);
 	for (j = 0; j < nrels; j++)
 	{
 		ring_delta_add_rel(q, rels[j], -1);
-		/* Every slot a row is in: changes leave let-go slots among them, their keys NULL. */
+		/* Every slot a row is in: changes leave let-go slots among them. */
 		for (i = 0; i < r->nslots; i++)
-			if (r->keys[i] != NULL)
-				ring_delta_add_key(q, rels[j], r->keyhash[i]);
+			if (kyber_delta_key_held(r->keys, i))
+				ring_delta_add_key(q, rels[j], kyber_delta_key_ring_hash(r->keys, i, &text));
 	}
 	nsec = kyber_delta_nsec(p);
 	for (s = 0; s < nsec; s++)
@@ -2886,6 +2890,7 @@ ring_delta_reindex(LiveQuery *q)
 			}
 		}
 	}
+	pfree(text.data);
 }
 #endif
 static XLogRecPtr ring_lsn = InvalidXLogRecPtr;
@@ -2905,6 +2910,8 @@ static uint64 reruns = 0;
 static uint64 families = 0;
 static uint64 family_queries = 0;
 static uint64 batch_number = 0;
+/* The transactions batches have run in (batch_begin). */
+static uint64 turn_number = 0;
 static int	nkept = 0;
 static uint64 conflicts = 0;
 static uint64 replay_waits = 0;
@@ -5952,6 +5959,8 @@ batch_begin(MemoryContext batch)
 	batch_snapshot = GetTransactionSnapshot();
 	batch_caught = NULL;
 	snapshot_number++;
+	turn_number++;
+	kyber_turn_tainted = false;
 #if PG_VERSION_NUM >= 160000
 	/* Read after the snapshot: no commit it shows ends past the record replay began last (standby_caught_up). */
 	if (in_recovery)
@@ -7681,40 +7690,8 @@ keep_order(KeptResult *before, LiveResult *after, int nsec)
 		}
 	}
 	/* A row of new content, under a key whose row did not come back: the first such place of its key. */
-	if (before->keys != NULL && before->keyhash != NULL && after->keys != NULL)
-	{
-		int			ksize = 16;
-		uint64		kmask;
-		int		   *head;
-		int		   *chain = palloc(sizeof(int) * nb);
-
-		while (ksize < 2 * nb)
-			ksize <<= 1;
-		kmask = ksize - 1;
-		head = palloc(sizeof(int) * ksize);
-		memset(head, -1, sizeof(int) * ksize);
-		for (j = nb - 1; j >= 0; j--)
-			if (took[j] < 0)
-			{
-				chain[j] = head[before->keyhash[j] & kmask];
-				head[before->keyhash[j] & kmask] = j;
-			}
-		for (i = 0; i < na; i++)
-		{
-			uint64		h;
-
-			if (placed[i] || after->keys[i] == NULL)
-				continue;
-			h = hash_bytes_extended((const unsigned char *) after->keys[i], strlen(after->keys[i]), 0);
-			for (j = head[h & kmask]; j >= 0; j = chain[j])
-				if (took[j] < 0 && before->keyhash[j] == h && strcmp(before->keys[j], after->keys[i]) == 0)
-				{
-					took[j] = i;
-					placed[i] = true;
-					break;
-				}
-		}
-	}
+	if (before->keys != NULL && after->keys != NULL)
+		kyber_delta_match_keys(before->keys, nb, took, after->keys, na, placed);
 	order = palloc(sizeof(int) * na);
 	for (j = 0; j < nb; j++)
 		if (took[j] >= 0)
@@ -8111,7 +8088,6 @@ drop_seeds(KeptResult *kept, bool reorder)
 	kept->seed_cxt = NULL;
 	kept->digests = NULL;
 	kept->keys = NULL;
-	kept->keyhash = NULL;
 	kept->sort = NULL;
 	kept->sortnull = NULL;
 	kept->sec_keys = NULL;
@@ -8167,7 +8143,7 @@ keep_result(LiveQuery *q, LiveResult *result)
 		MemoryContextSwitchTo(kept->seed_cxt);
 		kept->digests = palloc(sizeof(uint64) * kept->capacity);
 		memcpy(kept->digests, result->digests, sizeof(uint64) * result->nrows);
-		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, result->sec_keys, &kept->keys, &kept->keyhash, &kept->sort, &kept->sortnull, &kept->sec_keys);
+		kyber_delta_copy_seed(q->kept->delta, result->nrows, result->keys, result->sort, result->sortnull, result->sec_keys, &kept->keys, &kept->sort, &kept->sortnull, &kept->sec_keys);
 		kept->xor = result->xor;
 		kept->first = result->first;
 		kept->last = result->last;
@@ -9027,7 +9003,6 @@ rows_of(KeptResult *r)
 	v.keyed = r->hashes;
 	v.hashes = r->digests;
 	v.keys = r->keys;
-	v.keyhash = r->keyhash;
 	v.sort = r->sort;
 	v.sortnull = r->sortnull;
 	v.sec_keys = r->sec_keys;
@@ -9047,7 +9022,6 @@ rows_put(KeptResult *r, const DeltaRows *v)
 	r->hashes = v->keyed;
 	r->digests = v->hashes;
 	r->keys = v->keys;
-	r->keyhash = v->keyhash;
 	r->sort = v->sort;
 	r->sortnull = v->sortnull;
 	r->sec_keys = v->sec_keys;
@@ -9714,7 +9688,7 @@ corr_wanted(LiveQuery *q)
 {
 	DeltaQuery *d = q->delta;
 
-	if (!d->want_corr || d->corr_full || kyber_delta_members <= 0 || in_recovery || q->kept == NULL || q->kept->delta == NULL)
+	if (!d->want_corr || d->corr_full || kyber_delta_members <= 0 || q->kept == NULL || q->kept->delta == NULL)
 		return false;
 	for (int s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
 		if (d->corr[s] == NULL && d->corr_on[s] && kyber_delta_sec_mappable(q->kept->delta, s))
@@ -9739,7 +9713,8 @@ members_due(LiveQuery *q, bool members, bool corr)
 			kyber_members_free(d->corr[s]);
 			d->corr[s] = NULL;
 		}
-	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && !in_recovery && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q);
+	d->seed_due = (d->members == NULL && d->want_members && !d->members_full && kyber_delta_members > 0 && q->kept != NULL && kyber_delta_remembers(q->kept->delta)) || corr_wanted(q);
+	d->seed_snapshot = snapshot_number;
 }
 
 /*
@@ -10400,6 +10375,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	LiveResult *result;
 	Snapshot	before;
 	char	   *report;
+	StringInfoData text;
 	bool		same;
 	int			j;
 
@@ -10410,17 +10386,27 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		mtext = palloc0(sizeof(char *) * Max(nrows, 1));
 		mrow = palloc0(sizeof(char *) * Max(nrows, 1));
 	}
+	initStringInfo(&text);
 	for (j = 0; j < nrows; j++)
 	{
-		const char *key = from[j] >= 0 ? (held.keys ? held.keys[from[j]] : NULL) : o->merge.add[-1 - from[j]].key;
+		const char *key = NULL;
 
-		mkeys[j] = from[j] >= 0 && held.keyhash ? held.keyhash[from[j]] : key ? hash_bytes_extended((const unsigned char *) key, strlen(key), 0) : 0;
+		if (from[j] < 0)
+			key = o->merge.add[-1 - from[j]].key;
+		else if (held.keys)
+		{
+			resetStringInfo(&text);
+			kyber_delta_key_text(held.keys, from[j], &text);
+			key = text.data;
+		}
+		mkeys[j] = key ? hash_bytes_extended((const unsigned char *) key, strlen(key), 0) : 0;
 		if (mtext != NULL)
 		{
 			mtext[j] = key ? pstrdup(key) : NULL;
 			mrow[j] = from[j] < 0 && o->merge.add[-1 - from[j]].row ? pstrdup(o->merge.add[-1 - from[j]].row) : NULL;
 		}
 	}
+	pfree(text.data);
 	/* The run reads at the snapshot the outcome was worked out at: where the two agree, the aggregates kept for its groups are that snapshot's, and the next change moves them on. */
 	q->delta->keep_groups = true;
 	before = *snap;
@@ -11033,6 +11019,8 @@ standby_caught_up(MemoryContext batch, Snapshot *snap)
 	if (!RecoveryInProgress() || !probe_catch_up(&advanced, batch_replay_end) || dctx->reader->EndRecPtr < batch_replay_end)
 		return false;
 	caught_up_snapshot = snapshot_number;
+	/* A run registered at it may keep its query's members (members_follow), as on a primary. */
+	batch_caught = *snap;
 	return true;
 }
 #endif
@@ -11874,17 +11862,24 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 					if (m->result->sec_keys != NULL && nskeys > 0)
 					{
 						DeltaRows	held = rows_of(m->result);
+						StringInfoData text;
 
 						/* Each changed key finds its rows through the index's chain of that secondary's keys. */
+						initStringInfo(&text);
 						for (i = 0; i < nskeys && !sdest.overflow; i++)
 						{
 							int		   *slots;
 							int			n = kyber_delta_sec_held(&held, s, skeys[i].key, &slots);
 
 							for (r = 0; r < n && !sdest.overflow; r++)
-								(void) seckey_add_held(&sdest, held.keys[slots[r]]);
+							{
+								resetStringInfo(&text);
+								kyber_delta_key_text(held.keys, slots[r], &text);
+								(void) seckey_add_held(&sdest, text.data);
+							}
 							pfree(slots);
 						}
+						pfree(text.data);
 					}
 					if (sdest.overflow)
 					{
@@ -14976,10 +14971,11 @@ run_batch(void)
 			INSTR_TIME_SUBTRACT(now, started);
 			if (INSTR_TIME_GET_MILLISEC(now) >= KYBER_BATCH_MAX_MS)
 				break;
-			/* Consume the rest of a probe family on its own snapshot.
-			 * No more decoding until the next transaction. */
-			if (in_recovery && !(delta_usable(q) && q->delta->outcome &&
-								 q->delta->outcome->snapshot_number == snapshot_number))
+			/*
+			 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it shares a run (kyber_plan_shares_a_run), as a family's members do, and the next query after one that does not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
+			 */
+			if (in_recovery && kyber_turn_tainted && !(delta_usable(q) && q->delta->outcome &&
+													   q->delta->outcome->snapshot_number == snapshot_number))
 			{
 				batch_end(batch);
 				if (wrote)
@@ -15215,7 +15211,9 @@ run_batch(void)
 		}
 		run_alone(q, run, &snap, &wrote);
 	}
-	/* The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. */
+	/*
+	 * The queries whose runs in this batch are to be followed by the making of their members: at the batch's snapshot still, which is their runs'. One the run left owing another run is seeded after that one. On a standby a batch can have taken another snapshot since a run (run_batch's turns), and then that run's query is seeded after a later one; so can a turn a run left something in that only a rollback undoes.
+	 */
 	foreach(lc, dirty)
 	{
 		LiveQuery  *q = lfirst(lc);
@@ -15223,7 +15221,9 @@ run_batch(void)
 		if (q->dead || q->delta == NULL || !q->delta->seed_due)
 			continue;
 		q->delta->seed_due = false;
-		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && !in_recovery && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q)))
+		if (in_recovery && (q->delta->seed_snapshot != snapshot_number || kyber_turn_tainted))
+			continue;
+		if (!q->delta->rerun && q->kept != NULL && q->kept->delta != NULL && q->result != NULL && q->result->keys != NULL && (kyber_delta_remembers(q->kept->delta) || corr_wanted(q)))
 			(void) probe_prepare(q->kept, q, snap, batch, true);
 	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */
@@ -15743,6 +15743,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->probation_passes = probation_passes;
 	my_db->scrubs = scrubs;
 	my_db->batches = batch_number;
+	my_db->turns = turn_number;
 	my_db->pass_gap_ms = gap_in_force();
 	my_db->probation_failures = probation_failures;
 	SpinLockRelease(&shared->mutex);
@@ -16338,6 +16339,7 @@ kyber_worker_main(Datum arg)
 	count_invalidations();
 
 	in_recovery = RecoveryInProgress();
+	kyber_turn_watch = in_recovery;
 	if (in_recovery && !hot_standby_feedback)
 		ereport(LOG,
 				(errmsg("kyber's worker runs on a standby without hot_standby_feedback: vacuum on the primary can invalidate its slot"),
