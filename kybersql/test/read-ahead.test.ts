@@ -298,15 +298,15 @@ describe("reading ahead", { skip }, () => {
   }
 
   test("over an 80 ms round trip, a listener that reads ahead delivers commits 10 ms apart as they come, not a batch a round trip", async () => {
-    const n = 40;
+    const n = 80;
     const ahead = await stream({}, n);
     const one = await stream({ "kyber.read_ahead": "off" }, n);
-    // A read at a time: about a reply a round trip, over the 400 ms the commits take and the round trip after.
-    assert.ok(one.replies <= 15, `one read at a time took ${one.replies} replies`);
+    // A read at a time: about a reply a round trip, over the 800 ms the commits take and the round trip after.
+    assert.ok(one.replies <= n / 4, `one read at a time took ${one.replies} replies`);
     assert.ok(one.most <= 2, `${one.most} statements in flight`);
-    // Reading ahead: most commits in a reply of their own, whatever the worker folds into one pass, with about a read for each
-    // of the eight commits a round trip brings.
-    assert.ok(ahead.replies >= 2 * one.replies && ahead.replies >= 20, `reading ahead took ${ahead.replies} replies, one read at a time ${one.replies}`);
+    // Reading ahead: most commits in a reply of their own once the listener has counted their rate, whatever the worker folds
+    // into one pass, with about a read for each of the eight commits a round trip brings.
+    assert.ok(ahead.replies >= 2 * one.replies && ahead.replies >= n / 2, `reading ahead took ${ahead.replies} replies, one read at a time ${one.replies}`);
     assert.ok(ahead.most >= 5 && ahead.most <= 17, `${ahead.most} statements in flight`);
   });
 
@@ -322,7 +322,7 @@ describe("reading ahead", { skip }, () => {
       ended = await worker();
       await admin.query("select pg_terminate_backend($1)", [ended]);
     };
-    const { most } = await stream({}, 60, 10, end);
+    const { most } = await stream({}, 80, 10, end);
     assert.ok(most >= 4, `${most} statements in flight`);
     const now = await worker();
     assert.ok(ended && now && now !== ended, "the worker restarted");
