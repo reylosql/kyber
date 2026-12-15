@@ -18,7 +18,7 @@ describe("a rerun's limits", { skip: server }, () => {
 
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
   type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
-  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number; epoch: number; reruns: number; deltas: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
+  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { preloaded: boolean; worker: number; epoch: number; reruns: number; deltas: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
 
   // One subscription, read through kyber.next.
   class Live {
@@ -641,7 +641,10 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
   });
 
-  test("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 60_000 }, async () => {
+  test("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 60_000 }, async (t) => {
+    // Without the preload no backend's commit wakes the worker: from Postgres 16 the WAL's flush does, and before that it looks every 10 ms, past any commit a millisecond later.
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
+    if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
     // A run of a few tenths of a millisecond, which the role's 1 percent puts off for tens of milliseconds: a share that held it back alone would fold dozens of these commits into each result.
     await limits({ "kyber.rerun_max_share": "100" });
     await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
@@ -681,7 +684,10 @@ describe("a rerun's limits", { skip: server }, () => {
     }
   });
 
-  test("kyber.rerun_max_share still holds back a query whose runs take under 1 ms while another query waits for the worker", { timeout: 60_000 }, async () => {
+  test("kyber.rerun_max_share still holds back a query whose runs take under 1 ms while another query waits for the worker", { timeout: 60_000 }, async (t) => {
+    // The worker must read the second commit while the cheap query is still put off: before Postgres 16, without the preload, it may look 10 ms late, past the wait.
+    const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
+    if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
     await limits({ "kyber.rerun_max_share": "100" });
     await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
     try {
