@@ -322,8 +322,8 @@ describe("reading ahead", { skip }, () => {
       ended = await worker();
       await admin.query("select pg_terminate_backend($1)", [ended]);
     };
-    const { most } = await stream({}, 40, 10, end);
-    assert.ok(most >= 5, `${most} statements in flight`);
+    const { most } = await stream({}, 60, 10, end);
+    assert.ok(most >= 4, `${most} statements in flight`);
     const now = await worker();
     assert.ok(ended && now && now !== ended, "the worker restarted");
   });

@@ -914,8 +914,13 @@ const NO_PROOFS = String(-1n - (((1n << 62n) - 1n) << 1n));
  * the network: one read a round trip would deliver them a batch a round trip, late by up to that round trip.
  */
 const READ_AHEAD = 16;
-/** The arrivals of recent publications the listener keeps, to count how many a round trip brings. */
-const ARRIVALS = 64;
+/**
+ * The span the listener counts publications over, for their rate: four round trips, or 100 ms where those are shorter.
+ * Each one's weight decays by e over it. Several in one reply came together because they waited for a read, at the rate
+ * they were published, which a span far longer than a local connection's round trip sees.
+ */
+const RATE_TRIPS = 4;
+const RATE_MIN_MS = 100;
 /**
  * The longest a read sent ahead waits. It helps only while results come faster than a round trip, and it holds up
  * whatever else the listener's connection runs (a type lookup) for as long as it waits.
@@ -1916,8 +1921,11 @@ class Server {
   #aheadOn = false;
   /** The listener connection's round trip in milliseconds, timed by that question, which nothing is in flight before. */
   #rtt = 0;
-  /** When the listener's recent publications arrived, oldest first. */
-  #arrivals: number[] = [];
+  /** The publications the listener has brought of late, each weighed by how recently (RATE_TRIPS), and when last counted. */
+  #published = 0;
+  #publishedAt = 0;
+  /** The connection the reads in flight, and what was asked and timed on it, belong to. */
+  #readsOn: PgClient | undefined;
   /** Whether the listener's last reply brought results. */
   #broughtLast = false;
   /** Whether this worker has sent a proof, and so takes a nudge (awaitCommit). */
@@ -2457,6 +2465,11 @@ class Server {
         if (this.#stopped) break;
         // A client of one connection, which postgres.js opens again after one is lost.
         const conn = (this.#conn ??= listener(this.#link));
+        // A connection made again after a stop: what was sent, asked and counted on the last says nothing of this one.
+        if (this.#readsOn !== conn) {
+          this.#readsOn = conn;
+          this.#forget();
+        }
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
@@ -2487,8 +2500,9 @@ class Server {
         const brought = rows.some(([, id]) => id !== "0" && id !== "-1");
         // Each publication ends with the one body the worker does not mark as continuing (protocol.md, Publications).
         const now = performance.now();
-        for (const [, id, body] of rows) if (id !== "0" && id !== "-1" && !body.endsWith(',"continues":true}')) this.#arrivals.push(now);
-        if (this.#arrivals.length > ARRIVALS) this.#arrivals.splice(0, this.#arrivals.length - ARRIVALS);
+        this.#published *= Math.exp((this.#publishedAt - now) / this.#span());
+        this.#publishedAt = now;
+        for (const [, id, body] of rows) if (id !== "0" && id !== "-1" && !body.endsWith(',"continues":true}')) this.#published++;
         // A read sent ahead that did not wait: the read before it brought nothing, or ran on another server connection (a
         // pooler's), which would follow nothing this one read. Behind one that brought results, it must be the second: this
         // connection reads one at a time.
@@ -2501,15 +2515,11 @@ class Server {
         // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
         // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
         // return at once.
-        if (brought && this.#aheadOn && epoch === this.#epoch && !this.#stopped) for (const n = this.#window(now); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
+        if (brought && this.#aheadOn && epoch === this.#epoch && !this.#stopped) for (const n = this.#window(); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
         else if (this.#reads.length === 0 && !this.#stopped) this.#send(conn, false);
       } catch (e) {
         // Each read still in flight fails, or brings what the next read brings again.
-        this.#reads = [];
-        this.#broughtLast = false;
-        this.#ahead = undefined;
-        this.#aheadOn = false;
-        this.#arrivals = [];
+        this.#forget();
         if (this.#stopped) break;
         if (!retriable(e)) {
           this.#cannotRead(await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
@@ -2525,17 +2535,28 @@ class Server {
   }
 
   /**
-   * How many reads the listener keeps in flight: one waiting at the server for each publication a round trip brings of
-   * late, and one more, up to READ_AHEAD. While fewer than one a round trip come, one read at a time delivers each as it
-   * comes. A read more than needed waits at the server, and holds up whatever else the connection runs (a type lookup)
-   * until a publication or its wait ends it.
+   * How many reads the listener keeps in flight: one waiting at the server for each publication a round trip brings at
+   * the rate they come of late, and one more, up to READ_AHEAD. While fewer than one a round trip come, as on a local
+   * connection, one read at a time delivers each as it comes. A read more than needed waits at the server, and holds up
+   * whatever else the connection runs (a type lookup) until a publication or its wait ends it.
    */
-  #window(now: number): number {
-    const since = now - 2 * this.#rtt;
-    let recent = 0;
-    for (const at of this.#arrivals) if (at > since) recent++;
-    const perTrip = recent / 2;
+  #window(): number {
+    const perTrip = (this.#published / this.#span()) * this.#rtt;
     return perTrip <= 1 ? 1 : Math.min(READ_AHEAD, 1 + Math.ceil(perTrip));
+  }
+
+  #span(): number {
+    return Math.max(RATE_TRIPS * this.#rtt, RATE_MIN_MS);
+  }
+
+  /** The reads in flight, and what was asked and counted of the connection they ran on, as a read that failed leaves them. */
+  #forget(): void {
+    this.#reads = [];
+    this.#broughtLast = false;
+    this.#ahead = undefined;
+    this.#aheadOn = false;
+    this.#rtt = 0;
+    this.#published = 0;
   }
 
   /**

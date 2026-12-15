@@ -140,7 +140,7 @@ Postgres runs a connection's statements in turn, so when one read returns, the n
 
 A client reads ahead only where `kyber.read_ahead` is `on` in `pg_settings` on that connection, after a read there has loaded the library. A library before this one doesn't define it, and `pg_settings` leaves out a value a connection set for a setting no library defines. Behind a pooler that hands one client connection's statements to several server connections, a read sent ahead after a reply that brought bodies can still get `{"ahead":false}`. A client then reads one at a time on that connection.
 
-kybersql times the round trip with that query. While more than one publication a round trip arrives, averaged over the last two, it keeps one read in flight per publication plus one, up to 16, and each read it sends ahead waits at most a second. Otherwise it reads one at a time, as it does after a reply that brings nothing.
+kybersql times the round trip with that query, and counts the rate of publications over the last four round trips, or 100 ms where those are shorter. While more than one arrives a round trip at that rate, it keeps one read in flight per publication plus one, up to 16, and each read it sends ahead waits at most a second. Otherwise it reads one at a time, as it does on a local connection and after a reply that brings nothing.
 
 ### Publications
 
