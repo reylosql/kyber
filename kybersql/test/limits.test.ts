@@ -645,11 +645,11 @@ describe("a rerun's limits", { skip: server }, () => {
     // Without the preload no backend's commit wakes the worker: from Postgres 16 the WAL's flush does, and before that it looks every 10 ms, past any commit a millisecond later.
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
     if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
-    // A run of a few tenths of a millisecond, which the role's 1 percent puts off for tens of milliseconds: a share that held it back alone would fold dozens of these commits into each result.
+    // A run of about a tenth of a millisecond, which the role's 1 percent puts off for about ten: a share that held it back alone would fold several of these commits into each result. A build with sanitizers still runs it in well under 1 ms.
     await limits({ "kyber.rerun_max_share": "100" });
     await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
     try {
-      const live = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, 1000)) as n from a where id = 4", { role: "kyber_limits_a" });
+      const live = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, 200)) as n from a where id = 4", { role: "kyber_limits_a" });
       assert.ok((await live.next())?.rows);
       const commits = 500;
       const final = `"${10000 + commits}"`;
@@ -691,8 +691,8 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_max_share": "100" });
     await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
     try {
-      // A run of a few tenths of a millisecond, which the role's 1 percent puts off for tens of milliseconds: longer than a client takes to read its result and commit again.
-      const cheap = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, 1000)) as n from a where id = 5", { role: "kyber_limits_a" });
+      // A run of about a tenth of a millisecond, which the role's 1 percent puts off for about ten: longer than a client takes to read its result and commit again.
+      const cheap = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, 200)) as n from a where id = 5", { role: "kyber_limits_a" });
       // Under the database's share, which puts it off for nothing: whenever a commit reaches it, it waits for the worker.
       const other = await new Live().subscribe("select id, v from b where id = 5");
       assert.ok((await cheap.next())?.rows);
