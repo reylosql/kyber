@@ -2473,6 +2473,8 @@ class Server {
         void this.subscribe(owner);
       }
     }
+    // Whether the last reply asks for reads sent ahead: they go out at the top of the next turn, as every read does.
+    let more = false;
     while (!this.#stopped) {
       try {
         await faults.listen?.();
@@ -2488,7 +2490,12 @@ class Server {
         const pending = first;
         first = undefined;
         if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after });
+        // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
+        // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
+        // return at once.
+        else if (more && this.#aheadOn) for (const n = this.#window(); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
         else if (this.#reads.length === 0) this.#send(conn, false);
+        more = false;
         const { reply, asked, placing, serial, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
         const r = await reply;
         this.#reads.shift();
@@ -2508,7 +2515,8 @@ class Server {
               this.#aheadOn = a.rows[0]?.[0] === "on";
               this.#rtt = Math.min(this.#rtt, performance.now() - sent);
             },
-            () => {},
+            // Lost with its connection, which postgres.js opens again: the next is asked.
+            (e) => void (this.#ahead === asked && transient(e) && (this.#ahead = undefined)),
           );
           this.#ahead = asked;
         }
@@ -2535,14 +2543,11 @@ class Server {
         if (placing.length && epoch === this.#epoch && this.#serial > serial) {
           for (const sub of placing) if (this.#unplaced.delete(sub)) this.#admitted.set(sub, this.#serial);
         }
-        // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
-        // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
-        // return at once.
-        if (brought && this.#aheadOn && epoch === this.#epoch && !this.#stopped) for (const n = this.#window(); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
-        else if (this.#reads.length === 0 && !this.#stopped) this.#send(conn, false);
+        more = brought && epoch === this.#epoch;
       } catch (e) {
         // Each read still in flight fails, or brings what the next read brings again.
         this.#forget();
+        more = false;
         if (this.#stopped) break;
         if (!retriable(e)) {
           this.#cannotRead(await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
