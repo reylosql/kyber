@@ -25,6 +25,7 @@ while read -r drizzle kysely dialect; do
   rm -rf "$copy"
   mkdir -p "$copy/test"
   cp -R "$here/src" "$here/tsconfig.json" "$copy/"
+  rm "$copy/src/effect.ts" # The ORM matrix installs only the ORM peers.
   cp -R "$here/test/helpers.ts" "$here/test/reference" "$here/test/drizzle.test.ts" "$here/test/kysely.test.ts" "$copy/test/"
   printf '{ "type": "module", "private": true }\n' > "$copy/package.json"
   (cd "$copy" && npm install --silent --no-audit --no-fund --legacy-peer-deps "drizzle-orm@$drizzle" "kysely@$kysely" "kysely-postgres-js@$dialect" "postgres@$pg" "typescript@$ts" "@types/node")
