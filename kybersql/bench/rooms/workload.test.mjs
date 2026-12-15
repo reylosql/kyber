@@ -33,6 +33,14 @@ test("a dropped delivery fails the trial", async () => {
   }), /Timed out: rename/);
 });
 
+test("an unchanged snapshot cannot stand in for a missing edit", async () => {
+  const initial = new Map();
+  await assert.rejects(trial((emit, room, rows) => {
+    if (!initial.has(room)) initial.set(room, structuredClone(rows));
+    emit(room, initial.get(room));
+  }), /Timed out: rename/);
+});
+
 test("a wrong row or changed order fails the trial", async () => {
   await assert.rejects(trial((emit, room, rows) => {
     emit(room, rows.some((r) => r.name === "renamed-0") ? rows.toReversed() : rows);

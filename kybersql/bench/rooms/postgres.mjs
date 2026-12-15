@@ -6,16 +6,16 @@ function required(name) {
   return process.env[name];
 }
 
-async function feed(mode, topic, authors, change, fail) {
+export async function feed(mode, topic, table, change, fail, eventName = "rename") {
   const { RealtimeClient } = await import("@supabase/realtime-js");
   const client = new RealtimeClient(required("SUPABASE_REALTIME_URL"), {
     params: { apikey: required("SUPABASE_ANON_KEY") },
   });
   const channel = client.channel(topic, { config: { broadcast: { replication_ready: mode === "broadcast" } } });
   if (mode === "changes") {
-    channel.on("postgres_changes", { event: "UPDATE", schema: "public", table: authors }, (event) => change(event.new));
+    channel.on("postgres_changes", { event: "UPDATE", schema: "public", table }, (event) => change(event.new));
   } else {
-    channel.on("broadcast", { event: "rename" }, (event) => change(event.payload));
+    channel.on("broadcast", { event: eventName }, (event) => change(event.payload));
   }
   const ready = Promise.withResolvers();
   channel.on("system", {}, (event) => {
@@ -90,7 +90,7 @@ export async function open(mode, id) {
           url: required("NEON_REALTIME_URL"),
         });
       }
-      for (let i = 0; i < count; i++) {
+      async function watch(i) {
         if (mode === "kyber") {
           const live = await reader.watch(query, [i], { key: (r) => r.id, onValue: (rows) => emit(i, rows), onError: fail });
           emit(i, live.data);
@@ -103,6 +103,11 @@ export async function open(mode, id) {
           sub.onChange(observe);
           observe(sub.getSnapshot());
         }
+      }
+      // Bound outstanding subscriptions without paying a whole network round
+      // trip per room on a remote Postgres server.
+      for (let first = 0; first < count; first += 64) {
+        await Promise.all(Array.from({ length: Math.min(64, count - first) }, (_, i) => watch(first + i)));
       }
     },
     async rename(key, name) {

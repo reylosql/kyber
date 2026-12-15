@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // A message belongs to one room. Each visible author posted once in three rooms.
@@ -58,11 +59,13 @@ export async function measure(adapter, data, writes, timeout = 30_000) {
     try {
       const value = rows.map(({ id, name, body }) => [id, name, body]);
       if (current.has(room)) {
-        if (!pending?.waiting.has(room)) {
-          assert.deepEqual(value, current.get(room), "unexpected change in room " + room);
+        // A lifecycle notification may repeat the previous snapshot before the
+        // write arrives. It neither completes the write nor resets its timer.
+        if (isDeepStrictEqual(value, current.get(room))) {
           extraSnapshots++;
           return;
         }
+        assert.ok(pending?.waiting.has(room), "unexpected change in room " + room);
         assert.deepEqual(value, expected(room), "wrong result in room " + room);
         pending.waiting.delete(room);
         pending.arrivals.push({ room, at });
