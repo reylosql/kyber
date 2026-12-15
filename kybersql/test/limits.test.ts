@@ -641,7 +641,7 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
   });
 
-  test("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 60_000 }, async (t) => {
+  test("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 180_000 }, async (t) => {
     // Without the preload no backend's commit wakes the worker: from Postgres 16 the WAL's flush does, and before that it looks every 10 ms, past any commit a millisecond later.
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
     if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
@@ -653,10 +653,12 @@ describe("a rerun's limits", { skip: server }, () => {
       assert.ok((await live.next())?.rows);
       const commits = 500;
       const final = `"${10000 + commits}"`;
+      // Until 10 s after the last commit: a build with sanitizers takes tens of milliseconds a commit.
+      let written = Infinity;
       const reader = (async () => {
         let results = 0;
         let last = "";
-        for (const deadline = Date.now() + 30_000; !last.includes(final) && Date.now() < deadline; ) {
+        while (!last.includes(final) && Date.now() < written + 10_000) {
           const body = await live.next(1000);
           if (body?.edits?.length) {
             results++;
@@ -666,12 +668,17 @@ describe("a rerun's limits", { skip: server }, () => {
         return { results, last };
       })();
       // Each a millisecond after the last began, never sooner: a writer late on a busy machine that caught up at once would send them faster than any worker reflects them one by one.
-      const before = await state();
-      let due = performance.now();
-      for (let i = 1; i <= commits; i++) {
-        while (performance.now() < due) await new Promise((r) => setImmediate(r));
-        due = performance.now() + 1;
-        await sql.query("update a set v = $1 where id = 4", [10000 + i]);
+      let before: Awaited<ReturnType<typeof state>>;
+      try {
+        before = await state();
+        let due = performance.now();
+        for (let i = 1; i <= commits; i++) {
+          while (performance.now() < due) await new Promise((r) => setImmediate(r));
+          due = performance.now() + 1;
+          await sql.query("update a set v = $1 where id = 4", [10000 + i]);
+        }
+      } finally {
+        written = Date.now();
       }
       const { results, last } = await reader;
       const after = await state();
