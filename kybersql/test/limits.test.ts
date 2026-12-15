@@ -698,24 +698,32 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_max_share": "100" });
     await admin.query(`alter role kyber_limits_a in database ${name} set kyber.rerun_max_share = 1`);
     try {
-      // A run of about a tenth of a millisecond, which the role's 1 percent puts off for about ten: longer than a client takes to read its result and commit again.
-      const cheap = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, 200)) as n from a where id = 5", { role: "kyber_limits_a" });
+      // Fast while v is 0 or more, and slow, some 200,000 rows, while it is less. OFFSET keeps it off the delta path: each change is a run.
+      const cheap = await new Live().subscribe("select id, v, (select count(*) from generate_series(1, case when v < 0 then 200000 else 1 end)) as n from a where id = 5 offset 0", { role: "kyber_limits_a" });
       // Under the database's share, which puts it off for nothing: whenever a commit reaches it, it waits for the worker.
       const other = await new Live().subscribe("select id, v from b where id = 5");
       assert.ok((await cheap.next())?.rows);
       assert.ok((await other.next())?.rows);
+      // A fast run after the first, whose cold start can take a millisecond or more.
+      await sql.query("update a set v = v + 1 where id = 5");
+      assert.ok((await cheap.next())?.edits);
       for (let i = 0; i < 3; i++) {
         await sleep(200);
-        await sql.query("update a set v = v + 1 where id = 5");
+        // A slow run after a fast one: charged at most twice the last run's time and 10 ms, which the role's 1 percent makes a wait
+        // of up to a second, longer than any client takes to commit again; and the fast run before it still counts it as a query
+        // whose runs take under 1 ms.
+        await sql.query("update a set v = -abs(v) - 1 where id = 5");
         assert.ok((await cheap.next())?.edits);
         const before = await state();
         // One commit reaches both while the cheap query is put off: the other is due as the worker reads it, so the cheap one does not run in its batch, and runs in the next, which nothing else waits for.
-        await sql.query("with w as (update a set v = v + 1 where id = 5 returning 1) update b set v = v + 1 where id = 5");
+        await sql.query("with w as (update a set v = abs(v) + 1 where id = 5 returning 1) update b set v = v + 1 where id = 5");
         assert.ok((await other.next())?.edits);
         assert.ok((await cheap.next())?.edits);
         const after = await state();
         const wait = after.run_wait_ms + after.probe_wait_ms - before.run_wait_ms - before.probe_wait_ms;
         assert.ok(after.batches - before.batches >= 2, `the two ran in ${after.batches - before.batches} batch, the cheap one put off ${wait} ms`);
+        // And in the pass right after the other's: what was left of its wait came back out of the count.
+        assert.ok(wait < 0, `the cheap one waited out its time: ${wait} ms more put off`);
       }
       await Promise.all([cheap.close(), other.close()]);
     } finally {
