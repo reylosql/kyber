@@ -1117,8 +1117,9 @@ export class LiveManager {
     if (shown()) return server?.used();
     const done = server?.awaiting();
     try {
-      // The listener's read in flight returns for a proof: wait for one, while they keep coming.
-      if (server?.woken) {
+      // The listener's read in flight returns for a proof: wait for one, while they keep coming. One that places the
+      // subscription answers no await of it, so an await of a subscription not yet placed asks at once.
+      if (server?.woken && server.placed(sub)) {
         const wait = faults.proofWaitMs ?? PROOF_WAIT_MS;
         let since = Date.now();
         let serial = server.serial;
@@ -1909,13 +1910,24 @@ class Server {
   #woken = false;
   /**
    * Whether an await has waited on this client: only an await reads proofs, so the listener asks for them, once the
-   * worker has shown it sends them, only from the first. Until then each read brings its bodies alone.
+   * worker has shown it sends them, only from the first. Until then each read brings its bodies alone, but for one that
+   * places a subscription (#unplaced).
    */
   #awaited = false;
-  /** Whether the next proof is a baseline: subscriptions whose first result came while no proofs were asked for count only those after it. */
-  #baseline = false;
-  /** The listener's reads in flight, in the order they were sent, each with whether it returns for a proof, the worker it read from, when it was sent and what it acknowledges. */
-  #reads: { reply: Promise<Result>; woken: boolean; epoch: string; sent: number; after: string }[] = [];
+  /** Whether the read whose reply the listener applies, or its last, asked for proofs. */
+  #asked = false;
+  /**
+   * Subscriptions whose first result came while the listener asked for no proofs: the serial held may be older than the
+   * worker's when it took them, and a proof the worker published before then does not know them. The listener asks,
+   * woken, until a reply brings a proof, which is where each starts counting.
+   */
+  readonly #unplaced = new Set<Subscription<any>>();
+  /**
+   * The listener's reads in flight, in the order they were sent, each with whether it asked for proofs and returns for
+   * one, the subscriptions its proof places (#unplaced) and the serial held when it was sent, the worker it read from,
+   * when it was sent and what it acknowledges.
+   */
+  #reads: { reply: Promise<Result>; asked: boolean; woken: boolean; placing: Subscription<any>[]; serial: bigint; epoch: string; sent: number; after: string }[] = [];
   /** What the listener's last read to return acknowledged. */
   #readAfter = "0";
   /** Whether the listener's connection may read ahead (kyber.read_ahead), once asked after a read reached its library. */
@@ -2167,11 +2179,6 @@ class Server {
             this.#mask = BigInt(original.mask as string);
             this.#except = new Set(original.except as string[]);
             this.#proving = true;
-            if (this.#baseline) {
-              // It may be older than a first result the listener brought while it asked for none: each subscription counts only those after it.
-              this.#baseline = false;
-              for (const sub of this.#ids.keys()) this.#admitted.set(sub, this.#serial);
-            }
             if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
             faults.progress?.(this.#newest, this.#mask);
           }
@@ -2213,11 +2220,7 @@ class Server {
   /** An await begins: from the listener's next read, until a few proofs have come with none, a proof is a reason to return. */
   awaiting(): () => void {
     this.used();
-    if (!this.#awaited) {
-      this.#awaited = true;
-      // A first result read while the listener asked for no proofs may be newer than the next proof, which only sets where each subscription starts counting.
-      this.#baseline = this.#proving;
-    }
+    this.#awaited = true;
     this.#awaiting++;
     let done = false;
     return () => {
@@ -2263,6 +2266,11 @@ class Server {
     if (id !== undefined && this.#except.has(id)) return "behind";
     if (!/^[1-9]\d{0,19}$/.test(txid)) return "behind";
     return this.#newest - BigInt(txid) >= BigInt(PROOF_BITS) ? "behind" : "wait";
+  }
+
+  /** Whether proofs can answer an await of this subscription: a first result read with no proof waits for the next. */
+  placed(sub: Subscription<any>): boolean {
+    return !this.#unplaced.has(sub);
   }
 
   proved(sub: Subscription<any>, txid: string): boolean {
@@ -2479,9 +2487,9 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        if (pending) this.#reads.push({ reply: pending, woken: false, epoch: this.#epoch, sent: performance.now(), after: this.#after });
+        if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after });
         else if (this.#reads.length === 0) this.#send(conn, false);
-        const { reply, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
+        const { reply, asked, placing, serial, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
         const r = await reply;
         this.#reads.shift();
         this.#readAfter = readAfter;
@@ -2519,7 +2527,14 @@ class Server {
           rows = [];
         }
         this.#broughtLast = brought;
+        this.#asked = asked;
         await this.#apply(rows, conn, epoch);
+        // A proof this read brought, or one since it was sent, is the worker's latest as of a moment after it took them, so
+        // every proof newer than it knows them. A reply with none says nothing: the worker holds one back while it writes its
+        // floors.
+        if (placing.length && epoch === this.#epoch && this.#serial > serial) {
+          for (const sub of placing) if (this.#unplaced.delete(sub)) this.#admitted.set(sub, this.#serial);
+        }
         // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
         // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
         // return at once.
@@ -2574,16 +2589,18 @@ class Server {
 
   /**
    * Sends one of the listener's reads. Asked for, a proof newer than the last rides on every reply. Only an await reads
-   * one, so a client asks until the first, which shows the worker sends them, and then only once an await has waited on
-   * it (NO_PROOFS). Woken for one only while it can answer an await, and until the first: the worker seals a
-   * subscription's first result before its first proof, so a cold read can miss it and sleep, and an await nudges only a
-   * server known to send proofs. A read sent ahead of the last one's reply says so with its wait negated (protocol.md,
-   * Reading ahead).
+   * one, so a client asks until the first, which shows the worker sends them, then while a subscription waits to be
+   * placed, and once an await has waited on it (NO_PROOFS until then). Woken for one only while it can answer an await,
+   * while one places a subscription, and until the first: the worker seals a subscription's first result before its first
+   * proof, so a cold read can miss it and sleep, and an await nudges only a server known to send proofs. A read sent ahead
+   * of the last one's reply says so with its wait negated (protocol.md, Reading ahead).
    */
   #send(conn: PgClient, ahead: boolean): void {
     const epoch = this.#epoch;
-    const asks = !this.#proving || this.#awaited;
-    this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS);
+    for (const sub of this.#unplaced) if (!this.#ids.has(sub)) this.#unplaced.delete(sub);
+    const placing = [...this.#unplaced];
+    const asks = !this.#proving || this.#awaited || placing.length > 0;
+    this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS || placing.length > 0);
     const known = asks ? String(-1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n))) : NO_PROOFS;
     // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
     const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
@@ -2591,7 +2608,7 @@ class Server {
     const reply = execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ahead ? -Math.min(ms, AHEAD_WAIT_MS) : ms), epoch, known], false, true);
     // Read in order by the loop, which may have stopped: a reply never read must not throw unhandled.
     reply.catch(() => {});
-    this.#reads.push({ reply, woken: this.#woken, epoch, sent: performance.now(), after: this.#after });
+    this.#reads.push({ reply, asked: asks, woken: this.#woken, placing, serial: this.#serial, epoch, sent: performance.now(), after: this.#after });
   }
 
   /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
@@ -2711,6 +2728,8 @@ class Server {
     if (!sub.started || sub.resync) {
       sub.named.clear();
       this.#admitted.set(sub, this.#serial);
+      if (this.#asked) this.#unplaced.delete(sub);
+      else this.#unplaced.add(sub);
     }
     const resynced = sub.resync;
     sub.resync = false;
