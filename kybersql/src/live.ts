@@ -1159,7 +1159,7 @@ export class LiveManager {
 
   /** kyber.position(): past the commit of every transaction visible now and flushed (an asynchronous commit is visible before its record is flushed). */
   #position(): Promise<bigint> {
-    return this.#query("select kyber.position()::text").then(
+    return execute(this.#link.sql, "select kyber.position()::text", [], true, true).then(
       (r) => parseLsn(r.rows[0]![0]!),
       async (e) => Promise.reject(await lockedOut(e, (t) => this.#query(t))),
     );
@@ -1278,7 +1278,7 @@ export class LiveManager {
         const left = Math.max(1, deadline - Date.now());
         if (this.#elsewhere) {
           // Another route: the status and the position from the writer, then the wait where live queries are read.
-          const [status, goal] = (await this.#persist(sub, () => this.#query("select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid]), deadline, timeout)).rows[0]! as [string | null, string | null];
+          const [status, goal] = (await this.#persist(sub, () => execute(this.#link.sql, "select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid], true, true), deadline, timeout)).rows[0]! as [string | null, string | null];
           if (status === "committed") return this.#persist(sub, (cause) => this.#reach(sub, parseLsn(goal!), deadline, timeout, cause, true), deadline, timeout);
           this.#settle(txid, status);
         } else {
@@ -2091,6 +2091,8 @@ export const faults: {
   nudged?: (() => void) | undefined;
   /** Awaited before the listener's each kyber.next: a client that stops reading. */
   listen?: (() => Promise<void>) | undefined;
+  /** Awaited with the listener's connection just before each kyber.next it sends with none in flight: a test's statement on the listener's own session. */
+  listener?: ((conn: PgClient) => Promise<void>) | undefined;
   /** In place of READER_MAX_BYTES. */
   readerMaxBytes?: number | undefined;
   /** In place of PROOF_WAIT_MS. */
@@ -2324,6 +2326,7 @@ class Server {
       const statement = target === undefined
         ? "select seq::text, sub::text, body, goal::text from (select kyber.position() as goal) g, lateral kyber.next($1, $2, $3, $4, goal, $5::int8)"
         : "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, $5::pg_lsn, $6::int8)";
+      // Each wait on a connection of the pool's runs one of the two: prepared once there.
       const r = await execute(h, statement, [
         this.channel,
         this.#after,
@@ -2331,7 +2334,7 @@ class Server {
         epoch,
         ...(target === undefined ? [] : [formatLsn(target)]),
         this.#named(sub, nudge),
-      ]);
+      ], false, true);
       const rows = r.rows as [string, string, string][];
       await this.#apply(rows, h, epoch);
       const last = rows[rows.length - 1];
@@ -2380,7 +2383,7 @@ class Server {
         String(Math.max(1, Math.round(ms))),
         epoch,
         this.#named(sub, true),
-      ]);
+      ], false, true);
       const status = (r.rows[0]?.[0] ?? null) as string | null;
       const rows = (r.rows as (string | null)[][]).filter((row) => row[1] !== null).map((row) => [row[1], row[2], row[3]] as [string, string, string]);
       await this.#apply(rows, h, epoch);
@@ -2962,6 +2965,7 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
+        if (!pending && this.#reads.length === 0) await faults.listener?.(conn);
         if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, nudged: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after });
         // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
         // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it

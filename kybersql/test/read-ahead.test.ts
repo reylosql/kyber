@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { after, before, describe, test } from "node:test";
 import postgres from "../src/index.ts";
+import { faults } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
 
@@ -37,11 +38,12 @@ function messages(client: boolean, each: (type: number) => void): (chunk: Buffer
 /**
  * A TCP proxy that holds every chunk `oneWay` ms in each direction, in order: a network path of that round trip. It
  * counts the most statements one connection had in flight: each ends its request with a Sync or is a simple Query, and
- * its reply with ReadyForQuery.
+ * its reply with ReadyForQuery. It counts the errors the server sent, too.
  */
-async function delayed(target: URL, oneWay: number): Promise<{ url: string; most: () => number; close: () => Promise<void> }> {
+async function delayed(target: URL, oneWay: number): Promise<{ url: string; most: () => number; errors: () => number; close: () => Promise<void> }> {
   const sockets = new Set<net.Socket>();
   let most = 0;
+  let errors = 0;
   const pipe = (from: net.Socket, to: net.Socket, count: (chunk: Buffer) => void) =>
     from.on("data", (chunk: Buffer) => {
       count(chunk);
@@ -61,13 +63,14 @@ async function delayed(target: URL, oneWay: number): Promise<{ url: string; most
     }
     let inFlight = 0;
     pipe(client, upstream, messages(true, (type) => void ((type === 0x53 || type === 0x51) && (most = Math.max(most, ++inFlight)))));
-    pipe(upstream, client, messages(false, (type) => void (type === 0x5a && inFlight--)));
+    pipe(upstream, client, messages(false, (type) => void (type === 0x5a ? inFlight-- : type === 0x45 && errors++)));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as net.AddressInfo).port;
   return {
     url: Object.assign(new URL(target.href), { hostname: "127.0.0.1", port: String(port) }).href,
     most: () => most,
+    errors: () => errors,
     close: async () => {
       for (const s of sockets) s.destroy();
       await new Promise((resolve) => server.close(resolve));
@@ -315,10 +318,11 @@ describe("reading ahead", { skip }, () => {
 
   /**
    * Watches the counter through a path of an 80 ms round trip, and writes `n` commits `gap` ms apart, calling `midway`
-   * halfway: how many replies brought them, and the most statements a connection had in flight. Each commit is its own
-   * delivery, so the deliveries one reply brought come within a millisecond of each other.
+   * halfway: how many replies brought them, the most statements a connection had in flight, and the errors the server
+   * sent. Each commit is its own delivery, so the deliveries one reply brought come within a millisecond of each other.
+   * Unless `remade`, where `midway` makes the result again, each commit's result arrives once.
    */
-  async function stream(options: Record<string, string>, n: number, gap = 10, midway?: () => Promise<unknown>): Promise<{ replies: number; most: number }> {
+  async function stream(options: Record<string, string>, n: number, gap = 10, midway?: () => Promise<unknown>, remade = false): Promise<{ replies: number; most: number; errors: number }> {
     const path = await delayed(new URL(db), 40);
     const client = postgres(path.url, { max: 2, onnotice: () => {}, connection: options });
     const values: number[] = [];
@@ -350,9 +354,9 @@ describe("reading ahead", { skip }, () => {
       await Promise.race([done, sleep(20_000).then(() => assert.fail(`the last commit never arrived: ${values.join(",")}`))]);
       void live;
       // In order, each once, ending at the last; a result made again may show one already delivered.
-      for (let i = 1; i < values.length; i++) assert.ok(midway ? values[i]! >= values[i - 1]! : values[i]! > values[i - 1]!, `out of order: ${values.join(",")}`);
+      for (let i = 1; i < values.length; i++) assert.ok(remade ? values[i]! >= values[i - 1]! : values[i]! > values[i - 1]!, `out of order: ${values.join(",")}`);
       assert.equal(values.at(-1), last);
-      return { replies: times.filter((t, i) => i === 0 || t - times[i - 1]! > 1).length, most: path.most() };
+      return { replies: times.filter((t, i) => i === 0 || t - times[i - 1]! > 1).length, most: path.most(), errors: path.errors() };
     } finally {
       await client.end({ timeout: 0 });
       await path.close();
@@ -412,9 +416,29 @@ describe("reading ahead", { skip }, () => {
       ended = await worker();
       await admin.query("select pg_terminate_backend($1)", [ended]);
     };
-    const { most } = await stream({}, 80, 10, end);
+    const { most } = await stream({}, 80, 10, end, true);
     assert.ok(most >= 4, `${most} statements in flight`);
     const now = await worker();
     assert.ok(ended && now && now !== ended, "the worker restarted");
+  });
+
+  test("DISCARD ALL on the listener's session with reads in flight behind it: each read refused runs again, and every commit arrives once", async () => {
+    let conn: { unsafe(text: string, args: unknown[], options: { prepare: boolean }): PromiseLike<unknown> } | undefined;
+    let discarded: PromiseLike<unknown> | undefined;
+    faults.listener = async (c) => void (conn = c as never);
+    try {
+      const { most, errors } = await stream({}, 80, 10, async () => {
+        faults.listener = undefined;
+        // Not awaited, so the commits go on: it runs once the reads ahead of it return, and the server refuses the
+        // reads sent after it, whose prepared statement it dropped.
+        discarded = conn!.unsafe("discard all", [], { prepare: false }).then(() => {});
+      });
+      await discarded;
+      assert.ok(most >= 4, `${most} statements in flight`);
+      // More than the one postgres.js runs again itself, which it does only with nothing behind it.
+      assert.ok(errors >= 2, `${errors} reads refused`);
+    } finally {
+      faults.listener = undefined;
+    }
   });
 });
