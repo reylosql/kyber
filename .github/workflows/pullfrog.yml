@@ -28,3 +28,4 @@ jobs:
           prompt: ${{ inputs.prompt }}
           push: disabled
           shell: restricted
+          timeout: 40m
