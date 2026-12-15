@@ -82,6 +82,8 @@ describe("reading ahead", { skip }, () => {
   before(async () => {
     await dropWithWorker(admin, "kyber_test_read_ahead");
     await admin.query("create database kyber_test_read_ahead template template0");
+    // A first result larger than half a channel's budget, for a channel with no room for it (delivery.test.ts covers the limit).
+    await admin.query("alter database kyber_test_read_ahead set kyber.max_result_bytes = 0");
     await sql.query("create extension kyber");
     await sql.query("create table ticks (id int primary key, v int not null)");
     await sql.query("insert into ticks values (1, 0), (2, 0)");
@@ -163,6 +165,66 @@ describe("reading ahead", { skip }, () => {
       assert.deepEqual(await ahead, [{ seq: "0", sub: "0", body: MARKER }]);
       assert.ok(Date.now() - done < 1000, "it waited");
     } finally {
+      await pg.end();
+    }
+  });
+
+  // A channel holds a quarter of kyber.delivery_memory, 16 MB by default.
+  const MB = 1024 * 1024;
+  /** Subscribes a query whose first result is `mb` megabytes, on `channel`. */
+  const padded = async (channel: string, mb: number, i: number) =>
+    (await sql.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, $2)", [channel, `select repeat('x', ${mb * MB}) as pad, ${i} as i from ticks where id = 1`]))[0]!;
+  /** Reads from the start until `n` bodies have come, acknowledging none of them. */
+  const arrived = async (pg: ReturnType<typeof reader>, channel: string, epoch: string, n: number) => {
+    for (const deadline = Date.now() + 60_000; Date.now() < deadline; ) {
+      const seqs = bodies(await next(pg, channel, "0", 200, epoch));
+      if (seqs.length >= n) return seqs;
+    }
+    throw new Error(`${n} bodies did not come within 60 s`);
+  };
+
+  test("a read sent ahead does not wait on a channel whose bodies, every one already read, hold more than half its budget", async () => {
+    const pg = reader();
+    const channel = String(1 + Math.floor(Math.random() * 2 ** 52));
+    const made = await padded(channel, 9, 0);
+    const { epoch } = made;
+    try {
+      const seqs = await arrived(pg, channel, epoch, 1);
+      // Only an acknowledgement in a read behind it makes room, so it takes up after them and returns with nothing.
+      const sent = Date.now();
+      const rows = await next(pg, channel, "0", -5000, epoch);
+      assert.ok(Date.now() - sent < 2000, `it waited ${Date.now() - sent} ms`);
+      assert.deepEqual(rows, []);
+      // The channel is the read's to empty, and empties: an acknowledgement frees what was read.
+      assert.deepEqual(bodies(await next(pg, channel, seqs.at(-1)!, 0, epoch)), []);
+    } finally {
+      await sql.query("select kyber.unsubscribe($1)", [made.id]);
+      await pg.end();
+    }
+  });
+
+  test("a read sent ahead that waits returns once the worker holds a first result back for room, which only the reads behind it make", async () => {
+    const pg = reader();
+    const channel = String(1 + Math.floor(Math.random() * 2 ** 52));
+    const small = await padded(channel, 7, 0);
+    const { epoch } = small;
+    let large: { id: string } | undefined;
+    try {
+      const [first] = await arrived(pg, channel, epoch, 1);
+      // Seven megabytes read and not acknowledged leave room for anything up to nine: the read sent ahead waits.
+      const ahead = next(pg, channel, "0", -5000, epoch);
+      await sleep(300);
+      const asked = Date.now();
+      large = await padded(channel, 10, 1);
+      assert.deepEqual(await ahead, []);
+      assert.ok(Date.now() - asked < 2500, `it waited ${Date.now() - asked} ms`);
+      // The read behind it acknowledges the first result, which makes the room.
+      const seqs = bodies(await next(pg, channel, first!, 10_000, epoch));
+      assert.equal(seqs.length, 1);
+      assert.deepEqual(bodies(await next(pg, channel, seqs[0]!, 0, epoch)), []);
+    } finally {
+      await sql.query("select kyber.unsubscribe($1)", [small.id]);
+      if (large) await sql.query("select kyber.unsubscribe($1)", [large.id]);
       await pg.end();
     }
   });

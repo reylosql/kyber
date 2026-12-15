@@ -1997,6 +1997,9 @@ kyber_next(PG_FUNCTION_ARGS)
 			count = kyber_channel_read(c, channel, role, from, 1000, store, tupdesc, &last, &more);
 		if (count > 0 || expired || caught_up || (fresh && wake_for_proof))
 			break;
+		/* Sent ahead, it would hold up the reads behind it, whose acknowledgements alone make room in a crowded channel. */
+		if (ahead && kyber_channel_crowded(c))
+			break;
 		/* Its client asked it back, to read woken for proofs, or its channel is another's now. */
 		if (listening && !wake_for_proof && (c != first_channel || kyber_channel_nudges(c) != nudges))
 			break;
