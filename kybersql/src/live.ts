@@ -2203,6 +2203,9 @@ class Server {
   /** Awaits in progress, and proofs that arrived since the last with none: a listener woken by every proof costs every commit a round trip. */
   #awaiting = 0;
   #idleProofs = WARM_PROOFS;
+  /** Whether an await's nudge has returned the listener's read, and whether the read whose reply it applies is the one sent after: that read's proof is the await's, even once its own trip has answered it. */
+  #nudged = false;
+  #readNudged = false;
   #lastAwait = -Infinity;
   /** Whether the listener's last read sent returns for a proof. */
   #woken = false;
@@ -2222,10 +2225,10 @@ class Server {
   readonly #unplaced = new Set<Subscription<any>>();
   /**
    * The listener's reads in flight, in the order they were sent, each with whether it asked for proofs and returns for
-   * one, the subscriptions its proof places (#unplaced) and the serial held when it was sent, the worker it read from,
-   * when it was sent and what it acknowledges.
+   * one, whether it is the read after an await's nudge (#nudged), the subscriptions its proof places (#unplaced) and the
+   * serial held when it was sent, the worker it read from, when it was sent and what it acknowledges.
    */
-  #reads: { reply: Promise<Result>; asked: boolean; woken: boolean; placing: Subscription<any>[]; serial: bigint; epoch: string; sent: number; after: string }[] = [];
+  #reads: { reply: Promise<Result>; asked: boolean; woken: boolean; nudged: boolean; placing: Subscription<any>[]; serial: bigint; epoch: string; sent: number; after: string }[] = [];
   /** What the listener's last read to return acknowledged. */
   #readAfter = "0";
   /** Whether the listener's connection may read ahead (kyber.read_ahead), once asked after a read reached its library. */
@@ -2353,7 +2356,9 @@ class Server {
   #named(sub: Subscription<any> | undefined, nudge: boolean): string | null {
     const id = sub && this.#ids.get(sub);
     if (id === undefined) return null;
-    return nudge && this.#proving && !this.#readWoken ? `-${id}` : id;
+    if (!(nudge && this.#proving && !this.#readWoken)) return id;
+    this.#nudged = true;
+    return `-${id}`;
   }
 
   /**
@@ -2680,7 +2685,7 @@ class Server {
       this.#mask = BigInt(proof.mask as string);
       this.#except = new Set(proof.except as string[]);
       this.#proving = true;
-      if (this.#awaiting === 0 && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
+      if (this.#awaiting === 0 && !this.#readNudged && this.#idleProofs < WARM_PROOFS) this.#idleProofs++;
       faults.progress?.(this.#newest, this.#mask);
     }
   }
@@ -2957,14 +2962,14 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after });
+        if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, nudged: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after });
         // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
         // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
         // return at once.
         else if (more && this.#aheadOn) for (const n = this.#window(); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
         else if (this.#reads.length === 0) this.#send(conn, false);
         more = false;
-        const { reply, asked, placing, serial, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
+        const { reply, asked, nudged, placing, serial, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
         const r = await reply;
         this.#reads.shift();
         this.#readAfter = readAfter;
@@ -3004,6 +3009,7 @@ class Server {
         }
         this.#broughtLast = brought;
         this.#asked = asked;
+        this.#readNudged = nudged;
         await this.#apply(rows, conn, epoch);
         // A proof this read brought, or one since it was sent, is the worker's latest as of a moment after it took them, so
         // every proof newer than it knows them. A reply with none says nothing: the worker holds one back while it writes its
@@ -3074,6 +3080,8 @@ class Server {
     const placing = [...this.#unplaced];
     const asks = !this.#proving || this.#awaited || placing.length > 0;
     this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS || placing.length > 0);
+    const nudged = this.#nudged;
+    this.#nudged = false;
     const known = asks ? String(-1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n))) : NO_PROOFS;
     // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
     const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
@@ -3081,7 +3089,7 @@ class Server {
     const reply = execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ahead ? -Math.min(ms, AHEAD_WAIT_MS) : ms), epoch, known], false, true);
     // Read in order by the loop, which may have stopped: a reply never read must not throw unhandled.
     reply.catch(() => {});
-    this.#reads.push({ reply, asked: asks, woken: this.#woken, placing, serial: this.#serial, epoch, sent: performance.now(), after: this.#after });
+    this.#reads.push({ reply, asked: asks, woken: this.#woken, nudged, placing, serial: this.#serial, epoch, sent: performance.now(), after: this.#after });
   }
 
   /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
