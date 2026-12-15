@@ -653,22 +653,26 @@ describe("a rerun's limits", { skip: server }, () => {
       assert.ok((await live.next())?.rows);
       const commits = 500;
       const final = `"${10000 + commits}"`;
-      // Until 10 s after the last commit: a build with sanitizers takes tens of milliseconds a commit.
+      // Until the last commit's result, or 10 s with neither a commit nor a result: a build with sanitizers has delivered them for
+      // tens of seconds after the last commit.
       let written = Infinity;
       const reader = (async () => {
         let results = 0;
         let last = "";
-        while (!last.includes(final) && Date.now() < written + 10_000) {
+        let heard = Date.now();
+        while (!last.includes(final) && Date.now() < Math.max(written, heard) + 10_000) {
           const body = await live.next(1000);
           if (body?.edits?.length) {
             results++;
             last = JSON.stringify(body);
+            heard = Date.now();
           }
         }
-        return { results, last };
+        return { results, last, heard };
       })();
       // Each a millisecond after the last began, never sooner: a writer late on a busy machine that caught up at once would send them faster than any worker reflects them one by one.
       let before: Awaited<ReturnType<typeof state>>;
+      const began = Date.now();
       try {
         before = await state();
         let due = performance.now();
@@ -680,11 +684,14 @@ describe("a rerun's limits", { skip: server }, () => {
       } finally {
         written = Date.now();
       }
-      const { results, last } = await reader;
+      const { results, last, heard } = await reader;
       const after = await state();
-      assert.ok(last.includes(final), "the last commit reaches it");
-      const each = (after.run_ms + after.probe_ms - before.run_ms - before.probe_ms) / Math.max(after.reruns + after.deltas - before.reruns - before.deltas, 1);
-      assert.ok(results >= commits / 2, `${results} results for ${commits} commits a millisecond or more apart, each run or probe taking ${each.toFixed(3)} ms`);
+      const turns = after.reruns + after.deltas - before.reruns - before.deltas;
+      const each = (after.run_ms + after.probe_ms - before.run_ms - before.probe_ms) / Math.max(turns, 1);
+      const what = `${results} results for ${commits} commits a millisecond or more apart, written in ${written - began} ms, the last result ${heard - written} ms after the last commit; ${turns} runs or probes of ${each.toFixed(3)} ms each`;
+      t.diagnostic(what);
+      assert.ok(last.includes(final), `the last commit reaches it: ${what}`);
+      assert.ok(results >= commits / 2, what);
       await live.close();
     } finally {
       await admin.query(`alter role kyber_limits_a in database ${name} reset kyber.rerun_max_share`);
