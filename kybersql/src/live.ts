@@ -909,6 +909,18 @@ const PROOF_WAIT_MS = 20;
  * its replies, though its read still returns when an await nudges it, as only a read that listens for proofs does.
  */
 const NO_PROOFS = String(-1n - (((1n << 62n) - 1n) << 1n));
+/**
+ * The most reads the listener keeps in flight, while publications come faster than a reply and the next read can cross
+ * the network: one read a round trip would deliver them a batch a round trip, late by up to that round trip.
+ */
+const READ_AHEAD = 16;
+/** The arrivals of recent publications the listener keeps, to count how many a round trip brings. */
+const ARRIVALS = 64;
+/**
+ * The longest a read sent ahead waits. It helps only while results come faster than a round trip, and it holds up
+ * whatever else the listener's connection runs (a type lookup) for as long as it waits.
+ */
+const AHEAD_WAIT_MS = 1000;
 
 const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
 
@@ -1888,7 +1900,7 @@ class Server {
   #awaiting = 0;
   #idleProofs = WARM_PROOFS;
   #lastAwait = -Infinity;
-  /** Whether the listener's read in flight returns for a proof. */
+  /** Whether the listener's last read sent returns for a proof. */
   #woken = false;
   /**
    * Whether an await has waited on this client: only an await reads proofs, so the listener asks for them, once the
@@ -1897,6 +1909,17 @@ class Server {
   #awaited = false;
   /** Whether the next proof is a baseline: subscriptions whose first result came while no proofs were asked for count only those after it. */
   #baseline = false;
+  /** The listener's reads in flight, in the order they were sent, each with whether it returns for a proof and the worker it read from. */
+  #reads: { reply: Promise<Result>; woken: boolean; epoch: string }[] = [];
+  /** Whether the listener's connection may read ahead (kyber.read_ahead), once asked after a read reached its library. */
+  #ahead: Promise<void> | undefined;
+  #aheadOn = false;
+  /** The listener connection's round trip in milliseconds, timed by that question, which nothing is in flight before. */
+  #rtt = 0;
+  /** When the listener's recent publications arrived, oldest first. */
+  #arrivals: number[] = [];
+  /** Whether the listener's last reply brought results. */
+  #broughtLast = false;
   /** Whether this worker has sent a proof, and so takes a nudge (awaitCommit). */
   #proving = false;
   readonly #admitted = new WeakMap<Subscription<any>, bigint>();
@@ -2007,7 +2030,7 @@ class Server {
   #named(sub: Subscription<any> | undefined, nudge: boolean): string | null {
     const id = sub && this.#ids.get(sub);
     if (id === undefined) return null;
-    return nudge && this.#proving && !this.#woken ? `-${id}` : id;
+    return nudge && this.#proving && !this.#readWoken ? `-${id}` : id;
   }
 
   /**
@@ -2203,7 +2226,12 @@ class Server {
 
   /** Whether the listener's read in flight returns for the next proof. */
   get woken(): boolean {
-    return this.reading && this.#woken;
+    return this.reading && this.#readWoken;
+  }
+
+  /** Whether the read the server runs next for the listener returns for a proof: the oldest in flight, else the last sent. */
+  get #readWoken(): boolean {
+    return this.#reads[0]?.woken ?? this.#woken;
   }
 
   /** The proofs so far, for an await deciding whether to wait for the next. */
@@ -2432,22 +2460,56 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        const epoch = this.#epoch;
-        // Asked for, a proof newer than the last rides on every reply. Only an await reads one, so a client asks until the
-        // first, which shows the worker sends them, and then only once an await has waited on it (NO_PROOFS). Woken for one
-        // only while it can answer an await, and until the first: the worker seals a subscription's first result before its
-        // first proof, so a cold read can miss it and sleep, and an await nudges only a server known to send proofs.
-        const asks = !this.#proving || this.#awaited;
-        this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS);
-        const known = asks ? String(-1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n))) : NO_PROOFS;
-        // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
-        const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
-        // The same statement on a connection of its own, each read: prepared once, it is a Bind and an Execute after the first.
-        const r = await (pending ?? execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ms), epoch, known], false, true));
+        if (pending) this.#reads.push({ reply: pending, woken: false, epoch: this.#epoch });
+        else if (this.#reads.length === 0) this.#send(conn, false);
+        const { reply, epoch } = this.#reads[0]!;
+        const r = await reply;
+        this.#reads.shift();
         this.reading = true;
         this.failed = undefined;
-        await this.#apply(r.rows as [string, string, string][], conn, epoch);
+        // The library serving this connection is loaded once a read has run on it: whether it reads ahead is asked once,
+        // with no read in flight, so the answer also times the round trip. A library that does not define the setting is
+        // not in pg_settings, which leaves out a placeholder the connection set.
+        if (!this.#ahead) {
+          const sent = performance.now();
+          const asked: Promise<void> = execute(conn, "select setting from pg_catalog.pg_settings where name = 'kyber.read_ahead'", []).then(
+            (a) => {
+              // An answer for a connection since lost says nothing of the next.
+              if (this.#ahead !== asked) return;
+              this.#aheadOn = a.rows[0]?.[0] === "on";
+              this.#rtt = performance.now() - sent;
+            },
+            () => {},
+          );
+          this.#ahead = asked;
+        }
+        let rows = r.rows as [string, string, string][];
+        const brought = rows.some(([, id]) => id !== "0" && id !== "-1");
+        // Each publication ends with the one body the worker does not mark as continuing (protocol.md, Publications).
+        const now = performance.now();
+        for (const [, id, body] of rows) if (id !== "0" && id !== "-1" && !body.endsWith(',"continues":true}')) this.#arrivals.push(now);
+        if (this.#arrivals.length > ARRIVALS) this.#arrivals.splice(0, this.#arrivals.length - ARRIVALS);
+        // A read sent ahead that did not wait: the read before it brought nothing, or ran on another server connection (a
+        // pooler's), which would follow nothing this one read. Behind one that brought results, it must be the second: this
+        // connection reads one at a time.
+        if (rows.length === 1 && rows[0]![1] === "0" && rows[0]![2] === '{"ahead":false}') {
+          if (this.#broughtLast) this.#aheadOn = false;
+          rows = [];
+        }
+        this.#broughtLast = brought;
+        await this.#apply(rows, conn, epoch);
+        // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
+        // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
+        // return at once.
+        if (brought && this.#aheadOn && epoch === this.#epoch && !this.#stopped) for (const n = this.#window(now); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
+        else if (this.#reads.length === 0 && !this.#stopped) this.#send(conn, false);
       } catch (e) {
+        // Each read still in flight fails, or brings what the next read brings again.
+        this.#reads = [];
+        this.#broughtLast = false;
+        this.#ahead = undefined;
+        this.#aheadOn = false;
+        this.#arrivals = [];
         if (this.#stopped) break;
         if (!retriable(e)) {
           this.#cannotRead(await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
@@ -2460,6 +2522,42 @@ class Server {
       }
     }
     this.#listening = undefined;
+  }
+
+  /**
+   * How many reads the listener keeps in flight: one waiting at the server for each publication a round trip brings of
+   * late, and one more, up to READ_AHEAD. While fewer than one a round trip come, one read at a time delivers each as it
+   * comes. A read more than needed waits at the server, and holds up whatever else the connection runs (a type lookup)
+   * until a publication or its wait ends it.
+   */
+  #window(now: number): number {
+    const since = now - 2 * this.#rtt;
+    let recent = 0;
+    for (const at of this.#arrivals) if (at > since) recent++;
+    const perTrip = recent / 2;
+    return perTrip <= 1 ? 1 : Math.min(READ_AHEAD, 1 + Math.ceil(perTrip));
+  }
+
+  /**
+   * Sends one of the listener's reads. Asked for, a proof newer than the last rides on every reply. Only an await reads
+   * one, so a client asks until the first, which shows the worker sends them, and then only once an await has waited on
+   * it (NO_PROOFS). Woken for one only while it can answer an await, and until the first: the worker seals a
+   * subscription's first result before its first proof, so a cold read can miss it and sleep, and an await nudges only a
+   * server known to send proofs. A read sent ahead of the last one's reply says so with its wait negated (protocol.md,
+   * Reading ahead).
+   */
+  #send(conn: PgClient, ahead: boolean): void {
+    const epoch = this.#epoch;
+    const asks = !this.#proving || this.#awaited;
+    this.#woken = asks && (!this.#proving || this.#awaiting > 0 || this.#idleProofs < WARM_PROOFS);
+    const known = asks ? String(-1n - ((this.#serial << 1n) | (this.#woken ? 1n : 0n))) : NO_PROOFS;
+    // Not woken for proofs by a client that awaited lately: it reads again soon, to be woken for the next await's.
+    const ms = !this.reading ? 250 : !this.#woken && Date.now() - this.#lastAwait < AWAITED_LATELY_MS ? 100 : 5000;
+    // The same statement on a connection of its own, each read: prepared once, it is a Bind and an Execute after the first.
+    const reply = execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ahead ? -Math.min(ms, AHEAD_WAIT_MS) : ms), epoch, known], false, true);
+    // Read in order by the loop, which may have stopped: a reply never read must not throw unhandled.
+    reply.catch(() => {});
+    this.#reads.push({ reply, woken: this.#woken, epoch });
   }
 
   /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
