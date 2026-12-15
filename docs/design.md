@@ -295,18 +295,18 @@ const unread = await sql`select count(*)::int as n from messages where to_id = $
 
 The driver sends `kyber.deliver_together = off` in the subscription's settings, so a query that waits and one that does not are two queries. Set on a client's connections, it reaches every live query of that client: `postgres(url, { connection: { "kyber.deliver_together": "off" } })`.
 
-Over a network, one read at a time brings at most one reply a round trip. A result that comes sooner waits up to a round trip for the next read. So the driver sends its next reads before the last reply comes, on the same connection, and one already waits at the server when a result is ready ([protocol](protocol.md#reading-ahead)). It keeps one in flight for each publication a round trip brings at their rate over the last four round trips, plus one, up to 16. Below one a round trip, as on a local connection, it reads one at a time. A counter written at a steady rate and watched by another client, through a proxy that holds every packet 45 ms each way (`kybersql/bench/read-ahead.ts`, Postgres 18.7, preloaded, on an M1 Max at load averages of 26 to 46):
+Over a network, one read at a time brings at most one reply a round trip. A result that comes sooner waits up to a round trip for the next read. So the driver sends its next reads before the last reply comes, on the same connection, and one already waits at the server when a result is ready ([protocol](protocol.md#reading-ahead)). It keeps one in flight for each publication a round trip brings at their rate over the last four round trips, plus one, up to 16. Below one a round trip, as on a local connection, it reads one at a time. A counter written at a steady rate and watched by another client, through a proxy that holds every packet 45 ms each way (`kybersql/bench/read-ahead.ts`, Postgres 18.7, preloaded, on an M1 Max at load averages of 14 to 35):
 
 | Commits a second | | Write acknowledged to seen, p50 / p95 | Listener's statements a second | Its server process's CPU a second |
 | --- | --- | --- | --- | --- |
-| 10 | one read at a time | 0.2 / 1.4 ms | 10.0 | 2.0 ms |
-| 10 | reading ahead | 0.2 / 3.8 ms | 9.9 | 2.0 ms |
-| 30 | one read at a time | 47.7 / 91.2 ms | 10.7 | 2.0 ms |
-| 30 | reading ahead | 0.1 / 1.5 ms | 29.8 | 4.5 ms |
-| 60 | one read at a time | 47.4 / 89.7 ms | 10.8 | 1.5 ms |
-| 60 | reading ahead | 0.1 / 1.4 ms | 59.6 | 9.0 ms |
-| 120 | one read at a time | 46.4 / 88.3 ms | 10.9 | 2.0 ms |
-| 120 | reading ahead | 0.1 / 4.2 ms | 116.8 | 17.4 ms |
+| 10 | one read at a time | 0.1 / 0.3 ms | 9.9 | 1.0 ms |
+| 10 | reading ahead | 0.1 / 0.3 ms | 10.1 | 0.5 ms |
+| 30 | one read at a time | 47.2 / 91.5 ms | 10.7 | 1.0 ms |
+| 30 | reading ahead | 0.1 / 0.3 ms | 29.8 | 1.5 ms |
+| 60 | one read at a time | 46.5 / 89.4 ms | 10.9 | 0.5 ms |
+| 60 | reading ahead | 0.1 / 1.4 ms | 59.4 | 3.0 ms |
+| 120 | one read at a time | 46.5 / 88.5 ms | 10.9 | 0.5 ms |
+| 120 | reading ahead | 0.1 / 1.4 ms | 118.3 | 5.5 ms |
 
 A listener that reads ahead makes a read for each publication rather than one a round trip, and its server process spends that much more CPU. A window fixed at 16 matched these latencies, but at 5 commits a second it held a client's first live query over an enum for 3.1 s rather than 0.28 s: that type is looked up on the listener's connection, behind reads waiting for commits. To read one at a time, set `postgres(url, { connection: { "kyber.read_ahead": "off" } })`.
 
