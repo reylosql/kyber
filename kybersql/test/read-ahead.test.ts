@@ -315,6 +315,34 @@ describe("reading ahead", { skip }, () => {
     assert.ok((await stream({}, 8, 250)).most <= 2);
   });
 
+  test("a client that lets go of its listener with reads in flight acknowledges what it applied, and leaves nothing in shared memory", async () => {
+    const held = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s).undelivered_bytes as number;
+    await sql.query("create table pads (id int primary key, v int not null, pad text not null)");
+    await sql.query("insert into pads values (1, 0, repeat('p', 10000))");
+    const path = await delayed(new URL(db), 40);
+    const client = postgres(path.url, { max: 2, onnotice: () => {} });
+    try {
+      const base = await held();
+      let last = 0;
+      const live = await client<{ v: number }[]>`select v, pad from pads where id = 1`.watch({ onValue: (rows) => void (last = rows[0]!.v) });
+      for (let i = 1; i <= 80; i++) {
+        await sql.query("update pads set v = $1 where id = 1", [i]);
+        await sleep(10);
+      }
+      for (let i = 0; i < 200 && last !== 80; i++) await sleep(50);
+      assert.equal(last, 80);
+      assert.ok(path.most() >= 4, `${path.most()} statements in flight`);
+      // Its last live query closed, the listener stops with the reads it sent ahead still waiting.
+      await live.close();
+      for (let i = 0; i < 40 && (await held()) > base; i++) await sleep(50);
+      assert.ok((await held()) <= base, `${(await held()) - base} bytes still held`);
+    } finally {
+      await client.end({ timeout: 0 });
+      await path.close();
+      await sql.query("drop table pads");
+    }
+  });
+
   test("a worker that restarts while reads are in flight: the live query is made again, and every commit after arrives", { timeout: 60_000 }, async () => {
     const worker = async () => (await admin.query<{ pid: number }>("select pid from pg_stat_activity where datname = 'kyber_test_read_ahead' and backend_type = 'kyber worker'"))[0]?.pid;
     let ended: number | undefined;

@@ -1914,13 +1914,18 @@ class Server {
   #awaited = false;
   /** Whether the next proof is a baseline: subscriptions whose first result came while no proofs were asked for count only those after it. */
   #baseline = false;
-  /** The listener's reads in flight, in the order they were sent, each with whether it returns for a proof and the worker it read from. */
-  #reads: { reply: Promise<Result>; woken: boolean; epoch: string }[] = [];
+  /** The listener's reads in flight, in the order they were sent, each with whether it returns for a proof, the worker it read from, when it was sent and what it acknowledges. */
+  #reads: { reply: Promise<Result>; woken: boolean; epoch: string; sent: number; after: string }[] = [];
+  /** What the listener's last read to return acknowledged. */
+  #readAfter = "0";
   /** Whether the listener's connection may read ahead (kyber.read_ahead), once asked after a read reached its library. */
   #ahead: Promise<void> | undefined;
   #aheadOn = false;
-  /** The listener connection's round trip in milliseconds, timed by that question, which nothing is in flight before. */
-  #rtt = 0;
+  /**
+   * The listener connection's round trip in milliseconds: the shortest any statement on it took, from that question to each
+   * read, none of which can take less. A moment the client spends elsewhere lengthens a sample, never shortens it.
+   */
+  #rtt = Infinity;
   /** The publications the listener has brought of late, each weighed by how recently (RATE_TRIPS), and when last counted. */
   #published = 0;
   #publishedAt = 0;
@@ -2374,6 +2379,7 @@ class Server {
     this.#told = 0;
     this.#heard = false;
     this.#after = "0";
+    this.#readAfter = "0";
     this.#serial = this.#newest = this.#mask = 0n;
     this.#except.clear();
     this.#proving = false;
@@ -2473,11 +2479,13 @@ class Server {
         // The first read after one that failed is a short one: its answer, even an empty one, is what says the server is reached again.
         const pending = first;
         first = undefined;
-        if (pending) this.#reads.push({ reply: pending, woken: false, epoch: this.#epoch });
+        if (pending) this.#reads.push({ reply: pending, woken: false, epoch: this.#epoch, sent: performance.now(), after: this.#after });
         else if (this.#reads.length === 0) this.#send(conn, false);
-        const { reply, epoch } = this.#reads[0]!;
+        const { reply, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
         const r = await reply;
         this.#reads.shift();
+        this.#readAfter = readAfter;
+        this.#rtt = Math.min(this.#rtt, performance.now() - readSent);
         this.reading = true;
         this.failed = undefined;
         // The library serving this connection is loaded once a read has run on it: whether it reads ahead is asked once,
@@ -2490,7 +2498,7 @@ class Server {
               // An answer for a connection since lost says nothing of the next.
               if (this.#ahead !== asked) return;
               this.#aheadOn = a.rows[0]?.[0] === "on";
-              this.#rtt = performance.now() - sent;
+              this.#rtt = Math.min(this.#rtt, performance.now() - sent);
             },
             () => {},
           );
@@ -2541,12 +2549,17 @@ class Server {
    * whatever else the connection runs (a type lookup) until a publication or its wait ends it.
    */
   #window(): number {
-    const perTrip = (this.#published / this.#span()) * this.#rtt;
+    const perTrip = (this.#published / this.#span()) * this.#trip();
     return perTrip <= 1 ? 1 : Math.min(READ_AHEAD, 1 + Math.ceil(perTrip));
   }
 
   #span(): number {
-    return Math.max(RATE_TRIPS * this.#rtt, RATE_MIN_MS);
+    return Math.max(RATE_TRIPS * this.#trip(), RATE_MIN_MS);
+  }
+
+  /** The round trip, or none until a statement has timed it. */
+  #trip(): number {
+    return Number.isFinite(this.#rtt) ? this.#rtt : 0;
   }
 
   /** The reads in flight, and what was asked and counted of the connection they ran on, as a read that failed leaves them. */
@@ -2555,7 +2568,7 @@ class Server {
     this.#broughtLast = false;
     this.#ahead = undefined;
     this.#aheadOn = false;
-    this.#rtt = 0;
+    this.#rtt = Infinity;
     this.#published = 0;
   }
 
@@ -2578,7 +2591,7 @@ class Server {
     const reply = execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ahead ? -Math.min(ms, AHEAD_WAIT_MS) : ms), epoch, known], false, true);
     // Read in order by the loop, which may have stopped: a reply never read must not throw unhandled.
     reply.catch(() => {});
-    this.#reads.push({ reply, woken: this.#woken, epoch });
+    this.#reads.push({ reply, woken: this.#woken, epoch, sent: performance.now(), after: this.#after });
   }
 
   /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
@@ -2758,6 +2771,13 @@ class Server {
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#stream?.close();
+    // The server has taken the acknowledgement of the read running there, the oldest in flight, and of none queued behind
+    // it, which the closed connection drops. What the listener applied since reaches it only with another read: else it
+    // stays in shared memory for the channel's lease. Never waited for, as the client may be ending.
+    if (BigInt(this.#after) > BigInt(this.#reads[0]?.after ?? this.#readAfter)) {
+      this.#readAfter = this.#after;
+      void execute(this.#link.sql, "select 1 from kyber.next($1, $2, 0, $3)", [this.channel, this.#after, this.#epoch]).catch(() => {});
+    }
     const conn = this.#conn;
     this.#conn = undefined;
     // Its kyber.next waits up to five seconds: the connection is closed under it.
