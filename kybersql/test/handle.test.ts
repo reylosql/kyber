@@ -103,7 +103,7 @@ describe("a live query's handle", { skip }, () => {
     const gate = new Promise<void>((resolve) => (open = resolve));
     const listener = "from pg_stat_activity where application_name = 'kybersql live' and datname = current_database()";
     try {
-      // Its connection ends under a read, as a lost one does: ended only while a read runs there, in the one statement, since a read answered a moment before would leave the listener nothing to fail. From then the listener stops before its next read, which it sends 200 ms after a read fails, so the time it has no connection lasts as long as the test holds it.
+      // Its connection ends under a read, as a lost one does: only while a kyber.next runs there, in the one statement that looks for it. The listener also asks there once whether the server reads ahead, and a read can return between a look and an end: either would leave it nothing to fail. From then the listener stops before its next read, which it sends 200 ms after a read fails, so the time it has no connection lasts as long as the test holds it.
       for (const until = Date.now() + 10_000; (await db.query(`select pg_terminate_backend(pid) ${listener} and state = 'active' and query like '%kyber.next(%'`)).length === 0 && Date.now() < until; ) await sleep(20);
       faults.listen = () => gate;
       for (const until = Date.now() + 20_000; live.status === "live" && Date.now() < until; ) await sleep(20);
