@@ -382,6 +382,7 @@ typedef struct KyberDb
 	uint64		delta_checks;	/* runs that held a built result against a real one */
 	uint64		delta_mismatches;	/* of them, found to differ with no commit to explain it */
 	uint64		delta_revalidations;	/* runs a cache invalidation cost queries on the path: a classification made stale, a catalog change on its way through decoding, a probe, run or check it met */
+	uint64		classifications;	/* statements' plans classified for the delta path (kyber_delta_classify) */
 	uint64		recycles;		/* workers that ended to give back what Postgres keeps for a process's life (recycle_if_due) */
 	TimestampTz recycled_at;	/* when the last did; 0 for never */
 	uint64		probation_passes;	/* changes on probation that a run's result agreed with */
@@ -410,7 +411,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 11
+#define KYBER_SHARED_VERSION 12
 
 typedef struct KyberShared
 {
@@ -740,6 +741,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_checks = 0;
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
+	db->classifications = 0;
 	db->recycles = 0;
 	db->recycled_at = 0;
 	db->probation_passes = 0;
@@ -2285,11 +2287,11 @@ kyber_server(PG_FUNCTION_ARGS)
 	worker_pid = copy.pid;
 	recycles = db ? copy.recycles : 0;
 	recycled_at = db ? copy.recycled_at : 0;
-	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"gap_waits\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
+	appendStringInfo(&s, "{\"preloaded\":%s,\"enabled\":%s,\"standby\":%s,\"worker\":%d,\"epoch\":" UINT64_FORMAT ",\"queries\":%d,\"subscriptions\":%d,\"reruns\":" UINT64_FORMAT ",\"parallel_runs\":" UINT64_FORMAT ",\"families\":" UINT64_FORMAT ",\"family_queries\":" UINT64_FORMAT ",\"family_probes\":" UINT64_FORMAT ",\"family_probe_queries\":" UINT64_FORMAT ",\"plans\":%d,\"deltas\":" UINT64_FORMAT ",\"delta_queries\":%d,\"delta_breaks\":" UINT64_FORMAT ",\"delta_rests\":" UINT64_FORMAT ",\"delta_returns\":" UINT64_FORMAT ",\"delta_checks\":" UINT64_FORMAT ",\"delta_mismatches\":" UINT64_FORMAT ",\"delta_revalidations\":" UINT64_FORMAT ",\"classifications\":" UINT64_FORMAT ",\"probes\":" UINT64_FORMAT ",\"maintained\":" UINT64_FORMAT ",\"folds\":" UINT64_FORMAT ",\"member_seeds\":" UINT64_FORMAT ",\"whole_folds\":" UINT64_FORMAT ",\"probe_ms\":%.3f,\"probe_wait_ms\":%.3f,\"run_ms\":%.3f,\"run_wait_ms\":%.3f,\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT ",\"off_path\":%d,\"scrubs\":" UINT64_FORMAT ",\"batches\":" UINT64_FORMAT ",\"turns\":" UINT64_FORMAT ",\"pass_gap_ms\":%d,\"gap_waits\":" UINT64_FORMAT ",\"checks\":" UINT64_FORMAT ",\"coarse\":%d,\"memory\":" UINT64_FORMAT ",\"max_memory\":" UINT64_FORMAT ",\"decoding\":" UINT64_FORMAT ",\"processed\":\"%X/%X\",\"undelivered_bytes\":" UINT64_FORMAT ",\"request_bytes\":" UINT64_FORMAT ",\"evictions\":" UINT64_FORMAT ",\"conflicts\":" UINT64_FORMAT ",\"replay_waits\":" UINT64_FORMAT ",\"replay_misses\":" UINT64_FORMAT,
 					 kyber_preloaded ? "true" : "false",
 					 kyber_worker_enabled ? "true" : "false", RecoveryInProgress() ? "true" : "false",
 					 (int) copy.pid, copy.epoch, copy.nqueries, copy.nsubs, copy.reruns, copy.parallel_runs, copy.families, copy.family_queries, copy.family_probes, copy.family_probe_queries, copy.nplans,
-					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations,
+					 copy.deltas, copy.ndelta, copy.delta_breaks, copy.delta_rests, copy.delta_returns, copy.delta_checks, copy.delta_mismatches, copy.delta_revalidations, copy.classifications,
 					 copy.probes, copy.maintained, copy.folds, copy.member_seeds, copy.whole_folds, copy.probe_ms, copy.probe_wait_ms, copy.run_ms, copy.run_wait_ms, copy.probation_passes, copy.probation_failures, (int) copy.noff_path, copy.scrubs, copy.batches, copy.turns, (int) copy.pass_gap_ms, copy.gap_waits,
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
@@ -2589,6 +2591,10 @@ typedef struct KeptPlan
 	char	   *key;
 	int			keylen;
 	uint64		hash;
+	int			statement_len;	/* how much of the key names its statement, role and settings, before the types */
+	uint64		statement_hash;	/* that part's hash, for a query that has run nothing yet (adopt_kept) */
+	int			nptypes;		/* the parameters' types its key ends with */
+	Oid		   *ptypes;
 	SPIPlanPtr	plan;			/* NULL until a run makes it */
 	SPIPlanPtr	wide;			/* the same, planned as a client's would be, in parallel where that pays: NULL until a run alone asks (prepare_wide_plan) */
 	uint64		verified;		/* the invalidations counted when a fresh parse last inferred its types; 0 for never */
@@ -2597,6 +2603,7 @@ typedef struct KeptPlan
 	int			nrelations;
 	Oid		   *relations;		/* the tables a fresh parse's plan depended on, for rerun_blocked */
 	DeltaPlan  *delta;			/* what its plan says of the delta path; NULL for a statement that stays on reruns */
+	uint64		refused;		/* the invalidations counted as the run began whose classification of `plan` refused it the path, which holds until one since can change that (refusal_holds); 0 for none */
 	List	   *delta_batch;	/* the queries on it this batch can apply changes to, not yet computed */
 	bool		any_identity;	/* its key leaves out the values of placeholder settings */
 	bool		folds;			/* its statement reaches a function the planner may fold into the plan (statement_folds), as of its last fresh parse */
@@ -4006,6 +4013,7 @@ static uint64 delta_returns = 0;
 static uint64 delta_checks = 0;
 static uint64 delta_mismatches = 0;
 static uint64 delta_revalidations = 0;
+static uint64 classifications = 0;
 static uint64 probation_passes = 0;
 static uint64 probation_failures = 0;
 static uint64 kept_results = 0;	/* results runs kept: tells a turn that ran from one that failed or waited */
@@ -4017,6 +4025,7 @@ static dlist_head check_queue = DLIST_STATIC_INIT(check_queue);
 static dlist_head scrub_rounds = DLIST_STATIC_INIT(scrub_rounds);
 static List *suspects = NIL;
 static HTAB *kept_plans = NULL;
+static HTAB *kept_statements = NULL;	/* the same plans, by the hash of their statement, role and settings alone */
 static int32 ncoarse = 0;
 static bool coarse_changed = false;
 static TimestampTz coarse_reported = 0;
@@ -4512,6 +4521,17 @@ free_delta_plan(DeltaPlan *p)
 	kyber_delta_free(p);
 }
 
+/* What a plan says of the delta path (kyber_delta_classify), counted: each opens the tables it classifies by and their indexes, which a refusal held saves (refusal_holds). */
+static DeltaPlan *
+classify_plan(SPIPlanPtr plan, MemoryContext parent)
+{
+	classifications++;
+	return kyber_delta_classify(plan, parent);
+}
+
+static bool refusal_holds(KeptPlan *k, SPIPlanPtr plan);
+static void note_refused(KeptPlan *k, SPIPlanPtr plan, uint64 stamp);
+
 /*
  * kyber.max_worker_memory at -1, its default: a sixteenth of the memory the server may use, at least 16 MB, the share the docs gave operators to set by hand. That memory is the machine's, or less where a cgroup limits it, a container's or a systemd unit's: on Linux, the lowest memory.max (version 2) or memory.limit_in_bytes (version 1) from this process's cgroup up to the root, as the JVM and Go's runtime read their limits. Read when the worker starts and at each reload, so a container resized while it runs takes effect at the next.
  */
@@ -4929,17 +4949,25 @@ release_kept(LiveQuery *q)
 		if (b->plans == NIL)
 			hash_search(kept_plans, &k->hash, HASH_REMOVE, NULL);
 	}
+	b = hash_search(kept_statements, &k->statement_hash, HASH_FIND, NULL);
+	if (b)
+	{
+		b->plans = list_delete_ptr(b->plans, k);
+		if (b->plans == NIL)
+			hash_search(kept_statements, &k->statement_hash, HASH_REMOVE, NULL);
+	}
 	if (k->relations)
 		pfree(k->relations);
 	if (k->calls)
 		pfree(k->calls);
+	pfree(k->ptypes);
 	pfree(k->key);
 	pfree(k);
 }
 
-/* What identifies a kept plan. With `any_identity`, a placeholder setting counts by its name; returns whether one did. */
+/* What identifies a kept plan's statement: its role, text and settings. With `any_identity`, a placeholder setting counts by its name; returns whether one did. */
 static bool
-kept_key(StringInfo key, LiveQuery *q, int n, Oid *types, bool any_identity)
+statement_key(StringInfo key, LiveQuery *q, bool any_identity)
 {
 	bool		left_out = false;
 	int			i;
@@ -4958,10 +4986,18 @@ kept_key(StringInfo key, LiveQuery *q, int n, Oid *types, bool any_identity)
 		else
 			key_part(key, q->settings[i + 1]);
 	}
+	return left_out;
+}
+
+/* What identifies a kept plan: its statement's key (statement_key), then the parameters' types. */
+static void
+types_key(StringInfo key, int n, Oid *types)
+{
+	int			i;
+
 	appendStringInfo(key, "%d;", n);
 	for (i = 0; i < n; i++)
 		appendStringInfo(key, "%u;", types[i]);
-	return left_out;
 }
 
 /*
@@ -4979,15 +5015,18 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 	MemoryContext old;
 	bool		any_identity;
 	bool		folds = statement_folds(plan);
+	int			statement_len;
 
 	initStringInfo(&key);
-	any_identity = kept_key(&key, q, n, types, true);
+	any_identity = statement_key(&key, q, true);
 	if (any_identity && folds)
 	{
 		any_identity = false;
 		resetStringInfo(&key);
-		(void) kept_key(&key, q, n, types, false);
+		(void) statement_key(&key, q, false);
 	}
+	statement_len = key.len;
+	types_key(&key, n, types);
 	if (q->kept && q->kept->keylen == key.len && memcmp(q->kept->key, key.data, key.len) == 0)
 	{
 		q->kept->folds = folds;
@@ -5021,9 +5060,18 @@ keep_types(LiveQuery *q, int n, Oid *types, SPIPlanPtr plan)
 		memcpy(k->key, key.data, key.len);
 		k->keylen = key.len;
 		k->hash = hash;
+		k->statement_len = statement_len;
+		k->statement_hash = hash_bytes_extended((const unsigned char *) key.data, statement_len, 0);
+		k->nptypes = n;
+		k->ptypes = MemoryContextAlloc(worker_cxt, sizeof(Oid) * Max(n, 1));
+		memcpy(k->ptypes, types, sizeof(Oid) * n);
 		k->any_identity = any_identity;
 		nkept++;
 		old = MemoryContextSwitchTo(worker_cxt);
+		b->plans = lappend(b->plans, k);
+		b = hash_search(kept_statements, &k->statement_hash, HASH_ENTER, &found);
+		if (!found)
+			b->plans = NIL;
 		b->plans = lappend(b->plans, k);
 		MemoryContextSwitchTo(old);
 	}
@@ -7576,6 +7624,8 @@ typedef struct RowsDest
 	DeltaPlan  *candidate;		/* the kept plan's, which serves if it is current for the plan that runs */
 	DeltaPlan  *seed;			/* the classification each row is seeded for; NULL for none */
 	SPIPlanPtr	plan;			/* the plan that runs, to classify once it has been made current */
+	KeptPlan   *kept;			/* the kept plan `plan` is, whose refusal it may hold (refusal_holds); NULL for a fresh parse */
+	uint64		seen;			/* the invalidations counted as the run began, which stamp a refusal */
 	bool		classified;		/* seed was made here, in the run's memory */
 #ifdef KYBER_FAULTS
 	bool		fault;			/* a probe's: a build for tests builds a value wrong (kyber.delta_faults) */
@@ -7706,15 +7756,17 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 	}
 	r->colnames = d->colnames;
 	r->coltypes = d->coltypes;
-	/* The executor starts the receiver once the plan cache has made the plan current: its query tree is the one that runs. */
-	if (d->want_seed && d->seed == NULL)
+	/* The executor starts the receiver once the plan cache has made the plan current: its query tree is the one that runs. A refusal held is asked first, for a kept plan's last classification that is no longer current is one a refusal followed. */
+	if (d->want_seed && d->seed == NULL && !refusal_holds(d->kept, d->plan))
 	{
 		if (d->candidate && kyber_delta_current(d->candidate, d->plan))
 			d->seed = d->candidate;
 		else
 		{
-			d->seed = kyber_delta_classify(d->plan, d->keep);
+			d->seed = classify_plan(d->plan, d->keep);
 			d->classified = d->seed != NULL;
+			if (d->seed == NULL)
+				note_refused(d->kept, d->plan, d->seen);
 		}
 	}
 	d->nsort = d->seed ? kyber_delta_nsort(d->seed) : 0;
@@ -8321,6 +8373,37 @@ kept_verified(KeptPlan *k)
 		return false;
 	k->verified = now;
 	return true;
+}
+
+/*
+ * Whether a kept plan's last classification, which refused it the delta path (a unique key's lookup, a volatile function, a shape the path does not take), still says so, so that a run of it need not classify it again: each classification opens the tables it reads and their indexes, which for a cheap statement on runs was a third of what its run took. A classification is a function of the plan cache's analysis of the statement, of the catalog as the query's role reads it (a table's indexes and the NOT NULL of their columns, its replica identity, policies, triggers, partitions and persistence, a function's body or volatility, a type, an operator's class) and of settings. The kept plan fixes the role and the subscriber's settings (kept_key); every change to the rest comes with a message this process counts: the plan cache parses again only for one, a role's or a database's settings and a reload are counted as one (sweep_catalog_changes), and the relation, function, type and operator caches all count theirs (count_invalidation). So a refusal holds while every message since the count its run read as it began names nothing (SINCE_NOTHING): one taken in after that, during the classification itself among them, forgets it. One that names any relation forgets it too, not only one of the statement's: a classification reads tables its statement names nowhere, inside a function it inlines, and another classification costs less than working out which. A refusal held past its time costs no result anything, since its queries run, and a run is always right: only the path waits for the next classification.
+ *
+ * A kept plan whose classification on the path the catalog has since made stale (kyber_delta_current) keeps it while its runs refuse the path: the refusal is asked first, so that neither is worked out again. A classification on the path clears the refusal (delta_after_run).
+ */
+static bool
+refusal_holds(KeptPlan *k, SPIPlanPtr plan)
+{
+	List	   *sources;
+
+	if (k == NULL || k->refused == 0 || plan == NULL || plan != k->plan)
+		return false;
+	sources = SPI_plan_get_plan_sources(plan);
+	/* A plan the plan cache is to analyze again took in a message since, or had its caches emptied: classified again, it costs one call. */
+	if (invalidated_since(k->refused) != SINCE_NOTHING || list_length(sources) != 1 || !((CachedPlanSource *) linitial(sources))->is_valid)
+	{
+		k->refused = 0;
+		return false;
+	}
+	k->refused = invalidations;
+	return true;
+}
+
+/* A classification of a kept plan refused it the path, as of the count its run read as it began: a fresh parse's refusal is its own, and keeps nothing. */
+static void
+note_refused(KeptPlan *k, SPIPlanPtr plan, uint64 stamp)
+{
+	if (k != NULL && plan != NULL && plan == k->plan)
+		k->refused = stamp;
 }
 
 #ifdef KYBER_FAULTS
@@ -9405,8 +9488,11 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 	}
 	if ((plan == k->plan && (k->delta == NULL || !kyber_delta_tie(k->delta, plan))) || (plan != k->plan && k->delta == NULL))
 	{
-		DeltaPlan  *fresh = off_the_path(q) ? NULL : kyber_delta_classify(plan, worker_cxt);
+		bool		classifies = !off_the_path(q) && !refusal_holds(k, plan);
+		DeltaPlan  *fresh = classifies ? classify_plan(plan, worker_cxt) : NULL;
 
+		if (classifies && fresh == NULL)
+			note_refused(k, plan, stamp);
 		/* A fresh parse's waits to be tied to the plan when one is made. */
 		if (fresh && plan != k->plan)
 			kyber_delta_untie(fresh);
@@ -9419,7 +9505,11 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 			free_delta_plan(k->delta);
 		k->delta = fresh;
 		if (fresh)
+		{
 			count_delta_plan(fresh);
+			/* A classification on the path is the plan's last: no refusal before it holds. */
+			k->refused = 0;
+		}
 	}
 	/* A run that classified the statement on its own marked that classification (note_probe_run): what it found holds for the kept plan's, which says the same. */
 	own = k->delta != NULL && seeded != k->delta;
@@ -10316,6 +10406,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			dest.max_bytes = (Size) q->max_bytes;
 			/* Each row is seeded for the delta path as it arrives, under the kept plan's classification while it is current, else under one made as the run starts. */
 			dest.plan = plan;
+			dest.kept = kept ? q->kept : NULL;
+			dest.seen = seen;
 			dest.want_seed = !in_delta_check && kyber_delta_path && !off_the_path(q) && !q->seeds_over && !(q->kept && q->kept->resting);
 			dest.candidate = q->kept ? q->kept->delta : NULL;
 			{
@@ -10323,7 +10415,8 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				CachedPlan *seed_cplan = NULL;
 				uint64		run_rows = 0;
 
-				if (dest.want_seed)
+				/* A kept plan its last classification refused, with nothing since that can change that, is neither classified nor made current for one: the receiver asks the same as the rows start (rows_startup). */
+				if (dest.want_seed && !refusal_holds(dest.kept, plan))
 				{
 					DeltaPlan  *cand = NULL;
 
@@ -10334,9 +10427,11 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 						cand = dest.candidate;
 					else
 					{
-						cand = kyber_delta_classify(plan, batch);
+						cand = classify_plan(plan, batch);
 						if (cand != NULL)
 							dest.classified = true;
+						else
+							note_refused(dest.kept, plan, seen);
 					}
 					if (cand != NULL)
 					{
@@ -10525,6 +10620,55 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 }
 
 /*
+ * A query that has not run takes the kept plan another query of its statement, role and settings holds, where that plan is still what a fresh parse would make (kept_verified), or, made by no run yet, where nothing has been counted since the fresh parse that inferred its types: its types are then the ones a fresh parse of this query would infer, which a parse infers from the statement and the catalog and never from a parameter's value, so its first run is the run its second would be, with no parse, classification or seed plan of its own. The fresh parse that inferred them watched their types (catalog_watches), for as long as the worker lives. A plan whose statement may fold a setting is left to the queries of that setting's value, and a query a fresh parse may refuse, for its count of parameters or a parameter that names the time, to the fresh parse that says. The run itself takes in invalidations and infers the types again first where the plan is no longer verified, as any kept run does.
+ */
+static void
+adopt_kept(LiveQuery *q)
+{
+	StringInfoData key;
+	uint64		hash;
+	PlanBucket *b;
+	ListCell   *lc;
+	KeptPlan   *k = NULL;
+	MemoryContext old;
+	int			i;
+
+	initStringInfo(&key);
+	(void) statement_key(&key, q, true);
+	hash = hash_bytes_extended((const unsigned char *) key.data, key.len, 0);
+	b = hash_search(kept_statements, &hash, HASH_FIND, NULL);
+	if (b != NULL)
+		foreach(lc, b->plans)
+		{
+			KeptPlan   *c = lfirst(lc);
+
+			/* A plan no run has made yet is verified only as of the fresh parse that inferred its types, with nothing counted since. */
+			if (c->statement_len == key.len && memcmp(c->key, key.data, key.len) == 0 && !c->folds && c->nptypes == q->nparams &&
+				(c->plan != NULL ? kept_verified(c) : c->verified == invalidations))
+			{
+				k = c;
+				break;
+			}
+		}
+	pfree(key.data);
+	if (k == NULL)
+		return;
+	/* Asked by the words alone: which types hold a date is a catalog read, which may raise outside a run. */
+	for (i = 0; i < k->nptypes; i++)
+		if (q->params[i] && kyber_value_names_clock(q->params[i]))
+			return;
+	old = MemoryContextSwitchTo(q->cxt);
+	if (q->ptypes)
+		pfree(q->ptypes);
+	q->nptypes = k->nptypes;
+	q->ptypes = palloc(sizeof(Oid) * Max(k->nptypes, 1));
+	memcpy(q->ptypes, k->ptypes, sizeof(Oid) * k->nptypes);
+	MemoryContextSwitchTo(old);
+	k->refs++;
+	q->kept = k;
+}
+
+/*
  * Runs one query: on its kept plan when it has one, else, or when the kept plan cannot say for
  * certain, from a fresh parse, so that every result and every error is the one a fresh parse gives.
  * Returns the result, or NULL with *error set.
@@ -10535,6 +10679,8 @@ run_kept_or_fresh(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorDa
 	bool		redo = false;
 	LiveResult *result;
 
+	if (q->kept == NULL)
+		adopt_kept(q);
 	if (q->kept)
 	{
 		result = run_attempt(q, batch, readset, error, true, &redo);
@@ -11753,6 +11899,49 @@ name_late(void)
 
 /* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
 static TimestampTz next_due = 0;
+
+/* The timer that ends the worker's wait at next_due (wait_latch); MAX_TIMEOUTS before it is registered. */
+static TimeoutId due_timeout = MAX_TIMEOUTS;
+
+/* The timer's handler, in its signal handler: the latch it is for is set before any handler runs (handle_sig_alarm). */
+static void
+due_wake(void)
+{
+}
+
+/*
+ * The worker's wait for its latch, `ms` at most, and until `due` too (0 for none), the soonest a query its share put off
+ * may run. WaitLatch counts whole milliseconds: a query put off by 135 µs, after a run of 15 µs at 10 percent, waited at
+ * least 1 ms in them, rounded up, seven times what its share asks, and a commit that landed meanwhile was shown that late.
+ * A timer ends the wait at `due` instead, to the microsecond setitimer takes: its signal sets the latch. The wait in whole
+ * milliseconds stays as a backstop. Sleeping out what is left under a millisecond (pg_usleep) would hold off every commit
+ * that sets the latch meanwhile, every other query's run and every signal with it, and nothing but its time could end it:
+ * with the timer the wait is ended as soon by a commit, a request, a reload, a shutdown or the postmaster's death. The timer
+ * is disarmed after the wait, but from Postgres 14 a disarmed timer's signal still comes, at `due`, and is ignored: after a
+ * wait a commit ended, it comes in the middle of whatever the worker does then. It sets the latch, which sends the next
+ * wait round once more, at about the time the query put off is due anyway, and it ends a pg_usleep early, as any of the
+ * signals a backend takes does: the worker's sleeps that must last their whole time loop until it has passed
+ * (fault_pause, the probe's pause).
+ */
+static void
+wait_latch(long ms, TimestampTz due)
+{
+	bool		timed = false;
+
+	if (due != 0 && due_timeout != MAX_TIMEOUTS)
+	{
+		if (due <= GetCurrentTimestamp())
+			ms = 0;
+		else
+		{
+			enable_timeout_at(due_timeout, due);
+			timed = true;
+		}
+	}
+	(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, ms, PG_WAIT_EXTENSION);
+	if (timed)
+		disable_timeout(due_timeout, false);
+}
 
 /* Whether a dirty query's time has not come. */
 static bool
@@ -14658,6 +14847,8 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 			dest.keep = results;
 			dest.row = row_cxt;
 			dest.plan = k->plan;
+			dest.kept = k;
+			dest.seen = seen;
 			dest.want_seed = kyber_delta_path && !k->resting && (k->delta == NULL || kyber_delta_extra_ncols(k->delta) == 0);
 			dest.candidate = k->delta;
 			qd = CreateQueryDesc(stmt, ps->query_string, GetActiveSnapshot(), InvalidSnapshot, &dest.pub, params, NULL, 0);
@@ -15848,11 +16039,15 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch, boo
 		{
 			static int	pauses = 0;
 			char		activity[64];
+			TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), kyber_probe_pause);
+			long		left;
 
 			snprintf(activity, sizeof(activity), "kyber.probe_pause %d", ++pauses);
 			pgstat_report_activity(STATE_RUNNING, activity);
 			pgstat_report_wait_start(WAIT_EVENT_PG_SLEEP);
-			pg_usleep(kyber_probe_pause * 1000L);
+			/* For its whole time, as fault_pause's: pg_usleep returns early at any signal, the timer of a wait a commit ended among them (wait_latch). */
+			while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
+				pg_usleep(left * 1000L);
 			pgstat_report_wait_end();
 		}
 		/* A query this probe was to work out left the path earlier in the batch, as a run that keeps no seed leaves it, and the probe gives way. */
@@ -18405,6 +18600,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			if (k->delta)
 				free_delta_plan(k->delta);
 			k->delta = NULL;
+			k->refused = 0;
 		}
 	}
 	hash_seq_init(&seq, queries);
@@ -18721,6 +18917,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->delta_checks = delta_checks;
 	my_db->delta_mismatches = delta_mismatches;
 	my_db->delta_revalidations = delta_revalidations;
+	my_db->classifications = classifications;
 	my_db->probation_passes = probation_passes;
 	my_db->scrubs = scrubs;
 	my_db->batches = batch_number;
@@ -19292,6 +19489,7 @@ kyber_worker_main(Datum arg)
 	forget_login_settings();
 	RegisterTimeout(USER_TIMEOUT, rerun_overran);
 	check_look_timeout = RegisterTimeout(USER_TIMEOUT, check_look);
+	due_timeout = RegisterTimeout(USER_TIMEOUT, due_wake);
 	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
 	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
 #if PG_VERSION_NUM >= 170000
@@ -19337,6 +19535,7 @@ kyber_worker_main(Datum arg)
 	statements = hash_create("kyber worker statements", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.entrysize = sizeof(PlanBucket);
 	kept_plans = hash_create("kyber worker kept plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	kept_statements = hash_create("kyber worker kept statements", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(uint64);
 	ctl.entrysize = sizeof(uint64);
 	catalog_watches = hash_create("kyber worker catalog watches", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -19572,7 +19771,7 @@ kyber_worker_main(Datum arg)
 				ConditionVariableCancelSleep();
 				continue;
 			}
-			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+			wait_latch(wait, next_due);
 			ResetLatch(MyLatch);
 			ConditionVariableCancelSleep();
 			continue;
@@ -19620,7 +19819,7 @@ kyber_worker_main(Datum arg)
 			}
 			else
 				finishing_ms = 1;
-			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, wait, PG_WAIT_EXTENSION);
+			wait_latch(wait, next_due);
 		}
 		ResetLatch(MyLatch);
 #if PG_VERSION_NUM >= 160000
