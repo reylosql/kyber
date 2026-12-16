@@ -15,7 +15,13 @@ export type CardIconName =
   | 'neon'
   | 'drizzle'
   | 'ivm'
-  | 'postgres';
+  | 'postgres'
+  | 'chat'
+  | 'chart'
+  | 'cursor'
+  | 'protocol'
+  | 'code'
+  | 'globe';
 
 function CardIcon({ name }: { name: CardIconName }) {
   return (
@@ -80,6 +86,32 @@ function CardIcon({ name }: { name: CardIconName }) {
         <svg viewBox="0 0 24 24" className="is-stroke">
           <path d="M4 6h5l3 6-3 6H4l3-6Z" />
           <path d="M13 6h5l3 6-3 6h-5l3-6Z" />
+        </svg>
+      ) : name === 'chat' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <path d="M5 6.5h14a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3v-3H5A1.5 1.5 0 0 1 3.5 16V8A1.5 1.5 0 0 1 5 6.5Z" />
+        </svg>
+      ) : name === 'chart' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <path d="M4 19h16" />
+          <path d="M7 16v-5M12 16V7M17 16v-8" />
+        </svg>
+      ) : name === 'cursor' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <path d="m5 4 6.5 16 2.3-6.2L20 11.5Z" />
+        </svg>
+      ) : name === 'protocol' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <path d="M4 8h13m0 0-3-3m3 3-3 3M20 16H7m0 0 3-3m-3 3 3 3" />
+        </svg>
+      ) : name === 'code' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <path d="m8 8-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12" />
+        </svg>
+      ) : name === 'globe' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M3.5 12h17M12 3.5c2.6 2.5 4 5.4 4 8.5s-1.4 6-4 8.5c-2.6-2.5-4-5.4-4-8.5s1.4-6 4-8.5Z" />
         </svg>
       ) : (
         <svg viewBox="0 0 24 24" className="is-stroke">

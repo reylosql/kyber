@@ -19,25 +19,40 @@ export type DocPageDef = {
 };
 
 export const DOC_PAGES: readonly DocPageDef[] = [
-  // Core (unlabeled top group)
-  { slug: '', href: '/docs', title: 'Quickstart', breadcrumbs: ['Docs'] },
-  { slug: 'live-queries', href: '/docs/live-queries', title: 'Live queries', breadcrumbs: ['Docs'] },
-  { slug: 'identities', href: '/docs/identities', title: 'Identities & RLS', breadcrumbs: ['Docs'] },
-  { slug: 'replicas', href: '/docs/replicas', title: 'Read replicas', breadcrumbs: ['Docs'] },
-  { slug: 'scaling', href: '/docs/scaling', title: 'Scaling & fan-out', breadcrumbs: ['Docs'] },
-  { slug: 'ephemeral-state', href: '/docs/ephemeral-state', title: 'Ephemeral state', breadcrumbs: ['Docs'] },
-  { slug: 'recipes', href: '/docs/recipes', title: 'Recipes', breadcrumbs: ['Docs'] },
+  // Flat Zod-style top-level sidebar (no "Reference" group) with 4 collapsible sections:
+  // Recipes, Clients, Deployment, Comparison.
+  { slug: '', href: '/docs', title: 'Quickstart', breadcrumbs: ['Docs', 'Quickstart'] },
+  { slug: 'live-queries', href: '/docs/live-queries', title: 'Live queries', breadcrumbs: ['Docs', 'Live queries'] },
+  { slug: 'identities', href: '/docs/identities', title: 'Identities & RLS', breadcrumbs: ['Docs', 'Identities & RLS'] },
+  { slug: 'replicas', href: '/docs/replicas', title: 'Read replicas', breadcrumbs: ['Docs', 'Read replicas'] },
+  { slug: 'scaling', href: '/docs/scaling', title: 'Scaling & fan-out', breadcrumbs: ['Docs', 'Scaling & fan-out'] },
+  { slug: 'ephemeral-state', href: '/docs/ephemeral-state', title: 'Ephemeral state', breadcrumbs: ['Docs', 'Ephemeral state'] },
 
-  // Deployment (auto-expanding section in the core group, matching Reylo)
-  { slug: 'deploy', href: '/docs/deploy', title: 'Deployment', breadcrumbs: ['Docs'] },
+  // Recipes (auto-expanding section)
+  { slug: 'recipes', href: '/docs/recipes', title: 'Recipes', breadcrumbs: ['Docs', 'Recipes'] },
+  { slug: 'recipes-feeds-chat', href: '/docs/recipes/feeds-chat', title: 'Feeds & chat', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
+  { slug: 'recipes-dashboards', href: '/docs/recipes/dashboards', title: 'Dashboards & aggregates', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
+  { slug: 'recipes-presence', href: '/docs/recipes/presence', title: 'Presence & live cursors', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
+
+  // Clients (auto-expanding section: SQL protocol + first-class language guides)
+  { slug: 'clients', href: '/docs/clients', title: 'Clients', breadcrumbs: ['Docs', 'Clients'] },
+  { slug: 'clients-protocol', href: '/docs/clients/protocol', title: 'SQL protocol', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-typescript', href: '/docs/clients/typescript', title: 'TypeScript (kybersql)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-python', href: '/docs/clients/python', title: 'Python (psycopg)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-go', href: '/docs/clients/go', title: 'Go (pgx)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-rust', href: '/docs/clients/rust', title: 'Rust (tokio-postgres)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-more', href: '/docs/clients/more', title: 'More languages', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+
+  // Deployment (auto-expanding section)
+  { slug: 'deploy', href: '/docs/deploy', title: 'Deployment', breadcrumbs: ['Docs', 'Deployment'] },
   { slug: 'deploy-docker', href: '/docs/deploy/docker', title: 'Docker', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
   { slug: 'deploy-linux', href: '/docs/deploy/linux', title: 'Linux & VPS', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
   { slug: 'deploy-kubernetes', href: '/docs/deploy/kubernetes', title: 'Kubernetes', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
   { slug: 'deploy-platforms', href: '/docs/deploy/platforms', title: 'Cloud platforms', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
   { slug: 'deploy-production', href: '/docs/deploy/production', title: 'Production', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
 
-  // Comparison (auto-expanding section in the core group, matching Reylo)
-  { slug: 'compare', href: '/docs/compare', title: 'Comparison', breadcrumbs: ['Docs'] },
+  // Comparison (auto-expanding section)
+  { slug: 'compare', href: '/docs/compare', title: 'Comparison', breadcrumbs: ['Docs', 'Comparison'] },
   { slug: 'compare-supabase', href: '/docs/compare/supabase', title: 'Supabase Realtime', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-electric', href: '/docs/compare/electric', title: 'Electric', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-zero', href: '/docs/compare/zero', title: 'Zero', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
@@ -47,12 +62,8 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'compare-ivm', href: '/docs/compare/ivm', title: 'Materialize & Feldera', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-listen-notify', href: '/docs/compare/listen-notify', title: 'LISTEN/NOTIFY & Polling', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
 
-  // Reference
-  { slug: 'driver', href: '/docs/driver', title: 'TypeScript driver', breadcrumbs: ['Docs', 'Reference'], group: 'Reference' },
-  { slug: 'clients', href: '/docs/clients', title: 'Other languages', breadcrumbs: ['Docs', 'Reference'], group: 'Reference' },
-  { slug: 'protocol', href: '/docs/protocol', title: 'Protocol', breadcrumbs: ['Docs', 'Reference'], group: 'Reference' },
-  { slug: 'how-it-works', href: '/docs/how-it-works', title: 'How it works', breadcrumbs: ['Docs', 'Reference'], group: 'Reference' },
-  { slug: 'faq', href: '/docs/faq', title: 'FAQ', breadcrumbs: ['Docs', 'Reference'], group: 'Reference' },
+  { slug: 'how-it-works', href: '/docs/how-it-works', title: 'How it works', breadcrumbs: ['Docs', 'How it works'] },
+  { slug: 'faq', href: '/docs/faq', title: 'FAQ', breadcrumbs: ['Docs', 'FAQ'] },
 ];
 
 const BY_SLUG = new Map(DOC_PAGES.map((p) => [p.slug, p]));

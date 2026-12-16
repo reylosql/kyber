@@ -365,6 +365,280 @@ html #nd-page .prose td:first-child code {
     0 0 26px -6px rgb(153 51 255 / 0.6);
 }
 
+/* ── Blueprint Rails docs chrome (Option A: direct sibling of kybersql.com homepage) ── */
+.kyber-docs-topbar {
+  display: none;
+}
+
+@media (min-width: 64rem) {
+  .kyber-docs-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: block;
+    height: 3.5rem;
+    border-bottom: 1px solid var(--color-fd-border);
+    background: color-mix(in oklab, var(--color-fd-background) 86%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .kyber-docs-topbar-inner {
+    position: relative;
+    max-width: calc(var(--fd-sidebar-width, 268px) + var(--dk-column, 42rem) + 4rem + var(--fd-toc-width, 240px));
+    height: 100%;
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+  }
+
+  /* Precision 11px '+' drafting crosshairs centered on the outer rail intersections */
+  .kyber-docs-topbar-inner::before,
+  .kyber-docs-topbar-inner::after {
+    content: '';
+    position: absolute;
+    bottom: -6px;
+    width: 11px;
+    height: 11px;
+    pointer-events: none;
+    z-index: 41;
+    background:
+      linear-gradient(var(--color-fd-muted-foreground), var(--color-fd-muted-foreground)) center / 11px 1px no-repeat,
+      linear-gradient(var(--color-fd-muted-foreground), var(--color-fd-muted-foreground)) center / 1px 11px no-repeat;
+    opacity: 0.58;
+  }
+
+  .kyber-docs-topbar-inner::before {
+    left: -6px;
+  }
+
+  .kyber-docs-topbar-inner::after {
+    right: -6px;
+  }
+
+  .kyber-docs-topbar .kyber-brand-wordmark {
+    height: 1.3125rem;
+  }
+
+  .kyber-docs-topnav {
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+    font-size: 0.84375rem;
+    line-height: 1;
+  }
+
+  .kyber-docs-topnav a {
+    color: var(--color-fd-muted-foreground);
+    text-decoration: none;
+    transition: color 120ms;
+  }
+
+  .kyber-docs-topnav a:hover,
+  .kyber-docs-topnav a[aria-current='page'] {
+    color: var(--color-fd-headings);
+  }
+
+  .kyber-docs-topbar-right {
+    margin-inline-start: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+  }
+
+  .kyber-docs-search {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    height: 2rem;
+    min-width: 13rem;
+    padding: 0 0.5rem 0 0.6875rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--color-fd-border);
+    background: var(--color-fd-card);
+    color: var(--color-fd-muted-foreground);
+    font-size: 0.8125rem;
+    cursor: pointer;
+    transition: border-color 120ms, color 120ms;
+  }
+
+  .kyber-docs-search:hover {
+    border-color: color-mix(in oklab, var(--color-fd-primary) 45%, var(--color-fd-border));
+    color: var(--color-fd-foreground);
+  }
+
+  .kyber-docs-search kbd {
+    margin-inline-start: auto;
+    display: inline-flex;
+    gap: 0.125rem;
+    font-family: var(--font-code);
+    font-size: 0.6875rem;
+    line-height: 1;
+    padding: 0.1875rem 0.375rem;
+    border-radius: 0.25rem;
+    border: 1px solid var(--color-fd-border);
+    background: var(--color-fd-background);
+    color: var(--color-fd-muted-foreground);
+  }
+
+  .kyber-docs-star {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    height: 2rem;
+    padding: 0 0.75rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-fd-border);
+    background: transparent;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1;
+    color: var(--color-fd-headings);
+    text-decoration: none;
+    transition: border-color 120ms, background-color 120ms;
+  }
+
+  .kyber-docs-star:hover {
+    border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+    background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+  }
+
+  .kyber-docs-star svg {
+    flex: none;
+    transform: translateY(-0.5px);
+  }
+
+  /* Continuous Blueprint vertical rails framing sidebar | main | TOC */
+  .kyber-docs-bp #nd-docs-layout[data-dk-pages] {
+    --fd-docs-row-1: 3.5rem;
+  }
+
+  .kyber-docs-bp #dk-page-list {
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding: 0 0.875rem;
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-pages-scroll {
+    padding-block-start: 1.5rem;
+  }
+
+  /* Top bar owns brand, search, GitHub, and theme toggle on desktop */
+  .kyber-docs-bp #dk-page-list .dk-pages-brand,
+  .kyber-docs-bp #dk-page-list .dk-search-field {
+    display: none;
+  }
+}
+
+/* Luminous purple Kyber Open Loop mark across both desktop topbar and mobile TopRow */
+.kyber-docs-bp .kyber-mark-light {
+  fill: #7c3aed;
+}
+
+.dark .kyber-docs-bp .kyber-mark-dark {
+  fill: #b466ff;
+  filter: drop-shadow(0 0 7px rgb(168 85 247 / 0.55));
+}
+
+@media (min-width: 73.5rem) {
+  .kyber-docs-bp #dk-page-list .dk-pages-foot {
+    display: none;
+  }
+
+  .kyber-docs-bp #nd-docs-layout[data-dk-pages] #nd-toc {
+    width: var(--fd-toc-width);
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding-top: 1.5rem;
+    padding-inline: 1.125rem;
+    position: sticky;
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > .overflow-auto {
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > .dk-toc-star {
+    flex-shrink: 0;
+  }
+}
+
+/* ── Blueprint page header band: whisper 64px drafting grid + purple plasma wash ── */
+.kyber-docs-bp #nd-page {
+  position: relative;
+}
+
+.kyber-docs-bp #nd-page::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11.5rem;
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-position: -1px -1px;
+  mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  -webkit-mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.kyber-docs-bp #nd-page::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11.5rem;
+  background: radial-gradient(ellipse 52% 85% at 18% 0%, rgb(124 58 237 / 0.08), transparent 72%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark .kyber-docs-bp #nd-page::after {
+  background: radial-gradient(ellipse 52% 85% at 18% 0%, rgb(153 51 255 / 0.14), transparent 72%);
+}
+
+.kyber-docs-bp #nd-page > * {
+  position: relative;
+  z-index: 1;
+}
+
+.kyber-doc-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-bottom: 0.5rem;
+  font-family: var(--font-code);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-fd-primary);
+}
+
+.kyber-doc-kicker-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.kyber-doc-kicker-sep {
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.55;
+}
+
 /* ── Sidebar section headings: uniform-height petite caps ───────────────────── */
 .dk-pages-label {
   text-transform: none;
@@ -375,8 +649,53 @@ html #nd-page .prose td:first-child code {
   color: var(--color-fd-headings);
 }
 
-/* ── Expandable sidebar sections (Deployment, Comparison): right-aligned disclosure chevron ── */
-.dk-pages-item:is([href='/docs/deploy'], [href='/docs/compare'])::after {
+/* ── Flat Zod-style sidebar rows: obsidian-violet active pill + glowing plasma bar ── */
+.kyber-docs-bp .dk-pages-item {
+  padding-inline: 0.625rem;
+  margin-inline: -0.25rem;
+  border-radius: 0.4375rem;
+  border: 1px solid transparent;
+  min-height: 2rem;
+  font-size: 0.875rem;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.kyber-docs-bp .dk-pages-item:hover {
+  background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent);
+}
+
+.kyber-docs-bp .dk-pages-item[aria-current='page'] {
+  font-weight: 500;
+  background: rgb(124 58 237 / 0.075);
+  border-color: rgb(124 58 237 / 0.24);
+}
+
+.dark .kyber-docs-bp .dk-pages-item[aria-current='page'] {
+  background: rgb(153 51 255 / 0.11);
+  border-color: rgb(168 85 247 / 0.34);
+}
+
+.kyber-docs-bp .dk-pages-item[aria-current='page']::before {
+  left: -1px;
+  top: 0.375rem;
+  bottom: 0.375rem;
+  width: 2.5px;
+  border-radius: 99px;
+  box-shadow: 0 0 10px var(--dk-accent);
+}
+
+.kyber-docs-bp .dk-pages-sub {
+  margin: 0.1875rem 0 0.375rem 0.5rem;
+  padding-inline-start: 0.625rem;
+  border-inline-start: 1px solid var(--color-fd-border);
+}
+
+.kyber-docs-bp .dk-pages-sub .dk-pages-item[aria-current='page']::before {
+  left: -1px;
+}
+
+/* ── Expandable sidebar sections (Recipes, Clients, Deployment, Comparison): right-aligned disclosure chevron ── */
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare'])::after {
   content: '';
   margin-inline-start: auto;
   width: 0.875rem;
@@ -392,33 +711,17 @@ html #nd-page .prose td:first-child code {
   transition: transform 140ms ease, opacity 120ms ease;
 }
 
-.dk-pages-item:is([href='/docs/deploy'], [href='/docs/compare']):hover::after,
-.dk-pages-item:is([href='/docs/deploy'], [href='/docs/compare'])[aria-current='page']::after,
-.dk-pages-item:is([href='/docs/deploy'], [href='/docs/compare']):has(+ .dk-pages-sub)::after {
-  opacity: 0.9;
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare']):hover::after,
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare'])[aria-current='page']::after,
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare']):has(+ .dk-pages-sub)::after {
+  opacity: 0.92;
 }
 
-.dk-pages-item:is([href='/docs/deploy'], [href='/docs/compare']):has(+ .dk-pages-sub)::after {
+.dk-pages-item:is([href='/docs/recipes'], [href='/docs/clients'], [href='/docs/deploy'], [href='/docs/compare']):has(+ .dk-pages-sub)::after {
   transform: translateY(0.5px) rotate(90deg);
 }
 
-/* ── Move Links block from left sidebar into right TOC column on desktop (>= 73.5rem) ── */
-@media (min-width: 73.5rem) {
-  #dk-page-list .dk-pages-foot > .dk-pages-label,
-  #dk-page-list .dk-pages-foot > .dk-pages-link {
-    display: none;
-  }
-
-  #nd-docs-layout[data-dk-pages] #nd-toc > .overflow-auto {
-    flex: 0 1 auto;
-    min-height: 0;
-  }
-
-  #nd-docs-layout[data-dk-pages] #nd-toc > .dk-toc-star {
-    flex-shrink: 0;
-  }
-}
-
+/* ── Right TOC Links block & subtle plasma active bar ── */
 .kyber-toc-links {
   flex-shrink: 0;
   margin-top: 1rem;
@@ -444,6 +747,67 @@ html #nd-page .prose td:first-child code {
 
 .kyber-toc-link:hover {
   color: var(--color-fd-foreground);
+}
+
+/* ── Homepage-grade obsidian code frames, editorial hairline tables & callouts ── */
+.dark .kyber-docs-bp #nd-page figure.shiki {
+  background: #0f0f12;
+  border-color: hsl(0 0% 16%);
+  box-shadow: 0 10px 28px -20px rgb(0 0 0 / 0.65);
+}
+
+.dark .kyber-docs-bp #nd-page figure.shiki > div:first-child:not([role='region']) {
+  background: #151519;
+}
+
+.kyber-docs-bp #nd-page .prose table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  overflow: hidden;
+  background: var(--color-fd-card);
+}
+
+.kyber-docs-bp #nd-page .prose table th {
+  border: 0;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: color-mix(in oklab, var(--color-fd-foreground) 3%, var(--color-fd-card));
+  font-family: var(--font-code);
+  font-size: 0.71875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  padding: 0.6875rem 0.875rem;
+}
+
+.kyber-docs-bp #nd-page .prose table td {
+  border: 0;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 72%, transparent);
+  padding: 0.75rem 0.875rem;
+  vertical-align: top;
+}
+
+.kyber-docs-bp #nd-page .prose table tr:last-child td {
+  border-bottom: 0;
+}
+
+.kyber-docs-bp #nd-page .prose table tbody tr:hover td {
+  background: color-mix(in oklab, var(--dk-accent) 3.5%, transparent);
+}
+
+.kyber-docs-bp #nd-page .dk-callout {
+  border-inline-start: 3px solid var(--dk-accent);
+  background: color-mix(in oklab, var(--dk-accent) 4.5%, var(--color-fd-card));
+}
+
+.kyber-docs-bp .kyber-link-card:hover {
+  box-shadow: 0 8px 24px -14px rgb(124 58 237 / 0.32);
+}
+
+.dark .kyber-docs-bp .kyber-link-card:hover {
+  box-shadow: 0 8px 26px -14px rgb(153 51 255 / 0.45);
 }
 
 /* GitHub Light's #E36209 orange drops to 3.34:1 on #fafafa; deepen to WCAG AA 5.15:1 in light mode. */

@@ -4,6 +4,8 @@ import { docsRoutes } from 'docs-kit/routes';
 export default [
   index('routes/home.tsx'),
   route('docs', 'routes/docs.tsx'),
+  route('docs/recipes/:sub', 'routes/docs.tsx', { id: 'routes/docs-recipes-sub' }),
+  route('docs/clients/:sub', 'routes/docs.tsx', { id: 'routes/docs-clients-sub' }),
   route('docs/deploy/:sub', 'routes/docs.tsx', { id: 'routes/docs-deploy-sub' }),
   route('docs/compare/:sub', 'routes/docs.tsx', { id: 'routes/docs-compare-sub' }),
   route('docs/:slug', 'routes/docs.tsx', { id: 'routes/docs-slug' }),

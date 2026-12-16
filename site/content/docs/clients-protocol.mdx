@@ -1,9 +1,9 @@
 ---
-title: Protocol
+title: SQL protocol
 description: SQL functions, channels, leases, epochs, row edit bodies, FNV-1a digests, and conformance vectors for building a Kyber client.
 ---
 
-<p className="dk-subheader">Plain SQL functions over an ordinary Postgres connection.</p>
+<p className="dk-subheader">Plain SQL functions over an ordinary Postgres connection</p>
 
 A live query is a sequence of plain SQL function calls over an ordinary Postgres connection, so any language with a Postgres driver can build a Kyber client without a separate transport or proxy. Start a subscription and read its initial result directly in `psql`:
 
@@ -39,14 +39,26 @@ A client implements six SQL functions in the `kyber` schema (`kybersql/src/live.
 
 | Function | Returns | Purpose |
 | --- | --- | --- |
-| `kyber.subscribe(channel, query, params, settings, as_role)` | `id`, `epoch`, `lease` | Start a live query under explicit text parameters, session settings, and role |
-| `kyber.next(channel, after, wait_ms, epoch, until_lsn, for_sub)` | `seq`, `sub`, `body` | Long-poll for results and acknowledge deliveries up to `after` |
-| `kyber.unsubscribe(id)` | nothing | End a subscription |
+| `kyber.subscribe(channel bigint, query text, params text[], settings text[], as_role regrole)` | `id`, `epoch`, `lease` | Start a live query under explicit text parameters, session settings, and role |
+| `kyber.next(channel bigint, after bigint, wait_ms int, epoch bigint, until_lsn pg_lsn, for_sub bigint)` | `seq`, `sub`, `body` | Long-poll for results and acknowledge deliveries up to `after` |
+| `kyber.unsubscribe(id bigint)` | nothing | End a subscription |
 | `kyber.position()` | `pg_lsn` | Capture a flushed WAL position past visible commits for `sync()` |
 | `kyber.server()` | JSON text | Inspect worker state and slot-wait progress |
 | `kyber.log_standby_snapshot()` | `pg_lsn` | Prompt a primary to log running transactions while a standby slot initializes |
 
-Each query's parameters are passed as Postgres text literals, and `settings` carries `TimeZone`, `DateStyle`, startup parameters, and identity GUCs so the worker formats values identically to the client's session.
+Pass `params` as Postgres text literals, `settings` as a flat `text[]` array of alternating key and value pairs (not `jsonb`), and `as_role` as a `regrole` the calling role may `SET ROLE` to:
+
+```sql
+select id, epoch, lease from kyber.subscribe(
+  42,
+  'select id, title from todos order by id',
+  null,
+  array['TimeZone', 'UTC', 'request.jwt.claims', '{"sub":"ada"}'],
+  'authenticated'::regrole
+);
+```
+
+Send `TimeZone`, `DateStyle`, startup parameters, and per-identity GUCs in `settings` so the worker formats values and evaluates row-level security policies identically to the client's session.
 
 ## Channels, leases, and epochs
 

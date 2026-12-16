@@ -1,11 +1,32 @@
 ---
 title: Quickstart
-description: Live queries for Postgres 14 to 19. Install the extension, connect with kybersql, and stream row events on every commit.
+description: Live queries for Postgres 14 to 19. Install the extension, subscribe over SQL or kybersql, and stream row diffs on every commit.
 ---
 
 <p className="dk-subheader">Live queries for Postgres 14 to 19</p>
 
-Kyber turns any Postgres `SELECT` into a live subscription that streams row events (`added`, `changed`, `removed`) after every commit that changes its result:
+Kyber turns any Postgres `SELECT` into a live subscription over your existing database connection in any language. Subscribe with plain SQL functions (`kyber.subscribe`, `kyber.next`) from any Postgres driver, or use Kyber's optional TypeScript driver (`kybersql`):
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql title="watch.sql"
+-- 1. subscribe on any connection (returns id, epoch, lease)
+select id, epoch from kyber.subscribe(
+  42,
+  $$select id, title from todos where owner = $1 order by id$$,
+  array['ada']
+);
+
+-- 2. wait for the initial result and commit-ordered diffs
+select seq, sub, body from kyber.next(42, 0, 10000, <epoch>);
+
+-- 3. stop watching
+select kyber.unsubscribe(<id>);
+```
+
+</Tab>
+<Tab value="TypeScript">
 
 ```ts twoslash title="live.ts"
 // @hover: live, event
@@ -24,7 +45,121 @@ for await (const event of live) {
 }
 ```
 
-Live queries run inside Postgres and stream row diffs over your existing database connection. See [Recipes](/docs/recipes) for schemas and fan-out architectures.
+</Tab>
+<Tab value="Python">
+
+```python title="live.py"
+import os, secrets
+import psycopg
+
+channel = secrets.randbelow(2**63 - 1) + 1
+query = "select id, title from todos where owner = $1 order by id"
+
+with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as db:
+    sub_id, epoch = db.execute(
+        "select id, epoch from kyber.subscribe(%s, %s, %s)",
+        (channel, query, ["ada"]),
+    ).fetchone()
+    after = 0
+    try:
+        while True:
+            for seq, sub, body in db.execute(
+                "select seq, sub, body from kyber.next(%s, %s, 10000, %s)",
+                (channel, after, epoch),
+            ):
+                after = seq
+                if sub == sub_id:
+                    print(body)
+    finally:
+        db.execute("select kyber.unsubscribe(%s)", (sub_id,))
+```
+
+</Tab>
+<Tab value="Go">
+
+```go title="main.go"
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+
+	"github.com/jackc/pgx/v5"
+)
+
+func main() {
+	ctx := context.Background()
+	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		panic(err)
+	}
+	defer db.Close(ctx)
+
+	channel := rand.Int64N(math.MaxInt64) + 1
+	const query = "select id, title from todos where owner = $1 order by id"
+	var subID, epoch, after int64
+	err = db.QueryRow(ctx, "select id, epoch from kyber.subscribe($1, $2, array[$3])", channel, query, "ada").Scan(&subID, &epoch)
+	if err != nil {
+		panic(err)
+	}
+	defer db.Exec(ctx, "select kyber.unsubscribe($1)", subID)
+
+	for {
+		rows, err := db.Query(ctx, "select seq, sub, body from kyber.next($1, $2, 10000, $3)", channel, after, epoch)
+		if err != nil {
+			panic(err)
+		}
+		for rows.Next() {
+			var seq, sub int64
+			var body string
+			if err := rows.Scan(&seq, &sub, &body); err != nil {
+				panic(err)
+			}
+			after = max(after, seq)
+			if sub == subID {
+				fmt.Println(body)
+			}
+		}
+		rows.Close()
+	}
+}
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust title="src/main.rs"
+use tokio_postgres::NoTls;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (db, conn) = tokio_postgres::connect(&std::env::var("DATABASE_URL")?, NoTls).await?;
+    tokio::spawn(async move { conn.await.unwrap(); });
+
+    let channel = rand::random_range(1..=i64::MAX);
+    let query = "select id, title from todos where owner = $1 order by id";
+    let sub = db.query_one("select id, epoch from kyber.subscribe($1, $2, array[$3])", &[&channel, &query, &"ada"]).await?;
+    let (sub_id, epoch): (i64, i64) = (sub.get(0), sub.get(1));
+
+    let mut after = 0_i64;
+    loop {
+        for row in db.query("select seq, sub, body from kyber.next($1, $2, 10000, $3)", &[&channel, &after, &epoch]).await? {
+            after = after.max(row.get(0));
+            if row.get::<_, i64>(1) == sub_id {
+                println!("{}", row.get::<_, String>(2));
+            }
+        }
+    }
+}
+```
+
+</Tab>
+</Tabs>
+
+Live queries run inside Postgres and stream row diffs over your existing database connection. See [Clients](/docs/clients) for language guides and [Recipes](/docs/recipes) for schemas and fan-out patterns.
 
 <Callout title="Preview" type="warn">
 
@@ -34,18 +169,18 @@ Kyber is in preview on Postgres 14 to 19 as a C extension. It runs on any vanill
 
 ## Setup
 
-Install the `kyber` C extension on Postgres 14 to 19, then connect with `kybersql` or [any Postgres driver](/docs/clients). See [Deploying](/docs/deploy) for Docker, Linux, Kubernetes, and cloud platform guides.
+Install the `kyber` C extension on Postgres 14 to 19, then connect with [any Postgres driver](/docs/clients) or `kybersql`. See [Deployment](/docs/deploy) for Docker, Linux, Kubernetes, and cloud platform guides.
 
 <AgentPrompt>
 
 ```text
-Set up Kyber in this project. Kyber adds live queries to Postgres 14 to 19 through a C extension (kyber) and a postgres.js 4.1-compatible Node driver (kybersql). Full docs as Markdown: https://kybersql.com/llms.txt.
+Set up Kyber in this project. Kyber adds live queries to Postgres 14 to 19 through a C extension (kyber) accessible from any language via SQL functions (kyber.subscribe, kyber.next), plus an optional postgres.js 4.1-compatible TypeScript driver (kybersql). Full docs as Markdown: https://kybersql.com/llms.txt.
 
 1. Install the kyber Postgres extension (Docker: `ghcr.io/reylosql/kyber:18` for Postgres 14–19, PGXN: `pgxn install --testing kyber`, `.deb` from https://github.com/reylosql/kyber/releases/tag/v0.1.1, CloudNativePG via `packaging/cnpg/Dockerfile`, or `make -C extension && sudo make -C extension install`). On Postgres 14–18, set wal_level = logical and restart Postgres. On Postgres 19, no restart is needed. Run CREATE EXTENSION kyber as a superuser in each database that uses live queries: https://kybersql.com/docs/deploy
-2. Install kybersql with `npm install kybersql`. Use `import { postgres } from "kybersql"`. In an existing postgres.js import, change only the package name.
+2. Connect from your language: call `kyber.subscribe()` and `kyber.next()` over any Postgres driver (Python/psycopg, Go/pgx, Rust/tokio-postgres, psql, and more: https://kybersql.com/docs/clients), or install `kybersql` (`npm install kybersql`) for TypeScript/Node (https://kybersql.com/docs/clients/typescript).
 3. Ensure every live query filters through an index (otherwise every write to the table reruns it) and ends its ORDER BY with a unique column so row indices are deterministic.
-4. Watch a query with `sql.watch\`...\`` (or `sql.watch("select ...", [params])`) and read changes with `for await (const event of live)` or `for await (const batch of live.batches())`. Use `await live.awaitTxId(txid)` or `await live.sync()` for read-your-writes: https://kybersql.com/docs/live-queries
-5. For per-user RLS, use `sql.as({ role, settings })`. For many sockets watching the same room or feed, share one watch and fan out in app code: https://kybersql.com/docs/scaling
+4. Watch a query with `kyber.subscribe()` + `kyber.next()` (or `sql.watch\`...\`` in kybersql). For read-your-writes, pass `kyber.position()` as `until_lsn` to `kyber.next()`, or call `live.awaitTxId(txid)` / `live.sync()` in kybersql: https://kybersql.com/docs/live-queries
+5. For per-user RLS, pass `settings` and `as_role` to `kyber.subscribe()` (or use `sql.as({ role, settings })` in kybersql). For many sockets watching the same room or feed, share one subscription and fan out in app code: https://kybersql.com/docs/scaling
 6. Before production, review `kyber.rerun_timeout`, `kyber.max_worker_memory`, `max_slot_wal_keep_size`, and role lock-down (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): https://kybersql.com/docs/deploy/production
 7. Install Kyber's agent skill for application recipes (feeds, dashboards, live cursors, ephemeral state, and RLS): `npx skills add reylosql/kyber --skill using-kyber` (also at https://kybersql.com/docs/recipes).
 ```
@@ -54,7 +189,7 @@ Set up Kyber in this project. Kyber adds live queries to Postgres 14 to 19 throu
 
 <div className="dk-steps">
 
-### Extension
+### Install the extension
 
 Pick Docker for a local cluster, or install into an existing Postgres 14 to 19 server via PGXN, a `.deb` package, or from source.
 
@@ -118,13 +253,57 @@ No `shared_preload_libraries` entry is required. Databases with no active live q
 </Tab>
 </Tabs>
 
-### Install the driver
+### Connect from your language
 
-Use Node 24 or later to run TypeScript with `await using` directly (Node 18.18+ in the 18 line or 20.4+ when compiled):
+Every language subscribes over its ordinary Postgres driver. Pick yours to install or connect:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+No extra driver is needed. Open `psql` directly:
+
+```sh
+psql postgres://postgres:postgres@localhost:5432/postgres
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+Use Node 24 or later to run TypeScript with `await using` directly (Node 18.18+ or 20.4+ when compiled):
 
 ```sh
 npm install kybersql
 ```
+
+</Tab>
+<Tab value="Python">
+
+Install Psycopg 3:
+
+```sh
+pip install 'psycopg[binary]'
+```
+
+</Tab>
+<Tab value="Go">
+
+Add `pgx/v5` to your Go module:
+
+```sh
+go get github.com/jackc/pgx/v5
+```
+
+</Tab>
+<Tab value="Rust">
+
+Add `tokio-postgres`, `tokio`, and `rand` to your crate:
+
+```sh
+cargo add tokio-postgres tokio rand
+```
+
+</Tab>
+</Tabs>
 
 ### Watch a query
 
@@ -136,22 +315,22 @@ create index on todos (owner);
 insert into todos values (1, 'ada', 'Write the docs');
 ```
 
-Save the `live.ts` script from the top of this page, set `DATABASE_URL`, and start it:
-
-```sh
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres node live.ts
-```
-
-In another terminal, commit a write in `psql`:
+Run the watcher from the top of this page with `DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres`, then commit a write in another `psql` session:
 
 ```sql
 insert into todos (id, owner, title) values (2, 'ada', 'Ship it');
 ```
 
-Your running script prints the event as soon as the transaction commits:
+Any client reading `kyber.next()` receives the commit-ordered JSON diff immediately:
+
+```json
+{"edits":[["a",1,["2","Ship it"]]],"txids":["756"],"n":2,"digest":"2:6b9f45d7f5c99a2e:2b0949cfb3d91156:40960c1846108b78"}
+```
+
+With `kybersql`, the driver applies the edit and emits a decoded `RowEvent`:
 
 ```text
-{ kind: 'added', row: { id: 2, title: 'Ship it' }, newIndex: 1, txids: ['742'] }
+{ kind: 'added', row: { id: 2, title: 'Ship it' }, newIndex: 1, txids: ['756'] }
 ```
 
 </div>
@@ -160,14 +339,14 @@ If a live query refuses to start or waits on its first run, check the startup er
 
 <Details summary="Startup errors and slot waits">
 
-A live query that cannot start rejects with a `LiveError` naming the cause.
+A live query that cannot start returns an error from `kyber.subscribe()` (or rejects with a `LiveError` in `kybersql`) naming the cause.
 
 | Message | Fix |
 | --- | --- |
 | `Live queries need the kyber extension, which this database does not have: …` | Install the extension files and run `CREATE EXTENSION kyber` in that database |
 | `Live queries need wal_level = logical, and this server has wal_level = replica: set it, and restart.` | Set `wal_level = logical` and restart Postgres (14 to 18) |
 
-The first live query in a database waits for any open transactions to finish before creating its replication slot. Pass `onWaiting` to observe the wait; without it, `kybersql` emits a `KyberWarning` naming the blocking sessions:
+The first live query in a database waits for any open transactions to finish before creating its replication slot. While waiting, `kyber.next()` emits a `{"waiting":...}` notice on sub `0`; in `kybersql`, pass `onWaiting` to observe it or let it emit a `KyberWarning` naming the blocking sessions:
 
 ```text
 (node:316) KyberWarning: A live query has waited 5 s for its worker's slot, which waits for the transactions running now to end: session 133 (kybersql), its transaction open 5 s.
@@ -187,6 +366,8 @@ npx skills add reylosql/kyber --skill using-kyber
 
 Where to go next:
 
-- [Live queries](/docs/live-queries): async iterators, callbacks, row identity, throttling, and read-your-writes.
-- [Deploying](/docs/deploy): Docker, Linux packages, Kubernetes, cloud platforms, and production hardening.
-- [Compare](/docs/compare): how Kyber compares to Supabase Realtime, Electric, Zero, Convex, Neon, and `LISTEN`/`NOTIFY`.
+- [Live queries](/docs/live-queries): subscription loops, row diffs, throttling, and read-your-writes.
+- [Clients](/docs/clients): SQL protocol reference and guides for TypeScript, Python, Go, Rust, and more.
+- [Recipes](/docs/recipes): schemas and fan-out architectures for feeds, dashboards, and live presence.
+- [Deployment](/docs/deploy): Docker, Linux packages, Kubernetes, cloud platforms, and production hardening.
+- [Comparison](/docs/compare): how Kyber compares to Supabase Realtime, Electric, Zero, Convex, Neon, and `LISTEN`/`NOTIFY`.

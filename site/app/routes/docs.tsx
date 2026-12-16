@@ -6,6 +6,7 @@ import { pageLoader } from 'docs-kit/page.server';
 import { siteMeta } from 'docs-kit/site';
 import type { Route } from './+types/docs';
 import { Brand } from '@/components/brand';
+import { DocsTopbar } from '@/components/docs-topbar';
 import { getMDXComponents } from '@/components/mdx';
 import { TocLinks } from '@/components/toc-links';
 import { useSectionParam } from '@/components/use-section-param';
@@ -60,18 +61,32 @@ export function meta({ loaderData }: Route.MetaArgs): Route.MetaDescriptors {
 export default function Docs({ loaderData }: Route.ComponentProps) {
   useSectionParam();
   const isIntro = loaderData.slug === '';
+  const crumbs = loaderData.breadcrumbs;
   return (
-    <>
+    <div className="kyber-docs-bp">
+      <DocsTopbar href={loaderData.href} />
       <DocsPage
         data={loaderData}
         brand={<Brand />}
         pages={docsPages(loaderData.href)}
         pageTitle={loaderData.navTitle}
         titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
-        before={isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : undefined}
+        before={
+          <>
+            {isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : null}
+            <div className="kyber-doc-kicker" aria-label="Section">
+              {crumbs.map((c, i) => (
+                <span key={`${c}-${i}`} className="kyber-doc-kicker-seg">
+                  {i > 0 ? <span className="kyber-doc-kicker-sep" aria-hidden="true">/</span> : null}
+                  <span>{c}</span>
+                </span>
+              ))}
+            </div>
+          </>
+        }
         components={getMDXComponents()}
       />
       <TocLinks href={loaderData.href} />
-    </>
+    </div>
   );
 }
