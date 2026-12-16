@@ -1,7 +1,8 @@
 /**
  * Whether a Draw server is ready to take visitors. A started process is not enough: the server answers only once both
- * live queries are running, so this waits for its health, opens the stream a page opens and holds it for `--settle`
- * seconds, and checks that `/` and every asset it names are the bytes of the release meant to be live.
+ * live queries are running, so this waits for its health, opens the stream and the live feed a page follows and holds
+ * them for `--settle` seconds, and checks that `/` and every asset it names are the bytes of the release meant to be
+ * live. A server that answers the feed's clock with 404 has no feed, as releases before it did not.
  *
  *   node probe.ts --url http://127.0.0.1:3415 [--release <dir with dist/>] [--deadline 30] [--settle 15]
  *
@@ -30,6 +31,8 @@ export interface ProbeResult {
   kyber?: string;
   /** Milliseconds from the first request to a healthy answer. */
   healthyAfter?: number;
+  /** Whether the server has the live feed, which was checked. */
+  feed?: boolean;
 }
 
 interface Frame {
@@ -136,6 +139,57 @@ async function openStream(base: string, signal: AbortSignal) {
   return { frames, until, closed: () => closed };
 }
 
+/**
+ * The live feed a page follows: the server's clock, what a page starting on the current file reads first, and that file
+ * as it is written. Undefined when the server has no feed. A file the settle outlasts must end on time with its end line.
+ */
+async function openFeed(base: string, signal: AbortSignal) {
+  let clock: { now?: number; every?: number } = {};
+  let n = 0;
+  // A file is asked for by the clock, so one asked for as it turns can be a moment early.
+  for (let tries = 0; ; tries++) {
+    const res = await get(`${base}/api/demo/live`);
+    if (res.status === 404 && tries === 0) {
+      await res.arrayBuffer();
+      return undefined;
+    }
+    check(res.status === 200, `the feed's clock answered ${res.status}`);
+    clock = (await res.json().catch(() => ({}))) as typeof clock;
+    check(Number.isFinite(clock.now) && Number.isFinite(clock.every) && clock.every! > 0, `the feed's clock said ${JSON.stringify(clock)}`);
+    n = Math.floor(clock.now! / clock.every!);
+    const start = await get(`${base}/api/demo/start/${n}.bin`);
+    if (start.status === 404 && tries < 4) {
+      await start.arrayBuffer();
+      await sleep(250);
+      continue;
+    }
+    check(start.status === 200, `start/${n}.bin answered ${start.status}`);
+    const doc = (await start.json().catch(() => undefined)) as { lastId?: unknown } | undefined;
+    check(typeof doc?.lastId === 'number', `start/${n}.bin is not where a page starts`);
+    break;
+  }
+  const res = await fetch(`${base}/api/demo/live/${n}.bin`, { signal });
+  check(res.status === 200, `live/${n}.bin answered ${res.status}`);
+  const endsAt = Date.now() + (n + 1) * clock.every! - clock.now!;
+  let text = '';
+  let state = 'open';
+  void (async () => {
+    try {
+      const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      for (let r = await reader.read(); !r.done; r = await reader.read()) text += r.value;
+      state = text.includes('{"kind":"end"}') ? 'ended' : `live/${n}.bin ended without its end line`;
+    } catch (err) {
+      state = signal.aborted ? 'open' : `live/${n}.bin failed: ${(err as Error).message}`;
+    }
+  })();
+  return {
+    failed: () => (state === 'open' || state === 'ended' ? undefined : state),
+    finish: () => {
+      if (Date.now() > endsAt + 3000) check(state === 'ended', state === 'open' ? `live/${n}.bin did not end on time` : state);
+    },
+  };
+}
+
 export async function probe(options: ProbeOptions): Promise<ProbeResult> {
   const base = options.url.replace(/\/$/, '');
   const started = Date.now();
@@ -148,12 +202,17 @@ export async function probe(options: ProbeOptions): Promise<ProbeResult> {
     await stream.until((frames) => frames.some((f) => f.kind === 'replay' && Array.isArray(f.events)), 5000, 'replay');
     await stream.until((frames) => frames.some((f) => f.kind === 'status'), 5000, 'status frame');
     if (options.release) await staticFiles(base, options.release);
+    const feed = await openFeed(base, abort.signal);
+    result.feed = feed !== undefined;
     const settleUntil = Date.now() + (options.settle ?? 0);
-    while (Date.now() < settleUntil) {
+    for (;;) {
       check(stream.closed() === undefined, `${stream.closed()} while settling`);
+      const failed = feed?.failed();
+      check(failed === undefined, `${failed} while settling`);
+      if (Date.now() >= settleUntil) break;
       await sleep(Math.min(250, settleUntil - Date.now()));
     }
-    check(stream.closed() === undefined, `${stream.closed()} while settling`);
+    feed?.finish();
     await healthy(base, Date.now() + 2000);
     result.ready = true;
   } catch (err) {

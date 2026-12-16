@@ -25,7 +25,8 @@ The dark start runs the release's own `server.js` on what no test on this machin
 Ready means `probe.ts` passes:
 
 - the health check answers
-- the stream a page opens delivers its replay, and stays open
+- the live feed a page follows gives it a place to start, and its files arrive whole and on time
+- the event stream, which a page falls back to, delivers its replay and stays open
 - `/` and its assets are the release's own bytes
 
 A failed cutover moves `current` back and restarts the release that was live, checked the same way. In tests on a stand-in host, a good cutover left the port without an answer for about 0.1 s, and a failed one with its rollback for 0.2 to 0.8 s.
@@ -70,7 +71,7 @@ journalctl -t kyber-canvas-rollout
 
 ## Tests
 
-`host.test.ts` runs `cutover.sh` and `rollout.sh` against a container with systemd, set up as the host was before adoption. It covers refusals, page-only releases, a startup failure caught by the dark start, failures after the cutover, a dropped connection, and rollback:
+`host.test.ts` runs `cutover.sh` and `rollout.sh` against a container with systemd, set up as the host was before adoption. It covers refusals, page-only releases, a server that can't start and one with a broken feed, both stopped at the dark start, failures after the cutover, a dropped connection, and rollback:
 
 ```sh
 DRAW_TEST_DOCKER=<docker context> KYBER_TEST_BIN=<bin directory> KYBER_TEST_PORT=<first of five free ports> node --test deploy/test/host.test.ts

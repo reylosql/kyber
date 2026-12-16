@@ -265,6 +265,24 @@ test("a server.js whose driver can't run cursors on a routed host never reaches 
   assert.equal(sh('systemctl is-active kyber-canvas-candidate').out.trim(), 'inactive');
 });
 
+test("a server.js whose live feed pages can't read never reaches the live port", { skip }, () => {
+  // The checkout's bundle with the feed's files gone: its health and stream are fine, but a page that follows the feed
+  // finds nothing to start from.
+  const real = readFileSync(path.join(draw, 'dist-server/server.js'), 'utf8');
+  const patched = real.replace(String.raw`/^\/api\/demo\/(live|start)\/(\d{1,12})\.bin$/`, '/^$/');
+  assert.notEqual(patched, real, "the bundle has no route for the feed's files: update this test to the feed");
+  const pid = prop('MainPID');
+  const before = live();
+  const from = now();
+  const r = cutover(`deploy ${release('no-feed', { server: patched })}`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /start\/\d+\.bin answered 404/);
+  assert.match(r.out, /did not start beside the live server/);
+  assert.equal(prop('MainPID'), pid);
+  assert.equal(live(), before);
+  assert.equal(outage(from), 0);
+});
+
 test('a server change goes live once its dark start is ready, and `previous` is what was live', { skip }, () => {
   const pid = prop('MainPID');
   const before = live();
