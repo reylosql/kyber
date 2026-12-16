@@ -882,6 +882,30 @@ record_key(CapRel *rel, TupleTableSlot *slot)
 		else
 			fits = false;
 	}
+#ifdef USE_ASSERT_CHECKING
+	/* key_bytes repeats what the send functions write: a build with assertions makes each such key by them too, and holds the two to be one. */
+	if (fits)
+	{
+		PackedKey	k;
+		unsigned char sent[PACKED_MAX];
+		bool		packed;
+
+		resetStringInfo(key_buf);
+		for (i = 0; i < rel->nkeyatts; i++)
+		{
+			bool		isnull;
+			char	   *hex = binary_hex(rel->keysend[i], slot_getattr(slot, rel->keyatts[i], &isnull));
+
+			kyber_append_key_part(key_buf, hex);
+			pfree(hex);
+		}
+		key_fit(key_buf);
+		packed = pack_key_text(key_buf->data, key_buf->len, &k);
+		Assert(packed && k.nparts == rel->nkeyatts && k.rawlen == rawlen && memcmp(k.shape, shape, k.nparts) == 0);
+		packed_raw(&k, sent);
+		Assert(memcmp(sent, raw, rawlen) == 0);
+	}
+#endif
 	if (fits)
 		pile_add(&rel->keys, shape, rel->nkeyatts, raw, rawlen, cap_run_cxt);
 	else

@@ -187,7 +187,6 @@ typedef struct DRel
 	KeySet		keys;
 	int			nlearned;		/* those of them it learned from changes since it was parsed (learn_key) */
 	int			nstale;			/* digests of long keys whose rows left the result, which it keeps (kyber_decoder_drop_key) */
-	struct Watcher *before;		/* while it is indexed: the table's in the read set it replaces, whose place in the index by key it takes (inherit_keys) */
 	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
 	int			sec_idx;		/* -1, or secondary joined table index (0..KYBER_DELTA_MAX_SEC-1) probed on change */
@@ -633,55 +632,6 @@ key_covered(Watcher *w, const PackedKey *k)
 	return false;
 }
 
-static void settle_dictionary(State *st, ByRel *br);
-
-/*
- * The keys of a read set that replaces another, `was`'s: it takes its number in the relation's
- * dictionary, and only what one holds and the other does not is posted or taken back, since a rerun
- * reads much the rows the last run read. Both are sorted alike, so one walk over the two finds it.
- */
-static void
-index_keys_after(State *st, Watcher *w, Watcher *was)
-{
-	Dictionary *d = w->br->dict;
-	const KeySet *a = &was->rel->keys;
-	const KeySet *b = &w->rel->keys;
-	bool		spans = was->spans != NULL || w->spans != NULL;
-	PackedKey	k;
-	uint32		i = 0;
-	uint32		j = 0;
-
-	w->widx = was->widx;
-	was->widx = 0;
-	d->watchers[w->widx] = w;
-	while (i < a->n || j < b->n)
-	{
-		int			c = i == a->n ? 1 : j == b->n ? -1 : keyset_cmp(a, i, b, j);
-
-		if (c < 0)
-		{
-			keyset_get(a, i++, &k);
-			dict_unpost(d, w->widx, &k);
-			continue;
-		}
-		if (c == 0 && !spans)
-		{
-			i++;
-			j++;
-			continue;
-		}
-		keyset_get(b, j++, &k);
-		if (c == 0)
-			i++;
-		/* One both hold is posted unless a span of the old one's covered it. */
-		if (!key_covered(w, &k))
-			dict_post(d, w->widx, &k);
-		else if (c == 0)
-			dict_unpost(d, w->widx, &k);
-	}
-	settle_dictionary(st, w->br);
-}
-
 /* A read set indexed by key: a number on its relation, and each of its keys its spans do not hold in the relation's dictionary. */
 static void
 index_keys(State *st, Watcher *w)
@@ -693,11 +643,6 @@ index_keys(State *st, Watcher *w)
 	int			n;
 	int			j;
 
-	if (w->rel->before != NULL && w->rel->before->widx != 0)
-	{
-		index_keys_after(st, w, w->rel->before);
-		return;
-	}
 	if (br->dict == NULL)
 	{
 		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber row keys", ALLOCSET_SMALL_SIZES);
@@ -1111,49 +1056,6 @@ drop_sub(State *st, int64 id)
 		return;
 	free_sub(st, e->sub);
 	hash_search(st->subs, &id, HASH_REMOVE, NULL);
-}
-
-/* Keys enough that to find what two read sets share costs less than to index one of them anew. */
-#define INHERIT_KEYS 32
-
-/*
- * Whether a read set about to be indexed may take its tables' places in the index by key from the one
- * it replaces, which then stays indexed until it has: each table with keys enough in both is paired
- * (DRel.before). Not where a table's key columns are other ones now: the first read set by key on a
- * relation says which the index takes, so the old one goes first.
- */
-static bool
-inherit_keys(DSub *old, DSub *sub)
-{
-	bool		any = false;
-	ListCell   *lc;
-
-	/* One that every change reaches may hold keys an error kept from the index (kyber_decoder_extend). */
-	if (old->indexed_all || sub->all)
-		return false;
-	foreach(lc, sub->rels)
-	{
-		DRel	   *rel = lfirst(lc);
-		Watcher    *w;
-
-		for (w = old->watchers; w; w = w->next)
-		{
-			DRel	   *was = w->rel;
-
-			if (was == NULL || was->relid != rel->relid || !was->keyed || !rel->keyed)
-				continue;
-			if (was->nkeyatts != rel->nkeyatts ||
-				memcmp(was->keyatts, rel->keyatts, sizeof(AttrNumber) * rel->nkeyatts) != 0 ||
-				memcmp(was->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts) != 0)
-				return false;
-			if (rel->before == NULL && w->widx != 0 && Min(was->keys.n, rel->keys.n) >= INHERIT_KEYS && keysets_alike(&was->keys, &rel->keys))
-			{
-				rel->before = w;
-				any = true;
-			}
-		}
-	}
-	return any;
 }
 
 /* Reads `<len>\n<bytes>\n` after a tag's fields; NULL when the text ends first. */
@@ -1663,10 +1565,9 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 	{
 		MemoryContext cxt = AllocSetContextCreate(st->cxt, "kyber subscription", ALLOCSET_SMALL_SIZES);
 		MemoryContext old = MemoryContextSwitchTo(cxt);
-		DSub	   *was = e != NULL ? e->sub : NULL;
-		ListCell   *lc;
 
 		sub = palloc0(sizeof(DSub));
+		drop_sub(st, id);
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = 0;
@@ -1678,26 +1579,9 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 			sub->text = text;
 		}
 		MemoryContextSwitchTo(old);
-		if (was != NULL && inherit_keys(was, sub))
-		{
-			/* An error partway leaves the old one in its place, half of it out of the indexes: every change reaches it until then. */
-			dlist_push_tail(&st->all, &was->all_node);
-			was->indexed_all = true;
-			index_sub(st, sub);
-			foreach(lc, sub->rels)
-				((DRel *) lfirst(lc))->before = NULL;
-			e->sub = sub;
-			free_sub(st, was);
-		}
-		else
-		{
-			drop_sub(st, id);
-			foreach(lc, sub->rels)
-				((DRel *) lfirst(lc))->before = NULL;
-			e = hash_search(st->subs, &id, HASH_ENTER, NULL);
-			e->sub = sub;
-			index_sub(st, sub);
-		}
+		e = hash_search(st->subs, &id, HASH_ENTER, NULL);
+		e->sub = sub;
+		index_sub(st, sub);
 	}
 	if (snap.present)
 	{

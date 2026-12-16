@@ -97,29 +97,6 @@ keyset_var_at(const KeySet *ks, uint32 i, int *len)
 	return (const unsigned char *) ks->pool + off + sizeof(l);
 }
 
-/* Whether two sets hold their keys in one form, and so in one order. */
-static bool
-keysets_alike(const KeySet *a, const KeySet *b)
-{
-	return a->width == b->width && (a->width < 0 || (a->nshape == b->nshape && memcmp(a->shape, b->shape, a->nshape) == 0));
-}
-
-/* A key of each of two such sets, in that order. */
-static inline int
-keyset_cmp(const KeySet *a, uint32 i, const KeySet *b, uint32 j)
-{
-	const unsigned char *x,
-			   *y;
-	int			xl,
-				yl;
-
-	if (a->width >= 0)
-		return memcmp(keyset_fixed_at(a, i), keyset_fixed_at(b, j), a->width);
-	x = keyset_var_at(a, i, &xl);
-	y = keyset_var_at(b, j, &yl);
-	return packed_cmp(x, xl, y, yl);
-}
-
 /* Where a key is in the set, or would go: true when it is there. A fixed set holds no key of another shape. */
 static bool
 keyset_find(const KeySet *ks, const PackedKey *k, const unsigned char *raw, uint32 *at)
@@ -454,7 +431,8 @@ block_open(KeyBlock *b, const char *line, const char **p, const char *end)
 				break;
 			to++;
 		}
-	if (b->width + b->nshape > PACKED_MAX || *to++ != ' ')
+	/* Keys of no bytes are all one key, and a set holds a key once: the count is not taken for the room to make. */
+	if (b->width + b->nshape > PACKED_MAX || (b->nshape >= 0 && b->width == 0 && b->n > 1) || *to++ != ' ')
 		return false;
 	s = to;
 	len = strtoul(s, &to, 10);
