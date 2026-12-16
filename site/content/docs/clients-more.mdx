@@ -31,7 +31,7 @@ update kyber_todos set title = title || '!' where id = 1;
 
 ## Watchers
 
-Each watcher prints the initial result and one change as JSON from the [SQL protocol](/docs/clients/protocol), then unsubscribes:
+Each watcher prints the initial result and one change as JSON from the [SQL protocol](/docs/protocol), then unsubscribes:
 
 <Tabs className="driver-tabs" items={["Node.js (pg)", "Ruby", "Java", "C#", "PHP", "SQL (psql)"]}>
 <Tab value="Node.js (pg)" id="driver-node">
@@ -350,4 +350,4 @@ psql -XqAt -f live.sql
 </Tab>
 </Tabs>
 
-For a long-running client, handle [lease loss and worker restarts](/docs/clients/protocol#channels-leases-and-epochs) and verify the [digest](/docs/clients/protocol#delivery-bodies-and-digests) after each result.
+For a long-running client, handle [lease loss and worker restarts](/docs/protocol#channels-leases-and-epochs) and verify the [digest](/docs/protocol#delivery-bodies-and-digests) after each result.

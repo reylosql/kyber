@@ -132,7 +132,7 @@ loop {
 </Tab>
 </Tabs>
 
-Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`) followed by sequential row edits (`["a", index, row]`, `["r", index]`, `["m", from, to]`), transaction IDs (`txids`), and an FNV-1a row digest. See [SQL protocol](/docs/clients/protocol) for the full wire format.
+Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`) followed by sequential row edits (`["a", index, row]`, `["r", index]`, `["m", from, to]`), transaction IDs (`txids`), and an FNV-1a row digest. See [SQL protocol](/docs/protocol) for the full wire format.
 
 ## Row identity and `key`
 

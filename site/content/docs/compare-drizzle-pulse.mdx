@@ -30,7 +30,7 @@ When a write drops second place off a 10-row leaderboard, the eleventh-place row
 
 In Drizzle Pulse, the library inside your Node process consumes Postgres logical replication directly. Scaling across multiple Node instances means opening a separate replication slot per process, or placing a broker in front of one decoder to fan out events.
 
-Kyber keeps one background worker and one temporary logical replication slot per database regardless of how many app servers connect. Identical subscriptions share one rerun inside Postgres, and clients in any language can subscribe via [Scaling & fan-out](/docs/scaling), [Clients](/docs/clients), or the [SQL protocol](/docs/clients/protocol).
+Kyber keeps one background worker and one temporary logical replication slot per database regardless of how many app servers connect. Identical subscriptions share one rerun inside Postgres, and clients in any language can subscribe via [Scaling & fan-out](/docs/scaling), [Clients](/docs/clients), or the [SQL protocol](/docs/protocol).
 
 ## Using Drizzle ORM with Kyber
 

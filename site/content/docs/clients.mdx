@@ -4,14 +4,13 @@ description: Use Kyber live queries from any language with a standard Postgres d
 ---
 
 
-Kyber's entire wire API is three SQL functions (`kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`) over an ordinary Postgres connection, with no broker or sidecar to run. The `kybersql` package is optional TypeScript convenience on top of that SQL protocol, not a requirement.
+Kyber's entire wire API is three SQL functions (`kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`) over an ordinary Postgres connection, with no broker or sidecar to run. The `kybersql` package is optional TypeScript convenience on top of the [SQL protocol](/docs/protocol), not a requirement.
 
-## Guides
+## Language guides
 
-Choose the SQL protocol reference or a driver guide for your language:
+Choose a driver guide for your language, or read the [Protocol](/docs/protocol) spec to build a custom client:
 
 <LinkCards>
-  <LinkCard title="SQL protocol" href="/docs/clients/protocol" icon="protocol" description="SQL functions, channels, leases, epochs, row edits, FNV-1a digests, and conformance vectors." />
   <LinkCard title="TypeScript (kybersql)" href="/docs/clients/typescript" icon="code" description="Drop-in postgres.js 4.1 driver with decoded row events, Reylo imports, and Drizzle, Kysely, and Effect adapters." />
   <LinkCard title="Python (psycopg)" href="/docs/clients/python" icon="code" description="Psycopg 3 live-query watcher, in-memory edit application, reconnect handling, and per-user RLS." />
   <LinkCard title="Go (pgx)" href="/docs/clients/go" icon="code" description="pgx/v5 live-query loop with context cancellation, slice edit application, and per-user RLS." />

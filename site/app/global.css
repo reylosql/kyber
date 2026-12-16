@@ -565,10 +565,60 @@ html #nd-page .prose td:first-child code {
     display: none;
   }
 
+  /* Option D: Recessed Command Well + Physical Twin Keycaps */
   .kyber-docs-bp #dk-page-list .dk-search-field {
+    height: 2.25rem;
     margin-bottom: 1rem;
-    border-radius: 0.5rem;
+    padding: 0 0.5rem 0 0.6875rem;
+    border-radius: 0.5625rem;
+    border: 1px solid var(--color-fd-border);
+    background: var(--color-fd-background);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.06);
+    font-size: 0.8125rem;
+    line-height: 1;
+    color: var(--color-fd-muted-foreground);
+    transition: border-color 140ms, color 140ms, box-shadow 140ms;
+  }
+
+  .dark .kyber-docs-bp #dk-page-list .dk-search-field {
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.24);
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-search-field:hover {
+    color: var(--color-fd-headings);
+    border-color: color-mix(in oklab, var(--color-fd-primary) 50%, var(--color-fd-border));
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-search-field > svg {
+    width: 0.875rem;
+    height: 0.875rem;
+    opacity: 0.72;
+    /* ink-align: 14px magnifying glass beside 13px Geist "Search" cap band (-0.13px dark / +0.12px light). */
+    translate: 0 0.25px;
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-search-field kbd {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    opacity: 1;
+  }
+
+  .kyber-docs-bp #dk-page-list .dk-search-field kbd > span {
+    display: inline-grid;
+    place-items: center;
+    min-width: 1.25rem;
+    height: 1.25rem;
+    padding: 0 0.25rem;
+    border-radius: 0.3125rem;
+    border: 1px solid var(--color-fd-border);
+    border-bottom-width: 2px;
     background: var(--color-fd-card);
+    font-family: var(--font-code);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1;
+    color: var(--color-fd-muted-foreground);
   }
 }
 
@@ -618,19 +668,24 @@ html #nd-page .prose td:first-child code {
     position: sticky;
   }
 
-  /* Align "On this page" flush with the Clerk scroll-tracking line */
+  /* Option D: Flush muted petite-caps "On this page" + quieter 13px TOC entries */
   .kyber-docs-bp #nd-toc > h3 {
     height: 1.5rem;
     padding-inline-start: 0;
     font-variant-caps: all-petite-caps;
-    font-size: 0.90625rem;
+    font-size: 0.8125rem;
     font-weight: 500;
-    letter-spacing: 0.06em;
-    color: var(--color-fd-headings);
+    letter-spacing: 0.07em;
+    color: var(--color-fd-muted-foreground);
   }
 
   .kyber-docs-bp #nd-toc > h3 > svg {
     display: none;
+  }
+
+  .kyber-docs-bp #nd-toc .overflow-auto a {
+    font-size: 0.8125rem;
+    line-height: 1.38;
   }
 
   #nd-docs-layout[data-dk-pages] #nd-toc > .overflow-auto {
@@ -712,14 +767,14 @@ html #nd-page .prose td:first-child code {
   opacity: 0.55;
 }
 
-/* ── Sidebar section headings: uniform-height petite caps ───────────────────── */
+/* ── Sidebar section headings: uniform-height muted petite caps matching Option D TOC ── */
 .dk-pages-label {
   text-transform: none;
   font-variant-caps: all-petite-caps;
-  font-size: 0.90625rem;
+  font-size: 0.8125rem;
   font-weight: 500;
-  letter-spacing: 0.06em;
-  color: var(--color-fd-headings);
+  letter-spacing: 0.07em;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* ── Flat Zod-style sidebar rows: clean unclipped soft pill (no colliding bar/glow) ── */

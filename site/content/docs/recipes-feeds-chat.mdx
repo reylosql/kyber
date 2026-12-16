@@ -235,7 +235,7 @@ async fn watch_room(db: &Client, room: &str) -> Result<(), Error> {
 
 Keep microsecond precision on `sent_at` when using it as a paging cursor:
 
-- **SQL and raw drivers:** Over the [client protocol](/docs/clients/protocol), `kyber.next()` returns Postgres text output, preserving full microsecond timestamps and JSON-safe `bigint` strings.
+- **SQL and raw drivers:** Over the [client protocol](/docs/protocol), `kyber.next()` returns Postgres text output, preserving full microsecond timestamps and JSON-safe `bigint` strings.
 - **TypeScript (`kybersql`):** Configure `types: { timestamptz: exact.timestamptz }` and pass `key` so edits emit `changed` (see [TypeScript client](/docs/clients/typescript)). Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`.
 - **Incremental delta path:** Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the window.
 
