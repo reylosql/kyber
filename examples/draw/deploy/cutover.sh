@@ -65,8 +65,10 @@ fi
 env_value() { [ ! -f "$ENV_FILE" ] || sed -n "s/^$1=['\"]*\([^'\"]*\)['\"]*\$/\1/p" "$ENV_FILE" | tail -1; }
 PORT=$(env_value PORT)
 PORT=${PORT:-3415}
+# Where the server listens, which the checks ask; a wildcard is asked on the loopback.
 LISTEN=$(env_value HOST)
-LISTEN=${LISTEN:-127.0.0.1}
+case ${LISTEN:-0.0.0.0} in 0.0.0.0 | :: | '[::]') LISTEN=127.0.0.1 ;; esac
+[[ $LISTEN == *:* && $LISTEN != \[* ]] && LISTEN="[$LISTEN]"
 
 server_hash() { sha256sum "$1/dist-server/server.js" | cut -d' ' -f1; }
 # As standin.ts's staticHash: every file under dist/, AppleDouble files left out, in byte order.
@@ -90,7 +92,7 @@ gate() { # <unit> <port> <release dir>
   local unit=$1 port=$2 rel=$3 pid restarts out
   out=$(mktemp)
   restarts=$(prop "$unit" NRestarts)
-  "$NODE" "$HERE/probe.ts" --url "http://127.0.0.1:$port" --release "$rel" --deadline "$DEADLINE" --settle "$SETTLE" > "$out" 2>&1 &
+  "$NODE" "$HERE/probe.ts" --url "http://$LISTEN:$port" --release "$rel" --deadline "$DEADLINE" --settle "$SETTLE" > "$out" 2>&1 &
   local probe=$!
   pid=$(prop "$unit" MainPID)
   while kill -0 "$probe" 2>/dev/null; do
@@ -158,7 +160,7 @@ trap 'rollback_now' EXIT
 # DARK_PORT. The live server keeps every visitor throughout.
 dark_start() { # <release id>
   local id=$1 rel=$ROOT/releases/$1 unit=$SERVICE-candidate since ok=0
-  (exec 3<> "/dev/tcp/127.0.0.1/$DARK_PORT") 2>/dev/null && die "port $DARK_PORT, for the dark start, is in use"
+  (exec 3<> "/dev/tcp/${LISTEN//[\[\]]/}/$DARK_PORT") 2>/dev/null && die "port $DARK_PORT, for the dark start, is in use"
   systemctl stop "$unit" 2>/dev/null || true
   systemctl reset-failed "$unit" 2>/dev/null || true
   since=$(date +%s)
@@ -196,8 +198,8 @@ cmd_status() {
   local cur prev
   cur=$(release_of current)
   prev=$(release_of previous)
-  echo "current:  ${cur:-none}${cur:+ (server $(json "$ROOT/releases/$cur/manifest.json" server | cut -c1-12))}"
-  echo "previous: ${prev:-none}${prev:+ (server $(json "$ROOT/releases/$prev/manifest.json" server | cut -c1-12))}"
+  echo "current:  ${cur:-none}${cur:+ (server $(server_hash "$ROOT/releases/$cur" | cut -c1-12))}"
+  echo "previous: ${prev:-none}${prev:+ (server $(server_hash "$ROOT/releases/$prev" | cut -c1-12))}"
   echo "service:  $(prop "$SERVICE" ActiveState)/$(prop "$SERVICE" SubState), pid $(prop "$SERVICE" MainPID), $(prop "$SERVICE" NRestarts) restarts"
   adopted || echo "layout:   not adopted; run cutover.sh adopt"
 }
@@ -267,6 +269,8 @@ cmd_deploy() {
   if [ "$static_only" = 1 ]; then
     rm -rf "$incoming/dist-server" "$incoming/standin.json"
     cp -a "$ROOT/releases/$cur/dist-server" "$incoming/dist-server"
+    "$NODE" -e 'const fs = require("fs"); const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); m.server = process.argv[2]; m.staticOnly = true; fs.writeFileSync(process.argv[1], JSON.stringify(m) + "\n")' \
+      "$incoming/manifest.json" "$(server_hash "$incoming")"
     say "static only: the live server.js is carried over"
   fi
   server=$(server_hash "$incoming")
@@ -286,8 +290,11 @@ cmd_deploy() {
   rel=$ROOT/releases/$id
   rm -rf "$rel"
   mv "$incoming" "$rel"
-  # A page loaded before the switch still asks for its own hashed assets.
-  cp -an "$ROOT/releases/$cur/dist/assets/." "$rel/dist/assets/" 2>/dev/null || true
+  # A page loaded before the switch still asks for the hashed assets the live index.html names, and only those.
+  local asset
+  for asset in $({ grep -o '/assets/[^"]*' "$ROOT/releases/$cur/dist/index.html" || true; } | sort -u); do
+    if [ -f "$ROOT/releases/$cur/dist$asset" ] && [ ! -e "$rel/dist$asset" ]; then cp "$ROOT/releases/$cur/dist$asset" "$rel/dist$asset"; fi
+  done
   fix_modes "$rel"
   touch "$rel"
 
@@ -296,9 +303,9 @@ cmd_deploy() {
     pid=$(prop "$SERVICE" MainPID)
     say "page only: $cur -> $id, no restart"
     ROLLBACK_TO=
-    point previous "$cur"
     point current "$id"
     if SETTLE=1 gate "$SERVICE" "$PORT" "$rel" && [ "$(prop "$SERVICE" MainPID)" = "$pid" ]; then
+      point previous "$cur"
       prune
       say "live: $id"
       return 0
@@ -323,8 +330,8 @@ cmd_rollback() {
   [ -n "$prev" ] && [ -d "$ROOT/releases/$prev" ] || die "no previous release"
   if [ "$(server_hash "$ROOT/releases/$prev")" = "$(server_hash "$ROOT/releases/$cur")" ]; then
     point current "$prev"
+    SETTLE=1 gate "$SERVICE" "$PORT" "$ROOT/releases/$prev" || { point current "$cur"; die "the server did not serve $prev's page; $cur's is back"; }
     point previous "$cur"
-    SETTLE=1 gate "$SERVICE" "$PORT" "$ROOT/releases/$prev" || { point current "$cur"; point previous "$prev"; die "the server did not serve $prev's page; $cur's is back"; }
     say "rolled back: $prev is live"
     return 0
   fi
@@ -333,12 +340,13 @@ cmd_rollback() {
   say "rolled back: $prev is live"
 }
 
+# Reading needs no lock, so `status` answers while a rollout runs.
+[ "$1" = status ] && { cmd_status; exit 0; }
 exec 9> "/run/$SERVICE-rollout.lock"
 flock -n 9 || die "another rollout holds /run/$SERVICE-rollout.lock"
 case $1 in
   adopt) cmd_adopt ;;
   deploy) shift && cmd_deploy "$@" ;;
   rollback) cmd_rollback ;;
-  status) cmd_status ;;
   *) die "unknown command $1" ;;
 esac

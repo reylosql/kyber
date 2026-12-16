@@ -48,6 +48,8 @@ const live = () => ok('readlink /opt/kyber-canvas/current | sed s#releases/##');
 let db: ChildProcess | undefined;
 let work = '';
 let goodServer = '';
+/** The service listens on the container's own address, not the loopback, so every check must ask where it listens. */
+let origin = '';
 
 /** A release from the checkout's build: `server` replaces its server.js, `page` its index.html. */
 function release(id: string, opts: { server?: string; page?: (html: string) => string; asset?: string; record?: object | false } = {}): string {
@@ -114,12 +116,13 @@ before(async () => {
     await new Promise((r) => setTimeout(r, 100));
   }
   goodServer = serverHash(draw);
+  origin = `http://${ok('hostname -i').split(' ')[0]}:3415`;
   // The host as it was: the bundle in place, macOS's AppleDouble files and a hand-made backup beside it.
   docker('cp', path.join(draw, 'dist'), `${name}:/opt/kyber-canvas-dist`);
   ok('mkdir -p /opt/kyber-canvas/dist-server && mv /opt/kyber-canvas-dist /opt/kyber-canvas/dist && touch /opt/kyber-canvas/dist/._index.html /opt/kyber-canvas/dist/index.html.bak');
   docker('cp', path.join(draw, 'dist-server/server.js'), `${name}:/opt/kyber-canvas/dist-server/server.js`);
   docker('cp', path.join(draw, 'deploy'), `${name}:/root/deploy`);
-  ok(`printf 'DATABASE_URL=%s\\nHOST=127.0.0.1\\nPORT=3415\\nSTATIC=/opt/kyber-canvas/dist\\n' '${url}' > /etc/kyber-canvas.env && chmod 600 /etc/kyber-canvas.env`);
+  ok(`printf 'DATABASE_URL=%s\\nHOST=%s\\nPORT=3415\\nSTATIC=/opt/kyber-canvas/dist\\n' '${url}' '${new URL(origin).hostname}' > /etc/kyber-canvas.env && chmod 600 /etc/kyber-canvas.env`);
   ok(`cat > /etc/systemd/system/kyber-canvas.service <<'UNIT'
 [Unit]
 Description=Kyber shared canvas (examples/draw)
@@ -144,7 +147,7 @@ for (;;) {
   const t = Date.now();
   let up = 0;
   try {
-    const res = await fetch('http://127.0.0.1:3415/api/demo/health', { signal: AbortSignal.timeout(1000) });
+    const res = await fetch('${origin}/api/demo/health', { signal: AbortSignal.timeout(1000) });
     up = res.status === 200 ? 1 : 0;
     await res.arrayBuffer();
   } catch {}
@@ -153,7 +156,7 @@ for (;;) {
 }
 POLL
 systemd-run --quiet --unit=poller /opt/node/bin/node /root/poll.mjs`);
-  ok('/opt/node/bin/node /root/deploy/probe.ts --url http://127.0.0.1:3415 --deadline 30');
+  ok(`/opt/node/bin/node /root/deploy/probe.ts --url ${origin} --deadline 30`);
 });
 
 after(async () => {
@@ -214,10 +217,21 @@ test("a page-only release goes live with no restart, and a page loaded before st
   assert.match(r.out, /page only: .* no restart/);
   assert.equal(live(), 'page');
   assert.equal(prop('MainPID'), pid);
-  assert.match(ok('curl -fsS http://127.0.0.1:3415/'), /draw-test/);
-  ok(`curl -fsS -o /dev/null http://127.0.0.1:3415/assets/${old}`);
-  ok('curl -fsS -o /dev/null http://127.0.0.1:3415/assets/page-only.js');
+  assert.match(ok(`curl -fsS ${origin}/`), /draw-test/);
+  ok(`curl -fsS -o /dev/null ${origin}/assets/${old}`);
+  ok(`curl -fsS -o /dev/null ${origin}/assets/page-only.js`);
   assert.equal(outage(from), 0);
+});
+
+test('a page-only release whose page the server cannot serve is refused, and `previous` stays', { skip }, () => {
+  const pid = prop('MainPID');
+  const [cur, prev] = [live(), ok('readlink /opt/kyber-canvas/previous')];
+  const r = cutover(`deploy ${release('broken-page', { page: (html) => html.replace('</head>', '<script type="module" src="/assets/missing.js"></script></head>') })}`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /did not serve broken-page's page/);
+  assert.equal(live(), cur);
+  assert.equal(ok('readlink /opt/kyber-canvas/previous'), prev);
+  assert.equal(prop('MainPID'), pid);
 });
 
 test('--static-only keeps the live server.js even when the release brings another', { skip }, () => {
@@ -228,7 +242,12 @@ test('--static-only keeps the live server.js even when the release brings anothe
   assert.equal(live(), `static-only-on-${goodServer.slice(0, 8)}`);
   assert.equal(ok('sha256sum /opt/kyber-canvas/current/dist-server/server.js | cut -d" " -f1'), goodServer);
   assert.equal(prop('MainPID'), pid);
-  assert.match(ok('curl -fsS http://127.0.0.1:3415/'), /content="static-only"/);
+  assert.match(ok(`curl -fsS ${origin}/`), /content="static-only"/);
+  // Its manifest and status name the server it runs, not the one the build made.
+  assert.match(cutover('status').out, new RegExp(`current: +static-only-on-\\w+ \\(server ${goodServer.slice(0, 12)}\\)`));
+  assert.equal(ok("/opt/node/bin/node -p 'JSON.parse(require(\"fs\").readFileSync(\"/opt/kyber-canvas/current/manifest.json\", \"utf8\")).server'"), goodServer);
+  // Only the assets the page it replaced names come along: page-only.js, which that page never named, doesn't.
+  assert.equal(sh(`curl -fsS -o /dev/null ${origin}/assets/page-only.js`).status, 22);
 });
 
 test("a server.js whose driver can't run cursors on a routed host never reaches the live port", { skip }, () => {
@@ -302,6 +321,10 @@ test('a rollout finishes, rollback and all, when the connection that started it 
   const second = cutover(`deploy ${tgz}`);
   assert.notEqual(second.status, 0);
   assert.match(second.out, /another rollout is running/);
+  // Reading what's live needs no lock.
+  const status = cutover('status');
+  assert.equal(status.status, 0, status.out);
+  assert.match(status.out, new RegExp(`current: +${before}`));
   client.kill('SIGKILL');
   for (let i = 0; sh('systemctl is-active kyber-canvas-rollout').out.trim() === 'active'; i++) {
     assert.ok(i < 600, 'the rollout did not finish');
@@ -309,7 +332,7 @@ test('a rollout finishes, rollback and all, when the connection that started it 
   }
   assert.match(ok('journalctl -t kyber-canvas-rollout -o cat --no-pager | tail -n 40'), /rolled back: .* is live/);
   assert.equal(live(), before);
-  ok('/opt/node/bin/node /root/deploy/probe.ts --url http://127.0.0.1:3415 --deadline 10');
+  ok(`/opt/node/bin/node /root/deploy/probe.ts --url ${origin} --deadline 10`);
 });
 
 test('rollback puts `previous` back, checked the same way', { skip }, () => {
