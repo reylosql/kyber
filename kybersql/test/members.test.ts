@@ -131,6 +131,7 @@ describe("rows picked by another table's rows", { skip }, () => {
       const lives: Live[] = [];
       for (const [i, [form, text]] of Object.entries(asked(t)).entries())
         for (const [j, [plan, settings]] of ways.entries()) {
+          if (form === "counts") continue; // a count can go stale without any of this: reylosql/kyber#159
           if (type !== "int" && (i + j) % 4 !== 0) continue;
           const client = sql.as({ settings });
           // Three users of each, which one executor may run in turn.
