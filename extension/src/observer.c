@@ -60,7 +60,10 @@
 #include "optimizer/cost.h"
 #include "optimizer/planner.h"
 #include "nodes/primnodes.h"
+#include "optimizer/optimizer.h"
+#include "parser/parse_relation.h"
 #include "parser/parser.h"
+#include "rewrite/rowsecurity.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -123,6 +126,8 @@ typedef struct CapRel
 	HTAB	   *keys;
 	long		nkeys;
 	int			nscans;			/* the scans of it started in this capture, a function's body's among them */
+	bool		every_col;		/* the statements read every column of it, as far as anything says */
+	Bitmapset  *cols;			/* else the numbers of the columns they read: an update of no other column reaches nothing (note_columns) */
 } CapRel;
 
 /* One index whose scan keys bound a hooked node, and the keys it had when last recorded. */
@@ -466,9 +471,113 @@ kyber_append_hex16(StringInfo s, uint64 value)
 	s->data[s->len] = '\0';
 }
 
+/* The columns of range table entry 1 an expression reads, sublinks' queries included: a policy's. */
+typedef struct PolicyColumns
+{
+	Bitmapset  *cols;
+	int			sublevels_up;
+} PolicyColumns;
+
+static bool
+policy_columns_walker(Node *node, void *context)
+{
+	PolicyColumns *pc = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, Var))
+	{
+		Var		   *v = (Var *) node;
+
+		if (v->varno == 1 && (int) v->varlevelsup == pc->sublevels_up)
+			pc->cols = bms_add_member(pc->cols, v->varattno - FirstLowInvalidHeapAttributeNumber);
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		bool		done;
+
+		pc->sublevels_up++;
+		done = query_tree_walker((Query *) node, policy_columns_walker, pc, 0);
+		pc->sublevels_up--;
+		return done;
+	}
+	return expression_tree_walker(node, policy_columns_walker, pc);
+}
+
+/*
+ * The columns of a table a scan's statement reads, added to what the capture has of it: those Postgres checks the reader's privileges on, which are every column the statement names, and those its policies and unique keys are on, which it checks none for. Every column, where the statement reads the row whole, its place or its version, or nothing says: a partition's columns are its parent's to say.
+ */
+static void
+note_columns(CapRel *rel, Relation relation, PlanState *scan)
+{
+	TupleDesc	desc = RelationGetDescr(relation);
+	EState	   *estate = scan->state;
+	Index		rti = ((Scan *) scan->plan)->scanrelid;
+	Bitmapset  *cols = NULL;
+	RangeTblEntry *rte;
+	MemoryContext old;
+	int			x = -1;
+
+	if (rel->every_col)
+		return;
+	rel->every_col = true;
+	if (rti == 0)
+		return;
+	rte = exec_rt_fetch(rti, estate);
+	if (rte->rtekind != RTE_RELATION || rte->relid != rel->relid)
+		return;
+#if PG_VERSION_NUM >= 160000
+	{
+		RTEPermissionInfo *perm;
+
+		if (rte->perminfoindex == 0)
+			return;
+		perm = getRTEPermissionInfo(estate->es_rteperminfos, rte);
+		if (!(perm->requiredPerms & ACL_SELECT))
+			return;
+		cols = bms_copy(perm->selectedCols);
+	}
+#else
+	if (!(rte->requiredPerms & ACL_SELECT))
+		return;
+	cols = bms_copy(rte->selectedCols);
+#endif
+	if (relation->rd_rel->relrowsecurity)
+	{
+		PolicyColumns pc = {cols, 0};
+		ListCell   *lc;
+
+		if (relation->rd_rsdesc == NULL)
+			return;
+		foreach(lc, relation->rd_rsdesc->policies)
+			(void) policy_columns_walker((Node *) ((RowSecurityPolicy *) lfirst(lc))->qual, &pc);
+		cols = pc.cols;
+	}
+	cols = bms_add_members(cols, RelationGetIndexAttrBitmap(relation, INDEX_ATTR_BITMAP_KEY));
+	pull_varattnos((Node *) scan->plan->qual, rti, &cols);
+	while ((x = bms_next_member(cols, x)) >= 0)
+	{
+		AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
+
+		if (att <= 0 || att > desc->natts)
+			return;
+#if PG_VERSION_NUM >= 180000
+		if (TupleDescAttr(desc, att - 1)->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL)
+			return;
+#endif
+	}
+	old = MemoryContextSwitchTo(cap_cxt);
+	x = -1;
+	while ((x = bms_next_member(cols, x)) >= 0)
+		rel->cols = bms_add_member(rel->cols, x + FirstLowInvalidHeapAttributeNumber);
+	MemoryContextSwitchTo(old);
+	rel->every_col = false;
+}
+
 /* The dependency on a table, validated: a table the stream cannot report is refused. */
 static CapRel *
-note_rel(Relation relation, bool coarse)
+note_rel(Relation relation, bool coarse, PlanState *scan)
 {
 	Oid			relid = RelationGetRelid(relation);
 	ListCell   *lc;
@@ -487,6 +596,7 @@ note_rel(Relation relation, bool coarse)
 				coarsen(rel);
 			if (coarse)
 				rel->coarse_by_plan = true;
+			note_columns(rel, relation, scan);
 			return rel;
 		}
 	}
@@ -550,6 +660,7 @@ note_rel(Relation relation, bool coarse)
 	rel->coarse_by_plan = rel->coarse;
 	cap_rels = lappend(cap_rels, rel);
 	MemoryContextSwitchTo(old);
+	note_columns(rel, relation, scan);
 	return rel;
 }
 
@@ -1809,7 +1920,7 @@ read_whole_below_gather(PlanState *ps)
 			return false;
 	}
 	heap = ((ScanState *) ps)->ss_currentRelation;
-	rel = note_rel(heap, false);
+	rel = note_rel(heap, false, ps);
 	if (keyable && !rel->coarse)
 		cap_wide_scans = lappend(cap_wide_scans, ps);
 	if (!rel->coarse)
@@ -1843,7 +1954,7 @@ instrument(PlanState *ps, void *context)
 					MemoryContextSwitchTo(old);
 					if (has_q)
 					{
-						CapRel	   *rel = note_rel(heap, false);
+						CapRel	   *rel = note_rel(heap, false, ps);
 
 						if (!rel->coarse)
 						{
@@ -1857,7 +1968,7 @@ instrument(PlanState *ps, void *context)
 						break;
 					}
 				}
-				note_rel(heap, true)->seq = cap_core_mode;
+				note_rel(heap, true, ps)->seq = cap_core_mode;
 				break;
 			}
 		case T_TidScanState:
@@ -1866,7 +1977,7 @@ instrument(PlanState *ps, void *context)
 				CapRel	   *rel;
 
 				hybrid_scan_none(((ScanState *) ps)->ss_currentRelation);
-				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true, ps);
 				/* A TID scan locks only the rows it finds, and a TID range scan none: a row that comes to its positions is on no lock. */
 				if (cap_core_mode)
 					rel->seq = true;
@@ -1879,7 +1990,7 @@ instrument(PlanState *ps, void *context)
 				/* Its index conditions name the index's columns (INDEX_VAR), so they reach the filter as the table's. */
 				if (cap_core_mode)
 					capture_hybrid_scan((ScanState *) ps, index_only_quals((IndexOnlyScanState *) ps), is_btree(((IndexOnlyScanState *) ps)->ioss_RelationDesc), eh);
-				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true, ps);
 				if (cap_core_mode && locks_at_start(((IndexOnlyScanState *) ps)->ioss_RelationDesc))
 					rel->begun = true;
 				break;
@@ -1887,7 +1998,7 @@ instrument(PlanState *ps, void *context)
 		case T_SampleScanState:
 			if (cap_core_mode)
 				cap_hybrid_disqualified = true;
-			note_rel(((ScanState *) ps)->ss_currentRelation, true);
+			note_rel(((ScanState *) ps)->ss_currentRelation, true, ps);
 			refuse("The query samples a table (TABLESAMPLE), which returns other rows with no write");
 			break;
 		case T_IndexScanState:
@@ -1898,7 +2009,7 @@ instrument(PlanState *ps, void *context)
 					capture_hybrid_scan((ScanState *) ps, ((IndexScan *) ps->plan)->indexqualorig, is_btree(((IndexScanState *) ps)->iss_RelationDesc), eh);
 				if (node_hooks != NULL && hash_search(node_hooks, &ps, HASH_FIND, NULL) != NULL)
 					break;
-				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false, ps);
 				if (cap_core_mode && locks_at_start(((IndexScanState *) ps)->iss_RelationDesc))
 					rel->begun = true;
 
@@ -1915,7 +2026,7 @@ instrument(PlanState *ps, void *context)
 					capture_hybrid_scan((ScanState *) ps, ((BitmapHeapScan *) ps->plan)->bitmapqualorig, bitmap_exact(outerPlanState(ps)), eh);
 				collect_bitmap_sources(outerPlanState(ps), &sources);
 				/* Coarse by what the plan is, so for every run of it: a family's later queries and a probe's later keys start from what note_rel keeps, and this scan records nothing for them. */
-				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources));
+				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources), ps);
 				if (cap_core_mode && bitmap_locks_at_start(outerPlanState(ps)))
 					rel->begun = true;
 				if (!cap_core_mode && !rel->coarse)
@@ -1998,7 +2109,7 @@ instrument(PlanState *ps, void *context)
 						func_strict(opfn) && func_volatile(opfn) == PROVOLATILE_IMMUTABLE &&
 						binary_io(coltype, &send))
 					{
-						CapRel	   *rel = note_rel(heap, false);
+						CapRel	   *rel = note_rel(heap, false, &iss->ss.ps);
 
 						if (!rel->coarse)
 						{
@@ -2036,7 +2147,7 @@ instrument(PlanState *ps, void *context)
 			hybrid_scan_none(((ScanState *) ps)->ss_currentRelation);
 			if (((ScanState *) ps)->ss_currentRelation)
 			{
-				CapRel	   *rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
+				CapRel	   *rel = note_rel(((ScanState *) ps)->ss_currentRelation, true, ps);
 
 				if (cap_core_mode)
 					rel->seq = true;
@@ -4689,6 +4800,31 @@ kyber_capture_scans(const Oid *relids, int nrelids)
 	return most;
 }
 
+/* The columns a table's statements read, for the decoder: their numbers as the bits of words in hex, the first word's first; `*` for every column, or more than fit a line beside its key. */
+static void
+append_columns(StringInfo readset, const CapRel *rel)
+{
+	int			last = bms_prev_member(rel->cols, -1);
+	int			word;
+
+	if (rel->every_col || last >= KYBER_COLUMN_WORDS * 64)
+	{
+		appendStringInfoChar(readset, '*');
+		return;
+	}
+	appendStringInfoChar(readset, '=');
+	for (word = 0; word * 64 <= last; word++)
+	{
+		uint64		bits = 0;
+		int			bit;
+
+		for (bit = 0; bit < 64; bit++)
+			if (bms_is_member(word * 64 + bit, rel->cols))
+				bits |= UINT64CONST(1) << bit;
+		appendStringInfo(readset, word ? ",%llx" : "%llx", (unsigned long long) bits);
+	}
+}
+
 static void
 capture_rels(StringInfo readset, const Oid *except, int nexcept)
 {
@@ -4703,18 +4839,21 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 			;
 		if (ex < nexcept)
 			continue;
-		if (rel->coarse)
+		if (rel->coarse || rel->mode == 'F')
 		{
-			appendStringInfo(readset, "R %u C\n", rel->relid);
-			continue;
+			appendStringInfo(readset, "R %u %c ", rel->relid, rel->coarse ? 'C' : 'F');
+			append_columns(readset, rel);
+			appendStringInfoChar(readset, '\n');
+			if (rel->coarse)
+				continue;
 		}
-		if (rel->mode == 'F')
-			appendStringInfo(readset, "R %u F\n", rel->relid);
 		else
 		{
 			int			i;
 
 			appendStringInfo(readset, "R %u K ", rel->relid);
+			append_columns(readset, rel);
+			appendStringInfoChar(readset, ' ');
 			for (i = 0; i < rel->nkeyatts; i++)
 				appendStringInfo(readset, i ? ",%d:%u" : "%d:%u", rel->keyatts[i], rel->keytypes[i]);
 			appendStringInfoChar(readset, '\n');

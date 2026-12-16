@@ -191,6 +191,8 @@ typedef struct DRel
 	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
 	int			sec_idx;		/* -1, or secondary joined table index (0..KYBER_DELTA_MAX_SEC-1) probed on change */
+	bool		every_col;		/* its statements read every column, as far as the read set says */
+	uint64		cols[KYBER_COLUMN_WORDS];	/* else those they read, each the bit of its number */
 } DRel;
 
 typedef struct DSub
@@ -274,6 +276,7 @@ typedef struct Watcher
 	DSub	   *sub;
 	DRel	   *rel;			/* NULL for a relation the sub only depends on */
 	struct Span *spans;
+	bool		cols_counted;	/* in its relation's nevery_col or col_readers */
 	struct Watcher *next;		/* its read set's next */
 	struct Entry *entries;		/* its entries in the index by value */
 } Watcher;
@@ -303,6 +306,19 @@ typedef struct ByRel
 	Oid			keytypes[INDEX_MAX_KEYS];
 	Oid			keysend[INDEX_MAX_KEYS];
 	bool		keysend_ready;
+	int			nevery_col;		/* read sets that read its every column, */
+	int			nsome_col;		/* those that read some, */
+	int			col_readers[KYBER_COLUMN_WORDS * 64];	/* and how many of these read each */
+	/* The last version decoded of the rows read sets hold (versions.h), kept by this replica identity's key */
+	dlist_head	versions;
+	int			nversions;
+	Oid			versions_index;
+	TupleDesc	versions_desc;	/* NULL while none may be kept */
+	int			vnkeyatts;
+	AttrNumber	vkeyatts[INDEX_MAX_KEYS];
+	Oid			vkeytypes[INDEX_MAX_KEYS];
+	Oid			vkeysend[INDEX_MAX_KEYS];
+	bool		vkeysend_ready;
 } ByRel;
 
 
@@ -380,6 +396,13 @@ typedef struct State
 	HTAB	   *by_value;		/* Bucket by ValueKey */
 	Size		key_bytes;		/* the indexes by key (dictionary.h), counted as they change: no query's own */
 	MemoryContext parse_cxt;	/* a read set's keys while it is parsed, reset after */
+	HTAB	   *versions;		/* Version by VersionKey, with their rows in versions_cxt (versions.h) */
+	MemoryContext versions_cxt;
+	dlist_head	versions_recent;
+	Size		versions_bytes;
+	PackedKey	version_key;
+	StringInfo	version_row;
+	StringInfo	version_old;
 	PackedKey	change_key;		/* the change's row key (ChangeView.key_done), packed */
 	PackedKey	learned_key;	/* a new row's key, for the delta path */
 	uint64		stamp;			/* counts the changes, so a read set is checked once per change */
@@ -578,6 +601,7 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 
 #include "stabbing.h"
 #include "dictionary.h"
+#include "versions.h"
 
 /* What a dictionary holds is counted as it changes: it can pass the budget within one batch, before the worker's next walk. Its context has children only where a compaction failed, so this takes constant time. */
 static void
@@ -723,6 +747,12 @@ byrel_for(State *st, Oid relid)
 		br->nkeyed = 0;
 		br->nkeyatts = 0;
 		br->keysend_ready = false;
+		br->nevery_col = 0;
+		br->nsome_col = 0;
+		memset(br->col_readers, 0, sizeof(br->col_readers));
+		dlist_init(&br->versions);
+		br->nversions = 0;
+		br->versions_desc = NULL;
 	}
 	return br;
 }
@@ -884,6 +914,27 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	return true;
 }
 
+/* Counts a read set among those that read its columns of a relation, or no more. */
+static void
+count_columns(Watcher *w, int by)
+{
+	int			i;
+
+	if (w->rel->every_col)
+	{
+		w->br->nevery_col += by;
+		return;
+	}
+	w->br->nsome_col += by;
+	for (i = 0; i < KYBER_COLUMN_WORDS; i++)
+	{
+		uint64		bits = w->rel->cols[i];
+
+		for (; bits != 0; bits &= bits - 1)
+			w->br->col_readers[i * 64 + pg_rightmost_one_pos64(bits)] += by;
+	}
+}
+
 static void
 add_watcher(State *st, DSub *sub, Oid relid, DRel *rel)
 {
@@ -899,6 +950,8 @@ add_watcher(State *st, DSub *sub, Oid relid, DRel *rel)
 	if (rel == NULL)
 		return;
 	rel->watcher = w;
+	count_columns(w, 1);
+	w->cols_counted = true;
 	if (index_watcher(st, br, w))
 	{
 		w->indexed = true;
@@ -953,6 +1006,8 @@ unindex_sub(State *st, DSub *sub)
 			dlist_delete(&w->scan_node);
 		if (w->indexed)
 			w->br->nindexed--;
+		if (w->cols_counted)
+			count_columns(w, -1);
 		/* Whatever index_watcher counted and linked, even where it did not finish. */
 		if (w->counted)
 		{
@@ -980,7 +1035,10 @@ unindex_sub(State *st, DSub *sub)
 		}
 		/* The last read set on a relation takes its entry along: the relation may be gone for good. */
 		if (dlist_is_empty(&w->br->watchers))
+		{
+			versions_drop(st, w->br);
 			hash_search(st->byrel, &w->br->relid, HASH_REMOVE, NULL);
+		}
 	}
 	sub->watchers = NULL;
 }
@@ -1225,6 +1283,36 @@ read_snapshot(const char **p, const char *end, Snap *snap)
 	return true;
 }
 
+/* The columns a table's line names after its mode (append_columns in observer.c), past them in *s: false when malformed. A line without them reads every column. */
+static bool
+read_columns(char **s, bool *every, uint64 *cols)
+{
+	int			word = 0;
+
+	*every = true;
+	memset(cols, 0, sizeof(uint64) * KYBER_COLUMN_WORDS);
+	while (**s == ' ')
+		(*s)++;
+	if (**s == '*')
+		(*s)++;
+	else if (**s == '=')
+	{
+		*every = false;
+		do
+		{
+			(*s)++;
+			if (!isxdigit((unsigned char) **s))
+				break;
+			if (word == KYBER_COLUMN_WORDS)
+				return false;
+			cols[word++] = strtoull(*s, s, 16);
+		} while (**s == ',');
+	}
+	else
+		return **s == '\0';
+	return **s == ' ' || **s == '\0';
+}
+
 /*
  * A read set, as observer.c writes it, into a subscription's own memory. A malformed one is not
  * an error: the caller watches every table instead, and says why.
@@ -1266,6 +1354,7 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 					unsigned int relid;
 					char		mode;
 					int			off = 0;
+					char	   *s;
 
 					if (sscanf(line, "R %u %c%n", &relid, &mode, &off) < 2)
 						return "a malformed table line";
@@ -1274,10 +1363,11 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 					rel->sec_idx = -1;
 					rel->coarse = mode == 'C';
 					rel->mode = mode;
+					s = line + off;
+					if (!read_columns(&s, &rel->every_col, rel->cols))
+						return "malformed columns";
 					if (mode == 'K')
 					{
-						char	   *s = line + off;
-
 						while (*s == ' ')
 							s++;
 						while (*s && rel->nkeyatts < INDEX_MAX_KEYS)
@@ -1766,7 +1856,9 @@ kyber_decoder_pending(LogicalDecodingContext *ctx)
 Size
 kyber_decoder_key_bytes(LogicalDecodingContext *ctx)
 {
-	return ((State *) ctx->output_plugin_private)->key_bytes;
+	State	   *st = ctx->output_plugin_private;
+
+	return st->key_bytes + st->versions_bytes;
 }
 
 /* What a read set holds, for the worker's budget; the indexes' buckets it shares are counted with the rest. */
@@ -1836,6 +1928,20 @@ kyber_decoder_delta(LogicalDecodingContext *ctx, int64 id, const Oid *relids, in
 	return e->sub->delta;
 }
 
+/* Whether a read set's entry for a table reads all of these columns. */
+static bool
+columns_cover(const DRel *rel, bool every, const uint64 *cols)
+{
+	int			i;
+
+	if (rel->every_col || every)
+		return rel->every_col;
+	for (i = 0; i < KYBER_COLUMN_WORDS; i++)
+		if (cols[i] & ~rel->cols[i])
+			return false;
+	return true;
+}
+
 /*
  * What a probe's read set says that its query's does not already: `readset` cut down to that, under its snapshot, and how many bytes of it are left past the snapshot. A group's probe reads its joined tables' rows by their indexes, a key for each row, where the run that read every row of those tables holds each key already: a table whose every change reaches the read set (coarse, or one that logs old rows whole under a range with no term) is left out whole, a keyed table under a range with no term keeps no range, every new row being in that one, and no key the read set holds is said again. A text this cannot read is left as it is, for the parse to refuse.
  */
@@ -1885,6 +1991,9 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 					int			nkeyatts = 0;
 					AttrNumber	keyatts[INDEX_MAX_KEYS];
 					Oid			keytypes[INDEX_MAX_KEYS];
+					bool		every_col;
+					uint64		cols[KYBER_COLUMN_WORDS];
+					char	   *s;
 					ListCell   *lc;
 
 					if (sscanf(line, "R %u %c%n", &relid, &mode, &off) < 2)
@@ -1892,10 +2001,14 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 						bad = true;
 						break;
 					}
+					s = line + off;
+					if (!read_columns(&s, &every_col, cols))
+					{
+						bad = true;
+						break;
+					}
 					if (mode == 'K')
 					{
-						char	   *s = line + off;
-
 						while (*s == ' ')
 							s++;
 						while (*s && nkeyatts < INDEX_MAX_KEYS && !bad)
@@ -1917,7 +2030,8 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 						bool		all = false;
 						ListCell   *rc;
 
-						if (held->relid != relid)
+						/* What it holds for fewer columns, it does not hold for these. */
+						if (held->relid != relid || !columns_cover(held, every_col, cols))
 							continue;
 						foreach(rc, held->ranges)
 							all |= ((DRange *) lfirst(rc))->nterms == 0;
@@ -2514,6 +2628,9 @@ typedef struct ChangeView
 	bool		unusable;
 	KyberChange *change;		/* what the worker's delta path holds of it, made once */
 	bool		whole_old;		/* its old row is whole whatever the table's replica identity: a tracked table's (track.c) */
+	bool		changed_known;	/* an update, and `changed` has the columns it changed, each the bit of its number */
+	uint64		changed[KYBER_COLUMN_WORDS];
+	bool		held;			/* a read set it was checked against holds its row, or may */
 } ChangeView;
 
 /* A row of the change, deformed once. */
@@ -2673,6 +2790,7 @@ reach_everything(State *st)
 	SubEntry   *e;
 
 	st->nrels = -1;
+	versions_drop_all(st);
 	hash_seq_init(&seq, st->subs);
 	while ((e = hash_seq_search(&seq)) != NULL)
 		hit(st, e->sub);
@@ -3363,6 +3481,10 @@ reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from, bool whole)
 			reach_everything(st);
 			break;
 		}
+		/* Its rows may be others by now, with nothing decoded of them (ALTER TABLE ... USING). */
+		br = hash_search(st->byrel, &relids[i], HASH_FIND, NULL);
+		if (br != NULL)
+			versions_drop(st, br);
 		/* A whole transaction's rows are all there to read. */
 		if (whole)
 		{
@@ -3373,7 +3495,6 @@ reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from, bool whole)
 		}
 		/* A read set registered while this commit is not visible to its snapshot has to hear of its DDL too. */
 		note_written(st, relids[i]);
-		br = hash_search(st->byrel, &relids[i], HASH_FIND, NULL);
 		if (br == NULL)
 			continue;
 		dlist_foreach(iter, &br->watchers)
@@ -3399,12 +3520,19 @@ kyber_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt, bool is_ini
 	st->subs = hash_create("kyber subscriptions", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	st->key = makeStringInfo();
 	st->new_key = makeStringInfo();
+	st->version_row = makeStringInfo();
+	st->version_old = makeStringInfo();
+	st->versions_cxt = AllocSetContextCreate(st->cxt, "kyber row versions", ALLOCSET_DEFAULT_SIZES);
+	dlist_init(&st->versions_recent);
 	st->recent = MemoryContextAllocZero(st->cxt, sizeof(Recent) * RECENT);
 	st->recent_heads = MemoryContextAllocZero(st->cxt, sizeof(uint16) * RECENT);
 	ctl.keysize = sizeof(Oid);
 	ctl.entrysize = sizeof(ByRel);
 	ctl.hcxt = st->cxt;
 	st->byrel = hash_create("kyber watchers", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.keysize = sizeof(VersionKey);
+	ctl.entrysize = sizeof(Version);
+	st->versions = hash_create("kyber row versions", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(ValueKey);
 	ctl.entrysize = sizeof(Bucket);
 	st->by_value = hash_create("kyber index by value", 1024, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
@@ -3489,6 +3617,164 @@ learn_key(State *st, Watcher *w, ChangeView *v)
 	return true;
 }
 
+/* Whether an update left every column a table's statements read as it was. */
+static inline bool
+changes_nothing_read(const DRel *rel, const ChangeView *v)
+{
+	int			i;
+
+	if (!v->changed_known || rel->every_col)
+		return false;
+	for (i = 0; i < KYBER_COLUMN_WORDS; i++)
+		if (rel->cols[i] & v->changed[i])
+			return false;
+	return true;
+}
+
+/* The same of every read set on the table. */
+static bool
+changes_nothing_anyone_reads(const ByRel *br, const ChangeView *v)
+{
+	int			i;
+
+	if (!v->changed_known || br->nevery_col > 0)
+		return false;
+	for (i = 0; i < KYBER_COLUMN_WORDS; i++)
+	{
+		uint64		bits = v->changed[i];
+
+		for (; bits != 0; bits &= bits - 1)
+			if (br->col_readers[i * 64 + pg_rightmost_one_pos64(bits)] > 0)
+				return false;
+	}
+	return true;
+}
+
+/* The key a version of a change's new row, or its old one, is kept under: false when it has none. */
+static bool
+version_key(State *st, ByRel *br, ChangeView *v, bool new_row, VersionKey *key)
+{
+	const PackedKey *packed = &st->version_key;
+
+	memset(key, 0, sizeof(*key));
+	/* The key the index by key looks it up with, where that is this one. */
+	if (new_row == (v->oldt == NULL) && br->nkeyed > 0 && br->nkeyatts == br->vnkeyatts &&
+		memcmp(br->keyatts, br->vkeyatts, sizeof(AttrNumber) * br->nkeyatts) == 0 && memcmp(br->keytypes, br->vkeytypes, sizeof(Oid) * br->nkeyatts) == 0)
+	{
+		if (!view_key(st, v, br->nkeyatts, br->keyatts, br->keytypes, br->keysend, &br->keysend_ready))
+			return false;
+		packed = &st->change_key;
+	}
+	else if (!compute_key(st, v, st->new_key, new_row, br->vnkeyatts, br->vkeyatts, br->vkeytypes, br->vkeysend, &br->vkeysend_ready) ||
+			 !pack_key(st->new_key->data, st->new_key->len, &st->version_key))
+		return false;
+	key->key = kyber_row_hash((const char *) packed->bytes, packed->len);
+	key->relid = br->relid;
+	return true;
+}
+
+/*
+ * Which columns an update changed: by its old row where the change holds it whole, and by the row's last version where that is kept. The change takes the versions of the rows it names out: keep_version puts its new row's in once it is matched.
+ */
+static void
+find_changed(State *st, ByRel *br, ChangeView *v, Relation relation)
+{
+	TupleDesc	desc = v->desc;
+	VersionKey	key;
+	Version    *was;
+	Datum	   *values;
+	bool	   *nulls;
+
+	if ((v->whole_old || relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL) && v->oldt != NULL)
+	{
+		if (v->newt == NULL || v->insert || br->nsome_col == 0 || desc->natts >= KYBER_COLUMN_WORDS * 64)
+			return;
+		view_row(v, true, &values, &nulls);
+		version_write(st->version_old, desc, values, nulls, NULL);
+		view_row(v, false, &values, &nulls);
+		version_write(st->version_row, desc, values, nulls, (unsigned char *) st->version_old->data);
+		version_changes((unsigned char *) st->version_old->data, (unsigned char *) st->version_row->data, desc->natts, v->changed);
+		v->changed_known = true;
+		return;
+	}
+	if (br->nversions == 0)
+		return;
+	/* A row no key names, or kept by another: any of them could be the one. */
+	if (!versions_settle(st, br, relation) || (v->oldt == NULL && v->newt == NULL))
+	{
+		versions_drop(st, br);
+		return;
+	}
+	if (v->oldt != NULL)
+	{
+		if (!version_key(st, br, v, false, &key))
+		{
+			versions_drop(st, br);
+			return;
+		}
+		if ((was = hash_search(st->versions, &key, HASH_FIND, NULL)) != NULL)
+			version_drop(st, was);
+	}
+	if (v->newt == NULL)
+		return;
+	if (!version_key(st, br, v, true, &key))
+	{
+		versions_drop(st, br);
+		return;
+	}
+	if ((was = hash_search(st->versions, &key, HASH_FIND, NULL)) == NULL)
+		return;
+	if (!v->insert && v->oldt == NULL && !st->streaming)
+	{
+		view_row(v, false, &values, &nulls);
+		version_write(st->version_row, desc, values, nulls, was->row);
+		version_changes(was->row, (unsigned char *) st->version_row->data, desc->natts, v->changed);
+		v->changed_known = true;
+		v->held = true;
+	}
+	version_drop(st, was);
+}
+
+/* Keeps a change's new row for the row's next change, where a read set holds it and no old row will be whole. */
+static void
+keep_version(State *st, ByRel *br, ChangeView *v, Relation relation)
+{
+	VersionKey	key;
+	Version    *now;
+	bool		found;
+
+	if (!v->held || v->newt == NULL || v->whole_old || relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL || st->streaming || br->nsome_col == 0)
+		return;
+	if (!versions_settle(st, br, relation) || !version_key(st, br, v, true, &key))
+		return;
+	if (!v->changed_known)
+	{
+		Datum	   *values;
+		bool	   *nulls;
+
+		view_row(v, false, &values, &nulls);
+		version_write(st->version_row, v->desc, values, nulls, NULL);
+	}
+	now = hash_search(st->versions, &key, HASH_FIND, NULL);
+	if (now != NULL)
+		version_drop(st, now);
+	while (st->versions_bytes + VERSION_BYTES(st->version_row->len) > VERSIONS_MAX_BYTES && !dlist_is_empty(&st->versions_recent))
+		version_drop(st, dlist_tail_element(Version, recent, &st->versions_recent));
+	{
+		unsigned char *row = MemoryContextAlloc(st->versions_cxt, st->version_row->len);
+
+		memcpy(row, st->version_row->data, st->version_row->len);
+		now = hash_search(st->versions, &key, HASH_ENTER, &found);
+		now->row = row;
+	}
+	now->len = st->version_row->len;
+	now->br = br;
+	dlist_push_head(&st->versions_recent, &now->recent);
+	dlist_push_head(&br->versions, &now->node);
+	br->nversions++;
+	st->versions_bytes += VERSION_BYTES(now->len);
+}
+
 /* A change reached a query on the delta path: true when the worker now holds it. */
 static bool
 hand_over(State *st, Watcher *w, ChangeView *v)
@@ -3529,12 +3815,19 @@ check(State *st, Watcher *w, ChangeView *v)
 	if (w->rel == NULL || w->checked == st->stamp)
 		return;
 	if (sub->hit_xid == st->full && !(sub->delta && sub->hit_delta))
+	{
+		v->held = true;
 		return;
+	}
 	w->checked = st->stamp;
+	if (changes_nothing_read(w->rel, v))
+		return;
 	st->checks++;
 	term_presumed = false;
-	if (reaches(st, w->rel, v))
-		hit_as(st, sub, sub->delta && !st->streaming && (w->rel->driving || w->rel->sec_idx >= 0) && !term_presumed && hand_over(st, w, v));
+	if (!reaches(st, w->rel, v))
+		return;
+	v->held = true;
+	hit_as(st, sub, sub->delta && !st->streaming && (w->rel->driving || w->rel->sec_idx >= 0) && !term_presumed && hand_over(st, w, v));
 }
 
 /* Checks the read sets in a bucket of an index. */
@@ -3712,6 +4005,9 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 	view.whole_old = whole_old;
 	st->stamp++;
 	old = MemoryContextSwitchTo(st->change_cxt);
+	find_changed(st, br, &view, relation);
+	if (changes_nothing_anyone_reads(br, &view))
+		goto matched;
 	dlist_foreach(iter, &br->scan)
 		check(st, dlist_container(Watcher, scan_node, iter.cur), &view);
 	if (br->nindexed > 0)
@@ -3759,11 +4055,13 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 			term_presumed = false;
 			if (w->indexed && w->checked != st->stamp &&
 				(w->sub->hit_xid != st->full || (w->sub->delta && w->sub->hit_delta)) &&
-				reaches(st, w->rel, &view) && !term_presumed)
+				!changes_nothing_read(w->rel, &view) && reaches(st, w->rel, &view) && !term_presumed)
 				elog(PANIC, "kyber: the matcher indexes left out read set " INT64_FORMAT, w->sub->id);
 		}
 #endif
 	}
+matched:
+	keep_version(st, br, &view, relation);
 	MemoryContextSwitchTo(old);
 	MemoryContextReset(st->change_cxt);
 	if (view.change)
@@ -3810,6 +4108,7 @@ reach_table(State *st, Oid relid)
 
 	if (br == NULL)
 		return;
+	versions_drop(st, br);
 	dlist_foreach(iter, &br->watchers)
 		hit(st, dlist_container(Watcher, node, iter.cur)->sub);
 }

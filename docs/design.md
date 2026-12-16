@@ -1027,6 +1027,33 @@ Scan capture handles special plan shapes conservatively so no change slips throu
 - **Unreturned rows and bitmap `AND`:** a row in a range that failed other filter conditions cannot alter the result unless updated into them; a bitmap `AND` records only its first child, which always executes and is a superset of the `AND`.
 - **Nested loops and replica identities:** a nested loop's inner scan records one range per distinct probed key so unprobed keys never trigger reruns. Under `REPLICA IDENTITY FULL`, old rows are checked against terms too; tables with no replica identity are watched whole because changes omit old rows; index-only scans are disabled during capture so scans always return row keys.
 
+### Columns a query reads
+
+An update reaches a query only when it changes a column the query reads:
+
+```sql
+select i.id, i.title, u.name from issues i join users u on u.id = i.author where i.project = 7
+-- reads id, title, author and project of issues, and id and name of users
+
+update users set last_seen = now() where id = 3
+-- reaches no query, however many show user 3
+```
+
+The observer takes the columns from each scan as it starts:
+
+- **Named columns:** those the statement names anywhere, its views' and its functions' queries included, as Postgres lists them to check the reader's privileges.
+- **Unnamed columns:** those the table's policies and unique keys are on.
+- **Every column:** where the query reads the row whole (`t::text`), its `ctid` or `xmin`, or a virtual generated column. Partitions, and tables of over 255 columns, are read by every column too.
+
+WAL holds an update's new row, and its old one only under `REPLICA IDENTITY FULL`. Changes to a row are decoded in the order they were made, so its old row is the last one decoded. The decoder keeps that version of each row a live query holds, up to 8 MB for all tables, and compares the two. A value over 24 bytes is kept as a 128-bit keyed hash, as a result's rows are.
+
+An update is checked as if it changed every column where no old version is known to be the row's last:
+
+- **First updates:** nothing has been decoded of the row since the worker started, or its version made room for others.
+- **Key changes:** the new key's row is another row.
+- **Schema changes and `TRUNCATE`:** every version of the table goes, as `ALTER TABLE … USING` writes rows no change holds.
+- **Streamed transactions:** a change decoded before its commit may be undone, so it lets go of the row's version and keeps none.
+
 ### Safe term evaluation
 
 Because the plugin evaluates terms inside the worker under server settings rather than query settings (and on rows no scan produced), two rules prevent missed changes or worker crashes:
@@ -1136,6 +1163,8 @@ Range and page matching on Postgres 18.7 (8-vCPU VM, `kybersql/bench/matcher.ts`
 | A date window | In one | 100,000, 1 | 31.5 ms, 0.47 ms |
 | A page with no bound (`order by id limit $2`) | Past every page | 100,000, 0 | 36.7 ms, 0.23 ms |
 | A page with no bound | Into one | 100,000, 1 | 37.2 ms, 1.1 ms |
+
+COLUMNTABLE
 
 Worker CPU per append past every page previously scaled linearly with query count and now sits below clock resolution over 20 writes (without the last-row upper bound, every page interval matched appends and the tree alone took 1.2 s CPU per append at 100,000 queries):
 
@@ -1258,6 +1287,7 @@ Kyber's test suites cover Postgres 14 through 19 across extension regression tes
 
 - **`extension/test/` (`pg_regress`, Postgres 14–19):** exercises `kyber.subscribe` and `kyber.next` across query shapes and refusals (bitmap `AND` stopping early on generic plans, enum and array keys, rollbacks, `DateStyle` shifts, in-transaction column retypes, partition attaches).
 - **`kybersql/test/matcher.test.ts`:** verifies zero read-set checks on non-matching writes across `text`, `varchar`, compound indexes, intervals, and pages. With `KYBER_ORACLE`, fuzzes byte-distinct equal values (nondeterministic collations, `citext`, `bpchar`, `numeric`, `interval`, floats, domains, compressed/TOASTed text, compound indexes) and boundary moves against fresh runs; `-DKYBER_CHECK_INDEX` verifies every change against an exhaustive scan.
+- **`kybersql/test/columns.test.ts`:** holds 15 statements that read different columns to fresh runs after random updates, key changes, rollbacks and `ALTER TABLE`, under each replica identity and an unlogged table's trigger, and again with every transaction streamed. A row's second update of a column none of them reads checks no read set.
 - **`kybersql/test/terms.test.ts`:** tests `timestamptz` vs. `date`/`timestamp` under custom time zones (while sibling terms still narrow ranges), raising terms during decoding (altered composites, renamed enums, trailing-escape `LIKE` under `pg_trgm`) without killing the worker, and size/time-capped terms falling back to full runs (including on the commit ring).
 - **`kybersql/test/lockdown.test.ts`:** tests `REVOKE`/`GRANT` access control, `as_role` exemptions, live query termination on privilege or membership revocation, individual driver function revocations, persistence across `pg_dump`/`pg_restore`, `ALTER EXTENSION … UPDATE`, and `DROP`/`CREATE EXTENSION`, plus role-tightened `kyber.rerun_timeout` and `kyber.rerun_max_share`.
 - **`kybersql/test/settings.test.ts`:** compares live results against matching client sessions across `search_path`, policy settings, `pg_db_role_setting` precedence (excluding bootstrap role), `connection`/URL `options`, formatting settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `bytea_output`, `lc_monetary`), cross-database `ALTER ROLE`/`ALTER DATABASE`, and config reloads.

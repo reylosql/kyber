@@ -316,6 +316,7 @@ How memory adds up in practice:
 - **Shared queries and RLS:** subscriptions with identical SQL, parameters, role, and settings share one query in the worker (1,000 clients = 1 query). Separate queries reading the same rows (such as per-user RLS queries) share the worker's row-key index: 24 queries over the same 10,000 rows use 223 KB each.
 - **Resident overhead and in-flight runs:** actual worker RSS is roughly `1.5×` what `kyber.max_worker_memory` accounts for, before counting shared buffers. One active rerun sits outside the budget, holding its rows' text (up to `kyber.max_result_bytes`) and output bodies (up to ~4× that).
 - **Default budget:** `kyber.max_worker_memory` defaults to 1/16 of host, container, or systemd RAM (minimum 16 MB; 256 MB on a 4 GB machine), checked at worker start and reload and shown as `max_memory` in `kyber.server()`. Because the limit is per database, three active databases can use 3× as much. See [the design](design.md#what-the-worker-holds) for details on automatic worker recycling.
+- **Columns:** an update reaches only the queries that read a column it changes. Name the columns a page shows: `select *` hears of every `last_seen` and `updated_at`.
 - **Coarse scans:** a query without an index scans its whole table and reruns on every write to it. Watch `coarse` and `coarse_queries` in `kyber.server()` to spot them.
 
 ## `kyber.server()`

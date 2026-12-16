@@ -245,6 +245,8 @@ extern Size kyber_decoder_bytes(struct LogicalDecodingContext *ctx, int64 id);
 extern bool kyber_decoder_delta(struct LogicalDecodingContext *ctx, int64 id, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern bool kyber_decoder_delta_sec(struct LogicalDecodingContext *ctx, int64 id, int sec_idx, const Oid *relids, int nrelids, int nkeys, const AttrNumber *keyatts, const Oid *keytypes);
 extern void kyber_decoder_extend(struct LogicalDecodingContext *ctx, int64 id, const char *readset, Size size);
+/* The columns a read set can name, as the bits of so many words, each by its number: a table with more is read by every column. */
+#define KYBER_COLUMN_WORDS 4
 extern int kyber_decoder_novel(struct LogicalDecodingContext *ctx, int64 id, StringInfo readset);
 extern bool kyber_decoder_drop_key(struct LogicalDecodingContext *ctx, int64 id, const char *key);
 extern bool kyber_decoder_watches_key(struct LogicalDecodingContext *ctx, int64 id, Oid relid, const char *key);

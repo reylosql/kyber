@@ -61,9 +61,12 @@ As Postgres executes that plan, the observer records a **read set**:
 | --- | --- | --- |
 | Scan ranges and predicates | `owner = 'ada'` (value binary-encoded via the type's `send` function, paired with the operator OID and collation) | Any `INSERT` or `UPDATE` whose new row enters `'ada'`'s range |
 | Returned row keys | Replica identity keys `{1, 2}` (primary keys by default) | Any `UPDATE` or `DELETE` touching a row a scan returned |
+| Columns read | `id`, `title`, `owner` | Which `UPDATE`s of those rows matter: one that changes another column is skipped |
 | Dependent relations | `todos` (plus any views, partitioned parents, or composite-type relations) | Schema changes (`ALTER TABLE`, attached partitions, replaced views, `ALTER TYPE`) |
 
 A commit can change a query's result only by making some scan return different rows. Take the first such scan in execution order: every earlier scan returned the same rows, so this scan ran with the same keys recorded on the last run. The commit must therefore insert or update a row into a recorded range, or update or delete a row whose key the scan returned.
+
+An update that changes no column a query reads never wakes it. A new `last_seen` on a user reaches no query that shows only the user's name. WAL holds an updated row without its old version, so Kyber keeps the last version it decoded of each row a live query holds, and compares the two.
 
 For a top-level `LIMIT` (without `OFFSET`) directly over an ordered B-tree index scan, the recorded range tightens further to a watermark bound at the last returned row (ties included), so appends past the page never wake the query. This read-set argument holds as long as execution is deterministic (enforced by strict refusals), catalog and DDL invalidations are tracked, and scanned tables carry a replica identity key. Tables with `REPLICA IDENTITY NOTHING`, or `REPLICA IDENTITY DEFAULT` with no primary key, log no old key and fall back to whole-table tracking.
 
