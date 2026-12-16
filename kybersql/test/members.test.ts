@@ -42,6 +42,8 @@ describe("rows picked by another table's rows", { skip }, () => {
     await sql.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
     await sql.query(`alter database ${name} set kyber.delta_check_seconds = 3600`);
     await sql.query(`alter database ${name} set kyber.rerun_max_share = 100`);
+    // Before Postgres 18 a join made dear costs enough for its every run to be compiled.
+    await sql.query(`alter database ${name} set jit = off`);
     await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_member') then create role kyber_member nologin; end if; end $$");
     await sql.query("grant usage on schema public to kyber_member");
   });
@@ -95,6 +97,10 @@ describe("rows picked by another table's rows", { skip }, () => {
     "rooms, with what is in them": `select r.room, m.id, m.n from ${mem} r left join ${msg} m on m.room = r.room and not m.done where r.usr = $1 order by r.room, m.id`,
     "rooms with nothing to do": `select r.room from ${mem} r where r.usr = $1 and not exists (select from ${msg} m where m.room = r.room and not m.done) order by r.room`,
     "counts": `select m.room, count(*) as c, sum(m.n) as s from ${msg} m join ${mem} r on r.room = m.room where r.usr = $1 group by m.room order by m.room`,
+    "rooms, each with its count": `select r.room, r.seen, x.c from ${mem} r left join (select room, count(*) as c from ${msg} group by room) x on x.room = r.room where r.usr = $1 order by r.room`,
+    "busy rooms, each with its last": `select r.room, x.last from ${mem} r join (select room, done, max(id) as last from ${msg} where n >= 0 group by room, done having count(*) > 4) x on x.room = r.room and not x.done where r.usr = $1 order by r.room`,
+    "rooms, each with its days": `select r.room, x.days from ${mem} r left join (select room, count(*) as days from (select distinct room, at from ${msg}) d group by room) x on x.room = r.room where r.usr = $1 order by r.room`,
+    "rooms by how many are in them": `select r.room, x.rooms from ${mem} r join (select c, count(*) as rooms from (select room, count(*) as c from ${msg} group by room) y group by c) x on x.c >= r.usr where r.usr = $1 order by r.room, x.c`,
     "each user's count": `select u.id, (select count(*) from ${msg} m join ${mem} r on r.room = m.room where r.usr = u.id and m.n >= 0) as c from ${usr} u where u.id in ($1, $1 + 1, $1 + 2) order by u.id`,
     "each user's, or another reason": `select u.id, (select count(*) from ${msg} m where m.n > 3 or m.room in (select room from ${mem} where usr = u.id)) as c from ${usr} u where u.id in ($1, $1 + 1, $1 + 2) order by u.id`,
     "a few ids, each looked up": `select u.id, (select m.n from ${msg} m where m.id = u.id * 10 and exists (select from ${mem} r where r.room = m.room and r.usr = $1)) as n from ${usr} u order by u.id`,
@@ -217,14 +223,17 @@ describe("rows picked by another table's rows", { skip }, () => {
 
   test("a message to a room nobody reads is checked against no read set", async (ctx) => {
     if (await onRing(sql)) return ctx.skip("the commit ring goes by the pages a run locked");
-    const t = await pair("int", (n) => `(${n})`, 300, 1000, 20_000);
+    // Under the 20,000 rows whose keys a table's read set holds: a count of them all is made before the join says which it keeps.
+    const t = await pair("int", (n) => `(${n})`, 300, 1000, 15_000);
     await sql.query(`insert into ${t.mem} select 0, r from generate_series(0, 399) r on conflict do nothing`); // more rooms than a table's ranges
     await sql.query(`delete from ${t.mem} where room = 999 or (usr = 0 and room = 500)`);
     await sql.query(`insert into ${t.mem} values (7, 500) on conflict do nothing`);
     await sql.query(`analyze ${t.mem}`);
     const forms = asked(t);
-    for (const form of ["in", "in, the last few", "exists", "a join", "a join, the last few", "a join by role", "counts"])
+    for (const form of ["in", "in, the last few", "exists", "a join", "a join, the last few", "a join by role", "counts", "rooms, each with its count"])
       for (const plan of ["its own choice", "a hash join", "a nested loop"]) {
+        // This loop reads the counts for each of the user's rooms, and it is the rooms that pick them.
+        if (form === "rooms, each with its count" && plan === "a nested loop") continue;
         const client = sql.as({ settings: plans[plan]! });
         const lives = await Promise.all(Array.from({ length: 40 }, (_, usr) => client.watch<Record<string, unknown>>(forms[form]!, [usr])));
         const insert = async (room: number) => {
