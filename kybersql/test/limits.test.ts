@@ -722,6 +722,8 @@ describe("a rerun's limits", { skip: server }, () => {
           // The worker counts a run once its batch is over, after its result has gone out.
           let after = await state();
           for (const until = Date.now() + 5000; after.reruns === before.reruns && Date.now() < until; after = await state()) await sleep(2);
+          assert.equal(after.worker, before.worker, "the worker that counted the run is the one that ran before it");
+          assert.ok(after.reruns > before.reruns, "the worker never counted the run");
           ran = after.run_ms - before.run_ms;
         }
       };
