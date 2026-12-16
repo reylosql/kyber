@@ -365,6 +365,15 @@ html #nd-page .prose td:first-child code {
     0 0 26px -6px rgb(153 51 255 / 0.6);
 }
 
+/* ── Sidebar section headings: true small caps instead of uniform all-caps ──── */
+.dk-pages-label {
+  text-transform: none;
+  font-variant-caps: small-caps;
+  font-size: 0.875rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+}
+
 /* GitHub Light's #E36209 orange drops to 3.34:1 on #fafafa; deepen to WCAG AA 5.15:1 in light mode. */
 html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
   --shiki-light: #b34700 !important;
