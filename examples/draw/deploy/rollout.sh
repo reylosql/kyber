@@ -16,7 +16,8 @@
 # 2. Packs dist/ and dist-server/ as a release, with a manifest naming the commit and the hashes of both.
 # 3. Asks the host for the live server.js's hash. If this one differs, runs Draw's own tests (`nub run test`), which
 #    build the bundle again from the same source and start it on a primary, a standby and a proxy that routes live
-#    queries to it, as the host's database does; none may fail or skip. `--static-only` skips this: the host keeps its live server.js.
+#    queries to it, as the host's database does; none may fail or skip. `--static-only` skips this: the host keeps
+#    its live server.js.
 # 4. Sends the release and runs cutover.sh deploy on it there. `--dry-run` stops before this.
 set -euo pipefail
 

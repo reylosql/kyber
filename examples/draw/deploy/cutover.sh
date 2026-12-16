@@ -13,8 +13,8 @@
 # page change can't replace the backend. A new server.js first starts beside the live server on another port, as the
 # service's own user, with the service's environment and limits, against the production database: if it isn't ready,
 # it stops there and the site never notices.
-# Only then does `current` move and the service restart. Ready means probe.ts's answer (health, the stream held open,
-# `/` and its assets the release's own bytes) and the same process still running $SETTLE seconds later. Anything
+# Only then does `current` move and the service restart. Ready means probe.ts's answer (health, the stream and the
+# live feed held open, `/` and its assets the release's own bytes) and the same process still running $SETTLE seconds later. Anything
 # less, a restart loop included, moves `current` back and restarts the release that was live, checked the same way.
 #
 # It runs as a transient systemd unit ($SERVICE-rollout), so a dropped SSH connection can't stop it halfway, and holds
