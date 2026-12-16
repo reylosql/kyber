@@ -89,7 +89,7 @@ typedef struct DeltaSecondary
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
 	int			keycols[INDEX_MAX_KEYS];	/* column index in slot (visible or extra) */
 	Oid			keytypes[INDEX_MAX_KEYS];
-	FmgrInfo	keysend[INDEX_MAX_KEYS];
+	FmgrInfo   *keysend;
 	bool		keysend_ready;
 	bool		keysend_pure;
 	MemoryContext stmt_cxt;
@@ -146,8 +146,8 @@ typedef struct DeltaSecondary
 	PlannedStmt *corr_stmt;
 	int			corr_generation;
 	int			corr_params;
-	FmgrInfo	corrsend[INDEX_MAX_KEYS];
-	FmgrInfo	corrrecv[INDEX_MAX_KEYS];
+	FmgrInfo   *corrsend;
+	FmgrInfo   *corrrecv;
 	Oid			corrioparam[INDEX_MAX_KEYS];
 	bool		corrio_ready;
 } DeltaSecondary;
@@ -182,7 +182,7 @@ struct DeltaPlan
 	SPIPlanPtr	plan;
 	List	   *queries;		/* the plan source's query list when last found the same */
 	int			generation;		/* the plan source's generation then */
-	Query	   *source;		/* a copy of the rewritten query */
+	Query	   *source;		/* the rewritten query as the plan cache has it: `query` itself where the classified form is the same */
 	Query	   *query;			/* the query classified and probed: the source with each SQL function in its FROM that Postgres inlines inlined (inline_calls) */
 	int			outer;			/* the subquery/CTE RTE in FROM the driving table is in, in q's range table; 0 for none */
 	int			outer_cte;		/* 1-based index into q->cteList when outer is RTE_CTE; 0 otherwise */
@@ -203,10 +203,10 @@ struct DeltaPlan
 	AttrNumber	keyatts[INDEX_MAX_KEYS];	/* in the table, in the order of their numbers, as the observer writes keys */
 	int			keycols[INDEX_MAX_KEYS];	/* in the result (visible or extra) */
 	Oid			keytypes[INDEX_MAX_KEYS];
-	FmgrInfo	keysend[INDEX_MAX_KEYS];	/* their send functions, once found */
+	FmgrInfo   *keysend;		/* their send functions, once found */
 	bool		keysend_ready;
 	bool		keysend_pure;
-	FmgrInfo	keyrecv[INDEX_MAX_KEYS];	/* their recv functions, for decoding held keys on secondary probes */
+	FmgrInfo   *keyrecv;		/* their recv functions, for decoding held keys on secondary probes */
 	Oid			keyioparam[INDEX_MAX_KEYS];
 	bool		keyrecv_ready;
 	int			nsort;
@@ -219,7 +219,7 @@ struct DeltaPlan
 	bool		window_total;	/* a LIMIT's window is the same rows however a run breaks its ties: its ORDER BY leaves no two rows tied (window_total) */
 	/* Secondary joined tables probed on change */
 	int			nsec;
-	DeltaSecondary sec[KYBER_DELTA_MAX_SEC];
+	DeltaSecondary *sec;
 	/* The driving table as a joined one is (DeltaSecondary's image), for a statement whose groups are kept over its joins: its row whole, the columns the statement reads anywhere. `dimg_ok` says it could be made. */
 	DeltaSecondary dimg;
 	bool		dimg_ok;
@@ -263,7 +263,7 @@ struct DeltaPlan
 	int			nid;
 	AttrNumber	idatts[INDEX_MAX_KEYS];
 	Oid			idtypes[INDEX_MAX_KEYS];
-	FmgrInfo	idsend[INDEX_MAX_KEYS];
+	FmgrInfo   *idsend;
 	bool		idsend_ready;
 	MemoryContext members_cxt;	/* the statement that reads every row's identity and group, planned as the probe is */
 	PlannedStmt *members_stmt;
@@ -309,6 +309,17 @@ struct DeltaEval
 };
 
 static uint64 next_gen = 1;
+
+/* The entry of one more joined table, kept once nsec counts it. Adding one can move those before it, so nothing points to them until the statement is classified. */
+static DeltaSecondary *
+next_secondary(DeltaPlan *p)
+{
+	Size		bytes = sizeof(DeltaSecondary) * (p->nsec + 1);
+
+	Assert(p->nsec >= 0 && p->nsec < KYBER_DELTA_MAX_SEC);
+	p->sec = p->sec ? repalloc(p->sec, bytes) : MemoryContextAlloc(p->cxt, bytes);
+	return &p->sec[p->nsec];
+}
 
 #ifdef KYBER_FAULTS
 int			kyber_delta_faults_left = 0;
@@ -1182,7 +1193,8 @@ classify_secondaries(DeltaPlan *p, Query *q)
 				s.relid = rte->relid;
 				s.keyindex = identity;
 				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
-				p->sec[p->nsec++] = s;
+				*next_secondary(p) = s;
+				p->nsec++;
 			}
 			else if (list_length(p->extra_targets) > saved_extra)
 				p->extra_targets = list_truncate(p->extra_targets, saved_extra);
@@ -1511,7 +1523,8 @@ classify_sublinks(DeltaPlan *p, Query *q)
 			s.corr_logged = s.corr_in_identity || logs_whole(rel);
 			if (!s.corr_in_identity)
 				s.corrq = copyObject(sub);
-			p->sec[p->nsec++] = s;
+			*next_secondary(p) = s;
+			p->nsec++;
 		}
 		table_close(rel, AccessShareLock);
 	}
@@ -1812,7 +1825,8 @@ classify_images(DeltaPlan *p, Query *q)
 					s.corrq = table_alone(q, rt);
 					s.corrrt = 1;
 				}
-				p->sec[p->nsec++] = s;
+				*next_secondary(p) = s;
+				p->nsec++;
 			}
 			table_close(rel, AccessShareLock);
 			bms_free(rc.atts);
@@ -2848,7 +2862,7 @@ classify_union_distinct(DeltaPlan *p, Query *q, List *arms)
 		Query	   *sub = rt_fetch(lfirst_int(lc), q->rtable)->subquery;
 		RangeTblRef *ref = linitial_node(RangeTblRef, sub->jointree->fromlist);
 		RangeTblEntry *trte = rt_fetch(ref->rtindex, sub->rtable);
-		DeltaSecondary *sec = &p->sec[p->nsec];
+		DeltaSecondary *sec = next_secondary(p);
 		int			arm = foreach_current_index(lc);
 		Relation	rel;
 		bool		ok;
@@ -3001,7 +3015,7 @@ classify_union(DeltaPlan *p, Query *q)
 	for_each_from(lc, arms, 1)
 	{
 		RangeTblEntry *trte;
-		DeltaSecondary *s = &p->sec[p->nsec];
+		DeltaSecondary *s = next_secondary(p);
 		Relation	rel;
 		CountRel	count;
 
@@ -3643,7 +3657,6 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->plan = spi;
 	p->queries = ps->query_list;
 	p->generation = ps->generation;
-	p->source = copyObject(q);
 	p->query = copyObject(q);
 	classified_form(p->query);
 #ifdef KYBER_PROBATION
@@ -3651,6 +3664,9 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->learned.family_probation = kyber_delta_probation;
 #endif
 	ok = probe_shape(p->query, false) && classify(p, p->query);
+	/* The analysis as the plan cache has it, which a later one is held to: the classified form itself, where nothing was rewritten. */
+	if (ok)
+		p->source = equal(p->query, q) ? p->query : copyObject(q);
 	MemoryContextSwitchTo(old);
 	if (!ok)
 	{
@@ -5855,6 +5871,8 @@ ready_keysend(DeltaPlan *p)
 
 	if (p->keysend_ready)
 		return;
+	if (p->keysend == NULL && p->nkeys)
+		p->keysend = MemoryContextAllocZero(p->cxt, sizeof(FmgrInfo) * p->nkeys);
 	p->keysend_pure = true;
 	for (k = 0; k < p->nkeys; k++)
 	{
@@ -5876,6 +5894,8 @@ ready_keyrecv(DeltaPlan *p)
 
 	if (p->keyrecv_ready)
 		return;
+	if (p->keyrecv == NULL && p->nkeys)
+		p->keyrecv = MemoryContextAllocZero(p->cxt, sizeof(FmgrInfo) * p->nkeys);
 	for (k = 0; k < p->nkeys; k++)
 	{
 		Oid			fn;
@@ -5893,6 +5913,8 @@ ready_sec_keysend(DeltaPlan *p, DeltaSecondary *sec)
 
 	if (sec->keysend_ready)
 		return;
+	if (sec->keysend == NULL && sec->nkeys)
+		sec->keysend = MemoryContextAllocZero(p->cxt, sizeof(FmgrInfo) * sec->nkeys);
 	sec->keysend_pure = true;
 	for (k = 0; k < sec->nkeys; k++)
 	{
@@ -6089,6 +6111,8 @@ ready_idsend(DeltaPlan *p)
 
 	if (p->idsend_ready)
 		return;
+	if (p->idsend == NULL && p->nid)
+		p->idsend = MemoryContextAllocZero(p->cxt, sizeof(FmgrInfo) * p->nid);
 	for (k = 0; k < p->nid; k++)
 	{
 		Oid			fn;
@@ -6506,6 +6530,10 @@ ready_corrio(DeltaPlan *p, DeltaSecondary *sec)
 
 	if (sec->corrio_ready)
 		return;
+	if (sec->corrsend == NULL && sec->ncorr)
+		sec->corrsend = MemoryContextAllocZero(p->cxt, sizeof(FmgrInfo) * sec->ncorr);
+	if (sec->corrrecv == NULL && sec->ncorr)
+		sec->corrrecv = MemoryContextAllocZero(p->cxt, sizeof(FmgrInfo) * sec->ncorr);
 	for (i = 0; i < sec->ncorr; i++)
 	{
 		Oid			type = TupleDescAttr(sec->desc, sec->corratts[i] - 1)->atttypid;

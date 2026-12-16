@@ -429,6 +429,12 @@ kyber_full_xid_near(TransactionId xid, uint64 near)
 /* How long a channel's lease lasts with no progress from its client (kyber_channel_touch). Past it the channel is lost: the worker drops its subscriptions (expire_channels), and its place in the table is the next channel's to take (take_slot). */
 #define KYBER_LEASE_SECONDS 60
 
+/*
+ * For a context a live query keeps while it lives: blocks of 1 kB, and whatever is over 128 bytes in a block of its
+ * own size. Doubling blocks would leave a third of a query's memory unused, in as many contexts as there are queries.
+ */
+#define KYBER_FITTED_SIZES 0, 1024, 1024
+
 typedef struct KyberChannel KyberChannel;
 typedef enum KyberRoom
 {
