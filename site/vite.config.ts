@@ -114,6 +114,7 @@ const routesFor = (command: 'build' | 'serve') => {
     route('docs/deploy/:sub', 'routes/docs.tsx', { id: 'routes/docs-deploy-sub', prerender: subHrefs('/docs/deploy/') }),
     route('docs/compare/:sub', 'routes/docs.tsx', { id: 'routes/docs-compare-sub', prerender: subHrefs('/docs/compare/') }),
     route('docs/:slug', 'routes/docs.tsx', { id: 'routes/docs-slug', prerender: topLevelDocHrefs }),
+    route('how-it-works', 'routes/how-it-works.tsx'),
     route('whitepaper', 'routes/whitepaper.tsx'),
     route('blog', 'routes/blog.tsx'),
     route('blog.md', 'routes/blog-markdown.ts', { id: 'markdown/blog.md' }),
@@ -132,6 +133,7 @@ const routesFor = (command: 'build' | 'serve') => {
       og: false,
     }),
     route('opengraph-image.png', 'routes/opengraph-image.tsx'),
+    route('og/how-it-works.png', 'routes/og-how-it-works.tsx'),
     route('og/whitepaper.png', 'routes/og-whitepaper.tsx'),
     ...DOC_PAGES.map((p) => {
       const og = ogSlugFor(p.slug);
