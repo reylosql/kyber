@@ -1,10 +1,11 @@
 ---
-title: "Recipes"
+title: Recipes
+description: Schemas, queries, and fan-out patterns for live feeds, dashboards, aggregates, and 60 Hz presence cursors in Postgres.
 ---
 
-## Recipes
+<p className="dk-subheader">End-to-end schemas, queries, and fan-out patterns for live Postgres workloads.</p>
 
-Each recipe below combines a table schema, query shape, and fan-out pattern for a common live workload. Install Kyber's companion agent skill so coding agents apply these patterns (along with [Ephemeral state](#ephemeral-state), [Identities and RLS](#identities-and-rls), [Read replicas](#read-replicas), and [Production](#production)) automatically:
+Each recipe below combines a table schema, query shape, and fan-out pattern for a common live workload. Install Kyber's companion agent skill so coding agents apply these patterns (along with [Ephemeral state](/docs/ephemeral-state), [Identities & RLS](/docs/identities), [Read replicas](/docs/replicas), and [Production](/docs/deploy/production)) automatically:
 
 ```sh
 npx skills add reylosql/kyber --skill using-kyber
@@ -14,15 +15,15 @@ Pick the setup that matches your workload:
 
 | Workload | Table setup | Query shape | Fan-out model |
 | --- | --- | --- | --- |
-| [Feeds, chat, and activity logs](#feeds-chat-and-activity-logs) | Logged table with composite index on `(scope, sort_col, id)` | `ORDER BY sort_col DESC, id DESC LIMIT $n`; keyset window for older pages | One `.watch()` per room, serialize once, broadcast to sockets |
-| [Dashboards and aggregates](#dashboards-and-aggregates) | Logged table; `REPLICA IDENTITY FULL` past 100k rows if updates change groups | `GROUP BY` plain columns (1 table or 2–5 inner-joined tables), or partitioned window with unique index | Share one `.watch()` per dashboard view |
-| [Presence and live cursors](#presence-and-live-cursors) | `UNLOGGED` table + `kyber.track()`, rolling ~300 ms `trail jsonb` | Ordered scan over active cursors; separate logged table for durable objects | One upstream WebSocket per browser, 30–50 ms server batch upsert, one `.watch()` fanned out |
-| [Ephemeral state](#ephemeral-state) | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One `.watch()` per room; `sql.openConnection()` for socket-bound rows |
-| [Per-user views and RLS](#identities-and-rls) | Logged tables with Postgres RLS policies | `` sql.as({ role, settings })`...`.watch(...) `` | One watch per distinct user identity |
+| [Feeds, chat, and activity logs](/docs/recipes#feeds-chat-and-activity-logs) | Logged table with composite index on `(scope, sort_col, id)` | `ORDER BY sort_col DESC, id DESC LIMIT $n`; keyset window for older pages | One `.watch()` per room, serialize once, broadcast to sockets |
+| [Dashboards and aggregates](/docs/recipes#dashboards-and-aggregates) | Logged table; `REPLICA IDENTITY FULL` past 100k rows if updates change groups | `GROUP BY` plain columns (1 table or 2–5 inner-joined tables), or partitioned window with unique index | Share one `.watch()` per dashboard view |
+| [Presence and live cursors](/docs/recipes#presence-and-live-cursors) | `UNLOGGED` table + `kyber.track()`, rolling ~300 ms `trail jsonb` | Ordered scan over active cursors; separate logged table for durable objects | One upstream WebSocket per browser, 30–50 ms server batch upsert, one `.watch()` fanned out |
+| [Ephemeral state](/docs/ephemeral-state) | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One `.watch()` per room; `sql.openConnection()` for socket-bound rows |
+| [Per-user views and RLS](/docs/identities) | Logged tables with Postgres RLS policies | `` sql.as({ role, settings })`...`.watch(...) `` | One watch per distinct user identity |
 
-### Feeds, chat, and activity logs
+## Feeds, chat, and activity logs
 
-Kyber has no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so new rows appended past older pages wake zero older watches.
+Kyber has no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so writes past older pages wake zero older watches.
 
 Create a composite index matching the filter and sort direction, and end `ORDER BY` with a unique column so row indices stay deterministic:
 
@@ -62,7 +63,7 @@ function watchRoom(room: string, limit: number) {
 let head = await watchRoom("general", 50);
 ```
 
-Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`. Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the full window.
+Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`. Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the window.
 
 To expand a live feed without a gap or flicker, open the wider watch first and close the narrower one once the new initial snapshot resolves:
 
@@ -99,10 +100,12 @@ const older = last
   : null;
 ```
 
+Keep two query limits in mind when paging:
+
 - **Skip `OFFSET`:** `OFFSET` disables the delta path and reruns the query whole on every matching commit.
 - **Cap append-only logs:** Keep a sliding tail (`ORDER BY id DESC LIMIT 100`) instead of selecting an unbounded table past `kyber.max_result_rows` (`100,000` by default).
 
-For shared rooms and feeds, one `.watch()` fanned out in app code delivers to 10,000 sockets in 0.6 ms at the median ([measured in Fan-out](#fan-out)). Read `live.batches()` so each commit goes out as one atomic frame and browsers replace state whole when `batch.resynced` is true:
+For shared rooms and feeds, one `.watch()` fanned out in app code delivers to 10,000 sockets in 0.6 ms at the median ([measured in Scaling & fan-out](/docs/scaling)). Read `live.batches()` so each commit goes out as one atomic frame and browsers replace state whole when `batch.resynced` is true:
 
 ```ts twoslash
 import { postgres } from "kybersql";
@@ -174,7 +177,7 @@ function applyBatch<R>(rows: R[], msg: WireMsg<R>): R[] {
 
 Route a room's sockets to one app instance at the load balancer so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`, and in large rooms check membership at join instead of running per-viewer RLS.
 
-### Dashboards and aggregates
+## Dashboards and aggregates
 
 Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`) by holding Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reading them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Kyber delegates every step to Postgres itself.
 
@@ -242,11 +245,11 @@ Window functions and `DISTINCT` follow these rules on the delta path:
 | `SELECT DISTINCT` over driving-table columns | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over those columns |
 | `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
 
-### Presence and live cursors
+## Presence and live cursors
 
-The shared canvas at [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) runs every live cursor and stroke through Postgres with no separate pub/sub store. Smooth 60 Hz playback over real internet jitter combines a tracked unlogged cursor table, a single upstream WebSocket, client-sampled timestamps, a rolling `trail` column, and adaptive viewer playback.
+The shared canvas at [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) runs every live cursor and stroke through Postgres with no separate pub/sub store.
 
-Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table. The schema below is adapted from [draw's server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts), with `t` widened to `double precision` to preserve sub-millisecond timestamps:
+Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table (adapted from [draw's server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts), with `t` widened to `double precision` for sub-millisecond timestamps):
 
 ```sql
 CREATE UNLOGGED TABLE cursors (
@@ -298,6 +301,8 @@ if (dirtyCursors.size > 0) {
 }
 ```
 
+Batching writes and keeping one upstream socket avoids request-per-frame jitter:
+
 - **Single-wait 30–50 ms flush:** Batching every dirty visitor caps commits at 20–33/s regardless of room size, and relaying each commit as it lands avoids a second relay wait. On production, 16 ms measured no visible gain over 30 ms because network jitter dominates below 30 ms, while 50 ms cut commits and viewer bandwidth by 40% for ~16 ms more lag.
 - **One upstream WebSocket:** Send pointer batches over one persistent WebSocket (~once per frame, 16 ms) with HTTP POST (`50 ms`) only while disconnected, plus a trailing timer for final stops. Separate POST requests through Cloudflare's tunnel took 60–230 ms unevenly, capping a page posting one at a time at one batch every ~140 ms.
 
@@ -314,6 +319,8 @@ canvas.addEventListener("pointermove", (e) => {
   }
 });
 ```
+
+Keep intermediate motion intact across coalesced commits:
 
 - **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail` so intermediate points survive commit coalescing.
 - **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`) as relative `dt` offsets from the frame's `t`, and broadcast removed cursors.
@@ -333,4 +340,4 @@ Measured on production (`draw.kybersql.com`) before and after moving from per-ba
 | Average distance off true path | 6.3 px | **0.2 px** |
 | Frozen frames per 6 s | 7–15 | **0** |
 
-Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Fan-out](#fan-out)). Past that ceiling, keep per-frame coordinates in the room process's memory and write periodic checkpoints to Postgres for scoreboards and lobbies.
+Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Scaling & fan-out](/docs/scaling)). Past that ceiling, keep per-frame coordinates in the room process's memory and write periodic checkpoints to Postgres for scoreboards and lobbies.

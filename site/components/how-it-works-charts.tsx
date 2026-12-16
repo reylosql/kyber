@@ -791,8 +791,8 @@ const RW_ROWS: RwRow[] = [
     ],
   },
   {
-    name: 'Materialize / Feldera (DBSP)',
-    plainName: 'Materialize / Feldera (DBSP)',
+    name: 'Materialize / Feldera',
+    plainName: 'Materialize / Feldera',
     cells: [
       { s: 'no', note: 'Separate stateful streaming cluster' },
       { s: 'yes', note: 'Streaming SQL with full algebraic IVM (Z-sets)' },

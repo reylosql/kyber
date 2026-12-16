@@ -1,10 +1,11 @@
 ---
-title: "Driver examples"
+title: Other languages
+description: Watch live queries from Node.js, Python, Go, Rust, Ruby, Java, C#, PHP, or psql using any standard Postgres driver.
 ---
 
-## Driver examples
+<p className="dk-subheader">Watch live queries from any language with a standard Postgres driver.</p>
 
-Watch Ada's todos with any Postgres driver. For the [Docker setup](#setup), set these variables in the shell that runs the watcher:
+Watch Ada's todos with any Postgres driver. For the [Docker setup](/docs/deploy/docker), set these variables in the shell that runs the watcher:
 
 ```sh
 export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=postgres
@@ -25,7 +26,7 @@ Start a watcher below. After the first result, run this in the SQL session:
 update kyber_todos set title = title || '!' where id = 1;
 ```
 
-Each watcher prints the initial result and one change, then unsubscribes. The TypeScript client returns decoded rows. The other drivers print the JSON that Postgres sends over the [Kyber protocol](#protocol).
+Each watcher prints the initial result and one change, then unsubscribes. The TypeScript client returns decoded rows; the other drivers print the JSON that Postgres sends over the [Kyber protocol](/docs/protocol).
 
 <Tabs className="driver-tabs" items={["TypeScript", "Node.js", "Python", "Go", "Rust", "Ruby", "Java", "C#", "PHP", "SQL"]}>
 <Tab value="TypeScript" id="driver-typescript">
@@ -568,4 +569,4 @@ psql -XqAt -f live.sql
 </Tab>
 </Tabs>
 
-For a long-running client, handle [lease loss and worker restarts](#channels-leases-and-epochs) and verify the [digest](#delivery-bodies-and-digests) after each result.
+For a long-running client, handle [lease loss and worker restarts](/docs/protocol#channels-leases-and-epochs) and verify the [digest](/docs/protocol#delivery-bodies-and-digests) after each result.

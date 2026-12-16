@@ -13,6 +13,7 @@ import {
   NetworkBytesChart,
   RelatedWorkTable,
 } from './how-it-works-charts';
+import { LinkCard, LinkCards } from './link-cards';
 
 function AgentPrompt({ children, title = 'Set up Kyber with a coding agent' }: { children: ReactNode; title?: string }) {
   return <BaseAgentPrompt title={title}>{children}</BaseAgentPrompt>;
@@ -32,6 +33,8 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
   return docsMdxComponents({
     code: Code,
     AgentPrompt,
+    LinkCards,
+    LinkCard,
     ArchitectureDiagram,
     DeltaBenchChart,
     DeltaPathDiagram,

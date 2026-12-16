@@ -218,148 +218,103 @@ html #nd-page .prose td:first-child code {
   }
 }
 
-/* ── Single-page /docs layout: top bar + docs left, table of contents right ── */
-.kd-docs-nav {
-  border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-background);
+/* ── Overview link cards (`<LinkCards>` / `<LinkCard>`, components/link-cards.tsx) ── */
+.kyber-link-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
 }
 
-.kd-docs-nav-inner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  max-width: calc(var(--dk-column) + 4rem + 268px);
-  margin: 0 auto;
-  padding: 0 1.25rem;
-  height: 3.5rem;
-}
-
-@media (min-width: 80rem) {
-  .kd-docs-nav-inner {
-    padding: 0 2rem;
+@media (max-width: 38rem) {
+  .kyber-link-cards {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
-.kd-docs-nav-links {
+.kyber-link-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.9375rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0.625rem;
+  background: var(--color-fd-card);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.kyber-link-card:hover {
+  border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.kyber-link-card:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.kyber-link-card-head {
   display: flex;
   align-items: center;
-  gap: 1.25rem;
-  font-size: 0.875rem;
+  gap: 0.5rem;
 }
 
-.kd-docs-nav-links a {
-  color: var(--color-fd-muted-foreground);
-  text-decoration: none;
-  transition: color 0.14s ease;
-}
-
-.kd-docs-nav-links a:hover,
-.kd-docs-nav-links a[aria-current='page'] {
-  color: var(--color-fd-headings);
-}
-
-.kd-docs-theme-btn {
-  display: inline-grid;
-  place-items: center;
-  width: 1.875rem;
-  height: 1.875rem;
-  padding: 0;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--color-fd-muted-foreground);
-  cursor: pointer;
-}
-
-.kd-docs-theme-btn:hover {
-  color: var(--color-fd-headings);
-  border-color: var(--color-fd-muted-foreground);
-}
-
-.kd-docs-theme-btn svg {
-  width: 0.875rem;
-  height: 0.875rem;
-}
-
-.kd-docs-gh-link {
+.kyber-card-icon {
   display: inline-flex;
   align-items: center;
-  gap: 0.375rem;
-  height: 1.875rem;
-  padding: 0 0.75rem 0 0.625rem;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 0.375rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 999px;
-  font-size: 0.75rem;
+  background: var(--color-fd-background);
+  color: var(--color-fd-foreground);
+  translate: 0 -0.3px;
+  flex: none;
+}
+
+.kyber-card-icon svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  display: block;
+}
+
+.kyber-card-icon svg.is-stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.kyber-link-card-title {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
   font-weight: 500;
-  line-height: 1rem;
-  color: var(--color-fd-headings) !important;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
 }
 
-.kd-docs-gh-link:hover {
-  border-color: var(--color-fd-muted-foreground);
+.kyber-link-card-arrow {
+  margin-inline-start: auto;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0;
+  flex: none;
+  transition: opacity 120ms, transform 120ms;
 }
 
-.kd-docs-gh-link svg {
-  width: 0.8125rem;
-  height: 0.8125rem;
-  /* ink-align: 13px Octocat sat +0.69px low beside 12px "GitHub" cap band, dark and light. */
-  translate: 0 -0.625px;
+.kyber-link-card:hover .kyber-link-card-arrow {
+  opacity: 1;
+  transform: translateX(2px);
 }
 
-@media (max-width: 30rem) {
-  .kd-docs-nav-inner {
-    gap: 0.5rem;
-    padding: 0 1rem;
-  }
-
-  .kd-docs-nav .kyber-brand-wordmark {
-    height: 1.25rem;
-  }
-
-  .kd-docs-nav-links {
-    gap: 0.625rem;
-    font-size: 0.8125rem;
-  }
-
-  .kd-docs-gh-link {
-    width: 1.875rem;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .kd-docs-gh-link span {
-    display: none;
-  }
-
-  .kd-docs-gh-link svg {
-    translate: none;
-  }
-}
-
-/* Replace DocsShell's LEFT_TOC grid with a clean two-column docs-left, TOC-right layout. */
-.kd-docs-single #nd-docs-layout {
-  --fd-layout-width: calc(var(--dk-column) + 4rem + var(--fd-toc-width)) !important;
-  grid-template:
-    "toc-popover toc-popover toc-popover toc-popover"
-    ". main toc ." 1fr
-    / minmax(0, 1fr) minmax(0, calc(var(--dk-column) + 4rem)) var(--fd-toc-width) minmax(0, 1fr) !important;
-}
-
-@media (max-width: 79.99rem) {
-  .kd-docs-single #nd-docs-layout {
-    grid-template:
-      "toc-popover"
-      "main" 1fr
-      / minmax(0, 1fr) !important;
-  }
-}
-
-/* Hide DocsShell's redundant TopRow, TocHeader brand, and duplicate TOC theme switch. */
-.kd-docs-single #nd-docs-layout > [class*='[grid-area:header]'],
-.kd-docs-single #nd-toc > .mb-6,
-.kd-docs-single #nd-toc [data-theme-toggle] {
-  display: none !important;
+.kyber-link-card-desc {
+  margin: 0;
+  font-size: 0.84375rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* ── Option C (Obsidian + Subtle Purple Plasma Rim) on /docs agent-prompt CTAs ─ */
@@ -413,8 +368,4 @@ html #nd-page .prose td:first-child code {
 /* GitHub Light's #E36209 orange drops to 3.34:1 on #fafafa; deepen to WCAG AA 5.15:1 in light mode. */
 html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
   --shiki-light: #b34700 !important;
-}
-
-.kd-docs-single #nd-toc {
-  justify-self: start !important;
 }

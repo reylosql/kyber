@@ -1,10 +1,11 @@
 ---
-title: "Identities and RLS"
+title: Identities & RLS
+description: Run queries, transactions, and live watches under per-user Postgres roles and session settings over a shared connection pool.
 ---
 
-## Identities and RLS
+<p className="dk-subheader">Per-user Postgres roles and row-level security over a shared pool.</p>
 
-Use `sql.as()` to run queries, transactions, and live watches under a specific Postgres role and session settings over the existing connection pool. Row-level security policies evaluate per subscriber inside Postgres.
+Use `sql.as()` to run queries, transactions, and live watches under a specific Postgres role and session settings over the existing connection pool. Row-level security policies evaluate per subscriber inside Postgres:
 
 ```ts
 const user = sql.as({
@@ -22,7 +23,7 @@ await using live = await user.watch<{ id: number; title: string }[]>`
 `;
 ```
 
-Queries with identical SQL, parameters, role, and settings share a single rerun in the worker. A shared role without per-user settings reruns once for all subscribers; a role filtered by per-user JWT claims reruns once per distinct user whose read set was touched.
+Queries with identical SQL, parameters, role, and settings share a single rerun in the worker. A shared role without per-user settings reruns once for all subscribers; a role filtered by per-user JWT claims reruns once per distinct user whose read set was touched. For large public rooms, see [Scaling & fan-out](/docs/scaling).
 
 <Details summary="How sql.as() isolates pooled connections">
 

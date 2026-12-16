@@ -1,10 +1,11 @@
 ---
-title: "Live queries"
+title: Live queries
+description: Watch Postgres SELECT queries as async iterators or callbacks, key rows for in-place updates, throttle bursts, and wait for read-your-writes.
 ---
 
-## Live queries
+<p className="dk-subheader">Stream row events from any Postgres SELECT query.</p>
 
-Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Read `live.data` for the current result, consume row events in commit order with the **async iterator** (`for await`), or attach event callbacks (`onAdded`, `onChanged`, `onRemoved`, `onValue`).
+Calling `sql.watch` on any `SELECT` resolves once the initial result is loaded and returns a `LiveQuery` handle. Read `live.data` for the current result, consume row events in commit order with the **async iterator** (`for await`), or attach event callbacks (`onAdded`, `onChanged`, `onRemoved`, `onValue`):
 
 <Tabs items={["Async iterator", "Callbacks"]}>
 <Tab value="Async iterator">
@@ -63,17 +64,17 @@ await using live = await sql<Todo[]>`
 
 You can also pass a plain SQL string with `$1` parameters (`sql.watch<Todo[]>("select id, title from todos where owner = $1 order by id", [owner])`), a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`), or chain `.watch(options)` onto a lazy `` sql`...` `` query.
 
-### Row identity and `key`
+## Row identity and `key`
 
 List results emit `RowEvent` values whose indices are applied sequentially within each batch. Moving one row past a thousand others emits a single `changed` event.
 
 - **Default matching.** Without a `key`, rows match by full row content, so updating a row in place emits `removed` followed by `added`. Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
-- **Explicit `key` option.** When watching plain SQL and you specifically want in-place updates to emit `changed` (with `previous`, `oldIndex`, and `newIndex`), pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })`.
-- **Transaction IDs and total order.** Every event and batch includes `txids` (`pg_current_xact_id()::text`). End a watched `ORDER BY` with a unique column to fix every row's index: rows that tie are in the order a run returns them.
+- **Explicit `key` option.** When watching plain SQL and you want in-place updates to emit `changed` (with `previous`, `oldIndex`, and `newIndex`), pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })`.
+- **Transaction IDs and total order.** Every event and batch includes `txids` (`pg_current_xact_id()::text`). End a watched `ORDER BY` with a unique column to fix every row's index: rows that tie arrive in the order a run returns them.
 
-### Handle, batches, and options
+## Handle, batches, and options
 
-Nothing is delivered before `watch` resolves, so a `for await` loop started right after `watch` misses no events.
+Nothing is delivered before `watch` resolves, so a `for await` loop started right after `watch` misses no events:
 
 ```ts twoslash
 // @hover: live, batch
@@ -119,9 +120,9 @@ A live query reconnects across dropped connections and terminates on SQL or perm
 
 </Details>
 
-### Throttled updates
+## Throttled updates
 
-To limit how often a busy query updates the UI, pass `throttle` in milliseconds:
+To limit how often a busy query updates your app, pass `throttle` in milliseconds:
 
 ```ts twoslash
 import { postgres } from "kybersql";
@@ -137,9 +138,9 @@ await using cells = await sql.watch<{ id: number; value: number }[]>(
 
 Commits that arrive between updates are combined into one batch of net changes. Calls to `sync()` and `awaitTxId()` wait for the next update.
 
-### Read-your-writes
+## Read-your-writes
 
-After committing a write, wait for a live query to catch up to that transaction or to the current WAL position.
+After committing a write, wait for a live query to catch up to that transaction or to the current WAL position:
 
 ```ts twoslash
 // @hover: txid, awaitTxId, sync
@@ -158,6 +159,6 @@ await live.sync(); // resolves once live.data reflects every commit before this 
 
 Both resolve even when the transaction did not change the query's result or touched unrelated tables. Both reject after `timeout` (10 seconds by default); `awaitTxId()` also rejects if the transaction rolled back.
 
-### Shared subscriptions
+## Shared subscriptions
 
 Identical `watch` calls on the same client (same SQL text, parameters, `sql.as()` identity, decoder, and `throttle`) share one subscription automatically. Each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.
