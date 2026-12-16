@@ -3457,10 +3457,14 @@ describe("the delta path", { skip }, () => {
       await same(live, big, [], () => sql.query("update delta_cm_big set v = 1 where id = 59995"), delta, "the first update");
       await same(live, big, [], () => sql.query("update delta_cm_big set v = 59999 where id = 59995"), delta, "and again");
     });
-    // One a query reads whole, faster than its rows can be mapped: no map until an update needs one, which runs, and the run makes it. On the commit ring the old row comes whole, and says its old values.
+    // One a query reads whole, faster than its rows can be mapped: no map until an update needs one, which runs, and the run makes it. Under sanitizers or heavy load the scan itself can pass a microsecond a row, so the first run keeps the map instead. On the commit ring the old row comes whole, and says its old values.
     const all = "select g, count(*)::int as n, sum(v)::int as v from delta_cm_big group by g order by g";
+    const beforeAll = (await server()).member_seeds;
     await watching(sql.as({ settings: { max_parallel_workers_per_gather: "0" } }), all, async (live) => {
-      await same(live, all, [], () => sql.query("update delta_cm_big set g = 3 where id = 4"), ring ? delta : rerun, "the first update of a row in a group of many");
+      await live.sync();
+      const seeded = (await server()).member_seeds > beforeAll;
+      await same(live, all, [], () => sql.query("update delta_cm_big set g = 3 where id = 4"), ring || seeded ? delta : rerun, "the first update of a row in a group of many");
+      if (!ring) assert.ok((await server()).member_seeds > beforeAll, "the map is held after the first update");
       await same(live, all, [], () => sql.query("update delta_cm_big set g = 5 where id = 4"), delta, "and again, by the map");
       await same(live, all, [], () => sql.query("delete from delta_cm_big where id = 4"), delta, "and its deletion");
     });
