@@ -14,6 +14,8 @@ export type DocPageDef = {
   breadcrumbs: readonly string[];
   /** Sidebar group label (`undefined` for the top unlabeled core group). */
   group?: string;
+  /** Parent page slug for auto-expanding subpages (expanded only when viewing parent or a sibling). */
+  parent?: string;
 };
 
 export const DOC_PAGES: readonly DocPageDef[] = [
@@ -26,24 +28,24 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'ephemeral-state', href: '/docs/ephemeral-state', title: 'Ephemeral state', breadcrumbs: ['Docs'] },
   { slug: 'recipes', href: '/docs/recipes', title: 'Recipes', breadcrumbs: ['Docs'] },
 
-  // Deploying
-  { slug: 'deploy', href: '/docs/deploy', title: 'Overview', breadcrumbs: ['Docs', 'Deploying'], group: 'Deploying' },
-  { slug: 'deploy-docker', href: '/docs/deploy/docker', title: 'Docker', breadcrumbs: ['Docs', 'Deploying'], group: 'Deploying' },
-  { slug: 'deploy-linux', href: '/docs/deploy/linux', title: 'Linux & VPS', breadcrumbs: ['Docs', 'Deploying'], group: 'Deploying' },
-  { slug: 'deploy-kubernetes', href: '/docs/deploy/kubernetes', title: 'Kubernetes', breadcrumbs: ['Docs', 'Deploying'], group: 'Deploying' },
-  { slug: 'deploy-platforms', href: '/docs/deploy/platforms', title: 'Cloud platforms', breadcrumbs: ['Docs', 'Deploying'], group: 'Deploying' },
-  { slug: 'deploy-production', href: '/docs/deploy/production', title: 'Production', breadcrumbs: ['Docs', 'Deploying'], group: 'Deploying' },
+  // Deployment (auto-expanding section in the core group, matching Reylo)
+  { slug: 'deploy', href: '/docs/deploy', title: 'Deployment', breadcrumbs: ['Docs'] },
+  { slug: 'deploy-docker', href: '/docs/deploy/docker', title: 'Docker', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
+  { slug: 'deploy-linux', href: '/docs/deploy/linux', title: 'Linux & VPS', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
+  { slug: 'deploy-kubernetes', href: '/docs/deploy/kubernetes', title: 'Kubernetes', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
+  { slug: 'deploy-platforms', href: '/docs/deploy/platforms', title: 'Cloud platforms', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
+  { slug: 'deploy-production', href: '/docs/deploy/production', title: 'Production', breadcrumbs: ['Docs', 'Deployment'], parent: 'deploy' },
 
-  // Compare
-  { slug: 'compare', href: '/docs/compare', title: 'Overview', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-supabase', href: '/docs/compare/supabase', title: 'Supabase Realtime', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-electric', href: '/docs/compare/electric', title: 'Electric', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-zero', href: '/docs/compare/zero', title: 'Zero', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-convex', href: '/docs/compare/convex', title: 'Convex', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-neon', href: '/docs/compare/neon', title: 'Neon Realtime', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-drizzle-pulse', href: '/docs/compare/drizzle-pulse', title: 'Drizzle Pulse', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-ivm', href: '/docs/compare/ivm', title: 'Materialize & Feldera', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
-  { slug: 'compare-listen-notify', href: '/docs/compare/listen-notify', title: 'LISTEN/NOTIFY & Polling', breadcrumbs: ['Docs', 'Compare'], group: 'Compare' },
+  // Comparison (auto-expanding section in the core group, matching Reylo)
+  { slug: 'compare', href: '/docs/compare', title: 'Comparison', breadcrumbs: ['Docs'] },
+  { slug: 'compare-supabase', href: '/docs/compare/supabase', title: 'Supabase Realtime', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-electric', href: '/docs/compare/electric', title: 'Electric', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-zero', href: '/docs/compare/zero', title: 'Zero', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-convex', href: '/docs/compare/convex', title: 'Convex', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-neon', href: '/docs/compare/neon', title: 'Neon Realtime', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-drizzle-pulse', href: '/docs/compare/drizzle-pulse', title: 'Drizzle Pulse', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-ivm', href: '/docs/compare/ivm', title: 'Materialize & Feldera', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-listen-notify', href: '/docs/compare/listen-notify', title: 'LISTEN/NOTIFY & Polling', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
 
   // Reference
   { slug: 'driver', href: '/docs/driver', title: 'TypeScript driver', breadcrumbs: ['Docs', 'Reference'], group: 'Reference' },
@@ -78,16 +80,40 @@ export function slugFromOgParam(param: string): string | undefined {
   return BY_SLUG.has(param) ? param : undefined;
 }
 
-/** Build the grouped left-column page list for DocsShell, matching Reylo's sidebar structure. */
+/**
+ * Build the left-column page list for DocsShell, matching Reylo's sidebar: top-level pages in an
+ * unlabeled group, Reference below, and nested subpages (`Deployment`, `Comparison`) expanded only
+ * when viewing their overview page or one of their children.
+ */
 export function docsPages(current: string): PageList {
+  const childrenByParent = new Map<string, DocPageDef[]>();
+  for (const page of DOC_PAGES) {
+    if (!page.parent) continue;
+    let list = childrenByParent.get(page.parent);
+    if (!list) {
+      list = [];
+      childrenByParent.set(page.parent, list);
+    }
+    list.push(page);
+  }
+
   const groups: PageList['groups'] = [];
   for (const page of DOC_PAGES) {
+    if (page.parent) continue;
     let group = groups.find((g) => g.label === page.group);
     if (!group) {
       group = { label: page.group, items: [] };
       groups.push(group);
     }
-    group.items.push({ title: page.title, href: page.href });
+    const children = childrenByParent.get(page.slug);
+    const open =
+      children !== undefined &&
+      (page.href === current || children.some((child) => child.href === current));
+    group.items.push({
+      title: page.title,
+      href: page.href,
+      ...(open ? { items: children.map((c) => ({ title: c.title, href: c.href })) } : {}),
+    });
   }
   return {
     current,
