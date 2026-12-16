@@ -40,7 +40,7 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'clients-typescript', href: '/docs/clients/typescript', title: 'TypeScript (kybersql)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-python', href: '/docs/clients/python', title: 'Python (psycopg)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-go', href: '/docs/clients/go', title: 'Go (pgx)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
-  { slug: 'clients-rust', href: '/docs/clients/rust', title: 'Rust (tokio-postgres)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
+  { slug: 'clients-rust', href: '/docs/clients/rust', title: 'Rust (sqlx, tokio-postgres)', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
   { slug: 'clients-more', href: '/docs/clients/more', title: 'More languages', breadcrumbs: ['Docs', 'Clients'], parent: 'clients' },
 
   // Deployment (auto-expanding section)

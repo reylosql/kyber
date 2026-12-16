@@ -3,7 +3,6 @@ title: Dashboards & aggregates
 description: Incremental grouped aggregates, single-row KPIs, window functions, DISTINCT queries, and REPLICA IDENTITY FULL sizing in Postgres.
 ---
 
-<p className="dk-subheader">Incrementally maintained aggregates, partitioned windows, and live leaderboards in Postgres</p>
 
 Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`) by holding Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reading them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Kyber delegates every step to Postgres itself.
 

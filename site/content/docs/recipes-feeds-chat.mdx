@@ -3,7 +3,6 @@ title: Feeds & chat
 description: Build live feeds, chat rooms, and activity logs in Postgres with composite indexes, keyset paging, and shared WebSocket fan-out.
 ---
 
-<p className="dk-subheader">Composite indexes, keyset paging, and shared room fan-out for live feeds and chat</p>
 
 Kyber needs no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so writes past older pages wake zero older watches.
 

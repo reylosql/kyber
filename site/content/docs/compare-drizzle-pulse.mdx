@@ -3,7 +3,6 @@ title: Kyber vs. Drizzle Pulse
 description: Compare Kyber and Drizzle Pulse for reactive Postgres in Node.js, including WAL decoding placement, SQL query scope, multi-process fan-out, and Drizzle integration.
 ---
 
-<p className="dk-subheader">Node-side logical replication filters and in-database live SQL</p>
 
 [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) (announced with Drizzle ORM 1.0.0-rc.6 in November 2026) runs inside your Node.js server, consuming Postgres logical replication directly and matching changed rows against single-table column filters. Kyber runs the logical decoder, read-set matcher, and query executor inside Postgres and delivers typed row events over ordinary SQL connections.
 
