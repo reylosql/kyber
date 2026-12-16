@@ -46,7 +46,7 @@ for (const streamed of [false, true])
     const admin = new Postgres(url!, { max: 1 });
     const sql = new Postgres(db, { max: 6 });
     let version = 0;
-    const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { checks: number; probes: number; reruns: number; delta_mismatches: number };
+    const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number; checks: number; probes: number; reruns: number; delta_mismatches: number };
     const drop = async () => {
       await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
       for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
@@ -124,6 +124,7 @@ for (const streamed of [false, true])
         const rand = randomFrom(Number(process.env.KYBER_ORACLE_SEED ?? 5) + tables);
         const lives = await watchAll(t);
         await compare(lives, "at first");
+        const { worker } = await server();
         const { name: n, side } = t;
         // A few rows take most of the writes, so that most updates find the row's last one.
         const id = () => (rand(3) ? 1 + rand(6) : 1 + rand(rows));
@@ -168,7 +169,9 @@ for (const streamed of [false, true])
           await compare(lives, `round ${round}, after ${writes.join("; ")}${together ? " together" : ""}`);
         }
         for (const { live, what } of lives) assert.equal(live.repairCount, 0, what);
-        assert.equal((await server()).delta_mismatches, 0);
+        const end = await server();
+        assert.equal(end.delta_mismatches, 0);
+        assert.equal(end.worker, worker, "the worker lived through it");
         await Promise.all(lives.map(({ live }) => live.close()));
       });
 
@@ -227,6 +230,24 @@ for (const streamed of [false, true])
           await sql.query(step);
           await compare(lives, `${turn.join("; ")}, at ${step}`);
         }
+      // A long value comes whole in the change that writes it, and not at all in one that leaves it.
+      lives.push({ text: read["a long column"]!, params: [1], what: "a long column", client: sql, live: await sql.watch(read["a long column"]!, [1]) });
+      for (const n of [1, 2, 1]) {
+        await sql.query(`update ${t.name} set d = ${long(`'${n}'`)} where id = 4`);
+        await compare(lives, `long value ${n}`);
+        await sql.query(`update ${t.name} set touched = touched + 1 where id = 4`);
+        await sql.query(`update ${t.name} set d = ${long(`'${n + 3}'`)}, touched = 0 where id = 4`);
+        await sql.query(`update ${t.name} set d = ${long(`'${n + 4}'`)}, touched = 0 where id = 4`);
+        await compare(lives, `long value ${n + 4}`);
+      }
+      // A column nobody read while it changed, and somebody reads by the time it changes back.
+      const touch = (n: number) => `update ${t.name} set touched = ${n} where id = 4`;
+      for (const step of [`update ${t.name} set touched = 1, a = (a + 1) % 4 where id = 4`, touch(2)]) await sql.query(step);
+      await compare(lives, "touched");
+      const text = `select id, touched from ${t.name} where grp = $1 order by id`;
+      lives.push({ text, params: [1], what: "a new reader", client: sql, live: await sql.watch(text, [1]) });
+      await sql.query(touch(1));
+      await compare(lives, "touched back");
       await Promise.all(lives.map(({ live }) => live.close()));
     });
 

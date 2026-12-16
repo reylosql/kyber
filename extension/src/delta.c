@@ -347,6 +347,8 @@ flat_copy(HeapTuple tuple, TupleDesc desc)
 			flattened = lappend(flattened, DatumGetPointer(values[i]));
 		}
 	out = flattened != NIL ? heap_form_tuple(desc, values, nulls) : heap_copytuple(tuple);
+	/* A formed tuple says which version of the table's type it is of, and later minor releases raise an error where it is read by another, as it is once ALTER TABLE rewrote a column of the same type. What reads a change compares the columns themselves (same_shape). */
+	ItemPointerSetInvalid(&out->t_data->t_ctid);
 	/* The tuple holds its own copy of each, and the context they were made in outlives every change. */
 	list_free_deep(flattened);
 	pfree(values);
