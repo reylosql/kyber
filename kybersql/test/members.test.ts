@@ -263,4 +263,74 @@ describe("rows picked by another table's rows", { skip }, () => {
       await Promise.all(lives.map(({ live }) => live.close()));
     }
   });
+
+  /** One statement under one plan, as each of `params`, compared after every write. */
+  const follow = async (text: string, plan: string, params: number[][], steps: string[]) => {
+    const client = sql.as({ settings: plans[plan]! });
+    const lives: Live[] = [];
+    for (const p of params) lives.push({ text, params: p, what: `${text}, by ${plan}, with ${p.join(", ")}`, client, live: await client.watch(text, p) });
+    await compare(lives, "at first");
+    for (const step of steps) {
+      await sql.query(step);
+      await compare(lives, `after ${step}`);
+    }
+    await Promise.all(lives.map(({ live }) => live.close()));
+  };
+  const inOrder = "a nested loop of rows in an index's order";
+  /** Both ways a nested loop has of checking a room: against each of the user's few, or by looking it up, which Postgres does once they are many. */
+  const many = async (t: Pair) => {
+    await sql.query(`insert into ${t.mem} select u, r from generate_series(0, 7) u, generate_series(100, 199) r on conflict do nothing`);
+    await sql.query(`analyze ${t.mem}`);
+  };
+
+  test("a row found by its id and dropped by a join is heard of as it moves to a room the join takes", async () => {
+    const t = await pair("int", (n) => `(${n})`, 8, 13, 240);
+    // User 3 is in rooms 2, 5 and 8.
+    const moves = [1, 2, 3, 4, 5, 6, 7].flatMap((u) => [`update ${t.msg} set room = 12, n = n + 1 where id = ${u * 10}`, `update ${t.msg} set room = ${[2, 5, 8][u % 3]} where id = ${u * 10}`]);
+    for (let i = 0; i < 2; i++) {
+      await follow(asked(t)["a few ids, each looked up"]!, inOrder, [[3]], [...moves, ...moves]);
+      await follow(asked(t)["a join to a few ids"]!, inOrder, [[3]], [...moves, ...moves]);
+      await many(t);
+    }
+  });
+
+  test("a list read again for every row above it, and left early the last time, is known only as far as it was read", async () => {
+    const t = await pair("int", (n) => `(${n})`, 8, 13, 240);
+    await sql.query(`delete from ${t.mem} where usr = 1`);
+    await sql.query(`insert into ${t.mem} values (1, 1), (1, 2), (1, 3)`);
+    // The last message is in the last of the user's rooms, and no other of the last six is in any.
+    await sql.query(`update ${t.msg} set room = case id when 2400 then 3 else 12 end where id > 2300`);
+    await follow(asked(t)["rooms among the last few"]!, inOrder, [[1]], [`insert into ${t.msg} (id, room, usr, at) values (2385, 1, 1, 0)`, `insert into ${t.msg} (id, room, usr, at) values (2375, 2, 1, 0)`, `delete from ${t.msg} where id = 2385`]);
+  });
+
+  test("a join that looked nothing up says nothing of its scan, whoever the plan last ran for", async () => {
+    const t = await pair("int", (n) => `(${n})`, 8, 13, 240);
+    await sql.query(`delete from ${t.mem} where usr in (1, 2)`);
+    await sql.query(`insert into ${t.mem} values (1, 1), (2, 2)`);
+    const text = `select m.id, m.n from ${t.msg} m join ${t.mem} r on r.room = m.room and r.usr = $1 where m.id = $2`;
+    // Ids 5 and 6 are nobody's yet: the second and third runs find no message, and look no room up.
+    for (const id of [5, 6]) {
+      await follow(text, inOrder, [[1, 10], [2, id], [1, id]], [`insert into ${t.msg} (id, room, usr, at) values (${id}, 2, 1, 0)`, `update ${t.msg} set room = 1 where id = ${id}`, `delete from ${t.msg} where id = ${id}`, `insert into ${t.msg} (id, room, usr, at) values (${id}, 1, 1, 0)`]);
+      await many(t);
+    }
+  });
+
+  test("a user in hundreds of rooms hears of a message in each of them", async () => {
+    const rooms = 400; // more than a table's ranges
+    const t = await pair("int", (n) => `(${n})`, 2, rooms + 1, 2000);
+    await sql.query(`insert into ${t.mem} select 0, r from generate_series(0, ${rooms - 1}) r on conflict do nothing`);
+    await sql.query(`analyze ${t.mem}`);
+    const texts = ["a join", "the last of each", "in"].map((form) => asked(t)[form]!);
+    const client = sql.as({ settings: plans["a nested loop that keeps nothing"]! });
+    const lives = await Promise.all(texts.map((text) => client.watch<Record<string, unknown>>(text, [0])));
+    for (let room = 0; room < rooms; room++) {
+      await sql.query(`insert into ${t.msg} (id, room, usr, at) values (${100_000 + room}, ${room}, 1, 0)`);
+      for (const [i, live] of lives.entries()) {
+        await live.sync();
+        assert.ok(live.data.some((row) => row.id === 100_000 + room), `${texts[i]}: a message in room ${room}`);
+      }
+    }
+    for (const [i, live] of lives.entries()) await sameAsRun(live.data, client, texts[i]!, [0], texts[i]!);
+    await Promise.all(lives.map((live) => live.close()));
+  });
 });

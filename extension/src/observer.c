@@ -2748,34 +2748,20 @@ passed_down(Node *node, void *context)
 	return expression_tree_walker(node, passed_down, context);
 }
 
-/* A nested loop that looks each outer row up in an index, by a column of the row and by keys of the run's own. */
-static void
-loop_members(NestLoopState *nl, EstateHooks *eh)
+/* An index scan's keys of one value for the whole run, and the first of those that take a value of the row a nested loop looks up, by equality with a column. False where the index's leading column is not held by one of the run's own: under it, the index has few rows that are not the run's. */
+static bool
+run_keys(IndexScanState *iss, const EstateHooks *eh, int **fixed, int *nfixed, OpExpr **looked, Param **given, AttrNumber *from)
 {
-	NestLoop   *plan = (NestLoop *) nl->js.ps.plan;
-	PlanState  *inner = innerPlanState(nl);
-	IndexScan  *is;
-	IndexScanState *iss;
-	OpExpr	   *looked = NULL;
-	Param	   *given = NULL;
-	AttrNumber	from = 0;
-	int		   *fixed;
-	int			nfixed = 0;
+	IndexScan  *is = (IndexScan *) iss->ss.ps.plan;
 	bool		leads = false;
 	int			i = 0;
 	ListCell   *lc;
 
-	if (plan->join.jointype != JOIN_INNER && plan->join.jointype != JOIN_SEMI)
-		return;
-	if (inner != NULL && IsA(inner, MemoizeState))
-		inner = outerPlanState(inner);
-	if (inner == NULL || !IsA(inner, IndexScanState))
-		return;
-	iss = (IndexScanState *) inner;
-	is = (IndexScan *) inner->plan;
-	if (!is_btree(iss->iss_RelationDesc) || iss->iss_NumScanKeys != list_length(is->indexqualorig) || iss->iss_NumScanKeys < 2)
-		return;
-	fixed = palloc(sizeof(int) * iss->iss_NumScanKeys);
+	*nfixed = 0;
+	*looked = NULL;
+	if (!is_btree(iss->iss_RelationDesc) || iss->iss_NumScanKeys != list_length(is->indexqualorig))
+		return false;
+	*fixed = palloc(sizeof(int) * Max(iss->iss_NumScanKeys, 1));
 	foreach(lc, is->indexqualorig)
 	{
 		Node	   *clause = lfirst(lc);
@@ -2783,13 +2769,13 @@ loop_members(NestLoopState *nl, EstateHooks *eh)
 
 		/* One key for each clause, in order. */
 		if (k->sk_flags & SK_ROW_HEADER)
-			return;
+			return false;
 		if (!passed_down(clause, eh->fixed))
 		{
-			fixed[nfixed++] = i;
+			(*fixed)[(*nfixed)++] = i;
 			leads = leads || (k->sk_attno == 1 && k->sk_strategy == BTEqualStrategyNumber && !(k->sk_flags & (SK_ISNULL | SK_SEARCHARRAY)));
 		}
-		else if (looked == NULL && k->sk_strategy == BTEqualStrategyNumber && IsA(clause, OpExpr) && list_length(((OpExpr *) clause)->args) == 2 &&
+		else if (*looked == NULL && k->sk_strategy == BTEqualStrategyNumber && IsA(clause, OpExpr) && list_length(((OpExpr *) clause)->args) == 2 &&
 				 iss->iss_RelationDesc->rd_index->indkey.values[k->sk_attno - 1] > 0)
 		{
 			Node	   *value = lsecond(((OpExpr *) clause)->args);
@@ -2798,15 +2784,88 @@ loop_members(NestLoopState *nl, EstateHooks *eh)
 				value = (Node *) ((RelabelType *) value)->arg;
 			if (value && IsA(value, Param))
 			{
-				looked = (OpExpr *) clause;
-				given = (Param *) value;
-				from = iss->iss_RelationDesc->rd_index->indkey.values[k->sk_attno - 1];
+				*looked = (OpExpr *) clause;
+				*given = (Param *) value;
+				*from = iss->iss_RelationDesc->rd_index->indkey.values[k->sk_attno - 1];
 			}
 		}
 		i++;
 	}
-	/* Under its leading column, the index holds few rows that are not the run's own. */
-	if (looked == NULL || !leads)
+	return leads;
+}
+
+static Oid
+column_type(const IndexScanState *iss, AttrNumber att)
+{
+	return TupleDescAttr(RelationGetDescr(iss->ss.ss_currentRelation), att - 1)->atttypid;
+}
+
+/* A join that reads the run's own rows of an index whole, and compares a column of theirs with one of each outer row: a nested loop's filter, or a merge join's clauses. */
+static void
+compared_members(JoinState *js, List *clauses, EstateHooks *eh)
+{
+	Plan	   *outer = outerPlan(js->ps.plan);
+	Plan	   *inner = innerPlan(js->ps.plan);
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Var		   *sides[2];
+		PlanState  *scan;
+		PlanState  *source;
+		AttrNumber	att;
+		AttrNumber	from;
+		OpExpr	   *looked;
+		Param	   *given;
+		int		   *fixed;
+		int			nfixed;
+		int			o;
+		int			i;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+			continue;
+		for (i = 0; i < 2; i++)
+		{
+			Node	   *side = list_nth(op->args, i);
+
+			while (side && IsA(side, RelabelType))
+				side = (Node *) ((RelabelType *) side)->arg;
+			sides[i] = side && IsA(side, Var) && ((Var *) side)->varattno > 0 ? (Var *) side : NULL;
+		}
+		if (sides[0] == NULL || sides[1] == NULL || get_op_rettype(op->opno) != BOOLOID)
+			continue;
+		o = sides[0]->varno == OUTER_VAR ? 0 : 1;
+		if (sides[o]->varno != OUTER_VAR || sides[1 - o]->varno != INNER_VAR || sides[o]->varattno > list_length(outer->targetlist) || sides[1 - o]->varattno > list_length(inner->targetlist))
+			continue;
+		source = scan_below(innerPlanState(js), (Node *) ((TargetEntry *) list_nth(inner->targetlist, sides[1 - o]->varattno - 1))->expr, &from);
+		if (source == NULL || !IsA(source, IndexScanState) || !run_keys((IndexScanState *) source, eh, &fixed, &nfixed, &looked, &given, &from) || looked != NULL)
+			continue;
+		scan = scan_below(outerPlanState(js), (Node *) ((TargetEntry *) list_nth(outer->targetlist, sides[o]->varattno - 1))->expr, &att);
+		if (scan != NULL)
+			note_members(scan, att, source, from, o == 0 ? op->opno : get_commutator(op->opno), op->inputcollid, column_type((IndexScanState *) source, from), nfixed, fixed, eh);
+	}
+}
+
+/* A nested loop that looks each outer row up in an index, by a column of the row and by keys of the run's own, or compares it with the rows of those keys. */
+static void
+loop_members(NestLoopState *nl, EstateHooks *eh)
+{
+	NestLoop   *plan = (NestLoop *) nl->js.ps.plan;
+	PlanState  *inner = innerPlanState(nl);
+	OpExpr	   *looked;
+	Param	   *given;
+	AttrNumber	from;
+	int		   *fixed;
+	int			nfixed;
+	ListCell   *lc;
+
+	if (plan->join.jointype != JOIN_INNER && plan->join.jointype != JOIN_SEMI)
+		return;
+	compared_members(&nl->js, plan->join.joinqual, eh);
+	if (inner != NULL && IsA(inner, MemoizeState))
+		inner = outerPlanState(inner);
+	if (inner == NULL || !IsA(inner, IndexScanState) || !run_keys((IndexScanState *) inner, eh, &fixed, &nfixed, &looked, &given, &from) || looked == NULL)
 		return;
 	foreach(lc, plan->nestParams)
 	{
@@ -2819,9 +2878,19 @@ loop_members(NestLoopState *nl, EstateHooks *eh)
 			continue;
 		scan = scan_below(outerPlanState(nl), (Node *) ((TargetEntry *) list_nth(outerPlan(plan)->targetlist, p->paramval->varattno - 1))->expr, &att);
 		if (scan != NULL)
-			note_members(scan, att, inner, from, get_commutator(looked->opno), looked->inputcollid, TupleDescAttr(RelationGetDescr(iss->ss.ss_currentRelation), from - 1)->atttypid, nfixed, fixed, eh);
+			note_members(scan, att, inner, from, get_commutator(looked->opno), looked->inputcollid, column_type((IndexScanState *) inner, from), nfixed, fixed, eh);
 		return;
 	}
+}
+
+/* A merge join keeps the rows of its outer side whose column its inner one has, where that is the run's own rows of an index. */
+static void
+merge_members(MergeJoinState *mj, EstateHooks *eh)
+{
+	MergeJoin  *plan = (MergeJoin *) mj->js.ps.plan;
+
+	if (plan->join.jointype == JOIN_INNER || plan->join.jointype == JOIN_SEMI || plan->join.jointype == JOIN_RIGHT)
+		compared_members(&mj->js, plan->mergeclauses, eh);
 }
 
 /* Whether two values of a type are equal only where their bytes are. */
@@ -3328,6 +3397,9 @@ instrument(PlanState *ps, void *context)
 				hash_members((HashJoinState *) ps, eh);
 			break;
 		case T_MergeJoinState:
+			if (!cap_core_mode && kyber_qual_capture)
+				merge_members((MergeJoinState *) ps, eh);
+			break;
 		case T_AppendState:
 		case T_MergeAppendState:
 		case T_SubqueryScanState:
