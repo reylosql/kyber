@@ -156,6 +156,7 @@ typedef struct DTerm
 	Size		bytes;			/* its value's length, as the read set gave it */
 	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
 	bool		filter;			/* of a scan's filter, where the rest are its index's */
+	bool		members;		/* a list another table's rows gave, such as the rooms a user is in */
 	FmgrInfo	finfo;
 	Datum		value;
 	int			nelems;
@@ -929,7 +930,8 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 					skip = skip || g->atts[k] == t->att;
 				if (skip)
 					continue;
-				if (pass == 1 && bounded)
+				/* A list in the query's text is every subscriber's, and its page or window tells them apart better; a list of one's own rows is one's own. */
+				if (pass == 1 && bounded && !t->members)
 					most = Min(most, MAX_LISTED_SPANS);
 				if (!index_list(t, most / ways[i], &n, &of))
 				{
@@ -1420,7 +1422,7 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
-		if (line[0] != 'T' && line[0] != 'W')
+		if (line[0] != 'T' && line[0] != 'W' && line[0] != 'M')
 			flush_terms(range, &terms);
 		switch (line[0])
 		{
@@ -1481,6 +1483,7 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 				break;
 			case 'T':
 			case 'W':
+			case 'M':
 				{
 					DTerm	   *t = palloc0(sizeof(DTerm));
 					int			att;
@@ -1492,7 +1495,8 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 
 					if (range == NULL || sscanf(line + 1, " %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
 						return "a malformed term";
-					t->filter = line[0] == 'W';
+					t->filter = line[0] != 'T';
+					t->members = line[0] == 'M';
 					t->att = att;
 					t->coltype = coltype;
 					t->fn = fn;
@@ -2121,6 +2125,7 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 				break;
 			case 'T':
 			case 'W':
+			case 'M':
 				{
 					int			att;
 					unsigned int coltype,
