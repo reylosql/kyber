@@ -17714,6 +17714,7 @@ probe_reserve:
 				DeltaOutcome *o;
 				DeltaRows	held = rows_of(m->result);
 				ListCell   *ec;
+				bool		merged;
 
 				MemoryContextSwitchTo(batch);
 				o = palloc0(sizeof(DeltaOutcome));
@@ -17722,25 +17723,17 @@ probe_reserve:
 				o->family = fam;
 				initStringInfo(&o->edits);
 				o->reserve_gen = m->result->reserve_gen;
-				if (kyber_probe_merge(ev, m->nparams, m->params, nprobed - fill.nprobed, keys, &held, fill.spare != NULL ? &fill : NULL, &o->merge, &o->edits, &o->touched) &&
+				merged = kyber_probe_merge(ev, m->nparams, m->params, nprobed - fill.nprobed, keys, &held, fill.spare != NULL ? &fill : NULL, &o->merge, &o->edits, &o->touched) &&
 					(m->max_rows <= 0 || o->merge.nrows <= m->max_rows) &&
 					(m->max_bytes <= 0 || m->result->bytes + o->edits.len <= (Size) m->max_bytes) &&
-					m->result->bytes + o->edits.len < kyber_delivery_limit())
-					m->delta->outcome = o;
-				else
-				{
-					m->delta->rerun = true;
-					/* The states were moved to this snapshot all the same: a run that reads at it leaves them standing (delta_register). */
-					if (kept != NULL)
-						m->delta->moved_at = snapshot_number;
-				}
+					m->result->bytes + o->edits.len < kyber_delivery_limit();
 				/* A full window the turn left short: its runs read past it from now on. */
 				if (o->merge.short_by > m->short_by)
 					m->short_by = o->merge.short_by;
 				MemoryContextSwitchTo(cxt);
 				if (!fam)
 					disarm_rerun_limits();
-				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. */
+				/* Registered once the changes are worked out: a commit it reports sends the query to a run, which lets go of them. And before the outcome is the query's: an error here leaves what it read watched in part, and the commits its snapshot does not show unasked, so the query runs. */
 				if (!using_core_ring && dctx != NULL)
 				{
 					forboth(cc, extend, ec, extend_len)
@@ -17748,6 +17741,15 @@ probe_reserve:
 					for (j = 0; j < npending; j++)
 						delta_add_other(m->delta, pending_others[j]);
 					m->delta->extended += pending_bytes;
+				}
+				if (merged)
+					m->delta->outcome = o;
+				else
+				{
+					m->delta->rerun = true;
+					/* The states were moved to this snapshot all the same: a run that reads at it leaves them standing (delta_register). */
+					if (kept != NULL)
+						m->delta->moved_at = snapshot_number;
 				}
 			}
 			turns[nturns].q = m;
