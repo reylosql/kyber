@@ -2651,24 +2651,25 @@ filters_rows(PlanState *ps, void *context)
 	return planstate_tree_walker(ps, filters_rows, context);
 }
 
-/* Notes what a join says of a scan's rows, where `op` is one of Postgres's own equalities with the scan's side on its left. */
+/* Notes what a join says of a scan's rows, where its operator, the scan's side on its left, is one of Postgres's own equalities: no other keeps the rows with one of the values. */
 static void
 note_members(PlanState *scan, AttrNumber att, PlanState *source, AttrNumber from, Oid opno, Oid coll, Oid type, int nfixed, int *fixed, EstateHooks *eh)
 {
 	NodeHook   *h = hash_search(node_hooks, &scan, HASH_FIND, NULL);
 	CapMembers *m;
 	Oid			list;
+	Oid			coltype = TupleDescAttr(RelationGetDescr(((ScanState *) scan)->ss_currentRelation), att - 1)->atttypid;
 
 	type = type == VARCHAROID ? TEXTOID : type;
 	list = get_array_type(type);
-	if (!OidIsValid(list) || !OidIsValid(opno) || !op_is_builtin_btree(opno, get_opcode(opno)))
+	if (!OidIsValid(list) || !OidIsValid(opno) || !op_is_builtin_btree(opno, get_opcode(opno)) || !op_mergejoinable(opno, coltype))
 		return;
 	m = palloc0(sizeof(CapMembers));
 	m->scan = scan;
 	m->source = source;
 	m->estate = scan->state;
 	m->att = att;
-	m->coltype = TupleDescAttr(RelationGetDescr(((ScanState *) scan)->ss_currentRelation), att - 1)->atttypid;
+	m->coltype = coltype;
 	m->from = from;
 	m->fn = get_opcode(opno);
 	m->coll = coll;
@@ -2833,7 +2834,7 @@ compared_members(JoinState *js, List *clauses, EstateHooks *eh)
 				side = (Node *) ((RelabelType *) side)->arg;
 			sides[i] = side && IsA(side, Var) && ((Var *) side)->varattno > 0 ? (Var *) side : NULL;
 		}
-		if (sides[0] == NULL || sides[1] == NULL || get_op_rettype(op->opno) != BOOLOID)
+		if (sides[0] == NULL || sides[1] == NULL)
 			continue;
 		o = sides[0]->varno == OUTER_VAR ? 0 : 1;
 		if (sides[o]->varno != OUTER_VAR || sides[1 - o]->varno != INNER_VAR || sides[o]->varattno > list_length(outer->targetlist) || sides[1 - o]->varattno > list_length(inner->targetlist))
@@ -2993,6 +2994,7 @@ read_hash_members(CapMembers *m)
 	HashJoinTable table = hj->hj_HashTable;
 	ArrayBuildState *values;
 	TupleTableSlot *slot;
+	double		held = 0;
 	int			i;
 
 	/* Another run's table, where this one has not come to the join; or none yet, or one too big to say. */
@@ -3009,6 +3011,7 @@ read_hash_members(CapMembers *m)
 			bool		isnull;
 			Datum		value;
 
+			held++;
 			ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(t), slot, false);
 			value = slot_getattr(slot, m->from, &isnull);
 			if (!isnull)
@@ -3016,7 +3019,8 @@ read_hash_members(CapMembers *m)
 		}
 	}
 	ExecDropSingleTupleTableSlot(slot);
-	keep_members(m, values);
+	if (held == table->totalTuples)
+		keep_members(m, values);
 }
 
 static void
