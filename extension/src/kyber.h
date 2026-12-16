@@ -46,8 +46,9 @@
  *                                    any element), n (IS NULL) or m (IS NOT NULL); the value is the
  *                                    type's binary form in hex
  *   W …                              a term as T's, of what the scan checked beside its index's keys
- *   I <len>\n<key>\n                 the key of a row the scans returned: each column's binary form
- *                                    in hex, as kyber_append_key_part writes it
+ *   K <n> <shape> <len>\n<keys>\n     the keys of the rows the scans returned, in order, each once:
+ *                                    their columns' binary forms in hex, the lengths of which are
+ *                                    the shape (keypile.h)
  */
 
 /* kyber.c */
