@@ -29,7 +29,7 @@ Ready means `probe.ts` passes:
 - the event stream, which a page falls back to, delivers its replay and stays open
 - `/` and its assets are the release's own bytes
 
-A failed cutover moves `current` back and restarts the release that was live, checked the same way. In tests on a stand-in host, a good cutover left the port without an answer for about 0.1 s, and a failed one with its rollback for 0.2 to 0.8 s.
+A failed cutover moves `current` back and restarts the release that was live, checked the same way. In tests on a stand-in host, a good cutover left the port without an answer for 0.1 to 0.3 s, and a failed one with its rollback for 0.2 to 0.8 s.
 
 ## Database changes
 
