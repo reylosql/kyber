@@ -832,14 +832,25 @@ const RW_ROWS: RwRow[] = [
     ],
   },
   {
-    name: 'Electric / Zero',
-    plainName: 'Electric / Zero',
+    name: 'Electric',
+    plainName: 'Electric',
     cells: [
-      { s: 'no', note: 'External sync service (HTTP shape logs or zero-cache SQLite replica)' },
-      { s: 'no', note: 'Single-table Shapes (+ WHERE subqueries) or ZQL' },
-      { s: 'yes', note: 'Streams incremental row/shape diffs' },
-      { s: 'no', note: 'Access control lives in an auth proxy or backend endpoints' },
-      { s: 'yes', note: 'Offline-first local browser store with optimistic writes' },
+      { s: 'no', note: 'External Elixir service serving CDN-cacheable HTTP shape logs' },
+      { s: 'no', note: 'Single-table Shapes (WHERE + subqueries); joins run client-side (e.g. TanStack DB)' },
+      { s: 'partial', note: 'Streams incremental shape row changes rather than arbitrary query diffs' },
+      { s: 'no', note: 'Access control lives in an auth proxy in front of shape endpoints' },
+      { s: 'yes', note: 'HTTP shape sync into browser stores (often paired with TanStack DB for local queries and optimistic UI)' },
+    ],
+  },
+  {
+    name: 'Rocicorp Zero',
+    plainName: 'Rocicorp Zero',
+    cells: [
+      { s: 'no', note: 'External zero-cache service with a SQLite replica beside Postgres' },
+      { s: 'no', note: 'Queries are written in ZQL (TypeScript query builder), not SQL' },
+      { s: 'yes', note: 'Streams incremental ZQL query diffs from zero-cache over WebSocket' },
+      { s: 'no', note: 'Access control lives in backend query and mutator endpoints' },
+      { s: 'yes', note: 'Built-in client store with local ZQL queries and optimistic mutators' },
     ],
   },
   {
