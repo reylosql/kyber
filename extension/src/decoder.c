@@ -155,6 +155,7 @@ typedef struct DTerm
 	bool		costly;			/* it was stopped for the time it took (TERM_MS): a match the plugin presumes, as one past TERM_WORK is */
 	Size		bytes;			/* its value's length, as the read set gave it */
 	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
+	bool		filter;			/* of a scan's filter, where the rest are its index's */
 	FmgrInfo	finfo;
 	Datum		value;
 	int			nelems;
@@ -224,8 +225,9 @@ typedef struct SubEntry
 /*
  * The index by relation. Each read set has an entry per relation it read (a Watcher) on that
  * relation's list, which DDL and TRUNCATE reach whole. For the changes, a read set keyed by row
- * whose ranges all have usable equalities or bounds is indexed by those equalities or intervals,
- * and by each row key its scans returned (the relation's Dictionary, dictionary.h, which holds each
+ * whose ranges all have usable equalities or bounds is indexed by those equalities or intervals (an
+ * interval beside equalities is kept with those of the same equalities, and a list of values, `IN`
+ * or `= ANY`, as one equality for each), and by each row key its scans returned (the relation's Dictionary, dictionary.h, which holds each
  * key once with the read sets that hold it). A change then checks the read sets in its values'
  * buckets, the intervals that hold its values, and its key's read sets, and those on the relation's
  * scan list (every other read set), rather than every read set on the relation. Each candidate is
@@ -235,6 +237,15 @@ typedef struct SubEntry
 
 /* The most equalities of a range the index by value hashes together. */
 #define MAX_GROUP_ATTS 8
+/* The most values of lists one read set has entries for, and the most bytes of a list: past either, a change is compared with the list whole. */
+#define MAX_LISTED 1024
+/* The most pairs of two lists' values: past it, the first list's alone. */
+#define MAX_LISTED_PAIRS 64
+/* The most of either whose range has an interval for each, where it bounds another column: past it, a range is indexed by its values alone, or by the interval where a list is its filter's. */
+#define MAX_LISTED_SPANS 8
+#define MAX_LIST_BYTES 65536
+/* The keys a page holds from which it is indexed by its interval over them whatever its filter says (pages_by_key). */
+#define PAGE_KEYS 256
 
 /* The columns the index by value has entries for, of the types its read sets compared them as. */
 typedef struct ValueGroup
@@ -244,7 +255,7 @@ typedef struct ValueGroup
 	AttrNumber	atts[MAX_GROUP_ATTS];	/* in order */
 	Oid			coltypes[MAX_GROUP_ATTS];
 	uint32		signature;		/* of the columns and types, in the bucket's key */
-	int			refs;
+	int			refs;			/* the entries hashed on them */
 } ValueGroup;
 
 typedef struct ValueKey
@@ -275,7 +286,7 @@ typedef struct Watcher
 	DRel	   *rel;			/* NULL for a relation the sub only depends on */
 	struct Span *spans;
 	struct Watcher *next;		/* its read set's next */
-	struct Entry *entries;		/* its entries in the index by value */
+	struct Entries *entries;	/* its entries in the index by value */
 } Watcher;
 
 typedef struct Entry
@@ -283,9 +294,16 @@ typedef struct Entry
 	dlist_node	node;			/* in its bucket */
 	Watcher    *w;
 	Bucket	   *bucket;
-	ValueGroup *group;			/* the columns it was hashed on, which counts it; NULL until it does */
-	struct Entry *next;			/* its watcher's next */
 } Entry;
+
+/* A range's entries: one, or where it compares a column with a list, one for each value of it. */
+typedef struct Entries
+{
+	struct Entries *next;		/* its watcher's next */
+	ValueGroup *group;			/* the columns they were hashed on, which counts them; NULL until it does */
+	int			n;				/* how many are in their buckets */
+	Entry		items[FLEXIBLE_ARRAY_MEMBER];
+} Entries;
 
 typedef struct ByRel
 {
@@ -528,10 +546,11 @@ binary_size(Oid type)
  * equality compares bytes, and whose values are in the server's encoding;
  * a nondeterministic one makes 'a' equal 'A'. `bytea` is. Not `bpchar`, which ignores
  * trailing spaces, `numeric` (1.0 = 1.00), `interval`, floats, `citext`, a domain or any other type,
- * which stay on the scan list and are compared by their own operators.
+ * which stay on the scan list and are compared by their own operators. `type` is that of the value
+ * the term compares the column with, or of each of its list's.
  */
 static bool
-bytes_decide(DTerm *t)
+bytes_decide(DTerm *t, Oid type)
 {
 	switch (t->coltype)
 	{
@@ -541,7 +560,7 @@ bytes_decide(DTerm *t)
 				HeapTuple	tp;
 				bool		deterministic;
 
-				if (t->type != TEXTOID || t->fn != F_TEXTEQ)
+				if (type != TEXTOID || t->fn != F_TEXTEQ)
 					return false;
 				tp = SearchSysCache1(COLLOID, ObjectIdGetDatum(t->coll));
 				if (!HeapTupleIsValid(tp))
@@ -551,9 +570,9 @@ bytes_decide(DTerm *t)
 				return deterministic;
 			}
 		case BYTEAOID:
-			return t->type == BYTEAOID && t->fn == F_BYTEAEQ;
+			return type == BYTEAOID && t->fn == F_BYTEAEQ;
 	}
-	return t->type == t->coltype && binary_size(t->coltype) > 0 && t->fn == equality_fn(t->coltype);
+	return type == t->coltype && binary_size(t->coltype) > 0 && t->fn == equality_fn(t->coltype);
 }
 
 /* A term the index by value can take: `column = value`, with its value's hash. */
@@ -565,7 +584,7 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 	char	   *bytes;
 	Size		len;
 
-	if (t->kind != 'v' || !bytes_decide(t))
+	if (t->kind != 'v' || !bytes_decide(t, t->type))
 		return false;
 	if (size > 0 && hexlen != (size_t) size * 2)
 		return false;
@@ -574,6 +593,74 @@ index_term(DSub *sub, DTerm *t, uint64 *hash)
 	*hash = hash_bytes_extended((const unsigned char *) bytes, len, 0);
 	pfree(bytes);
 	return true;
+}
+
+static inline uint32
+read_word(const unsigned char *p)
+{
+	uint32		w;
+
+	memcpy(&w, p, sizeof(w));
+	return pg_ntoh32(w);
+}
+
+/*
+ * A term the index by value can take as one equality for each value of a list: `column = ANY (list)`,
+ * its values' hashes. The list is in array_send's form, whose elements are each in their type's own,
+ * so each hashes as index_term's one value does, and no type's receive function is called. A NULL in
+ * it equals nothing. A list of none but NULLs, of more than one dimension or of more than `room`
+ * values is left to the comparison itself.
+ */
+static bool
+index_list(DTerm *t, int room, int *n, uint64 **hashes)
+{
+	Oid			type = t->coltype == VARCHAROID ? TEXTOID : t->coltype;
+	int			size = binary_size(t->coltype);
+	Size		len = strlen(t->hex) / 2;
+	unsigned char *list;
+	const unsigned char *p;
+	const unsigned char *end;
+	uint32		items;
+	uint32		i;
+
+	*n = 0;
+	if (t->kind != 'a' || room <= 0 || len < 20 || len > MAX_LIST_BYTES || t->type != get_array_type(type) || !bytes_decide(t, type))
+		return false;
+	list = palloc(len);
+	if (hex_decode(t->hex, len * 2, (char *) list) != len || read_word(list) != 1 || read_word(list + 8) != type || (items = read_word(list + 12)) > room)
+	{
+		pfree(list);
+		return false;
+	}
+	*hashes = palloc(sizeof(uint64) * Max(items, 1));
+	p = list + 20;
+	end = list + len;
+	for (i = 0; i < items && end - p >= 4; i++)
+	{
+		uint32		bytes = read_word(p);
+
+		p += 4;
+		if (bytes == PG_UINT32_MAX)
+			continue;
+		if (bytes > end - p || (size > 0 && bytes != size))
+			break;
+		(*hashes)[(*n)++] = hash_bytes_extended(p, bytes, 0);
+		p += bytes;
+	}
+	pfree(list);
+	if (i == items && p == end && *n > 0)
+		return true;
+	pfree(*hashes);
+	*n = 0;
+	return false;
+}
+
+static bool
+same_group(const ValueGroup *a, const ValueGroup *b)
+{
+	return a->natts == b->natts &&
+		memcmp(a->atts, b->atts, sizeof(AttrNumber) * a->natts) == 0 &&
+		memcmp(a->coltypes, b->coltypes, sizeof(Oid) * a->natts) == 0;
 }
 
 #include "stabbing.h"
@@ -608,13 +695,15 @@ key_point(const PackedKey *k, Oid type, unsigned char *buf, EndPoint *p)
 	p->bytes = buf;
 	p->len = len;
 	p->side = 0;
+	p->prefix = 0;
 	return true;
 }
 
 /*
  * A key one of the read set's own spans over its key column holds. A change that names it, its old
  * row's key among them, is looked up in those spans (stab_key), so the index by key need not hold it
- * for this read set: a cursor's page holds every key it read this way.
+ * for this read set: a cursor's page holds every key it read this way. Not a span beside equalities,
+ * whose columns a key does not give.
  */
 static bool
 key_covered(Watcher *w, const PackedKey *k)
@@ -627,7 +716,7 @@ key_covered(Watcher *w, const PackedKey *k)
 	if (rel->nkeyatts != 1 || !key_point(k, rel->keytypes[0], buf, &p))
 		return false;
 	for (s = w->spans; s; s = s->next)
-		if (s->att == rel->keyatts[0] && s->type == rel->keytypes[0] &&
+		if (s->group->prefix.natts == 0 && s->att == rel->keyatts[0] && s->type == rel->keytypes[0] &&
 			end_cmp(s->lo, p) <= 0 && end_cmp(p, s->hi) <= 0)
 			return true;
 	return false;
@@ -728,21 +817,31 @@ byrel_for(State *st, Oid relid)
 }
 
 /* Nothing that can fail comes between an entry's place in a list others walk and its place in its watcher's, by which unindex_sub finds it: an error there would leave the index holding memory its read set's end frees. */
-static Entry *
-add_entry(State *st, Watcher *w, const ValueKey *key)
+static Entries *
+add_entries(State *st, Watcher *w, uint32 signature, int n, const uint64 *hashes)
 {
-	bool		found;
-	Entry	   *e = MemoryContextAllocZero(w->sub->cxt, sizeof(Entry));
-	Bucket	   *b = hash_search(st->by_value, key, HASH_ENTER, &found);
+	Entries    *set = MemoryContextAllocZero(w->sub->cxt, offsetof(Entries, items) + sizeof(Entry) * n);
+	ValueKey	key;
 
-	if (!found)
-		dlist_init(&b->entries);
-	e->w = w;
-	e->bucket = b;
-	e->next = w->entries;
-	w->entries = e;
-	dlist_push_tail(&b->entries, &e->node);
-	return e;
+	memset(&key, 0, sizeof(key));
+	key.relid = w->br->relid;
+	key.signature = signature;
+	set->next = w->entries;
+	w->entries = set;
+	while (set->n < n)
+	{
+		Entry	   *e = &set->items[set->n];
+		bool		found;
+
+		key.hash = hashes[set->n];
+		e->w = w;
+		e->bucket = hash_search(st->by_value, &key, HASH_ENTER, &found);
+		if (!found)
+			dlist_init(&e->bucket->entries);
+		dlist_push_tail(&e->bucket->entries, &e->node);
+		set->n++;
+	}
+	return set;
 }
 
 static bool
@@ -751,6 +850,24 @@ same_key_columns(ByRel *br, DRel *rel)
 	return br->nkeyatts == rel->nkeyatts &&
 		memcmp(br->keyatts, rel->keyatts, sizeof(AttrNumber) * rel->nkeyatts) == 0 &&
 		memcmp(br->keytypes, rel->keytypes, sizeof(Oid) * rel->nkeyatts) == 0;
+}
+
+/*
+ * A page of many keys its index read in order of them, beside a filter: `id > $1 and project = 5 order by id`. Its
+ * interval over the keys holds them all, so the index by key need not (key_covered), which an interval or a bucket of
+ * its project's would not save it: those say nothing of a key alone.
+ */
+static bool
+pages_by_key(DRel *rel, DRange *range)
+{
+	int			i;
+
+	if (!rel->keyed || rel->nkeyatts != 1 || rel->keys.n < PAGE_KEYS)
+		return false;
+	for (i = 0; i < range->nterms; i++)
+		if (!range->terms[i].filter && range->terms[i].att == rel->keyatts[0] && bound_kind(&range->terms[i]) != 0)
+			return true;
+	return false;
 }
 
 /*
@@ -766,9 +883,12 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	bool		full = rel->mode == 'F';
 	ValueGroup *chosen;
 	Span	  **spans;
-	uint64	   *hashes;
+	uint64	  **hashes;			/* of each range's equalities' values: one, or where it compares a column with a list, one for each value of it */
+	int		   *ways;			/* how many */
+	int			room = MAX_LISTED;
 	ListCell   *lc;
 	int			i = 0;
+	bool		placed = true;
 
 	if (rel->coarse || !(full || (rel->mode == 'K' && rel->keyed)))
 		return false;
@@ -776,56 +896,105 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 		return false;
 	spans = palloc0(sizeof(Span *) * Max(nranges, 1));
 	chosen = palloc0(sizeof(ValueGroup) * Max(nranges, 1));
-	hashes = palloc0(sizeof(uint64) * Max(nranges, 1));
+	hashes = palloc0(sizeof(uint64 *) * Max(nranges, 1));
+	ways = palloc0(sizeof(int) * Max(nranges, 1));
 	foreach(lc, rel->ranges)
 	{
 		DRange	   *range = lfirst(lc);
 		ValueGroup *g = &chosen[i];
-		uint64		values[MAX_GROUP_ATTS];
+		uint64	   *values[MAX_GROUP_ATTS];
+		int			nvalues[MAX_GROUP_ATTS];
+		bool		bounded = false;	/* by its index's keys, or a page's last row */
+		bool		page = false;
+		int			pass;
 		int			j;
 
-		for (j = 0; j < range->nterms && g->natts < MAX_GROUP_ATTS; j++)
+		for (j = 0; j < range->nterms && !bounded; j++)
+			bounded = !range->terms[j].filter && bound_kind(&range->terms[j]) != 0;
+		ways[i] = 1;
+		/* Its index's equalities, then its filter's. */
+		for (pass = 0; pass < 2 && !page; pass++)
 		{
-			DTerm	   *t = &range->terms[j];
-			uint64		hash;
-			int			at = g->natts;
-			int			k;
-			bool		seen = false;
+			for (j = 0; j < range->nterms && g->natts < MAX_GROUP_ATTS; j++)
+			{
+				DTerm	   *t = &range->terms[j];
+				int			most = ways[i] > 1 ? MAX_LISTED_PAIRS : room;
+				uint64	   *of;
+				int			n;
+				int			at = g->natts;
+				int			k;
+				bool		skip = t->filter != (pass == 1);
 
-			for (k = 0; k < g->natts; k++)
-				seen = seen || g->atts[k] == t->att;
-			if (seen || !index_term(w->sub, t, &hash))
-				continue;
-			/* In column order, as a change hashes them. */
-			while (at > 0 && g->atts[at - 1] > t->att)
-			{
-				g->atts[at] = g->atts[at - 1];
-				g->coltypes[at] = g->coltypes[at - 1];
-				values[at] = values[at - 1];
-				at--;
+				for (k = 0; k < g->natts; k++)
+					skip = skip || g->atts[k] == t->att;
+				if (skip)
+					continue;
+				if (pass == 1 && bounded)
+					most = Min(most, MAX_LISTED_SPANS);
+				if (!index_list(t, most / ways[i], &n, &of))
+				{
+					uint64		hash;
+
+					if (!index_term(w->sub, t, &hash))
+						continue;
+					n = 1;
+					of = palloc(sizeof(uint64));
+					*of = hash;
+				}
+				/* In column order, as a change hashes them. */
+				while (at > 0 && g->atts[at - 1] > t->att)
+				{
+					g->atts[at] = g->atts[at - 1];
+					g->coltypes[at] = g->coltypes[at - 1];
+					values[at] = values[at - 1];
+					nvalues[at] = nvalues[at - 1];
+					at--;
+				}
+				g->atts[at] = t->att;
+				g->coltypes[at] = t->coltype;
+				values[at] = of;
+				nvalues[at] = n;
+				ways[i] *= n;
+				g->natts++;
 			}
-			g->atts[at] = t->att;
-			g->coltypes[at] = t->coltype;
-			values[at] = hash;
-			g->natts++;
+			page = pass == 0 && g->natts == 0 && pages_by_key(rel, range);
 		}
-		if (g->natts == 0)
+		if (ways[i] > 1)
+			room -= ways[i];
+		if (range->nterms > g->natts && ways[i] <= MAX_LISTED_SPANS)
+			spans[i] = choose_span(range, w, page);
+		if (g->natts == 0 && spans[i] == NULL)
 		{
-			spans[i] = choose_span(range, w);
-			if (spans[i])
-			{
-				i++;
-				continue;
-			}
-			pfree(spans);
-			pfree(chosen);
-			pfree(hashes);
-			return false;
+			placed = false;
+			break;
 		}
 		g->signature = hash_bytes((const unsigned char *) g->atts, sizeof(AttrNumber) * g->natts) ^ hash_bytes((const unsigned char *) g->coltypes, sizeof(Oid) * g->natts);
-		for (j = 0; j < g->natts; j++)
-			hashes[i] = hash_combine64(hashes[i], values[j]);
+		hashes[i] = palloc0(sizeof(uint64) * ways[i]);
+		{
+			int			k;
+			int			each = ways[i];
+
+			/* Every choice of one value for each column, the last column's changing fastest. */
+			for (j = 0; j < g->natts; j++)
+			{
+				each /= nvalues[j];
+				for (k = 0; k < ways[i]; k++)
+					hashes[i][k] = hash_combine64(hashes[i][k], values[j][k / each % nvalues[j]]);
+				pfree(values[j]);
+			}
+		}
 		i++;
+	}
+	if (!placed)
+	{
+		for (i = 0; i < nranges; i++)
+			if (hashes[i])
+				pfree(hashes[i]);
+		pfree(ways);
+		pfree(spans);
+		pfree(chosen);
+		pfree(hashes);
+		return false;
 	}
 	if (full)
 	{
@@ -842,28 +1011,29 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 	w->counted = true;
 	for (i = 0; i < nranges; i++)
 	{
-		ValueKey	vk;
 		ValueGroup *g = NULL;
-		Entry	   *entry;
+		Entries    *set;
 		dlist_iter	iter;
 
 		if (spans[i])
 		{
-			link_span(st, w, spans[i]);
+			int			k;
+
+			for (k = 0; k < ways[i]; k++)
+			{
+				Span	   *s = k == 0 ? spans[i] : copy_span(w, spans[i]);
+
+				s->lo.prefix = s->hi.prefix = hashes[i][k];
+				link_span(st, w, s, &chosen[i]);
+			}
 			continue;
 		}
-		memset(&vk, 0, sizeof(vk));
-		vk.relid = br->relid;
-		vk.signature = chosen[i].signature;
-		vk.hash = hashes[i];
-		entry = add_entry(st, w, &vk);
+		set = add_entries(st, w, chosen[i].signature, ways[i], hashes[i]);
 		dlist_foreach(iter, &br->groups)
 		{
 			ValueGroup *c = dlist_container(ValueGroup, node, iter.cur);
 
-			if (c->natts == chosen[i].natts &&
-				memcmp(c->atts, chosen[i].atts, sizeof(AttrNumber) * c->natts) == 0 &&
-				memcmp(c->coltypes, chosen[i].coltypes, sizeof(Oid) * c->natts) == 0)
+			if (same_group(c, &chosen[i]))
 				g = c;
 		}
 		if (g == NULL)
@@ -873,11 +1043,14 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 			g->refs = 0;
 			dlist_push_tail(&br->groups, &g->node);
 		}
-		entry->group = g;
-		g->refs++;
+		set->group = g;
+		g->refs += set->n;
 	}
 	if (!full)
 		index_keys(st, w);
+	for (i = 0; i < nranges; i++)
+		pfree(hashes[i]);
+	pfree(ways);
 	pfree(spans);
 	pfree(chosen);
 	pfree(hashes);
@@ -946,7 +1119,7 @@ unindex_sub(State *st, DSub *sub)
 	sub->indexed_bodies = false;
 	for (w = sub->watchers; w; w = w->next)
 	{
-		Entry	   *e;
+		Entries    *set;
 
 		dlist_delete(&w->node);
 		if (w->scanned)
@@ -964,15 +1137,20 @@ unindex_sub(State *st, DSub *sub)
 		unlink_spans(st, w);
 		/* Whatever index_keys posted, even where it did not finish. */
 		unindex_keys(st, w);
-		for (e = w->entries; e; e = e->next)
+		for (set = w->entries; set; set = set->next)
 		{
-			Bucket	   *b = e->bucket;
-			ValueGroup *g = e->group;
+			ValueGroup *g = set->group;
+			int			i;
 
-			dlist_delete(&e->node);
-			if (dlist_is_empty(&b->entries))
-				hash_search(st->by_value, &b->key, HASH_REMOVE, NULL);
-			if (g && --g->refs == 0)
+			for (i = 0; i < set->n; i++)
+			{
+				Bucket	   *b = set->items[i].bucket;
+
+				dlist_delete(&set->items[i].node);
+				if (dlist_is_empty(&b->entries))
+					hash_search(st->by_value, &b->key, HASH_REMOVE, NULL);
+			}
+			if (g && (g->refs -= set->n) == 0)
 			{
 				dlist_delete(&g->node);
 				pfree(g);
@@ -1242,7 +1420,7 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
-		if (line[0] != 'T')
+		if (line[0] != 'T' && line[0] != 'W')
 			flush_terms(range, &terms);
 		switch (line[0])
 		{
@@ -1302,6 +1480,7 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 				rel->ranges = lappend(rel->ranges, range);
 				break;
 			case 'T':
+			case 'W':
 				{
 					DTerm	   *t = palloc0(sizeof(DTerm));
 					int			att;
@@ -1311,8 +1490,9 @@ parse_readset(DSub *sub, const char *p, const char *end, MemoryContext keys_cxt)
 								type;
 					size_t		len;
 
-					if (range == NULL || sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
+					if (range == NULL || sscanf(line + 1, " %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
 						return "a malformed term";
+					t->filter = line[0] == 'W';
 					t->att = att;
 					t->coltype = coltype;
 					t->fn = fn;
@@ -1940,6 +2120,7 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 				keep = range;
 				break;
 			case 'T':
+			case 'W':
 				{
 					int			att;
 					unsigned int coltype,
@@ -1949,7 +2130,7 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 					char		kind;
 					size_t		len;
 
-					if (sscanf(line, "T %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &kind, &len) < 7 || read_value(&p, end, len) == NULL)
+					if (sscanf(line + 1, " %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &kind, &len) < 7 || read_value(&p, end, len) == NULL)
 						bad = true;
 					keep = range;
 					break;
@@ -3623,7 +3804,7 @@ stab_key(State *st, ByRel *br, ChangeView *v)
 	{
 		SpanGroup  *g = lfirst(lc);
 
-		if (g->att == br->keyatts[0] && g->type == br->keytypes[0])
+		if (g->prefix.natts == 0 && g->att == br->keyatts[0] && g->type == br->keytypes[0])
 			stab(st, g->root, p, v);
 	}
 }
@@ -3645,9 +3826,17 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 		Form_pg_attribute a;
 		unsigned char fixed[16];
 		EndPoint	point = {0};
+		bool		none = false;
 
 		if (i < 0 || i >= v->desc->natts)
 			return false;
+		if (g->prefix.natts > 0)
+		{
+			if (!group_hash(&g->prefix, v->desc, values, nulls, &point.prefix, &none))
+				return false;
+			if (none)
+				continue;
+		}
 		a = TupleDescAttr(v->desc, i);
 		if (a->attisdropped || a->atttypid != g->type)
 			return false;

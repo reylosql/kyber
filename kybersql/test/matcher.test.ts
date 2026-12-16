@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, randomFrom, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const rounds = Number(process.env.KYBER_ORACLE ?? 0) * 40;
@@ -43,8 +43,34 @@ describe("the index by value", { skip }, () => {
     { name: "a compound index in one tenant", text: "select id from m_ten where tenant = 1 and k = $1 order by id", param: (i: number) => [String(i)], write: "update m_ten set n = n + 1 where id = 0", hit: "update m_ten set n = n + 1 where id = 7", setup: ["create table m_ten (id int primary key, tenant int not null, k int not null, n int not null default 0)", `insert into m_ten select g, 1, g, 0 from generate_series(1, 5000) g`, "insert into m_ten values (0, 1, -1, 0)", "create index on m_ten (tenant, k)", "analyze m_ten"] },
     { name: "a compound index of a text tenant and a date", text: "select id from m_day where tenant = 'a' and d = $1 and n >= 0 order by id", param: (i: number) => [new Date(Date.UTC(2020, 0, 1 + i)).toISOString().slice(0, 10)], write: "update m_day set n = n + 1 where id = 0", hit: "update m_day set n = n + 1 where id = 7", setup: ["create table m_day (id int primary key, tenant text not null, d date not null, n int not null default 0)", `insert into m_day select g, 'a', date '2020-01-01' + g, 0 from generate_series(1, 5000) g`, "insert into m_day values (0, 'a', '1999-01-01', 0)", "create index on m_day (tenant, d)", "analyze m_day"] },
   ];
-  for (const shape of shapes) {
-    test(`${shape.name}: a write that reaches nobody checks no read set, and one that reaches a query reruns it`, async () => {
+  // Lists, windows within an equality, and a scan's filter: what logical decoding matches a write by. The commit ring goes by the pages a run locked, which these queries share.
+  const terms = [
+    { name: "a list of two values", text: "select id from m_list where k in ($1, $2) order by id", param: (i: number) => [String(i), String(100_000 + i)], write: "update m_list set n = n + 1 where id = 0", hit: "update m_list set n = n + 1 where id = 7", setup: ["create table m_list (id int primary key, k int not null, t text not null, u uuid not null, v varchar(20) not null, n int not null default 0)", `insert into m_list select g, g, 'u' || g, md5(g::text)::uuid, 'u' || g, 0 from generate_series(1, 5000) g`, "insert into m_list values (0, -1, 'nobody', md5('nobody')::uuid, 'nobody', 0)", "create index on m_list (k)", "create index on m_list (t)", "create index on m_list (u)", "create index on m_list (v)", "analyze m_list"] },
+    { name: "an array parameter with a null and a value twice", text: "select id from m_list where t = any($1::text[]) order by id", param: (i: number) => [`{u${i},NULL,u${100_000 + i},u${i}}`], write: "update m_list set n = n + 1 where id = 0", hit: "update m_list set n = n + 1 where id = 7", setup: [] },
+    { name: "a list on a varchar column", text: "select id from m_list where v in ($1, 'nowhere') order by id", param: (i: number) => [`u${i}`], write: "update m_list set n = n + 1 where id = 0", hit: "update m_list set n = n + 1 where id = 7", setup: [] },
+    { name: "a list of uuids", text: "select id from m_list where u = any(array[md5($1)::uuid, md5($1 || 'x')::uuid]) order by id", param: (i: number) => [String(i)], write: "update m_list set n = n + 1 where id = 0", hit: "update m_list set n = n + 1 where id = 7", setup: [] },
+    { name: "a thousand values in a list", text: "select id from m_list where k = any($1::int[]) order by id", param: (i: number) => [`{${[i, ...Array.from({ length: 999 }, (_, j) => 1_000_000 * i + j)]}}`], write: "update m_list set n = n + 1 where id = 0", hit: "update m_list set n = n + 1 where id = 7", setup: [] },
+    { name: "a list in one tenant", text: "select id from m_ten where tenant = 1 and k = any($1::int[]) order by id", param: (i: number) => [`{${i},${100_000 + i}}`], write: "update m_ten set n = n + 1 where id = 0", hit: "update m_ten set n = n + 1 where id = 7", setup: [] },
+    { name: "two lists", text: "select id from m_ten where tenant = any('{1,2}'::int[]) and k = any($1::int[]) order by id", param: (i: number) => [`{${i},${100_000 + i}}`], write: "update m_ten set tenant = 3 where id = 0", hit: "update m_ten set n = n + 1 where id = 7", setup: [] },
+    { name: "windows in one tenant", text: "select id from m_ten where tenant = 1 and k >= $1 and k < $2 order by id", param: (i: number) => [String(i), String(i + 1)], write: "update m_ten set n = n + 1 where id = 0", hit: "update m_ten set n = n + 1 where id = 7", setup: [] },
+    { name: "pages in one tenant", text: "select id from m_ten where tenant = 1 and k > $1 order by k limit 3", param: (i: number) => [String(10 * i)], write: "update m_ten set n = n + 1 where id = 4000", hit: "update m_ten set n = n + 1 where id = 12", setup: [] },
+    { name: "a text tenant's windows of text", text: `select id from m_log where tenant = 'a' and at >= $1 and at < $2 order by id`, param: (i: number) => [String(i).padStart(6, "0"), String(i + 1).padStart(6, "0")], write: "update m_log set n = n + 1 where id = 0", hit: "update m_log set n = n + 1 where id = 7", setup: ["create table m_log (id int primary key, tenant text not null, at text collate \"C\" not null, n int not null default 0)", `insert into m_log select g, 'a', lpad(g::text, 6, '0'), 0 from generate_series(1, 5000) g`, "insert into m_log values (0, 'a', '000000', 0)", "create index on m_log (tenant, at)", "analyze m_log"] },
+    { name: "a filter beside the index", text: "select id from m_board where project = 1 and assignee = $1 order by id", param: (i: number) => [String(i)], write: "update m_board set n = n + 1 where id = 0", hit: "update m_board set n = n + 1 where id = 7", setup: ["create table m_board (id int primary key, project int not null, assignee int not null, reviewer int not null, status text not null, done boolean not null, gone timestamptz, at int not null, n int not null default 0)", "insert into m_board select g, 1, g, -g, 'open', false, null, g, 0 from generate_series(1, 5000) g", "insert into m_board values (0, 1, -9999, -9999, 'open', false, null, -1, 0)", "insert into m_board select -g, 1, g, g, 'closed', true, now(), 100000 + g, 0 from generate_series(1, 300) g", "create index on m_board (project)", "create index on m_board (project, at, id)", "create index on m_board (reviewer) where not done", "analyze m_board"] },
+    { name: "a filter's list beside the index", text: "select id from m_board where project = 1 and assignee = $1 and status in ('open', 'doing') order by id", param: (i: number) => [String(i)], write: "update m_board set n = n + 1 where id = -7", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "a boolean column in the filter", text: "select id from m_board where project = 1 and assignee = $1 and not done order by id", param: (i: number) => [String(i)], write: "update m_board set n = n + 1 where id = -7", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "rows marked deleted", text: "select id from m_board where project = 1 and assignee = $1 and gone is null order by id", param: (i: number) => [String(i)], write: "update m_board set n = n + 1 where id = -7", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "either of two columns", text: "select id from m_board where project = 1 and (assignee = $1 or reviewer = -$1::int) order by id", param: (i: number) => [String(i)], write: "update m_board set n = n + 1 where id = 0", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "a partial index", text: "select id from m_board where reviewer = $1 and not done order by id", param: (i: number) => [String(-i)], write: "update m_board set reviewer = -3 where id = -3", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "pages after a row", text: "select id, at from m_board where project = 1 and (at, id) > ($1, $2) order by at, id limit 3", param: (i: number) => [String(10 * i), String(10 * i)], write: "update m_board set n = n + 1 where id = 4000", hit: "update m_board set n = n + 1 where id = 12", setup: [] },
+    { name: "pages of a filter's short list", text: "select id from m_board where id > $1 and status in ('open', 'doing') order by id limit 3", param: (i: number) => [String(10 * i)], write: "update m_board set n = n + 1 where id = 4000", hit: "update m_board set n = n + 1 where id = 12", setup: [] },
+    { name: "windows of a filter's long list", text: "select id from m_board where id >= $1 and id < $2 and at = any(array(select generate_series(1, 5000))) order by id", param: (i: number) => [String(i), String(i + 1)], write: "update m_board set n = n + 1 where id = 0", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "a list in the index beside a window", text: "select id from m_board where project in (1, 2) and at >= $1 and at < $2 order by id", param: (i: number) => [String(i), String(i + 1)], write: "update m_board set n = n + 1 where id = 0", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "two lists in the filter", text: "select id from m_board where project = 1 and status in ('open', 'doing') and assignee in ($1, $2) order by id", param: (i: number) => [String(i), String(100_000 + i)], write: "update m_board set n = n + 1 where id = 0", hit: "update m_board set n = n + 1 where id = 7", setup: [] },
+    { name: "a filter with no index", text: "select id from m_loose where k in ($1, 100000) order by id", param: (i: number) => [String(i)], write: "update m_loose set n = n + 1 where id = 0", hit: "update m_loose set n = n + 1 where id = 7", setup: ["create table m_loose (id int primary key, k int not null, n int not null default 0)", "insert into m_loose select g, g, 0 from generate_series(1, 5000) g", "insert into m_loose values (0, -1, 0)", "analyze m_loose"] },
+  ];
+  for (const shape of [...shapes, ...terms]) {
+    test(`${shape.name}: a write that reaches nobody checks no read set, and one that reaches a query reruns it`, async (context) => {
+      if (terms.includes(shape) && (await onRing(sql))) return context.skip("counted on logical decoding");
       for (const s of shape.setup) await sql.query(s);
       const lives = await Promise.all(Array.from({ length: queries }, (_, i) => sql.watch<{ id: number }>(shape.text, shape.param(i + 1))));
       await lives[0]!.sync();
@@ -215,6 +241,243 @@ describe("the index by value", { skip }, () => {
       }
       await Promise.all(windows.map(w => w.live.close()));
     }
+  });
+
+  for (const identity of ["default", "full"])
+    test(`lists and a tenant's windows stay exact as rows move between tenants, values and times, replica identity ${identity}`, async () => {
+      const table = `m_mix_${identity}`;
+      await sql.query(`create table ${table} (id int primary key, tenant int, k int, t text, at int, n int not null default 0)`);
+      await sql.query(`insert into ${table} select g, g % 4, g % 25, 't' || g % 11, g % 60 from generate_series(1, 400) g`);
+      for (const columns of ["tenant, at", "k", "tenant, k", "t", "tenant, id"]) await sql.query(`create index on ${table} (${columns})`);
+      await sql.query(`alter table ${table} replica identity ${identity}`);
+      await sql.query(`analyze ${table}`);
+      const rand = randomFrom(57);
+      const statements = [
+        ...Array.from({ length: 10 }, (_, i) => ({ text: `select id, n from ${table} where k in ($1, $2, $3) order by id`, params: [i, i + 8, 40 + i] })),
+        ...Array.from({ length: 8 }, (_, i) => ({ text: `select id, n from ${table} where tenant = $1 and k = any($2::int[]) order by id`, params: [i % 5, `{${i},NULL,${i + 12}}`] })),
+        ...Array.from({ length: 6 }, (_, i) => ({ text: `select id, n from ${table} where t = any($1::text[]) and k = any($2::int[]) order by id`, params: [`{t${i},t${i + 5}}`, `{${i},${i + 3},${i + 11}}`] })),
+        ...Array.from({ length: 16 }, (_, i) => ({ text: `select id, n, at from ${table} where tenant = $1 and at >= $2 and at < $3 order by id`, params: [i % 5, i * 3, i * 3 + (i % 7)] })),
+        ...Array.from({ length: 6 }, (_, i) => ({ text: `select id, n, at from ${table} where tenant = $1 and at > $2 order by at, id limit 4`, params: [i % 4, i * 9] })),
+        ...Array.from({ length: 6 }, (_, i) => ({ text: `select id, n from ${table} where (tenant = $1 and at between $2 and $3) or k in ($4, 41) order by id`, params: [i % 4, i * 5, i * 5 + 6, i] })),
+        ...Array.from({ length: 4 }, (_, i) => ({ text: `select id, n from ${table} where tenant = $1 and id > $2 and id <= $3 order by id`, params: [i, i * 60, i * 60 + 50] })),
+      ];
+      const lives = await Promise.all(statements.map((s) => sql.watch<{ id: number }>(s.text, s.params)));
+      let next = 400;
+      const orNull = (v: number | string) => (rand(12) === 0 ? null : v);
+      for (let round = 0; round < Math.max(120, rounds); round++) {
+        const id = rand(next) + 1;
+        const kind = rand(10);
+        if (kind === 0) await sql.query(`delete from ${table} where id = $1`, [id]);
+        else if (kind < 3) await sql.query(`insert into ${table} values ($1, $2, $3, $4, $5)`, [++next, orNull(rand(5)), orNull(rand(45)), `t${rand(13)}`, rand(64)]);
+        else if (kind === 3) await sql.query(`update ${table} set id = $2 where id = $1`, [id, ++next]);
+        else {
+          const [column, value] = [["tenant", orNull(rand(5))], ["k", orNull(rand(45))], ["t", orNull(`t${rand(13)}`)], ["at", orNull(rand(64))], ["n", rand(100)]][rand(5)]!;
+          await sql.query(`update ${table} set ${column} = $2 where id = $1`, [id, value]);
+        }
+        if (round % 10 === 4) {
+          const i = rand(lives.length);
+          await lives[i]!.close();
+          lives[i] = await sql.watch<{ id: number }>(statements[i]!.text, statements[i]!.params);
+        }
+        if (round % 4 === 3)
+          for (const [i, live] of lives.entries()) {
+            await live.sync();
+            assert.deepEqual(live.data, [...(await sql.query(statements[i]!.text, statements[i]!.params))], `round ${round}: ${statements[i]!.text} ${statements[i]!.params}`);
+          }
+      }
+      for (const live of lives) assert.equal(live.repairCount, 0);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+  for (const identity of ["default", "full"])
+    test(`every kind of filter stays exact, whatever scan it is beside, replica identity ${identity}`, async () => {
+      const table = `m_any_${identity}`;
+      const other = `m_side_${identity}`;
+      await sql.query(`create table ${table} (id int primary key, p int, k int, s text, v varchar(9), b boolean, d date, e numeric, n int not null default 0)`);
+      await sql.query(`create table ${other} (id int primary key, p int, b boolean, n int not null default 0)`);
+      await sql.query(`insert into ${table} select g, g % 4, nullif(g % 30, 7), 's' || g % 6, 'v' || g % 5, nullif(g % 3, 2) = 1, date '2026-01-01' + g % 20, (g % 8) / 2.0, g from generate_series(1, 300) g`);
+      await sql.query(`insert into ${other} select g, g % 4, g % 2 = 0, g from generate_series(0, 40) g`);
+      for (const index of ["(p)", "(k) where not b", "(s, k)", "(p, k, id)", "(p, b, k desc, id)", "(d) where s in ('s1', 's2')", "(lower(s))"]) await sql.query(`create index on ${table} ${index}`);
+      await sql.query(`create index on ${other} (p)`);
+      for (const t of [table, other]) await sql.query(`alter table ${t} replica identity ${identity}`);
+      await sql.query(`analyze ${table}, ${other}`);
+      const rand = randomFrom(Number(process.env.KYBER_ORACLE_SEED ?? 11));
+      const clause = (params: unknown[], deep = true): string => {
+        const param = (v: unknown, type: string) => (params.push(v), `$${params.length}::${type}`);
+        const p = () => (rand(2) ? String(rand(5)) : param(rand(15) ? rand(5) : null, "int"));
+        const k = () => (rand(2) ? String(rand(32)) : param(rand(32), "int"));
+        const both = (word: string) => `(${Array.from({ length: 2 + rand(2) }, () => (rand(3) ? clause(params, false) : `(${clause(params, false)} and ${clause(params, false)})`)).join(` ${word} `)})`;
+        switch (rand(deep ? 22 : 19)) {
+          case 0: case 1: return `t.p = ${p()}`;
+          case 2: return `t.p in (${p()}, ${p()})`;
+          case 3: return `t.p = any(${param(`{${rand(5)},NULL,${rand(5)}}`, "int[]")})`;
+          case 4: return ["t.b", "not t.b", "t.b = true", "t.b is true", "t.b is false", "t.b is not true", "t.b is unknown", "t.b is not unknown"][rand(8)]!;
+          case 5: return `t.k is ${rand(2) ? "not " : ""}null`;
+          case 6: return `t.k ${["<", "<=", ">", ">="][rand(4)]} ${k()}`;
+          case 7: return `${k()} ${["<", "<=", ">", ">="][rand(4)]} t.k`;
+          case 8: return `(t.k, t.id) ${["<", "<=", ">", ">="][rand(4)]} (${k()}, ${rand(300)})`;
+          case 9: return `(${k()}, ${rand(300)}) ${["<", "<=", ">", ">="][rand(4)]} (t.k, t.id)`;
+          case 10: return `t.s = 's${rand(7)}'`;
+          case 11: return `t.s in (${param(`s${rand(7)}`, "text")}, 's${rand(7)}')`;
+          case 12: return `t.v = ${param(`v${rand(6)}`, "varchar")}`;
+          case 13: return `t.v in ('v${rand(6)}', 'v${rand(6)}')`;
+          case 14: return `t.d ${["=", "<", ">="][rand(3)]} date '2026-01-01' + ${rand(22)}`;
+          case 15: return `t.e = ${rand(8) / 2}`;
+          case 16: return `t.s not in ('s1', 's${rand(6)}')`;
+          case 17: return `lower(t.s) = 's${rand(7)}'`;
+          case 18: return `t.n % 3 = ${rand(3)}`;
+          default: return both("or");
+        }
+      };
+      const statements = Array.from({ length: 90 }, () => {
+        const params: unknown[] = [];
+        const where = Array.from({ length: 1 + rand(3) }, () => clause(params)).join(" and ");
+        const order = [["t.k", "t.id"], ["t.k desc", "t.id desc"], ["t.id", "t.id"], ["t.d", "t.id"]][rand(4)]!;
+        const text = [
+          `select t.id, t.n from ${table} t where ${where} order by t.id`,
+          `select t.id, t.k, t.n from ${table} t where ${where} order by ${order[0]}, ${order[1]} limit ${1 + rand(6)}`,
+          `select t.p, count(*) as c, sum(t.n) as n from ${table} t where ${where} group by t.p order by t.p`,
+          `select t.id, o.id as oid, o.n from ${table} t join ${other} o on o.id = t.k where ${where} and ${["o.b", "o.p in (1, 2)", "not o.b and o.p = 3"][rand(3)]} order by t.id`,
+          `select t.id, t.n from ${table} t where ${where} and exists (select from ${other} o where o.id = t.k and ${["o.b", "o.p = 1"][rand(2)]}) order by t.id`,
+        ][rand(5)]!;
+        const settings: Record<string, string> = {};
+        for (const scan of ["seqscan", "bitmapscan", "indexscan", "sort"]) if (rand(3) === 0) settings[`enable_${scan}`] = "off";
+        return { text, params, client: sql.as({ settings }) };
+      });
+      const lives = await Promise.all(statements.map((s) => s.client.watch<Record<string, unknown>>(s.text, s.params)));
+      let next = 300;
+      const orNull = (v: number | string | boolean) => (rand(10) === 0 ? null : v);
+      const value: Record<string, () => unknown> = { p: () => orNull(rand(5)), k: () => orNull(rand(34)), s: () => orNull(`s${rand(7)}`), v: () => orNull(`v${rand(6)}`), b: () => orNull(rand(2) === 1), d: () => orNull(`2026-01-${String(1 + rand(22)).padStart(2, "0")}`), e: () => orNull(rand(8) / 2), n: () => rand(50) };
+      const columns = Object.keys(value);
+      for (let round = 0; round < Math.max(120, rounds); round++) {
+        const id = rand(next) + 1;
+        const kind = rand(12);
+        if (kind === 0) await sql.query(`delete from ${table} where id = $1`, [id]);
+        else if (kind < 3) await sql.query(`insert into ${table} (id, ${columns}) values ($1, ${columns.map((_, i) => `$${i + 2}`)})`, [++next, ...columns.map((c) => value[c]!())]);
+        else if (kind === 3) await sql.query(`update ${table} set id = $2 where id = $1`, [id, ++next]);
+        else if (kind === 4) await sql.query(`update ${other} set p = $2, b = $3, n = n + 1 where id = $1`, [rand(41), orNull(rand(5)), orNull(rand(2) === 1)]);
+        else if (kind === 5) await sql.query(`update ${table} set b = not b, n = n + 1 where p = $1`, [rand(5)]);
+        else {
+          const column = columns[rand(columns.length)]!;
+          await sql.query(`update ${table} set ${column} = $2 where id = $1`, [id, value[column]!()]);
+        }
+        if (round % 4 === 3)
+          for (const [i, live] of lives.entries()) {
+            await live.sync();
+            assert.deepEqual(live.data, [...(await sql.query(statements[i]!.text, statements[i]!.params))], `round ${round}: ${statements[i]!.text} ${JSON.stringify(statements[i]!.params)}`);
+          }
+      }
+      for (const [i, live] of lives.entries()) assert.equal(live.repairCount, 0, statements[i]!.text);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+  for (const identity of ["default", "full"])
+    test(`a page of hundreds of rows and a value kept out of line stay exact beside a filter, replica identity ${identity}`, async () => {
+      const table = `m_long_${identity}`;
+      await sql.query(`create table ${table} (id int primary key, p int not null, b boolean not null, doc text not null, n int not null default 0)`);
+      await sql.query(`alter table ${table} alter doc set storage external`);
+      await sql.query(`insert into ${table} select g, g % 4, g % 3 <> 0, repeat('d' || g % 5, 1500), 0 from generate_series(1, 3000) g`);
+      await sql.query(`create index on ${table} (p)`);
+      await sql.query(`alter table ${table} replica identity ${identity}`);
+      await sql.query(`analyze ${table}`);
+      const rand = randomFrom(31);
+      const statements = [
+        ...Array.from({ length: 5 }, (_, i) => ({ text: `select id, n from ${table} where id > $1 and b order by id limit 400`, params: [i * 500] as unknown[] })),
+        ...Array.from({ length: 4 }, (_, i) => ({ text: `select id, n from ${table} where id > $1 and id < $2 and p in (1, 2) order by id`, params: [i * 700, i * 700 + 900] as unknown[] })),
+        ...Array.from({ length: 5 }, (_, i) => ({ text: `select id, n from ${table} where p = 1 and doc = repeat($1, 1500) order by id limit 40`, params: [`d${i}`] as unknown[] })),
+      ];
+      const client = sql.as({ settings: { enable_seqscan: "off" } });
+      const lives = await Promise.all(statements.map((s) => client.watch<{ id: number }>(s.text, s.params)));
+      for (let round = 0; round < Math.max(60, rounds / 4); round++) {
+        const id = 1 + rand(3000);
+        const change = [["b = not b", []], ["n = n + 1", []], ["p = $2", [rand(4)]], ["doc = repeat($2, 1500)", [`d${rand(6)}`]], ["n = n + 1, b = not b", []]] as const;
+        const [set, params] = change[rand(change.length)]!;
+        if (rand(10) === 0) await sql.query(`delete from ${table} where id = $1`, [id]);
+        else await sql.query(`update ${table} set ${set} where id = $1`, [id, ...params]);
+        if (round % 4 === 3)
+          for (const [i, live] of lives.entries()) {
+            await live.sync();
+            assert.deepEqual(live.data, [...(await sql.query(statements[i]!.text, statements[i]!.params))], `round ${round}: ${statements[i]!.text} ${statements[i]!.params}`);
+          }
+      }
+      for (const live of lives) assert.equal(live.repairCount, 0);
+      await Promise.all(lives.map((l) => l.close()));
+    });
+
+  test("policies of every form: a write reaches the identities whose rows it changes, through their settings and their teams' changes", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'm_member') then create role m_member nologin; end if; end $$");
+    await sql.query("create table m_crew (uid int, team int, primary key (uid, team))");
+    await sql.query("insert into m_crew select u, u % 5 from generate_series(0, 19) u");
+    await sql.query("create function m_uid() returns int language plpgsql stable as $$ begin return current_setting('app.uid')::int; end $$");
+    await sql.query("create function m_claim() returns int language sql stable as $$ select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::int $$");
+    const policies = [
+      "owner = current_setting('app.uid')::int",
+      "owner = (select current_setting('app.uid')::int)",
+      "owner = (select m_claim())",
+      "owner = m_claim() or shared",
+      "owner = m_uid()",
+      "owner = (select m_uid())",
+      "(select current_setting('app.uid', true))::int = owner and reader = current_user",
+      "team = any(string_to_array(current_setting('app.teams'), ',')::int[])",
+      "team = any(array(select team from m_crew where uid = (select current_setting('app.uid')::int)))",
+      "team in (select team from m_crew where uid = current_setting('app.uid')::int)",
+      "exists (select from m_crew c where c.uid = current_setting('app.uid')::int and c.team = m_note.team)",
+    ];
+    const rand = randomFrom(Number(process.env.KYBER_ORACLE_SEED ?? 23));
+    for (const [i, policy] of policies.entries()) {
+      const table = `m_note_${i}`;
+      await sql.query(`create table ${table} (id int primary key, room int not null, owner int, team int, reader name not null default 'm_member', shared boolean not null default false, n int not null default 0)`);
+      await sql.query(`insert into ${table} (id, room, owner, team) select g, g % 4, g % 20, g % 6 from generate_series(1, 400) g`);
+      await sql.query(`create index on ${table} (room)`);
+      if (i % 2) await sql.query(`create index on ${table} (team)`);
+      await sql.query(`alter table ${table} enable row level security`);
+      await sql.query(`create policy member on ${table} using (${policy.replaceAll("m_note", table)})`);
+      await sql.query(`grant select on ${table}, m_crew to m_member`);
+      await sql.query(`analyze ${table}, m_crew`);
+      const as = (uid: number) => sql.as({ role: "m_member", settings: { "app.uid": String(uid), "app.teams": `${uid % 5},${(uid + 1) % 6}`, "request.jwt.claims": JSON.stringify({ sub: String(uid) }), ...(uid % 3 ? { enable_seqscan: "off" } : {}) } });
+      const statements = [`select id, n from ${table} where room = $1 order by id`, `select id, n from ${table} where room = $1 order by id desc limit 3`, `select team, count(*) as c, sum(n) as s from ${table} where room = $1 group by team order by team`];
+      const watched = Array.from({ length: 36 }, (_, w) => ({ uid: w % 20, text: statements[w % 3]!, room: w % 2 }));
+      const lives = await Promise.all(watched.map((w) => as(w.uid).watch<Record<string, unknown>>(w.text, [w.room])));
+      const compare = async (what: string) => {
+        for (const [j, live] of lives.entries()) {
+          await live.sync();
+          assert.deepEqual(live.data, [...(await as(watched[j]!.uid).query(watched[j]!.text, [watched[j]!.room]))], `${policy}, ${what}: ${watched[j]!.text} as ${watched[j]!.uid}`);
+        }
+      };
+      let next = 400;
+      for (let round = 0; round < Math.max(24, rounds / 4); round++) {
+        const id = 1 + rand(40);
+        switch (rand(9)) {
+          case 0: await sql.query(`update ${table} set owner = $2 where id = $1`, [id, rand(6) ? rand(20) : null]); break;
+          case 1: await sql.query(`update ${table} set team = $2 where id = $1`, [id, rand(6)]); break;
+          case 2: await sql.query(`update ${table} set room = $2 where id = $1`, [id, rand(4)]); break;
+          case 3: await sql.query(`update ${table} set shared = not shared where id = $1`, [id]); break;
+          case 4: await sql.query(`update ${table} set reader = $2 where id = $1`, [id, rand(2) ? "m_member" : "nobody"]); break;
+          case 5: await sql.query("insert into m_crew values ($1, $2) on conflict do nothing", [rand(20), rand(6)]); break;
+          case 6: await sql.query("delete from m_crew where uid = $1 and team = $2", [rand(20), rand(6)]); break;
+          case 7: await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, $2, $3, $4, $5)`, [++next, rand(3), rand(20), rand(6), rand(9)]); break;
+          default: await sql.query(`update ${table} set n = n + 1 where id = $1`, [id]);
+        }
+        if (round % 3 === 2) await compare(`round ${round}`);
+      }
+      for (const live of lives) assert.equal(live.repairCount, 0, policy);
+      // Where the setting says who reads, a write to one identity's row asks nothing of the others in its room.
+      if (i < 3) {
+        await sql.query(`update ${table} set room = 0, owner = 2, shared = false where id = 1`);
+        await lives[0]!.sync();
+        const before = await server();
+        await sql.query(`update ${table} set n = n + 1 where id = 1`);
+        await lives[0]!.sync();
+        const now = await server();
+        const mine = watched.filter((w) => w.room === 0 && w.uid === 2).length;
+        assert.ok(now.checks - before.checks <= mine * 2, `${policy}: ${now.checks - before.checks} read sets checked for a row of one identity, with ${mine} queries`);
+      }
+      await Promise.all(lives.map((l) => l.close()));
+      await sql.query(`drop table ${table}`);
+    }
+    await sql.query("drop table m_crew");
+    await sql.query("drop function m_uid(), m_claim()");
+    await sql.query("drop role m_member");
   });
 
   test("a query that reads a table whole is reported, and one a plan change costs its precision is too", async () => {

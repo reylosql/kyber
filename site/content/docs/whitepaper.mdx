@@ -65,11 +65,13 @@ As Postgres executes that plan, the observer records a **read set**:
 
 A commit can change a query's result only by making some scan return different rows. Take the first such scan in execution order: every earlier scan returned the same rows, so this scan ran with the same keys recorded on the last run. The commit must therefore insert or update a row into a recorded range, or update or delete a row whose key the scan returned.
 
+Conditions a scan checks beside its index narrow the range as well. With an index on `project` alone, `WHERE project = 5 AND assignee = 7` records both comparisons, so a write to another assignee's row reaches no query of this one's. A row-level security policy's comparison is one of these conditions, recorded with the value the run compared with: `owner = (SELECT auth.uid())` becomes `owner = 'ada'`.
+
 For a top-level `LIMIT` (without `OFFSET`) directly over an ordered B-tree index scan, the recorded range tightens further to a watermark bound at the last returned row (ties included), so appends past the page never wake the query. This read-set argument holds as long as execution is deterministic (enforced by strict refusals), catalog and DDL invalidations are tracked, and scanned tables carry a replica identity key. Tables with `REPLICA IDENTITY NOTHING`, or `REPLICA IDENTITY DEFAULT` with no primary key, log no old key and fall back to whole-table tracking.
 
 <Callout title="When a sequential scan falls back to whole-table tracking" type="info">
 
-Even when Postgres picks a sequential scan over a small table, Kyber extracts built-in immutable B-tree `WHERE` predicates by default (`kyber.qual_capture = on`). Only scans with no extractable predicate fall back to watching the whole table, where every write reruns the query. `coarse_queries` in `kyber.server()` lists these whole-table queries, and `kyber.rerun_max_share` (default 10%) caps how much worker time any one noisy query can take.
+Even when Postgres picks a sequential scan over a small table, Kyber records the `WHERE` conditions it can check itself: comparisons, `IN` lists, boolean columns, `IS NULL`, and an `OR` of those (`kyber.qual_capture = on`, the default). Only scans with no such condition fall back to watching the whole table, where every write reruns the query. `coarse_queries` in `kyber.server()` lists these whole-table queries, and `kyber.rerun_max_share` (default 10%) caps how much worker time any one noisy query can take.
 
 </Callout>
 
@@ -83,15 +85,15 @@ Even when Postgres picks a sequential scan over a small table, Kyber extracts bu
 
 ## Matching commits
 
-Checking every committed row against every active subscription scales linearly and quickly saturates the worker. Per relation, Kyber indexes registered read sets using an equality hash table (keyed by equality values such as `owner = 'ada'` or `tenant = 1 AND room = 'general'`), a priority search tree for range intervals (`<`, `<=`, `>`, `>=`, `BETWEEN`, and `LIMIT` watermarks), and a shared row-key dictionary (omitting keys already covered by a query's own interval span). Each commit looks up only candidate queries before verifying them with Postgres's real operator function.
+Checking every committed row against every active subscription scales linearly and quickly saturates the worker. Per relation, Kyber indexes registered read sets using an equality hash table (keyed by equality values such as `owner = 'ada'` or `tenant = 1 AND room = 'general'`, with an entry for each value of an `IN` list), a priority search tree for range intervals (`<`, `<=`, `>`, `>=`, `BETWEEN`, and `LIMIT` watermarks, each tenant's apart), and a shared row-key dictionary (omitting keys already covered by a query's own interval span). Each commit looks up only candidate queries before verifying them with Postgres's real operator function.
 
 Only byte-exact predicates enter the hash index, and only types that map to order-preserving big-endian bytes (sign bit flipped for signed integers, dates, and timestamps, up to 8 KiB) enter the priority search tree. Deterministic non-`C` collations hash for equality but cannot enter the range tree, whereas `C` collation enters both. Predicates that cannot be indexed stay on a per-relation fallback scan list:
 
 | Index strategy | Predicates and types | Why |
 | --- | --- | --- |
-| Hash index (O(1) lookup) | Equalities (`=`) on `bool`, `int2/4/8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, deterministic `text`/`varchar` | Equal values always have identical bytes |
+| Hash index (O(1) lookup) | Equalities (`=`, `IN`, `= ANY`) on `bool`, `int2/4/8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, deterministic `text`/`varchar` | Equal values always have identical bytes |
 | Priority search tree (O(log N + k)) | Ranges (`<`, `<=`, `>`, `>=`, `BETWEEN`, and `LIMIT` watermarks) on `int2/4/8`, `oid`, `date`, `timestamp`, `timestamptz`, `uuid`, `bytea`, and `C`-collation `text`/`varchar` | Order-preserving byte encoding (sign bit flipped for signed types), so stabbing queries return only overlapping intervals |
-| Fallback scan list (O(N)) | `= ANY`, `numeric` (`1.0 = 1.00`), `float` (`0 = -0`), `citext`, `bpchar`, `interval`, nondeterministic collations, domains, enums, bounds > 8 KiB | Cannot map to one hash bucket or byte-ordered interval, so each candidate is checked by its Postgres operator |
+| Fallback scan list (O(N)) | `numeric` (`1.0 = 1.00`), `float` (`0 = -0`), `citext`, `bpchar`, `interval`, nondeterministic collations, domains, enums, bounds > 8 KiB | Cannot map to one hash bucket or byte-ordered interval, so each candidate is checked by its Postgres operator |
 
 Measuring text equality hashing against that fallback scan list (using a `text` domain with the same `texteq` operator so predicates land on the scan list) isolates the matching cost avoided on unrelated single-row commits.
 

@@ -59,7 +59,7 @@ Memory per distinct live query scales with result row count (measured on Postgre
 | 100 | 31.1 KB | 40.4 KB | 2,200 / 1,700 |
 | 10,000 | 505 KB | 1,005 KB | 130 / 67 |
 
-Inspect live health for the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)`. Watch `coarse` and `coarse_queries` (queries scanning whole tables without an index), `memory` vs `max_memory`, `evictions`, `recycles`, `delta_mismatches` (should stay 0), and `delta_rests` / `delta_returns` (statements resting off the delta path when commits keep changing every row). When preloaded, `kyber.server()` also reports `loss_windows`, `expiry`, `coalesced`, and `tracked` counters.
+Inspect live health for the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)`. Watch `coarse` and `coarse_queries` (queries that read a whole table with no condition Kyber can check), `memory` vs `max_memory`, `evictions`, `recycles`, `delta_mismatches` (should stay 0), and `delta_rests` / `delta_returns` (statements resting off the delta path when commits keep changing every row). When preloaded, `kyber.server()` also reports `loss_windows`, `expiry`, `coalesced`, and `tracked` counters.
 
 <Details summary="Preloading, upgrades, DROP DATABASE, and worker crashes">
 
