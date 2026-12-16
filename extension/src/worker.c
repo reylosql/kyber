@@ -12163,17 +12163,27 @@ room_owed_before(LiveQuery *q, Sub *s)
 }
 
 static bool delta_usable(LiveQuery *q);
+static bool turn_merges(LiveQuery *q);
+
+/* Whether this batch is to probe for the query's changes at its turn: it is on its statement's list of them (KeptPlan.delta_batch), which the batch fills as it readies each query. One the batch's catch-up reached is on no list, and takes a run. */
+static bool
+turn_probes(LiveQuery *q)
+{
+	return delta_usable(q) && list_member_ptr(q->kept->delta_batch, q);
+}
 
 /*
- * Whether a query's turn is to take EXPENSIVE_RERUN_MS or more, by how long its last of the same kind took: a query whose changes the path is to apply probes for them, however long its runs take. One it has not probed for yet is taken for cheap, its probes being a few rows of what a run reads, and the pass that makes them being capped (KYBER_FAMILY_MAX_MS).
+ * Whether a query's turn is to take EXPENSIVE_RERUN_MS or more, by what the turn will do. One whose changes this batch has worked out already only merges them, and is cheap. One the batch is to probe for is judged by its last probes, however long its runs take. Any other takes a run, a query on the path among them, and is judged by its last.
  *
- * Judged by its runs, a query whose runs are slow ended the batch at each of its turns, and the next batch probed again for every query after it: a commit that reached 160 such queries was probed for some 12,300 times.
+ * Judged by its runs alone, a query whose runs are slow ended the batch at each of its turns, and the next batch probed again for every query after it: a commit that reached 160 such queries was probed for some 12,300 times.
  */
 static bool
 turn_expensive(LiveQuery *q)
 {
-	if (delta_usable(q))
-		return q->delta->outcome == NULL && q->last_probe_ms >= EXPENSIVE_RERUN_MS;
+	if (turn_merges(q))
+		return false;
+	if (turn_probes(q))
+		return q->last_probe_ms >= EXPENSIVE_RERUN_MS;
 	return q->last_ms >= EXPENSIVE_RERUN_MS;
 }
 
@@ -12182,7 +12192,8 @@ turn_expensive(LiveQuery *q)
  * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
  * channels, which shows it beside q's held result, which does not. Cheap queries only: an
  * expensive one, one not yet run and one put off keep their own turn. Expensive is two runs in a
- * row: one says little of a query that was cheap until then (the machine stalled). And only one
+ * row: one says little of a query that was cheap until then (the machine stalled). A turn that
+ * merges or probes is judged as turn_expensive judges it. And only one
  * the batch weighed, the first KYBER_BATCH_MAX_QUERIES on its list: one past them was put in no
  * family, so it would run alone where its turn was one of its family's probe or run. A commit that
  * reached 10,000 queries of one statement on one client then ran some 3,000 of them one by one, a
@@ -12193,7 +12204,7 @@ turn_expensive(LiveQuery *q)
 static bool
 turn_cheap(LiveQuery *q)
 {
-	if (delta_usable(q))
+	if (turn_merges(q) || turn_probes(q))
 		return !turn_expensive(q);
 	return q->last_ms > 0 && !(q->last_ms >= EXPENSIVE_RERUN_MS && q->prev_ms >= EXPENSIVE_RERUN_MS);
 }
@@ -13321,6 +13332,13 @@ delta_usable(LiveQuery *q)
 	if (q->delta == NULL || q->delta->rerun || !delta_has_changes(q->delta) || k == NULL || k->delta == NULL || k->resting || q->result == NULL || q->result->keys == NULL || has_fresh(q))
 		return false;
 	return q->result->delta_gen == kyber_delta_gen(k->delta);
+}
+
+/* Whether this batch has worked out the query's changes already, at its snapshot: its turn merges them into its result. An outcome of another snapshot is thrown away at the turn. */
+static bool
+turn_merges(LiveQuery *q)
+{
+	return delta_usable(q) && q->delta->outcome != NULL && q->delta->outcome->snapshot_number == snapshot_number;
 }
 
 /*
