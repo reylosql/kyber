@@ -1,20 +1,8 @@
 'use client';
 
-import { useSearchContext } from 'fumadocs-ui/contexts/search';
-import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import Link from 'fumadocs-core/link';
-import { flushSync } from 'react-dom';
 import { Wordmark } from '@/components/wordmark';
 import site from '@/docs.config';
-
-function SearchIcon() {
-  return (
-    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <circle cx="11" cy="11" r="7.5" />
-      <path d="m20.5 20.5-4.2-4.2" />
-    </svg>
-  );
-}
 
 function GitHubIcon() {
   return (
@@ -33,12 +21,12 @@ function StarIcon() {
 }
 
 /**
- * Blueprint Rails desktop top navigation bar for /docs, matching kybersql.com's homepage chrome:
- * luminous purple Kyber wordmark, cross-site links, ⌘K search pill, theme switch, and GitHub Star.
+ * Blueprint Rails desktop top navigation bar for /docs, matching kybersql.com's homepage and
+ * whitepaper chrome: glowing purple Kyber wordmark on the left, right-aligned cross-site links
+ * and GitHub Star pill on the right. Search and the theme switch live in the left sidebar.
  * Hidden below 64rem so narrow viewports keep docs-kit's mobile TopRow + PageListMenu drawer.
  */
 export function DocsTopbar({ href }: { href: string }) {
-  const { enabled, hotKey, setOpenSearch } = useSearchContext();
   const isCompare = href === '/docs/compare' || href.startsWith('/docs/compare/');
   const isDocs = !isCompare;
 
@@ -48,35 +36,17 @@ export function DocsTopbar({ href }: { href: string }) {
         <a href="/" className="kyber-brand" aria-label="Kyber home">
           <Wordmark className="kyber-brand-wordmark" />
         </a>
-        <nav className="kyber-docs-topnav" aria-label="Primary">
-          <Link href="/docs" aria-current={isDocs ? 'page' : undefined}>
-            Docs
-          </Link>
-          <a href="/whitepaper">Whitepaper</a>
-          <a href="/#demo">Live demo</a>
-          <Link href="/docs/compare" aria-current={isCompare ? 'page' : undefined}>
-            Compare
-          </Link>
-        </nav>
         <div className="kyber-docs-topbar-right">
-          {enabled ? (
-            <button
-              type="button"
-              className="kyber-docs-search"
-              aria-haspopup="dialog"
-              aria-keyshortcuts="Meta+K Control+K /"
-              onClick={() => flushSync(() => setOpenSearch(true))}
-            >
-              <SearchIcon />
-              <span>Search docs…</span>
-              <kbd aria-hidden="true">
-                {hotKey.map((key, i) => (
-                  <span key={i}>{key.display}</span>
-                ))}
-              </kbd>
-            </button>
-          ) : null}
-          <ThemeSwitch />
+          <nav className="kyber-docs-topnav" aria-label="Primary">
+            <Link href="/docs" aria-current={isDocs ? 'page' : undefined}>
+              Docs
+            </Link>
+            <a href="/whitepaper">Whitepaper</a>
+            <a href="/#demo">Live demo</a>
+            <Link href="/docs/compare" aria-current={isCompare ? 'page' : undefined}>
+              Compare
+            </Link>
+          </nav>
           <a href={site.repo} rel="noreferrer noopener" target="_blank" className="kyber-docs-star">
             <GitHubIcon />
             <StarIcon />

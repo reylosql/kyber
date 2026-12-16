@@ -212,7 +212,7 @@ Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row 
 
 <Details summary="Failures, reconnects, and slow readers">
 
-- **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume reading `kyber.next()` with the same channel, `after`, and `epoch`; `kybersql` reconnects automatically, sets `status` to `connecting`, and delivers a resync batch once caught up.
+- **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume reading `kyber.next()` with the same channel, `after`, and `epoch`; `kybersql` reconnects automatically, sets `status` to `connecting`, and delivers a full snapshot with `resynced: true` on `live.batches()` after slot loss or worker restarts. Reconnects and resubscriptions replay the original role and settings rather than reauthenticating expired JWTs; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
 - **Terminal errors.** A runtime SQL error, revoked role grant, or dropped extension emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
 - **Slow readers.** On the server, an unacknowledged channel expires after 60 seconds and emits `{"expired":true}` on sub `0`. In `kybersql`, unread async iterators buffer up to ~256 MB before throwing `LiveError` while `live.data` keeps running.
 - **Warnings.** Slow reruns and share-throttled queries emit `{"warning": ...}` bodies (surfaced as `KyberWarning` at most once per minute in `kybersql`).
