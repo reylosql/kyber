@@ -50,7 +50,9 @@
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
+#include "access/tableam.h"
 #include "executor/executor.h"
+#include "executor/hashjoin.h"
 #include "executor/instrument.h"
 #include "lib/stringinfo.h"
 #include "mb/pg_wchar.h"
@@ -82,12 +84,16 @@
 #include "packed.h"
 
 #define MAX_RANGES_PER_REL 256
-/* The terms of a filter that narrow a range, the arms of an OR that make a range each, the ranges of a table they narrow (fewer where each is one row, found by a unique index: its filter is asked of that row alone), and the bytes of a value beside an index's keys, which each of those ranges holds again: past any, the range is the wider one without. */
+/* The terms of a filter that narrow a range, the arms of an OR that make a range each, the ranges of a table they narrow (fewer where each is one row, found by a unique index: its filter is asked of that row alone), the bytes of a value beside an index's keys, which each of those ranges holds again, what they come to for a table, and the values of a sub-select: past any, the range is the wider one without. */
 #define MAX_FILTER_TERMS 16
 #define MAX_FILTER_WAYS 16
 #define MAX_FILTERED_RANGES 64
 #define MAX_FILTERED_ROWS 4
 #define MAX_FILTER_VALUE 65536
+#define MAX_FILTER_BYTES 131072
+#define MAX_FILTER_MEMBERS 1024
+#define MAX_PINNED_MEMBERS 16
+#define MAX_LOOKUPS 65536
 #define MAX_KEYS_PER_REL 20000
 #define MAX_DEPENDENCIES 256
 #define MAX_TYPE_DEPENDENCIES 256
@@ -101,6 +107,8 @@ typedef struct Term
 	Oid			type;			/* the value's type; for an array, the array's */
 	char		kind;			/* v, a, n, m: see kyber.h */
 	bool		filter;			/* of a scan's filter, or its index's predicate, and not of its index's keys */
+	int			members;		/* a list another table gave, such as the rooms a user is in: how many values */
+	bool		equal;			/* a btree index's equality with one value */
 	char	   *value;			/* the value's binary form, in hex */
 } Term;
 
@@ -108,6 +116,8 @@ typedef struct Range
 {
 	int			nterms;
 	Term	   *terms;
+	bool		pinned;			/* an index's keys hold a column to one value */
+	struct CapHookState *from;	/* the scan that read it, where a join says more of its rows once the run is done (CapMembers) */
 } Range;
 
 typedef struct KeyEntry
@@ -129,6 +139,12 @@ typedef struct CapRel
 	Oid			keytypes[INDEX_MAX_KEYS];
 	Oid			keysend[INDEX_MAX_KEYS];
 	List	   *ranges;
+	Range	   *shared;			/* past MAX_RANGES_PER_REL, the one range left: the terms they all had */
+	Term		looked_by;		/* with it, the column each of them held to a value of its own, */
+	HTAB	   *looked;			/* and those values, KeyEntry: NULL where there is no such column, or too many */
+	int64		nlooked;		/* the lookups they came from */
+	MemoryContext looked_cxt;	/* what one lookup takes */
+	Size		filter_bytes;	/* the values its ranges hold of filters */
 	HTAB	   *keys;
 	long		nkeys;
 	int			nscans;			/* the scans of it started in this capture, a function's body's among them */
@@ -180,8 +196,49 @@ typedef struct CapHookState
 	bool		wm_last_null;
 	Datum		wm_last;
 	bool		wm_keyed;		/* the scan has keys: the watermark narrows the ranges it recorded */
+	bool		wm_below;		/* a join or a sort stands between the Limit and the scan, or the Limit may start again: only its own count says it filled */
+	bool		wm_ran;			/* the scan ran without keys, and its range is yet to be recorded */
+	int64		wm_offset;
+	LimitState *wm_node;		/* the Limit, while its executor lives */
 	List	   *wm_ranges;		/* those ranges, in cap_run_cxt, this capture's */
+	List	   *members;		/* CapMembers: the joins that keep only some of the scan's rows */
+	bool		members_read;	/* this run asked them */
+	bool		covered;		/* what this run's lookups by it read is in a range kept already (read_index_members) */
+	int64		rows;			/* this run's */
 } CapHookState;
+
+/*
+ * A join that keeps, of a scan's rows, those with one of a few values in a column: the latest messages of the rooms a user is
+ * in, `messages m join members r on r.room = m.room where r.usr = $1`. A message of another room is in no result, so the
+ * rooms are one more term of the range the scan read. A change to what they came from, a row of the user's own in `members`,
+ * reaches the query by what it read there, and the run or the probes that follow record the rooms there are then.
+ * The values are a hash join's table, or where the join looks each row up in an index (`usr = $1 and room = m.room`), what
+ * that index holds under the keys that are the run's alone (`usr = $1`).
+ */
+typedef struct CapMembers
+{
+	PlanState  *scan;
+	PlanState  *source;			/* HashJoinState, or the join's inner IndexScanState */
+	EState	   *estate;			/* NULL once it has ended */
+	AttrNumber	att;			/* the scan's column */
+	Oid			coltype;
+	AttrNumber	from;			/* the values' column: of the hash table's rows, or of the inner table */
+	Oid			fn;				/* the scan's column = a value */
+	Oid			coll;
+	Oid			type;			/* a value's, and its array's */
+	Oid			list;
+	int			nfixed;			/* of an index scan's keys, those of one value for the whole run */
+	int		   *fixed;
+	/* This run's, in cap_run_cxt */
+	bool		known;
+	int			count;
+	char	   *values;
+	Datum	   *set;			/* them, by hash, each once, where equal values are equal bytes: NULL for another type */
+	bool	   *taken;
+	uint32		mask;
+	int16		typlen;
+	bool		typbyval;
+} CapMembers;
 
 typedef struct NodeHook
 {
@@ -202,6 +259,7 @@ typedef struct EstateHooks
 	MemoryContextCallback cb;
 	PlanState  *root;
 	List	   *nodes;
+	List	   *members;		/* CapMembers of scans not hooked yet */
 	Bitmapset  *fixed;			/* the executor parameters of one value for the whole run: its uncorrelated InitPlans' */
 } EstateHooks;
 
@@ -369,6 +427,8 @@ coarsen(CapRel *rel)
 {
 	rel->coarse = true;
 	rel->ranges = NIL;
+	rel->shared = NULL;
+	rel->looked = NULL;
 	if (rel->keys)
 	{
 		hash_destroy(rel->keys);
@@ -634,6 +694,9 @@ value_key(ScanKey k)
 }
 
 static void index_predicate(KeySource *src, Relation index, Relation heap);
+static void read_scan_members(CapHookState *st, EState *estate);
+static bool dropped_by_join(const CapHookState *st, TupleTableSlot *slot);
+static bool is_btree(Relation index);
 
 /* Whether a scan's keys are one equality for each column of a unique index. */
 static bool
@@ -694,12 +757,187 @@ has_term(const Term *terms, int n, const Term *t)
 	return false;
 }
 
+/* Whether every row a range covers is one `wide` does. */
+static bool
+range_within(const Range *range, const Range *wide)
+{
+	int			i;
+
+	for (i = 0; i < wide->nterms; i++)
+		if (!has_term(range->terms, range->nterms, &wide->terms[i]))
+			return false;
+	return true;
+}
+
+/* Leaves `wide` the terms `range` has too. */
+static void
+widen_range(Range *wide, const Range *range)
+{
+	int			n = 0;
+	int			i;
+
+	for (i = 0; i < wide->nterms; i++)
+		if (has_term(range->terms, range->nterms, &wide->terms[i]))
+			wide->terms[n++] = wide->terms[i];
+	wide->nterms = n;
+}
+
+/* Takes the value a range holds the looked-up column to among the others'. False where it has none, or they are too many to say. */
+static bool
+add_lookup(CapRel *rel, const Range *range)
+{
+	const Term *by = &rel->looked_by;
+	bool		found;
+	int			i;
+
+	if (++rel->nlooked > MAX_LOOKUPS)
+		return false;
+	for (i = 0; i < range->nterms; i++)
+	{
+		const Term *t = &range->terms[i];
+
+		if (!t->equal || t->att != by->att || t->fn != by->fn || t->coll != by->coll || t->type != by->type)
+			continue;
+		if (strlen(t->value) >= KYBER_KEY_SIZE)
+			return false;
+		hash_search(rel->looked, t->value, HASH_ENTER, &found);
+		return found || hash_get_num_entries(rel->looked) <= MAX_FILTER_MEMBERS;
+	}
+	return false;
+}
+
+/* Finds a column every range of a table holds to one value, which is not the same one for them all (`shared` has that). */
+static void
+find_lookups(CapRel *rel)
+{
+	const Range *first = linitial(rel->ranges);
+	HASHCTL		ctl;
+	ListCell   *lc;
+	int			i;
+
+	ctl.keysize = KYBER_KEY_SIZE;
+	ctl.entrysize = sizeof(KeyEntry);
+	ctl.hcxt = cap_run_cxt;
+	for (i = 0; i < first->nterms; i++)
+	{
+		if (!first->terms[i].equal || !OidIsValid(get_array_type(first->terms[i].type)) || has_term(rel->shared->terms, rel->shared->nterms, &first->terms[i]))
+			continue;
+		rel->looked_by = first->terms[i];
+		rel->looked = hash_create("kyber looked-up values", MAX_RANGES_PER_REL, &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+		rel->nlooked = 0;
+		foreach(lc, rel->ranges)
+			if (!add_lookup(rel, lfirst(lc)))
+				break;
+		if (lc == NULL)
+			return;
+		hash_destroy(rel->looked);
+		rel->looked = NULL;
+	}
+}
+
+/*
+ * Adds a range to a table's. Past MAX_RANGES_PER_REL they become one, of the terms they all have: a join that looks up a
+ * thousand rows by `usr = $1 and room = …` has then read `usr = $1`. One that looks them up by `room = …` alone has read
+ * those rooms, as a list (looked_term). With neither, the table is read whole.
+ */
+static void
+add_range(CapRel *rel, Range *range)
+{
+	ListCell   *lc;
+
+	if (rel->coarse)
+		return;
+	if (rel->shared == NULL)
+	{
+		Range	   *all;
+
+		rel->ranges = lappend(rel->ranges, range);
+		if (list_length(rel->ranges) <= MAX_RANGES_PER_REL)
+			return;
+		all = palloc0(sizeof(Range));
+		all->terms = palloc(sizeof(Term) * Max(range->nterms, 1));
+		all->nterms = range->nterms;
+		if (range->nterms > 0)
+			memcpy(all->terms, range->terms, sizeof(Term) * range->nterms);
+		foreach(lc, rel->ranges)
+			widen_range(all, lfirst(lc));
+		rel->shared = all;
+		find_lookups(rel);
+		rel->ranges = list_make1(all);
+		if (rel->looked_cxt == NULL)
+			rel->looked_cxt = AllocSetContextCreate(cap_run_cxt, "kyber lookup", ALLOCSET_SMALL_SIZES);
+	}
+	else
+	{
+		if (!range_within(range, rel->shared))
+			widen_range(rel->shared, range);
+		if (rel->looked != NULL && !add_lookup(rel, range))
+			rel->looked = NULL;
+	}
+	if (rel->shared->nterms == 0 && rel->looked == NULL)
+		coarsen(rel);
+}
+
+static int
+compare_entries(const void *a, const void *b)
+{
+	return strcmp(((const KeyEntry *) a)->key, ((const KeyEntry *) b)->key);
+}
+
+static void
+append_word(StringInfo s, uint32 word)
+{
+	appendStringInfo(s, "%08x", word);
+}
+
+/* The looked-up values as a list's term, the one its array type's binary form would make. */
+static void
+looked_term(const CapRel *rel, Term *t)
+{
+	int			n = hash_get_num_entries(rel->looked);
+	KeyEntry   *values = palloc(sizeof(KeyEntry) * n);
+	HASH_SEQ_STATUS seq;
+	KeyEntry   *e;
+	StringInfoData list;
+	int			i = 0;
+
+	hash_seq_init(&seq, rel->looked);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		values[i++] = *e;
+	qsort(values, n, sizeof(KeyEntry), compare_entries);
+	initStringInfo(&list);
+	append_word(&list, 1);		/* dimensions */
+	append_word(&list, 0);		/* no null */
+	append_word(&list, rel->looked_by.type);
+	append_word(&list, n);
+	append_word(&list, 1);		/* from 1 */
+	for (i = 0; i < n; i++)
+	{
+		append_word(&list, strlen(values[i].key) / 2);
+		appendStringInfoString(&list, values[i].key);
+	}
+	pfree(values);
+	*t = rel->looked_by;
+	t->type = get_array_type(t->type);
+	t->kind = 'a';
+	t->filter = true;
+	t->members = n;
+	t->value = list.data;
+}
+
+/* Whether a range says nothing of its rows: the whole table. */
+static bool
+range_is_whole(const CapRel *rel, const Range *range)
+{
+	return range->nterms == 0 && !(range == rel->shared && rel->looked != NULL);
+}
+
 /*
  * Keeps a range a scan read: its index's terms, with those of its filter in each way a row can pass it. Fewer terms
  * cover more rows, so a range is kept without its filter's past `most` of the table, as under a nested loop.
  */
 static void
-keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, int most)
+keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, bool pinned, int most)
 {
 	List	   *ways = st->filter_ways;
 	Range	   *range;
@@ -707,38 +945,44 @@ keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, int most)
 
 	if (st->filter_never)
 		return;
-	if (n > 0 && list_length(rel->ranges) + list_length(ways) > most)
+	if (n > 0 && (rel->shared != NULL || list_length(rel->ranges) + list_length(ways) > most || rel->filter_bytes > MAX_FILTER_BYTES))
 		ways = NIL;
 	if (ways == NIL)
 	{
-		/* No term: the scan read the whole table, or the whole index. */
-		if (n == 0)
+		/* No term: the scan read the whole table, or the whole index. A join may say more of it yet (finish_ranges). */
+		if (n == 0 && st->members == NIL)
 		{
 			coarsen(rel);
 			return;
 		}
-		range = palloc(sizeof(Range));
+		range = palloc0(sizeof(Range));
 		range->nterms = n;
-		range->terms = terms;
-		rel->ranges = lappend(rel->ranges, range);
+		range->terms = terms ? terms : palloc(sizeof(Term));
+		range->pinned = pinned;
+		range->from = st;
+		add_range(rel, range);
 	}
 	foreach(lc, ways)
 	{
 		Range	   *way = lfirst(lc);
 		int			i;
 
-		range = palloc(sizeof(Range));
+		range = palloc0(sizeof(Range));
 		range->nterms = n;
-		range->terms = palloc(sizeof(Term) * (n + way->nterms));
+		range->pinned = pinned;
+		range->from = st;
+		range->terms = palloc(sizeof(Term) * Max(n + way->nterms, 1));
 		if (n > 0)
 			memcpy(range->terms, terms, sizeof(Term) * n);
 		for (i = 0; i < way->nterms; i++)
-			if (!has_term(terms, n, &way->terms[i]))
+			if (!has_term(terms, n, &way->terms[i]) && !(pinned && way->terms[i].members > MAX_PINNED_MEMBERS))
+			{
 				range->terms[range->nterms++] = way->terms[i];
-		rel->ranges = lappend(rel->ranges, range);
+				if (way->terms[i].value)
+					rel->filter_bytes += strlen(way->terms[i].value);
+			}
+		add_range(rel, range);
 	}
-	if (list_length(rel->ranges) > MAX_RANGES_PER_REL)
-		coarsen(rel);
 }
 
 /*
@@ -755,25 +999,23 @@ row_bound_fn(Oid opfamily, Oid lefttype, Oid righttype, int strategy)
 	return OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
 }
 
-/* Records the range a scan's keys cover now. */
-static void
-record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
+/* The terms a scan's keys are now, all of them or the `n` that `which` names: how many, or -1 where one is compared with NULL, which no row is equal to. */
+static int
+key_terms(KeySource *src, Relation heap, const int *which, int n, Term *terms, bool *pinned)
 {
 	ScanKey		keys;
 	Relation	index;
 	bool		ready;
-	Term	   *terms;
-	int			most = src->one_row ? MAX_FILTERED_ROWS : MAX_FILTERED_RANGES;
-	int			n = 0;
-	int			i;
+	int			nterms = 0;
+	int			at;
 
 	source_keys(src, &keys, &index, &ready);
-	terms = palloc0(sizeof(Term) * Max(src->nkeys + src->npredicate, 1));
-	for (i = 0; i < src->nkeys; i++)
+	for (at = 0; at < n; at++)
 	{
+		int			i = which ? which[at] : at;
 		ScanKey		k = value_key(&keys[i]);
 		AttrNumber	att = index->rd_index->indkey.values[k->sk_attno - 1];
-		Term	   *t = &terms[n];
+		Term	   *t = &terms[nterms];
 		Oid			send;
 
 		/* An index on an expression: the term is not on a column, so it is left out. */
@@ -786,7 +1028,7 @@ record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 			else if (k->sk_flags & SK_SEARCHNOTNULL)
 				t->kind = 'm';
 			else
-				return;			/* compared with NULL: the range is empty */
+				return -1;
 		}
 		else
 		{
@@ -805,15 +1047,40 @@ record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 			t->fn = fn;
 			t->coll = k->sk_collation;
 			t->value = binary_hex(send, k->sk_argument);
+			t->equal = k == &keys[i] && t->kind == 'v' && is_btree(index) && k->sk_strategy == BTEqualStrategyNumber;
+			*pinned = *pinned || t->equal;
 		}
 		t->att = att;
 		t->coltype = TupleDescAttr(RelationGetDescr(heap), att - 1)->atttypid;
-		n++;
+		nterms++;
 	}
-	if (n == 0 || list_length(rel->ranges) < most)
-		for (i = 0; i < src->npredicate; i++)
-			terms[n++] = src->predicate[i];
-	keep_range(rel, st, terms, n, most);
+	return nterms;
+}
+
+/* Records the range a scan's keys cover now. */
+static void
+record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
+{
+	/* Past MAX_RANGES_PER_REL a lookup leaves at most a value, however many there are. */
+	MemoryContext each = rel->shared ? rel->looked_cxt : NULL;
+	MemoryContext old = MemoryContextSwitchTo(each ? each : CurrentMemoryContext);
+	Term	   *terms = palloc0(sizeof(Term) * Max(src->nkeys + src->npredicate, 1));
+	int			most = src->one_row ? MAX_FILTERED_ROWS : MAX_FILTERED_RANGES;
+	bool		pinned = false;
+	int			n = key_terms(src, heap, NULL, src->nkeys, terms, &pinned);
+	int			i;
+
+	/* Compared with NULL, the range is empty. */
+	if (n >= 0)
+	{
+		if (n == 0 || list_length(rel->ranges) < most)
+			for (i = 0; i < src->npredicate; i++)
+				terms[n++] = src->predicate[i];
+		keep_range(rel, st, terms, n, pinned, most);
+	}
+	MemoryContextSwitchTo(old);
+	if (each)
+		MemoryContextReset(each);
 }
 
 /* The flags that say what a scan key's value is: an index's own, such as a descending column's, come as its scan starts. */
@@ -1186,18 +1453,13 @@ filter_value(Node *rhs, const FilterOf *of, Datum *val, bool *isnull, Oid *type)
 	return true;
 }
 
-/* `column op value`, or `column op any (list)`. */
+/* `column op value`, or `column op any (list)`, of a value known already. */
 static FilterSays
-filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, const FilterOf *of)
+filter_compared(Term *t, Var *v, Oid opno, Oid coll, Datum val, bool isnull, Oid type, bool list, const FilterOf *of)
 {
 	Oid			fn = get_opcode(opno);
-	Oid			type;
 	Oid			send;
-	Datum		val = (Datum) 0;
-	bool		isnull = false;
 
-	if (!op_is_builtin_btree(opno, fn) || !filter_value(rhs, of, &val, &isnull, &type))
-		return SAYS_NOTHING;
 	/* The operator is strict: compared with NULL, no row passes. */
 	if (isnull)
 		return SAYS_NEVER;
@@ -1217,6 +1479,87 @@ filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, con
 		return SAYS_NOTHING;
 	t->value = binary_hex(send, val);
 	return SAYS_TERM;
+}
+
+static FilterSays
+filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, const FilterOf *of)
+{
+	Oid			type;
+	Datum		val = (Datum) 0;
+	bool		isnull = false;
+
+	if (!op_is_builtin_btree(opno, get_opcode(opno)) || !filter_value(rhs, of, &val, &isnull, &type))
+		return SAYS_NOTHING;
+	return filter_compared(t, v, opno, coll, val, isnull, type, list, of);
+}
+
+/*
+ * `column in (select …)` where the executor hashed what the sub-select returned, as it does for most row-level security
+ * policies on a table of members: the rows the scan returns have one of those values in the column. A change to what the
+ * sub-select read reaches the query by what that read, and the run or the probes that follow record the values it has then.
+ */
+static FilterSays
+filter_members(Term *t, SubPlan *sub, const FilterOf *of)
+{
+	OpExpr	   *op = (OpExpr *) sub->testexpr;
+	SubPlanState *state = NULL;
+	Node	   *member;
+	Var		   *v;
+	Oid			type;
+	Oid			list;
+	TupleHashIterator iter;
+	TupleHashEntry entry;
+	TupleTableSlot *slot;
+	ArrayBuildState *values;
+	Datum		val;
+	ListCell   *lc;
+
+	if (sub->subLinkType != ANY_SUBLINK || !sub->useHashTable || sub->parParam != NIL || op == NULL || !IsA(op, OpExpr) || list_length(op->args) != 2)
+		return SAYS_NOTHING;
+	v = filter_column(linitial(op->args), of);
+	member = lsecond(op->args);
+	while (member && IsA(member, RelabelType))
+		member = (Node *) ((RelabelType *) member)->arg;
+	if (v == NULL || member == NULL || !IsA(member, Param) || !op_is_builtin_btree(op->opno, get_opcode(op->opno)))
+		return SAYS_NOTHING;
+	type = ((Param *) member)->paramtype;
+	type = type == VARCHAROID ? TEXTOID : type;
+	list = get_array_type(type);
+	if (!OidIsValid(list) || of->ps == NULL)
+		return SAYS_NOTHING;
+	if (of->shape)
+		return filter_compared(t, v, op->opno, op->inputcollid, (Datum) 0, false, list, true, of);
+	foreach(lc, of->ps->subPlan)
+		if (((SubPlanState *) lfirst(lc))->subplan == sub)
+			state = lfirst(lc);
+	/* Not made yet, where no row came as far as this clause, or another run's, which this one has not made again. */
+	if (state == NULL || state->hashtable == NULL || state->planstate->chgParam != NULL || !bms_is_subset(state->planstate->plan->extParam, of->fixed))
+		return SAYS_NOTHING;
+	if (state->hashtable->hashtab->members > MAX_FILTER_MEMBERS)
+		return SAYS_NOTHING;
+	/* Its slot is the table's own, which the executor fills for each row it looks up. */
+	slot = MakeSingleTupleTableSlot(state->hashtable->tableslot->tts_tupleDescriptor, &TTSOpsMinimalTuple);
+	values = initArrayResult(type, CurrentMemoryContext, false);
+	InitTupleHashIterator(state->hashtable, &iter);
+	while ((entry = ScanTupleHashTable(state->hashtable, &iter)) != NULL)
+	{
+		bool		isnull;
+
+#if PG_VERSION_NUM >= 180000
+		ExecStoreMinimalTuple(TupleHashEntryGetTuple(entry), slot, false);
+#else
+		ExecStoreMinimalTuple(entry->firstTuple, slot, false);
+#endif
+		val = slot_getattr(slot, 1, &isnull);
+		if (!isnull)
+			values = accumArrayResult(values, val, false, type, CurrentMemoryContext);
+	}
+	TermTupleHashIterator(&iter);
+	ExecDropSingleTupleTableSlot(slot);
+	if (values->nelems == 0)
+		return SAYS_NEVER;
+	t->members = values->nelems;
+	return filter_compared(t, v, op->opno, op->inputcollid, makeArrayResult(values, CurrentMemoryContext), false, list, true, of);
 }
 
 /* A boolean column by itself, or under NOT, which is what the planner makes of `done = true` and `done = false`. */
@@ -1284,6 +1627,8 @@ filter_clause(Term *t, Node *node, const FilterOf *of)
 			if (((NullTest *) node)->argisrow)
 				return SAYS_NOTHING;
 			return filter_null(t, (Node *) ((NullTest *) node)->arg, ((NullTest *) node)->nulltesttype == IS_NULL, of);
+		case T_SubPlan:
+			return filter_members(t, (SubPlan *) node, of);
 		case T_OpExpr:
 			{
 				OpExpr	   *op = (OpExpr *) node;
@@ -1931,7 +2276,7 @@ observe(PlanState *node)
 			read_filter(st, (ScanState *) node, heap, h->eh, h->nsources > 0);
 		if (st->use_qual && !st->qual_recorded && !cap_core_mode)
 		{
-			keep_range(h->rel, st, NULL, 0, MAX_FILTERED_RANGES);
+			keep_range(h->rel, st, NULL, 0, false, MAX_FILTERED_RANGES);
 			st->qual_recorded = true;
 		}
 		for (i = 0; i < h->nsources && !h->rel->coarse && !cap_core_mode; i++)
@@ -1942,9 +2287,18 @@ observe(PlanState *node)
 
 			/* A scan whose runtime keys were never computed read nothing with them. */
 			source_keys(&h->sources[i], &keys, &index, &ready);
-			if (ready && keys_changed(&h->sources[i]))
+			if (ready && !st->covered && keys_changed(&h->sources[i]))
 			{
-				if (h->sources[i].nkeys > 0 || !st->wm_active)
+				/*
+				 * A row found by every column of a unique index: no other can come to have them while it does, and a change to it
+				 * reaches the query by its own key (record_key). Only a lookup that found nothing has a range to record, or one
+				 * whose row a join may drop, key and all.
+				 */
+				if (h->sources[i].one_row && h->nsources == 1 && h->rel->mode == 'K' && st->members == NIL && !TupIsNull(slot))
+					continue;
+				if (h->sources[i].nkeys == 0 && st->wm_active)
+					st->wm_ran = true;
+				else
 				{
 					int			had = list_length(h->rel->ranges);
 
@@ -1958,9 +2312,16 @@ observe(PlanState *node)
 		{
 			TupleTableSlot *scanslot = ((ScanState *) node)->ss_ScanTupleSlot;
 
-			if (!cap_core_mode)
+			/* The join has run for the row before: what it takes is known from the second. */
+			if (st->members != NIL && !st->members_read && st->rows > 0)
+			{
+				st->members_read = true;
+				read_scan_members(st, NULL);
+			}
+			st->rows++;
+			if (!cap_core_mode && !(st->members != NIL && dropped_by_join(st, scanslot)))
 				record_key(h->rel, scanslot);
-			if (h->wm_limit != NULL && st != NULL && st->wm_active && st->wm_att > 0 &&
+			if (h->wm_limit != NULL && st->wm_active && st->wm_att > 0 &&
 				scanslot != NULL && !TupIsNull(scanslot))
 			{
 				bool		isnull;
@@ -1970,6 +2331,7 @@ observe(PlanState *node)
 				st->wm_no_count = h->wm_limit->noCount;
 				st->wm_limit_opt = h->wm_limit->limitOption;
 				st->wm_count = h->wm_limit->count;
+				st->wm_offset = h->wm_limit->offset;
 				st->wm_limit_seen = true;
 				if (st->wm_has_last && !st->wm_last_null && !st->wm_typbyval &&
 					st->wm_last != (Datum) 0)
@@ -2043,6 +2405,20 @@ watermark_term(CapHookState *st)
 	return wt;
 }
 
+/* Where a Limit over a hooked scan stands. */
+static void
+read_limit(CapHookState *st)
+{
+	LimitState *limit = st->wm_node;
+
+	st->wm_no_count = limit->noCount;
+	st->wm_limit_opt = limit->limitOption;
+	st->wm_count = limit->count;
+	st->wm_offset = limit->offset;
+	st->wm_position = limit->position;
+	st->wm_limit_seen = true;
+}
+
 static void
 forget_hooks(void *arg)
 {
@@ -2069,17 +2445,17 @@ forget_hooks(void *arg)
 		PlanState  *node = lfirst(lc);
 		NodeHook   *h = hash_search(node_hooks, &node, HASH_FIND, NULL);
 
-		if (h != NULL && h->wm_limit != NULL && h->state != NULL &&
-			capturing && h->generation == generation)
+		if (h != NULL && h->state != NULL && capturing && h->generation == generation)
 		{
-			CapHookState *st = h->state;
+			ListCell   *mc;
 
-			st->wm_no_count = h->wm_limit->noCount;
-			st->wm_limit_opt = h->wm_limit->limitOption;
-			st->wm_count = h->wm_limit->count;
-			st->wm_position = h->wm_limit->position;
-			st->wm_limit_seen = true;
-			h->wm_limit = NULL;
+			if (h->wm_limit != NULL)
+			{
+				read_limit(h->state);
+				h->state->wm_node = h->wm_limit = NULL;
+			}
+			foreach(mc, h->state->members)
+				((CapMembers *) lfirst(mc))->estate = NULL;
 		}
 		hash_search(node_hooks, &node, HASH_REMOVE, NULL);
 	}
@@ -2194,6 +2570,9 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 		key_source(&h->sources[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
 	h->state = MemoryContextAllocZero(cap_cxt, sizeof(CapHookState));
 	h->state->rel = rel;
+	foreach(lc, eh->members)
+		if (((CapMembers *) lfirst(lc))->scan == node)
+			h->state->members = lappend(h->state->members, lfirst(lc));
 	cap_sources = lappend(cap_sources, h->sources);
 	cap_hooks = lappend(cap_hooks, h->state);
 	ExecSetExecProcNode(node, observe);
@@ -2202,6 +2581,634 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 
 		eh->nodes = lappend(eh->nodes, node);
 		MemoryContextSwitchTo(old);
+	}
+}
+
+/* Whether two values of a type are equal only where their bytes are. */
+static bool
+equal_by_bytes(Oid type, Oid coll)
+{
+	switch (type)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case OIDOID:
+		case UUIDOID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+		case TEXTOID:
+		case VARCHAROID:
+			return OidIsValid(coll) && get_collation_isdeterministic(coll);
+		default:
+			return get_typtype(type) == TYPTYPE_ENUM;
+	}
+}
+
+/* Whether an aggregate makes its groups by this column of what it reads, each of one value, to the byte: a value dropped above it drops the groups of that value's rows, and no others. */
+static bool
+groups_by(const Agg *agg, Node *expr)
+{
+	Var		   *v = (Var *) expr;
+	int			i;
+
+	if (agg->aggstrategy == AGG_MIXED || agg->groupingSets != NIL || agg->chain != NIL || v->varno != OUTER_VAR)
+		return false;
+	for (i = 0; i < agg->numCols; i++)
+		if (agg->grpColIdx[i] == v->varattno)
+			return equal_by_bytes(v->vartype, agg->grpCollations[i]);
+	return false;
+}
+
+/*
+ * The scan an expression of a plan node's takes a column of, and which, through joins, sorts and groups: where a row of the
+ * scan is dropped above them, no other row of theirs is there for it or missing for it. NULL for any other.
+ */
+static PlanState *
+scan_below(PlanState *ps, Node *expr, AttrNumber *att)
+{
+	for (;;)
+	{
+		Var		   *v;
+
+		while (expr && IsA(expr, RelabelType))
+			expr = (Node *) ((RelabelType *) expr)->arg;
+		if (ps == NULL || expr == NULL || !IsA(expr, Var) || ((Var *) expr)->varattno < 1)
+			return NULL;
+		v = (Var *) expr;
+		switch (nodeTag(ps))
+		{
+			case T_SeqScanState:
+			case T_IndexScanState:
+			case T_BitmapHeapScanState:
+				if (v->varno != ((Scan *) ps->plan)->scanrelid)
+					return NULL;
+				*att = v->varattno;
+				return ps;
+			case T_NestLoopState:
+			case T_HashJoinState:
+			case T_MergeJoinState:
+				switch (((JoinState *) ps)->jointype)
+				{
+					case JOIN_INNER:
+					case JOIN_LEFT:
+					case JOIN_SEMI:
+					case JOIN_ANTI:
+						break;
+					default:
+						return NULL;
+				}
+				break;
+			case T_AggState:
+				if (!groups_by((Agg *) ps->plan, expr))
+					return NULL;
+				break;
+			case T_SubqueryScanState:
+				{
+					PlanState  *sub = ((SubqueryScanState *) ps)->subplan;
+
+					if (v->varno != ((Scan *) ps->plan)->scanrelid || v->varattno > list_length(sub->plan->targetlist))
+						return NULL;
+					expr = (Node *) ((TargetEntry *) list_nth(sub->plan->targetlist, v->varattno - 1))->expr;
+					ps = sub;
+					continue;
+				}
+			case T_SortState:
+			case T_IncrementalSortState:
+			case T_MaterialState:
+				break;
+			default:
+				return NULL;
+		}
+		if (v->varno != OUTER_VAR || v->varattno > list_length(outerPlan(ps->plan)->targetlist))
+			return NULL;
+		expr = (Node *) ((TargetEntry *) list_nth(outerPlan(ps->plan)->targetlist, v->varattno - 1))->expr;
+		ps = outerPlanState(ps);
+	}
+}
+
+/* Whether a plan returns fewer rows than its tables have, by a filter or an index's keys. Lists of every row of a small table, such as a foreign key's target, say nothing. */
+static bool
+filters_rows(PlanState *ps, void *context)
+{
+	if (ps == NULL)
+		return false;
+	if (ps->plan->qual != NIL ||
+		(IsA(ps, IndexScanState) && ((IndexScanState *) ps)->iss_NumScanKeys > 0) ||
+		(IsA(ps, BitmapIndexScanState) && ((BitmapIndexScanState *) ps)->biss_NumScanKeys > 0) ||
+		(IsA(ps, IndexOnlyScanState) && ((IndexOnlyScanState *) ps)->ioss_NumScanKeys > 0))
+		return true;
+	return planstate_tree_walker(ps, filters_rows, context);
+}
+
+/* Notes what a join says of a scan's rows, where its operator, the scan's side on its left, is one of Postgres's own equalities: no other keeps the rows with one of the values. */
+static void
+note_members(PlanState *scan, AttrNumber att, PlanState *source, AttrNumber from, Oid opno, Oid coll, Oid type, int nfixed, int *fixed, EstateHooks *eh)
+{
+	NodeHook   *h = hash_search(node_hooks, &scan, HASH_FIND, NULL);
+	CapMembers *m;
+	Oid			list;
+	Oid			coltype = TupleDescAttr(RelationGetDescr(((ScanState *) scan)->ss_currentRelation), att - 1)->atttypid;
+
+	type = type == VARCHAROID ? TEXTOID : type;
+	list = get_array_type(type);
+	if (!OidIsValid(list) || !OidIsValid(opno) || !op_is_builtin_btree(opno, get_opcode(opno)) || !op_mergejoinable(opno, coltype))
+		return;
+	m = palloc0(sizeof(CapMembers));
+	m->scan = scan;
+	m->source = source;
+	m->estate = scan->state;
+	m->att = att;
+	m->coltype = coltype;
+	m->from = from;
+	m->fn = get_opcode(opno);
+	m->coll = coll;
+	m->type = type;
+	m->list = list;
+	m->nfixed = nfixed;
+	m->fixed = fixed;
+	if (h != NULL)
+		h->state->members = lappend(h->state->members, m);
+	else
+	{
+		MemoryContext old = MemoryContextSwitchTo(GetMemoryChunkContext(eh));
+
+		eh->members = lappend(eh->members, m);
+		MemoryContextSwitchTo(old);
+	}
+}
+
+/* A hash join keeps the rows of its outer side whose column its table holds, one clause for each column compared. */
+static void
+hash_members(HashJoinState *hj, EstateHooks *eh)
+{
+	HashJoin   *plan = (HashJoin *) hj->js.ps.plan;
+	ListCell   *lc;
+
+	switch (plan->join.jointype)
+	{
+		case JOIN_INNER:
+		case JOIN_RIGHT:
+		case JOIN_SEMI:
+#if PG_VERSION_NUM >= 160000
+		case JOIN_RIGHT_ANTI:
+#endif
+#if PG_VERSION_NUM >= 180000
+		case JOIN_RIGHT_SEMI:
+#endif
+			break;
+		default:
+			return;
+	}
+	/* Under a correlated sub-select the table is made again for each row above, and holds only the last one's values. */
+	if (!bms_is_subset(innerPlanState(hj)->plan->extParam, eh->fixed) || !filters_rows(innerPlanState(hj), NULL))
+		return;
+	foreach(lc, plan->hashclauses)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Node	   *value;
+		PlanState  *scan;
+		Var		   *side;
+		AttrNumber	att;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+			continue;
+		side = linitial(op->args);
+		while (side && IsA(side, RelabelType))
+			side = (Var *) ((RelabelType *) side)->arg;
+		value = lsecond(op->args);
+		while (value && IsA(value, RelabelType))
+			value = (Node *) ((RelabelType *) value)->arg;
+		if (side == NULL || !IsA(side, Var) || side->varno != OUTER_VAR || side->varattno < 1 || side->varattno > list_length(outerPlan(plan)->targetlist) ||
+			!IsA(value, Var) || ((Var *) value)->varno != INNER_VAR || ((Var *) value)->varattno < 1)
+			continue;
+		scan = scan_below(outerPlanState(hj), (Node *) ((TargetEntry *) list_nth(outerPlan(plan)->targetlist, side->varattno - 1))->expr, &att);
+		if (scan != NULL)
+			note_members(scan, att, &hj->js.ps, ((Var *) value)->varattno, op->opno, op->inputcollid, exprType(value), 0, NULL, eh);
+	}
+}
+
+/* Whether an expression takes a value the join above passes down, which differs from row to row. */
+static bool
+passed_down(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXEC)
+		return !bms_is_member(((Param *) node)->paramid, context);
+	return expression_tree_walker(node, passed_down, context);
+}
+
+/* An index scan's keys of one value for the whole run, and the first of those that take a value of the row a nested loop looks up, by equality with a column. False where the index's leading column is not held by one of the run's own: under it, the index has few rows that are not the run's. */
+static bool
+run_keys(IndexScanState *iss, const EstateHooks *eh, int **fixed, int *nfixed, OpExpr **looked, Param **given, AttrNumber *from)
+{
+	IndexScan  *is = (IndexScan *) iss->ss.ps.plan;
+	bool		leads = false;
+	int			i = 0;
+	ListCell   *lc;
+
+	*nfixed = 0;
+	*looked = NULL;
+	if (!is_btree(iss->iss_RelationDesc) || iss->iss_NumScanKeys != list_length(is->indexqualorig))
+		return false;
+	*fixed = palloc(sizeof(int) * Max(iss->iss_NumScanKeys, 1));
+	foreach(lc, is->indexqualorig)
+	{
+		Node	   *clause = lfirst(lc);
+		ScanKey		k = &iss->iss_ScanKeys[i];
+
+		/* One key for each clause, in order. */
+		if (k->sk_flags & SK_ROW_HEADER)
+			return false;
+		if (!passed_down(clause, eh->fixed))
+		{
+			(*fixed)[(*nfixed)++] = i;
+			leads = leads || (k->sk_attno == 1 && k->sk_strategy == BTEqualStrategyNumber && !(k->sk_flags & (SK_ISNULL | SK_SEARCHARRAY)));
+		}
+		else if (*looked == NULL && k->sk_strategy == BTEqualStrategyNumber && IsA(clause, OpExpr) && list_length(((OpExpr *) clause)->args) == 2 &&
+				 iss->iss_RelationDesc->rd_index->indkey.values[k->sk_attno - 1] > 0)
+		{
+			Node	   *value = lsecond(((OpExpr *) clause)->args);
+
+			while (value && IsA(value, RelabelType))
+				value = (Node *) ((RelabelType *) value)->arg;
+			if (value && IsA(value, Param))
+			{
+				*looked = (OpExpr *) clause;
+				*given = (Param *) value;
+				*from = iss->iss_RelationDesc->rd_index->indkey.values[k->sk_attno - 1];
+			}
+		}
+		i++;
+	}
+	return leads;
+}
+
+static Oid
+column_type(const IndexScanState *iss, AttrNumber att)
+{
+	return TupleDescAttr(RelationGetDescr(iss->ss.ss_currentRelation), att - 1)->atttypid;
+}
+
+/* A join that reads the run's own rows of an index whole, and compares a column of theirs with one of each outer row: a nested loop's filter, or a merge join's clauses. */
+static void
+compared_members(JoinState *js, List *clauses, EstateHooks *eh)
+{
+	Plan	   *outer = outerPlan(js->ps.plan);
+	Plan	   *inner = innerPlan(js->ps.plan);
+	ListCell   *lc;
+
+	foreach(lc, clauses)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Var		   *sides[2];
+		PlanState  *scan;
+		PlanState  *source;
+		AttrNumber	att;
+		AttrNumber	from;
+		OpExpr	   *looked;
+		Param	   *given;
+		int		   *fixed;
+		int			nfixed;
+		int			o;
+		int			i;
+
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+			continue;
+		for (i = 0; i < 2; i++)
+		{
+			Node	   *side = list_nth(op->args, i);
+
+			while (side && IsA(side, RelabelType))
+				side = (Node *) ((RelabelType *) side)->arg;
+			sides[i] = side && IsA(side, Var) && ((Var *) side)->varattno > 0 ? (Var *) side : NULL;
+		}
+		if (sides[0] == NULL || sides[1] == NULL)
+			continue;
+		o = sides[0]->varno == OUTER_VAR ? 0 : 1;
+		if (sides[o]->varno != OUTER_VAR || sides[1 - o]->varno != INNER_VAR || sides[o]->varattno > list_length(outer->targetlist) || sides[1 - o]->varattno > list_length(inner->targetlist))
+			continue;
+		source = scan_below(innerPlanState(js), (Node *) ((TargetEntry *) list_nth(inner->targetlist, sides[1 - o]->varattno - 1))->expr, &from);
+		if (source == NULL || !IsA(source, IndexScanState) || !run_keys((IndexScanState *) source, eh, &fixed, &nfixed, &looked, &given, &from) || looked != NULL)
+			continue;
+		scan = scan_below(outerPlanState(js), (Node *) ((TargetEntry *) list_nth(outer->targetlist, sides[o]->varattno - 1))->expr, &att);
+		if (scan != NULL)
+			note_members(scan, att, source, from, o == 0 ? op->opno : get_commutator(op->opno), op->inputcollid, column_type((IndexScanState *) source, from), nfixed, fixed, eh);
+	}
+}
+
+/* A nested loop that looks each outer row up in an index, by a column of the row and by keys of the run's own, or compares it with the rows of those keys. */
+static void
+loop_members(NestLoopState *nl, EstateHooks *eh)
+{
+	NestLoop   *plan = (NestLoop *) nl->js.ps.plan;
+	PlanState  *inner = innerPlanState(nl);
+	OpExpr	   *looked;
+	Param	   *given;
+	AttrNumber	from;
+	int		   *fixed;
+	int			nfixed;
+	ListCell   *lc;
+
+	if (plan->join.jointype != JOIN_INNER && plan->join.jointype != JOIN_SEMI)
+		return;
+	compared_members(&nl->js, plan->join.joinqual, eh);
+	if (inner != NULL && IsA(inner, MemoizeState))
+		inner = outerPlanState(inner);
+	if (inner == NULL || !IsA(inner, IndexScanState) || !run_keys((IndexScanState *) inner, eh, &fixed, &nfixed, &looked, &given, &from) || looked == NULL)
+		return;
+	foreach(lc, plan->nestParams)
+	{
+		NestLoopParam *p = lfirst(lc);
+		PlanState  *scan;
+		AttrNumber	att;
+
+		if (p->paramno != given->paramid || !IsA(p->paramval, Var) || p->paramval->varno != OUTER_VAR || p->paramval->varattno < 1 ||
+			p->paramval->varattno > list_length(outerPlan(plan)->targetlist))
+			continue;
+		scan = scan_below(outerPlanState(nl), (Node *) ((TargetEntry *) list_nth(outerPlan(plan)->targetlist, p->paramval->varattno - 1))->expr, &att);
+		if (scan != NULL)
+			note_members(scan, att, inner, from, get_commutator(looked->opno), looked->inputcollid, column_type((IndexScanState *) inner, from), nfixed, fixed, eh);
+		return;
+	}
+}
+
+/* A merge join keeps the rows of its outer side whose column its inner one has, where that is the run's own rows of an index. */
+static void
+merge_members(MergeJoinState *mj, EstateHooks *eh)
+{
+	MergeJoin  *plan = (MergeJoin *) mj->js.ps.plan;
+
+	if (plan->join.jointype == JOIN_INNER || plan->join.jointype == JOIN_SEMI || plan->join.jointype == JOIN_RIGHT)
+		compared_members(&mj->js, plan->mergeclauses, eh);
+}
+
+/* The place of a value in the set, or the free one it would take. */
+static uint32
+member_at(const CapMembers *m, Datum value)
+{
+	uint32		at = datum_image_hash(value, m->typbyval, m->typlen) & m->mask;
+
+	while (m->taken[at] && !datum_image_eq(m->set[at], value, m->typbyval, m->typlen))
+		at = (at + 1) & m->mask;
+	return at;
+}
+
+/* Whether a join drops a row of the scan, whose key then says nothing: another row it becomes, which the join takes, is in the scan's range. */
+static bool
+dropped_by_join(const CapHookState *st, TupleTableSlot *slot)
+{
+	ListCell   *lc;
+
+	foreach(lc, st->members)
+	{
+		const CapMembers *m = lfirst(lc);
+		bool		isnull;
+		Datum		value;
+
+		if (!m->known || m->set == NULL)
+			continue;
+		value = slot_getattr(slot, m->att, &isnull);
+		if (isnull || !m->taken[member_at(m, value)])
+			return true;
+	}
+	return false;
+}
+
+/* The list of a join's values, as a term's. */
+static void
+keep_members(CapMembers *m, ArrayBuildState *values)
+{
+	Oid			send;
+	Datum		list;
+	int			i;
+
+	m->set = NULL;
+	if ((m->coltype == m->type || (m->coltype == VARCHAROID && m->type == TEXTOID)) && equal_by_bytes(m->type, m->coll))
+	{
+		get_typlenbyval(m->type, &m->typlen, &m->typbyval);
+		m->mask = 15;
+		while (m->mask < 2 * (uint32) values->nelems)
+			m->mask = m->mask * 2 + 1;
+		m->set = palloc(sizeof(Datum) * (m->mask + 1));
+		m->taken = palloc0(sizeof(bool) * (m->mask + 1));
+		for (i = 0; i < values->nelems; i++)
+		{
+			uint32		at = member_at(m, values->dvalues[i]);
+
+			if (m->taken[at])
+				continue;
+			m->set[at] = values->dvalues[i];
+			m->taken[at] = true;
+		}
+	}
+
+	if (!binary_io(m->list, &send))
+		return;
+	list = makeArrayResult(values, CurrentMemoryContext);
+	if (toast_raw_datum_size(list) > MAX_FILTER_VALUE)
+		return;
+	m->values = binary_hex(send, list);
+	m->count = values->nelems;
+	m->known = true;
+}
+
+static void
+read_hash_members(CapMembers *m)
+{
+	HashJoinState *hj = (HashJoinState *) m->source;
+	HashJoinTable table = hj->hj_HashTable;
+	ArrayBuildState *values;
+	TupleTableSlot *slot;
+	double		held = 0;
+	int			i;
+
+	/* Another run's table, where this one has not come to the join; or none yet, or one too big to say. */
+	if (table == NULL || hj->js.ps.chgParam != NULL || table->nbatch != 1 || table->parallel_state != NULL || table->totalTuples > MAX_FILTER_MEMBERS)
+		return;
+	values = initArrayResult(m->type, CurrentMemoryContext, false);
+	slot = MakeSingleTupleTableSlot(hj->hj_HashTupleSlot->tts_tupleDescriptor, &TTSOpsMinimalTuple);
+	for (i = 0; i < table->nbuckets; i++)
+	{
+		HashJoinTuple t;
+
+		for (t = table->buckets.unshared[i]; t != NULL; t = t->next.unshared)
+		{
+			bool		isnull;
+			Datum		value;
+
+			held++;
+			ExecStoreMinimalTuple(HJTUPLE_MINTUPLE(t), slot, false);
+			value = slot_getattr(slot, m->from, &isnull);
+			if (!isnull)
+				values = accumArrayResult(values, value, false, m->type, CurrentMemoryContext);
+		}
+	}
+	ExecDropSingleTupleTableSlot(slot);
+	if (held == table->totalTuples)
+		keep_members(m, values);
+}
+
+static void
+read_index_members(CapMembers *m)
+{
+	IndexScanState *iss = (IndexScanState *) m->source;
+	NodeHook   *h = hash_search(node_hooks, &m->source, HASH_FIND, NULL);
+	Relation	heap = iss->ss.ss_currentRelation;
+	Relation	index = iss->iss_RelationDesc;
+	ArrayBuildState *values;
+	ScanKeyData *keys;
+	IndexScanDesc scan;
+	TupleTableSlot *slot;
+	Range	   *own;
+	bool		pinned = false;
+	int			read = 0;
+	int			i;
+
+	/* Its keys are this run's once it has looked a row up. */
+	if (h == NULL || h->generation != generation || h->nsources != 1 || !h->sources[0].seen)
+		return;
+	own = palloc0(sizeof(Range));
+	own->terms = palloc0(sizeof(Term) * m->nfixed);
+	own->nterms = key_terms(&h->sources[0], heap, m->fixed, m->nfixed, own->terms, &pinned);
+	if (own->nterms < 0)
+	{
+		keep_members(m, initArrayResult(m->type, CurrentMemoryContext, false));
+		return;
+	}
+	if (!pinned)
+		return;
+	keys = palloc(sizeof(ScanKeyData) * m->nfixed);
+	for (i = 0; i < m->nfixed; i++)
+		keys[i] = iss->iss_ScanKeys[m->fixed[i]];
+	values = initArrayResult(m->type, CurrentMemoryContext, false);
+	slot = table_slot_create(heap, NULL);
+#if PG_VERSION_NUM >= 190000
+	scan = index_beginscan(heap, index, m->estate->es_snapshot, NULL, m->nfixed, 0, 0);
+#elif PG_VERSION_NUM >= 180000
+	scan = index_beginscan(heap, index, m->estate->es_snapshot, NULL, m->nfixed, 0);
+#else
+	scan = index_beginscan(heap, index, m->estate->es_snapshot, m->nfixed, 0);
+#endif
+	index_rescan(scan, keys, m->nfixed, NULL, 0);
+	while (index_getnext_slot(scan, ForwardScanDirection, slot))
+	{
+		bool		isnull;
+		Datum		value = slot_getattr(slot, m->from, &isnull);
+
+		CHECK_FOR_INTERRUPTS();
+		if (++read > MAX_FILTER_MEMBERS)
+			break;
+		if (!isnull)
+			values = accumArrayResult(values, value, false, m->type, CurrentMemoryContext);
+	}
+	index_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	if (read > MAX_FILTER_MEMBERS)
+		return;
+	keep_members(m, values);
+	/* What the list came from is a range of its own, which holds each row the join looked up by the same keys. */
+	if (m->known && !h->rel->coarse)
+	{
+		List	   *others = NIL;
+		ListCell   *lc;
+
+		if (h->rel->shared == NULL || range_within(h->rel->shared, own))
+		{
+			foreach(lc, h->rel->ranges)
+				if (!range_within(lfirst(lc), own))
+					others = lappend(others, lfirst(lc));
+			h->rel->ranges = others;
+			h->rel->shared = NULL;
+			h->rel->looked = NULL;
+		}
+		add_range(h->rel, own);
+		h->state->covered = true;
+	}
+}
+
+/* Reads what joins say of a scan's rows, while their executor lives: `estate`, or any where it is NULL. */
+static void
+read_scan_members(CapHookState *st, EState *estate)
+{
+	ListCell   *lc;
+
+	foreach(lc, st->rel->coarse ? NIL : st->members)
+	{
+		CapMembers *m = lfirst(lc);
+
+		if (m->known || m->estate == NULL || (estate != NULL && m->estate != estate))
+			continue;
+		if (IsA(m->source, HashJoinState))
+			read_hash_members(m);
+		else
+			read_index_members(m);
+	}
+}
+
+static void
+read_members(EState *estate)
+{
+	MemoryContext old;
+	ListCell   *lc;
+
+	if (!capturing || cap_core_mode || cap_run_cxt == NULL)
+		return;
+	old = MemoryContextSwitchTo(cap_run_cxt);
+	foreach(lc, cap_hooks)
+		read_scan_members(lfirst(lc), estate);
+	MemoryContextSwitchTo(old);
+}
+
+/* Narrows the ranges a joined scan read to the rows the join took. */
+static void
+join_ranges(CapHookState *st)
+{
+	ListCell   *lc;
+	ListCell   *mc;
+
+	foreach(mc, st->members)
+	{
+		CapMembers *m = lfirst(mc);
+
+		if (!m->known || st->rel->coarse)
+			continue;
+		if (m->count == 0)
+		{
+			List	   *others = NIL;
+
+			/* No row joins: none of the scan's is in the result. */
+			foreach(lc, st->rel->ranges)
+				if (((Range *) lfirst(lc))->from != st)
+					others = lappend(others, lfirst(lc));
+			st->rel->ranges = others;
+			return;
+		}
+		foreach(lc, st->rel->ranges)
+		{
+			Range	   *r = lfirst(lc);
+			Term	   *t;
+
+			if (r->from != st || (r->pinned && m->count > MAX_PINNED_MEMBERS) || st->rel->filter_bytes > MAX_FILTER_BYTES)
+				continue;
+			r->terms = repalloc(r->terms, sizeof(Term) * (r->nterms + 1));
+			t = &r->terms[r->nterms++];
+			memset(t, 0, sizeof(Term));
+			t->att = m->att;
+			t->coltype = m->coltype;
+			t->fn = m->fn;
+			t->coll = m->coll;
+			t->type = m->list;
+			t->kind = 'a';
+			t->filter = true;
+			t->members = m->count;
+			t->value = m->values;
+			st->rel->filter_bytes += strlen(m->values);
+		}
 	}
 }
 
@@ -2255,10 +3262,48 @@ read_whole_below_gather(PlanState *ps, const EstateHooks *eh)
 	return true;
 }
 
+/*
+ * The ordered index scan whose rows a Limit takes as they come, so that a full one has read no further than the last row
+ * it took: directly, under the joins that look up what goes with each row, or under a sort of the rows its order ties. *below
+ * says something stands between. NULL where the Limit can run more than once with another answer, and on the commit ring for
+ * any but the statement's own Limit, directly over the scan.
+ */
+static IndexScanState *
+limited_scan(LimitState *limit, const EstateHooks *eh, bool *below)
+{
+	PlanState  *ps = outerPlanState(limit);
+
+	*below = false;
+	if (cap_core_mode)
+	{
+		if (&limit->ps != eh->root || &limit->ps != cap_hybrid_root || cap_hybrid_root_ended || ((Limit *) limit->ps.plan)->limitOffset != NULL)
+			return NULL;
+	}
+	else
+	{
+		if (!bms_is_subset(limit->ps.plan->extParam, eh->fixed))
+			return NULL;
+		while (ps != NULL)
+		{
+			if (IsA(ps, NestLoopState) && (((JoinState *) ps)->jointype == JOIN_INNER || ((JoinState *) ps)->jointype == JOIN_LEFT ||
+										   ((JoinState *) ps)->jointype == JOIN_SEMI || ((JoinState *) ps)->jointype == JOIN_ANTI))
+				ps = outerPlanState(ps);
+			else if (IsA(ps, IncrementalSortState))
+				ps = outerPlanState(ps);
+			else
+				break;
+			*below = true;
+		}
+	}
+	return ps != NULL && IsA(ps, IndexScanState) ? (IndexScanState *) ps : NULL;
+}
+
 static bool
 instrument(PlanState *ps, void *context)
 {
 	EstateHooks *eh = context;
+	IndexScanState *iss;
+	bool		below;
 	ListCell   *lc;
 
 	if (ps == NULL)
@@ -2288,12 +3333,14 @@ instrument(PlanState *ps, void *context)
 
 				if (cap_core_mode)
 					capture_hybrid_scan((ScanState *) ps, NIL, false, eh);
-				if (!cap_core_mode && kyber_qual_capture && ps->plan->qual != NIL)
+				if (!cap_core_mode && kyber_qual_capture)
 				{
 					MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
-					bool		has_q = filter_has_terms((ScanState *) ps, heap, eh);
+					bool		has_q = ps->plan->qual != NIL && filter_has_terms((ScanState *) ps, heap, eh);
 
 					MemoryContextSwitchTo(old);
+					foreach(lc, eh->members)
+						has_q = has_q || ((CapMembers *) lfirst(lc))->scan == ps;
 					if (has_q)
 					{
 						CapRel	   *rel = note_rel(heap, false);
@@ -2376,8 +3423,17 @@ instrument(PlanState *ps, void *context)
 				break;
 			}
 		case T_NestLoopState:
+			if (!cap_core_mode && kyber_qual_capture)
+				loop_members((NestLoopState *) ps, eh);
+			break;
 		case T_HashJoinState:
+			if (!cap_core_mode && kyber_qual_capture)
+				hash_members((HashJoinState *) ps, eh);
+			break;
 		case T_MergeJoinState:
+			if (!cap_core_mode && kyber_qual_capture)
+				merge_members((MergeJoinState *) ps, eh);
+			break;
 		case T_AppendState:
 		case T_MergeAppendState:
 		case T_SubqueryScanState:
@@ -2401,8 +3457,9 @@ instrument(PlanState *ps, void *context)
 			 * A LIMIT keeps the hybrid filter: a row neither of whose versions passes the scan's quals is in no window before
 			 * or after, and moves none.
 			 *
-			 * Attach ORDER BY ... LIMIT N watermark tracking onto a top-level Limit over a direct
-			 * ordered btree IndexScan. The Limit stops after N rows, so the scan read its keys' range
+			 * Attach ORDER BY ... LIMIT N watermark tracking onto a Limit that runs once over an ordered
+			 * btree IndexScan, or over joins that look each of its rows up in turn (limited_scan). The
+			 * Limit stops after N rows, so the scan read its keys' range
 			 * up to the last row's value in the first index column whose rows are not all equal, and
 			 * no further: a row past it sorts after the Nth. Without keys the watermark is the range
 			 * read; with them it narrows the range the scan recorded, a cursor's page to a window.
@@ -2411,13 +3468,8 @@ instrument(PlanState *ps, void *context)
 			 * row past the watermark on one of them is in no window but a run's after a row of the
 			 * window leaves it, which reaches the query by the row that left.
 			 */
-			if (kyber_qual_capture &&
-				ps == eh->root && (!cap_core_mode || (ps == cap_hybrid_root && !cap_hybrid_root_ended)) &&
-				((Limit *) ps->plan)->limitOffset == NULL &&
-				outerPlanState(ps) != NULL &&
-				IsA(outerPlanState(ps), IndexScanState))
+			if (kyber_qual_capture && (iss = limited_scan((LimitState *) ps, eh, &below)) != NULL)
 			{
-				IndexScanState *iss = (IndexScanState *) outerPlanState(ps);
 				Relation	index = iss->iss_RelationDesc;
 				Relation	heap = iss->ss.ss_currentRelation;
 				bool		bounded = false;
@@ -2463,7 +3515,8 @@ instrument(PlanState *ps, void *context)
 							{
 								CapHookState *st = h->state;
 
-								h->wm_limit = (LimitState *) ps;
+								h->wm_limit = st->wm_node = (LimitState *) ps;
+								st->wm_below = below || ps != eh->root;
 								st->wm_active = true;
 								st->wm_keyed = iss->iss_NumScanKeys > 0;
 								st->wm_att = att;
@@ -4559,6 +5612,7 @@ kyber_ExecutorEnd(QueryDesc *queryDesc)
 {
 	if (capturing && cap_wide_gathers != NIL)
 		wide_rows(queryDesc->estate);
+	read_members(queryDesc->estate);
 	if (prev_ExecutorEnd)
 		prev_ExecutorEnd(queryDesc);
 	else
@@ -4951,6 +6005,10 @@ kyber_capture_next_run(void)
 		CapRel	   *rel = lfirst(lc);
 
 		rel->ranges = NIL;
+		rel->shared = NULL;
+		rel->looked = NULL;
+		rel->looked_cxt = NULL;
+		rel->filter_bytes = 0;
 		rel->nkeys = 0;
 		rel->keys = NULL;
 		rel->coarse = rel->coarse_by_plan;
@@ -4974,6 +6032,7 @@ kyber_capture_next_run(void)
 	foreach(lc, cap_hooks)
 	{
 		CapHookState *st = lfirst(lc);
+		ListCell   *mc;
 
 		st->qual_recorded = false;
 		st->filter_read = false;
@@ -4985,7 +6044,13 @@ kyber_capture_next_run(void)
 		st->wm_has_last = false;
 		st->wm_last_null = false;
 		st->wm_last = (Datum) 0;
+		st->wm_ran = false;
 		st->wm_ranges = NIL;
+		st->members_read = false;
+		st->covered = false;
+		st->rows = 0;
+		foreach(mc, st->members)
+			((CapMembers *) lfirst(mc))->known = false;
 	}
 	/* In shared-plan family runs, the statement's scans stay alive across members; kyber_capture_hybrid_filter reads each member's parameters from them again. */
 	foreach(lc, cap_hybrid_scans)
@@ -5025,7 +6090,81 @@ kyber_capture_snapshot(StringInfo readset)
 	appendStringInfoChar(readset, '\n');
 }
 
-static void capture_rels(StringInfo readset, const Oid *except, int nexcept);
+static void capture_rels(StringInfo readset, const Oid *except, int nexcept, bool finished);
+
+/* What a run's scans read that only its end tells: how far a full LIMIT went, and which rows a join took. */
+static void
+finish_ranges(void)
+{
+	MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
+	ListCell   *lc;
+	ListCell   *rc;
+
+	read_members(NULL);
+	foreach(lc, cap_hooks)
+	{
+		CapHookState *st = lfirst(lc);
+		int64		rows;
+
+		if (st->wm_active && !st->rel->coarse)
+		{
+			bool		filled;
+
+			if (st->wm_node != NULL)
+				read_limit(st);
+			rows = st->wm_below ? st->wm_position : Max(st->wm_position, st->wm_rows_seen);
+			filled = st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT &&
+				st->wm_count > 0 && rows - st->wm_offset >= st->wm_count && st->wm_has_last && !st->wm_last_null;
+			/* A Limit the scan did not fill read the whole of its keys' range, which stands as recorded. */
+			if (st->wm_keyed && filled)
+				foreach(rc, st->wm_ranges)
+				{
+					Range	   *r = lfirst(rc);
+
+					r->terms = repalloc(r->terms, sizeof(Term) * (r->nterms + 1));
+					r->terms[r->nterms++] = watermark_term(st);
+				}
+			else if (!st->wm_keyed && st->wm_ran)
+			{
+				Term	   *wt = palloc(sizeof(Term));
+
+				if (filled)
+					*wt = watermark_term(st);
+				keep_range(st->rel, st, wt, filled ? 1 : 0, false, MAX_FILTERED_RANGES);
+			}
+		}
+		join_ranges(st);
+	}
+	foreach(lc, cap_rels)
+	{
+		CapRel	   *rel = lfirst(lc);
+
+		foreach(rc, rel->ranges)
+			if (range_is_whole(rel, lfirst(rc)))
+			{
+				coarsen(rel);
+				break;
+			}
+	}
+	MemoryContextSwitchTo(old);
+}
+
+/* Whether a run still going has read a table whole, for all its scans have said of it so far. */
+static bool
+whole_so_far(const CapRel *rel)
+{
+	ListCell   *lc;
+
+	if (rel->coarse)
+		return true;
+	foreach(lc, rel->ranges)
+		if (range_is_whole(rel, lfirst(lc)))
+			return true;
+	foreach(lc, cap_hooks)
+		if (((CapHookState *) lfirst(lc))->rel == rel && ((CapHookState *) lfirst(lc))->wm_ran)
+			return true;
+	return false;
+}
 
 /*
  * The read set as the decoder reads it. The read set opens with the
@@ -5040,56 +6179,14 @@ kyber_capture_end(StringInfo readset)
 
 	if (!capturing && cap_refused == NULL)
 		return;
-	/* Apply ORDER BY ... LIMIT N watermarks for full windows before serializing read set */
 	if (!cap_core_mode && cap_hooks != NIL && cap_run_cxt != NULL)
-	{
-		MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
-
-		foreach(lc, cap_hooks)
-		{
-			CapHookState *st = lfirst(lc);
-
-			bool		filled;
-
-			if (!st->wm_active || st->rel->coarse)
-				continue;
-			filled = st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT &&
-				st->wm_count > 0 && Max(st->wm_position, st->wm_rows_seen) >= st->wm_count &&
-				st->wm_has_last && !st->wm_last_null;
-			if (st->wm_keyed)
-			{
-				ListCell   *rc;
-
-				/* A Limit the scan did not fill read the whole of its keys' range, which stands as recorded. */
-				if (!filled)
-					continue;
-				foreach(rc, st->wm_ranges)
-				{
-					Range	   *r = lfirst(rc);
-
-					r->terms = repalloc(r->terms, sizeof(Term) * (r->nterms + 1));
-					r->terms[r->nterms++] = watermark_term(st);
-				}
-				continue;
-			}
-			if (filled)
-			{
-				Term	   *wt = palloc(sizeof(Term));
-
-				*wt = watermark_term(st);
-				keep_range(st->rel, st, wt, 1, MAX_FILTERED_RANGES);
-			}
-			else
-				keep_range(st->rel, st, NULL, 0, MAX_FILTERED_RANGES);
-		}
-		MemoryContextSwitchTo(old);
-	}
+		finish_ranges();
 	kyber_capture_snapshot(readset);
 	foreach(lc, cap_depends)
 		appendStringInfo(readset, "D %u\n", lfirst_oid(lc));
 	if (cap_calls_bodies)
 		appendStringInfoString(readset, "F\n");
-	capture_rels(readset, NULL, 0);
+	capture_rels(readset, NULL, 0, true);
 }
 
 /* What a run read of every relation but the driving table, or its partitions: a keyed probe's own read set, beside the run's. */
@@ -5097,7 +6194,7 @@ void
 kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving)
 {
 	if (capturing)
-		capture_rels(readset, driving, ndriving);
+		capture_rels(readset, driving, ndriving, false);
 }
 
 /* The relations the capture under way has read but these, each once. */
@@ -5138,7 +6235,7 @@ kyber_capture_scans(const Oid *relids, int nrelids)
 }
 
 static void
-capture_rels(StringInfo readset, const Oid *except, int nexcept)
+capture_rels(StringInfo readset, const Oid *except, int nexcept, bool finished)
 {
 	ListCell   *lc;
 
@@ -5151,7 +6248,7 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 			;
 		if (ex < nexcept)
 			continue;
-		if (rel->coarse)
+		if (rel->coarse || (!finished && whole_so_far(rel)))
 		{
 			appendStringInfo(readset, "R %u C\n", rel->relid);
 			continue;
@@ -5173,15 +6270,22 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 			foreach(rc, rel->ranges)
 			{
 				Range	   *range = lfirst(rc);
+				Term		looked;
+				int			n = range->nterms;
 				int			i;
 
-				appendStringInfoString(readset, "G\n");
-				for (i = 0; i < range->nterms; i++)
+				if (range == rel->shared && rel->looked != NULL)
 				{
-					Term	   *t = &range->terms[i];
+					looked_term(rel, &looked);
+					n++;
+				}
+				appendStringInfoString(readset, "G\n");
+				for (i = 0; i < n; i++)
+				{
+					Term	   *t = i < range->nterms ? &range->terms[i] : &looked;
 					char		tag[128];
 
-					snprintf(tag, sizeof(tag), "%c %d %u %u %u %u %c", t->filter ? 'W' : 'T', t->att, t->coltype, t->fn, t->coll, t->type, t->kind);
+					snprintf(tag, sizeof(tag), "%c %d %u %u %u %u %c", t->members ? 'M' : t->filter ? 'W' : 'T', t->att, t->coltype, t->fn, t->coll, t->type, t->kind);
 					append_bytes(readset, tag, t->value ? t->value : "");
 				}
 			}

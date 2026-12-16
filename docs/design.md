@@ -32,7 +32,7 @@ The observer hooks into Postgres execution, so it sees what actually ran rather 
 
 - **Hidden scans:** scans inside row-level security policies and function bodies.
 - **Runtime probes:** the exact keys a nested loop probed during execution.
-- **Limited scans:** the rows a scan under `ORDER BY … LIMIT` returned before stopping. Under a top-level `LIMIT` over a B-tree index scan, the observer also records where the scan stopped: the last row's value in the first index column that varies. A write past such a window does not reach the query. Any other limited scan keeps the range of its scan keys and filter, or the whole table with neither, so a write past its window reaches the query, which then finds nothing changed.
+- **Limited scans:** the rows a scan under `ORDER BY … LIMIT` returned before stopping. Under a `LIMIT` that runs once over a B-tree index scan, the observer also records where the scan stopped: the last row's value in the first index column that varies. Joins that look up what goes with each row can stand between them, as can an incremental sort. A write past such a window does not reach the query. Any other limited scan keeps the range of its scan keys and filter, or the whole table with neither, so a write past its window reaches the query, which then finds nothing changed.
 
 Static plans and SQL text miss all of these. Without the extension, live queries could only track table by table, rerunning on every commit to a read table and sending every change over the network ([Measured](#measured)). With the extension, commits reach only the queries whose ranges or returned rows they touched, and only the edits of changed results leave Postgres.
 
@@ -1053,10 +1053,49 @@ The last two are how a row-level security policy usually names its user, so a wr
 
 - **Functions of the column:** `lower(email) = $1`.
 - **Conditions most rows pass:** `<>`, `not in` and `like`.
-- **Values that differ by row:** a join's other side, or a correlated sub-select.
+- **Values that differ by row:** a correlated sub-select, or a join's other side, unless it comes to [a short list](#rows-another-table-picks).
 - **Functions of the application's own:** a PL/pgSQL `current_user_id()` called by itself is left out, and inside `(select …)` is recorded. A run that calls such a function has no `current_setting` recorded either, since the function could change the setting.
 
 Each range holds at most 16 such conditions, and beside index keys none over 64 kB. A table read through more than 64 ranges, as under a nested loop, keeps the rest by their index keys alone. So does one read by unique key more than four times, where the conditions would be asked of one row.
+
+### Rows another table picks
+
+Many queries read the rows another table lists for them, such as the messages of a user's rooms:
+
+```sql
+select m.id, m.body from messages m
+join members r on r.room = m.room
+where r.usr = 7 order by m.id desc limit 50
+-- in rooms 3 and 12: reads messages with room in (3, 12), and members with usr = 7
+```
+
+A message to any other room reaches no query of this user's. The observer takes the list from the executor as the query runs, whichever plan Postgres picks:
+
+| How the query asks | Where the list comes from |
+| --- | --- |
+| `room in (select room from members where usr = $1)`, in a `WHERE` or a row-level security policy | The sub-select's hash table |
+| A join, `in` or `exists`, planned as a hash join | The join's hash table |
+| The same, planned as a nested loop or a merge join over an index that starts with `usr` | That index, read under `usr = $1` |
+| The same, planned as a nested loop that starts from `members` | The rooms it looked up in `messages` |
+
+The list also reaches a sub-select grouped by the column it holds:
+
+```sql
+select i.id, i.title, c.comments from issues i
+left join (select issue, count(*) as comments from comments group by issue) c on c.issue = i.id
+where i.project = 1
+-- reads issues with project = 1, and comments on those issues alone
+```
+
+Joining or leaving a room changes a row of `members` the query read, so it reaches the query like any other change. The run or probe it causes records the new list.
+
+The query hears of every message where its list can't be had, or would say little:
+
+- **Long lists:** over 1,024 values. Beside an index key held to one value, such as `project = $1`, over 16.
+- **Lists of every row:** a join to a whole table, as to the authors of some messages.
+- **Joins that keep rows with no match:** a `left join` to `members`, or `not exists`.
+- **Joins by anything but equality:** `m.room >= r.room`.
+- **Hash tables that spill to disk:** past `work_mem`.
 
 ### Safe term evaluation
 
@@ -1182,6 +1221,26 @@ Conditions beside an index on Postgres 18.7 (8-vCPU VM, `kybersql/bench/matcher.
 
 Each figure is the worker's CPU for one write. Under the policy, the median time from an update's return to its change in the live query fell from 56 ms to 0.06 ms.
 
+Rows another table picks, on Postgres 18.7 (8-vCPU VM, the last 50 messages of the 10 rooms each of 10,000 users is in, out of 1,000 rooms). Before, a message to one room checked every user's query, and now it checks the 101 that show the room:
+
+| How each query picks its rooms | A message, before and now | Memory of all 10,000, before and now |
+| --- | --- | --- |
+| A row-level security policy's `room in (select room from members where usr = …)` | 148 ms, 1.8 ms | 205 MB, 215 MB |
+| A policy's `exists` | 86 ms, 1.9 ms | 206 MB, 215 MB |
+| `room in (select …)` | 72 ms, 1.9 ms | 161 MB, 215 MB |
+| A join | 71 ms, 2.0 ms | 202 MB, 256 MB |
+
+Each time is the worker's CPU for one message. Under the first policy, the median time from a message's return to its change in the live query fell from 146 ms to 1.9 ms.
+
+Counts joined to a list, on the same VM (100 live queries, each the 20 issues of a project and their counts from the grouped sub-select, 90,000 comments):
+
+| A comment on | Queries run, before and now | Worker CPU, before and now |
+| --- | --- | --- |
+| An issue one query reads | 100, 1 | 874 ms, 12 ms |
+| An issue none reads | 100, 0 | 874 ms, 0.03 ms |
+
+The median time to the one query's change fell from 951 ms to 119 ms.
+
 Worker CPU per append past every page previously scaled linearly with query count and now sits below clock resolution over 20 writes (without the last-row upper bound, every page interval matched appends and the tree alone took 1.2 s CPU per append at 100,000 queries):
 
 | Live queries | Before | Now |
@@ -1302,6 +1361,7 @@ Kyber's test suites cover Postgres 14 through 19 across extension regression tes
 ### Extension, matching, and access tests
 
 - **`extension/test/` (`pg_regress`, Postgres 14–19):** exercises `kyber.subscribe` and `kyber.next` across query shapes and refusals (bitmap `AND` stopping early on generic plans, enum and array keys, rollbacks, `DateStyle` shifts, in-transaction column retypes, partition attaches).
+- **`kybersql/test/members.test.ts`:** holds 30 statements that pick rows by a table of members to fresh runs after random writes to either table, under eleven plans and five types of key, and four forms of row-level security policy. A message to a room none of 40 users is in checks no read set.
 - **`kybersql/test/matcher.test.ts`:** verifies zero read-set checks on non-matching writes across `text`, `varchar`, compound indexes, intervals, lists, pages, and conditions beside an index. Random queries over every kind of condition, under random plans, and eleven forms of row-level security policy are held to fresh runs after random writes. With `KYBER_ORACLE`, fuzzes byte-distinct equal values (nondeterministic collations, `citext`, `bpchar`, `numeric`, `interval`, floats, domains, compressed/TOASTed text, compound indexes) and boundary moves against fresh runs; `-DKYBER_CHECK_INDEX` verifies every change against an exhaustive scan.
 - **`kybersql/test/terms.test.ts`:** tests `timestamptz` vs. `date`/`timestamp` under custom time zones (while sibling terms still narrow ranges), raising terms during decoding (altered composites, renamed enums, trailing-escape `LIKE` under `pg_trgm`) without killing the worker, and size/time-capped terms falling back to full runs (including on the commit ring).
 - **`kybersql/test/lockdown.test.ts`:** tests `REVOKE`/`GRANT` access control, `as_role` exemptions, live query termination on privilege or membership revocation, individual driver function revocations, persistence across `pg_dump`/`pg_restore`, `ALTER EXTENSION … UPDATE`, and `DROP`/`CREATE EXTENSION`, plus role-tightened `kyber.rerun_timeout` and `kyber.rerun_max_share`.

@@ -46,6 +46,8 @@
  *                                    any element), n (IS NULL) or m (IS NOT NULL); the value is the
  *                                    type's binary form in hex
  *   W …                              a term as T's, of what the scan checked beside its index's keys
+ *   M …                              a term as W's, whose list is rows of another table's, such as the
+ *                                    rooms a user is in
  *   I <len>\n<key>\n                 the key of a row the scans returned: each column's binary form
  *                                    in hex, as kyber_append_key_part writes it
  */
