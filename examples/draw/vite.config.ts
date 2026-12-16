@@ -5,8 +5,8 @@ import { defineConfig } from 'vite';
 //
 // kybersql comes from its source in this checkout (tsconfig.json's `paths`), as `nub run server` runs it (source.ts),
 // never from kybersql/dist: nothing rebuilds that, so it holds whatever commit it was last built at. On 2026-12-16 a
-// server.js bundled from one built three days earlier, before a live query on an unlogged table could move off a
-// standby, was deployed and could not start.
+// server.js bundled from one built on 2026-12-13, before a live query on an unlogged table could move off a standby,
+// was deployed and could not start.
 export default defineConfig({
   server: { proxy: { '/api': { target: 'http://127.0.0.1:3415', ws: true } } },
   resolve: { tsconfigPaths: true },

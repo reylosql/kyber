@@ -7,14 +7,14 @@
 // run on main.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { after, before, test } from 'node:test';
 import { build, type Rolldown } from 'vite';
 
 const draw = import.meta.dirname;
-const kybersql = join(draw, '../../kybersql');
+const kybersql = realpathSync(join(draw, '../../kybersql'));
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
 const run = (tool: string, ...args: string[]) => execFileSync(`${bin}/${tool}`, args, { env: { ...process.env, LANG: 'en_US.UTF-8' }, stdio: ['ignore', 'pipe', 'pipe'] }).toString();
@@ -23,11 +23,13 @@ const version = bin ? Number(run('pg_config', '--version').match(/PostgreSQL (\d
 const routed = !bin || !base ? 'KYBER_TEST_BIN and KYBER_TEST_PORT name no Postgres to make clusters with' : version < 16 && 'live queries on a standby need Postgres 16';
 const DECOY = 'kybersql/dist from an older commit';
 
-const root = mkdtempSync(join(tmpdir(), 'kyber-draw-bundle-'));
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'kyber-draw-bundle-')));
+// kybersql with a decoy dist, which this example's copy links to as the checkout's links to kybersql.
+const decoy = join(root, 'kybersql');
 let chunk: Rolldown.OutputChunk;
 
 before(async () => {
-  const kyber = join(root, 'kybersql');
+  const kyber = decoy;
   mkdirSync(join(kyber, 'dist'), { recursive: true });
   copyFileSync(join(kybersql, 'package.json'), join(kyber, 'package.json'));
   symlinkSync(join(kybersql, 'src'), join(kyber, 'src'));
@@ -47,9 +49,9 @@ after(() => {
 });
 
 test('the server bundle holds kybersql from its source, beside a kybersql/dist built at an older commit', () => {
-  const ours = chunk.moduleIds.filter((id) => id.includes('/kybersql/') && !id.includes('/node_modules/'));
-  assert.ok(ours.includes(join(kybersql, 'src/live.ts')), `kybersql's modules in the bundle: ${ours.join(', ')}`);
-  assert.deepEqual(ours.filter((id) => !id.startsWith(join(kybersql, 'src/'))), []);
+  const ours = chunk.moduleIds.filter((id) => [kybersql, decoy].some((dir) => id.startsWith(dir + sep)) && !id.includes(`${sep}node_modules${sep}`));
+  assert.ok(ours.includes(join(kybersql, 'src', 'live.ts')), `kybersql's modules in the bundle: ${ours.join(', ')}`);
+  assert.deepEqual(ours.filter((id) => !id.startsWith(join(kybersql, 'src') + sep)), []);
   assert.ok(!chunk.code.includes(DECOY));
 });
 

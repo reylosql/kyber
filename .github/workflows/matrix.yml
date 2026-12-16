@@ -156,7 +156,7 @@ jobs:
         working-directory: kybersql
 
   draw:
-    # Draw's server bundle, built as a deploy builds it, beside a decoy kybersql/dist, then started on a host that runs live queries on a standby. A bundle of a kybersql/dist built three days earlier was deployed on 2026-12-16 and could not start.
+    # Draw's server bundle, built as a deploy builds it, beside a decoy kybersql/dist, then started on a host that runs live queries on a standby. A bundle of a kybersql/dist built on 2026-12-13 was deployed on 2026-12-16 and could not start.
     name: Draw's server bundle
     needs: tested
     if: needs.tested.outputs.passed != 'true'
