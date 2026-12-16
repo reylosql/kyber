@@ -11888,6 +11888,21 @@ room_owed_before(LiveQuery *q, Sub *s)
 	return NULL;
 }
 
+static bool delta_usable(LiveQuery *q);
+
+/*
+ * Whether a query's turn is to take EXPENSIVE_RERUN_MS or more, by how long its last of the same kind took: a query whose changes the path is to apply probes for them, however long its runs take. One it has not probed for yet is taken for cheap, its probes being a few rows of what a run reads, and the pass that makes them being capped (KYBER_FAMILY_MAX_MS).
+ *
+ * Judged by its runs, a query whose runs are slow ended the batch at each of its turns, and the next batch probed again for every query after it: a commit that reached 160 such queries was probed for some 12,300 times.
+ */
+static bool
+turn_expensive(LiveQuery *q)
+{
+	if (delta_usable(q))
+		return q->delta->outcome == NULL && q->last_probe_ms >= EXPENSIVE_RERUN_MS;
+	return q->last_ms >= EXPENSIVE_RERUN_MS;
+}
+
 /*
  * Whether q goes in this batch so that a commit's results reach each client together: a commit the
  * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
@@ -11904,6 +11919,8 @@ room_owed_before(LiveQuery *q, Sub *s)
 static bool
 turn_cheap(LiveQuery *q)
 {
+	if (delta_usable(q))
+		return !turn_expensive(q);
 	return q->last_ms > 0 && !(q->last_ms >= EXPENSIVE_RERUN_MS && q->prev_ms >= EXPENSIVE_RERUN_MS);
 }
 
@@ -18131,7 +18148,7 @@ run_batch(void)
 			checks = lappend(checks, q);
 			continue;
 		}
-		if (q->last_ms >= EXPENSIVE_RERUN_MS)
+		if (turn_expensive(q))
 			expensive = lappend(expensive, q);
 		else if (q->last_ms == 0 && TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS))
 			waited = lappend(waited, q);
@@ -18469,7 +18486,7 @@ again:
 			 * The cap, an expensive query, or one of no known cost after cheap ones: the rest wait for the next batch, in their places at the front of the queue, and the results before them reach their clients at this commit, not after it. So does any query once the batch has taken its time.
 			 */
 			bool		ends = runs >= KYBER_BATCH_MAX_QUERIES ||
-				(runs > 0 && (q->last_ms >= EXPENSIVE_RERUN_MS || (q->last_ms == 0 && ran_cheap)));
+				(runs > 0 && (turn_expensive(q) || (q->last_ms == 0 && ran_cheap)));
 
 #ifdef KYBER_FAULTS
 			ends = ends || (kyber_batch_faults > 0 && runs >= kyber_batch_faults);
@@ -18527,7 +18544,7 @@ again:
 		}
 		/* Count the turn only when a query takes it: a catalog change can make every other batch wait for decoding, always the expensive one's. */
 		if (runs == 0)
-			expensive_led = q->last_ms >= EXPENSIVE_RERUN_MS;
+			expensive_led = turn_expensive(q);
 		runs++;
 		ran = true;
 		MemoryContextReset(run);
