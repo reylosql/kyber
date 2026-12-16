@@ -43,7 +43,7 @@ A release whose `server.js` is byte for byte the live one's changes only the pag
 examples/draw/deploy/rollout.sh --static-only
 ```
 
-The previous release's assets are carried over, so a page loaded before the switch keeps working.
+The assets the live page names are carried over, so a page loaded before the switch keeps working.
 
 ## Rolling back
 
