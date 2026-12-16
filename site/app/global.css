@@ -448,6 +448,37 @@ html #nd-page .prose td:first-child code {
     gap: 1.25rem;
   }
 
+  .kyber-docs-topbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .kyber-docs-theme {
+    display: inline-grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--color-fd-border);
+    background: transparent;
+    color: var(--color-fd-muted-foreground);
+    cursor: pointer;
+    transition: border-color 120ms, color 120ms, background-color 120ms;
+  }
+
+  .kyber-docs-theme:hover {
+    color: var(--color-fd-headings);
+    border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+    background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+  }
+
+  .kyber-docs-theme svg {
+    width: 0.9375rem;
+    height: 0.9375rem;
+  }
+
   .kyber-docs-search {
     display: inline-flex;
     align-items: center;
@@ -528,8 +559,9 @@ html #nd-page .prose td:first-child code {
     padding-inline-end: 0.125rem;
   }
 
-  /* Top bar owns brand; left sidebar keeps Search ⌘K at top and ThemeSwitch at foot */
-  .kyber-docs-bp #dk-page-list .dk-pages-brand {
+  /* Top bar owns brand, theme toggle, and GitHub Star; left sidebar keeps Search ⌘K at top */
+  .kyber-docs-bp #dk-page-list .dk-pages-brand,
+  .kyber-docs-bp #dk-page-list .dk-pages-foot > div:not(.dk-pages-label) {
     display: none;
   }
 
@@ -551,14 +583,9 @@ html #nd-page .prose td:first-child code {
 }
 
 @media (min-width: 73.5rem) {
-  /* Move Links into right TOC column; keep GitHub + ThemeSwitch at the foot of the left sidebar */
-  .kyber-docs-bp #dk-page-list .dk-pages-foot > .dk-pages-label,
-  .kyber-docs-bp #dk-page-list .dk-pages-foot > .dk-pages-link {
-    display: none;
-  }
-
+  /* Move Links into right TOC column; topbar already owns GitHub + ThemeToggle */
   .kyber-docs-bp #dk-page-list .dk-pages-foot {
-    padding-bottom: 1.5rem;
+    display: none;
   }
 
   .kyber-docs-bp #nd-docs-layout[data-dk-pages] #nd-toc {

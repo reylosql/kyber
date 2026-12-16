@@ -70,6 +70,7 @@ export default function Docs({ loaderData }: Route.ComponentProps) {
         brand={<Brand />}
         pages={docsPages(loaderData.href)}
         pageTitle={loaderData.navTitle}
+        star={false}
         titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
         before={
           <>

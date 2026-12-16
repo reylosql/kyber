@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import Link from 'fumadocs-core/link';
 import { Wordmark } from '@/components/wordmark';
 import site from '@/docs.config';
@@ -20,10 +21,55 @@ function StarIcon() {
   );
 }
 
+function ThemeToggle() {
+  const [dark, setDark] = useState(true);
+
+  useEffect(() => {
+    const sync = () => setDark(document.documentElement.classList.contains('dark'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
+  }, []);
+
+  function toggle() {
+    const next = !document.documentElement.classList.contains('dark');
+    document.documentElement.classList.toggle('dark', next);
+    document.documentElement.classList.toggle('light', !next);
+    document.documentElement.style.colorScheme = next ? 'dark' : 'light';
+    try {
+      localStorage.setItem('theme', next ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
+    setDark(next);
+  }
+
+  return (
+    <button
+      type="button"
+      className="kyber-docs-theme"
+      onClick={toggle}
+      aria-label={dark ? 'Switch to light theme' : 'Switch to dark theme'}
+    >
+      {dark ? (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+        </svg>
+      ) : (
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+        </svg>
+      )}
+    </button>
+  );
+}
+
 /**
  * Blueprint Rails desktop top navigation bar for /docs, matching kybersql.com's homepage and
- * whitepaper chrome: glowing purple Kyber wordmark on the left, right-aligned cross-site links
- * and GitHub Star pill on the right. Search and the theme switch live in the left sidebar.
+ * whitepaper chrome: glowing purple Kyber wordmark on the left, right-aligned cross-site links,
+ * theme toggle, and GitHub Star pill on the right. Search stays in the left sidebar.
  * Hidden below 64rem so narrow viewports keep docs-kit's mobile TopRow + PageListMenu drawer.
  */
 export function DocsTopbar({ href }: { href: string }) {
@@ -47,11 +93,14 @@ export function DocsTopbar({ href }: { href: string }) {
               Compare
             </Link>
           </nav>
-          <a href={site.repo} rel="noreferrer noopener" target="_blank" className="kyber-docs-star">
-            <GitHubIcon />
-            <StarIcon />
-            <span>Star</span>
-          </a>
+          <div className="kyber-docs-topbar-actions">
+            <ThemeToggle />
+            <a href={site.repo} rel="noreferrer noopener" target="_blank" className="kyber-docs-star">
+              <GitHubIcon />
+              <StarIcon />
+              <span>Star</span>
+            </a>
+          </div>
         </div>
       </div>
     </header>
