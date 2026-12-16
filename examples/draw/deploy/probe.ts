@@ -3,14 +3,11 @@
  * live queries are running, so this waits for its health, opens the stream a page opens and holds it for `--settle`
  * seconds, and checks that `/` and every asset it names are the bytes of the release meant to be live.
  *
- * `--write` draws a stroke and waits for it to come back through both live queries, the cursors frame and the replay.
- * That puts a stroke on every visitor's canvas, so it is for a stand-in only, never the live site.
- *
- *   node probe.ts --url http://127.0.0.1:3415 [--release <dir with dist/>] [--deadline 30] [--settle 15] [--write]
+ *   node probe.ts --url http://127.0.0.1:3415 [--release <dir with dist/>] [--deadline 30] [--settle 15]
  *
  * Prints what it found as JSON and exits 0 when ready, 1 when not.
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -23,8 +20,6 @@ export interface ProbeOptions {
   deadline?: number;
   /** How long the stream must stay open once ready, in ms. */
   settle?: number;
-  /** Draw a stroke and see it come back. A stand-in only. */
-  write?: boolean;
 }
 
 export interface ProbeResult {
@@ -35,14 +30,11 @@ export interface ProbeResult {
   kyber?: string;
   /** Milliseconds from the first request to a healthy answer. */
   healthyAfter?: number;
-  /** Milliseconds from sending a stroke to seeing it in the stream, the cursors frame and the replay. */
-  roundTrip?: number;
 }
 
 interface Frame {
   kind: string;
-  events?: Array<{ type: string; client: string | null }>;
-  cursors?: unknown[][];
+  events?: unknown[];
 }
 
 const sha256 = (data: Uint8Array | string) => createHash('sha256').update(data).digest('hex');
@@ -144,37 +136,6 @@ async function openStream(base: string, signal: AbortSignal) {
   return { frames, until, closed: () => closed };
 }
 
-/** Draws a short stroke as a client of its own, and waits for it in the stream, the cursors frame and the replay. */
-async function roundTrip(base: string, stream: Awaited<ReturnType<typeof openStream>>): Promise<number> {
-  const client = `probe-${randomBytes(4).toString('hex')}`;
-  const at = (i: number) => ({ x: 3900 - i * 4, y: 3900, t: performance.now() + i });
-  const events = [
-    { type: 'cursor_moved', data: at(0) },
-    { type: 'drag_started', data: { ...at(0), color: 'purple', width: 8 } },
-    ...[1, 2, 3].map((i) => ({ type: 'drag_moved', data: at(i) })),
-    { type: 'drag_ended', data: at(4) },
-  ];
-  const start = Date.now();
-  const res = await fetch(`${base}/api/demo/events`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ clientId: client, sentAt: Date.now(), events }),
-    signal: AbortSignal.timeout(5000),
-  });
-  check(res.status === 204, `posting a stroke answered ${res.status}`);
-  const mine = (type: string) => (frames: Frame[]) => frames.some((f) => f.kind === 'batch' && f.events?.some((e) => e.client === client && e.type === type));
-  await stream.until(mine('drag_started'), 10_000, "the probe's stroke");
-  await stream.until(mine('drag_ended'), 10_000, "the probe's stroke ending");
-  await stream.until((frames) => frames.some((f) => f.kind === 'cursors' && f.cursors?.some((c) => c[0] === client)), 10_000, "the probe's cursor");
-  // The server rebuilds the replay at most every 500 ms.
-  for (let tries = 0; ; tries++) {
-    const replay = (await (await get(`${base}/api/demo/replay`)).json()) as { events: Array<{ client: string | null }> };
-    if (replay.events.some((e) => e.client === client)) return Date.now() - start;
-    check(tries < 20, "the replay has no event of the probe's");
-    await sleep(250);
-  }
-}
-
 export async function probe(options: ProbeOptions): Promise<ProbeResult> {
   const base = options.url.replace(/\/$/, '');
   const started = Date.now();
@@ -187,7 +148,6 @@ export async function probe(options: ProbeOptions): Promise<ProbeResult> {
     await stream.until((frames) => frames.some((f) => f.kind === 'replay' && Array.isArray(f.events)), 5000, 'replay');
     await stream.until((frames) => frames.some((f) => f.kind === 'status'), 5000, 'status frame');
     if (options.release) await staticFiles(base, options.release);
-    if (options.write) result.roundTrip = await roundTrip(base, stream);
     const settleUntil = Date.now() + (options.settle ?? 0);
     while (Date.now() < settleUntil) {
       check(stream.closed() === undefined, `${stream.closed()} while settling`);
@@ -212,11 +172,10 @@ if (import.meta.main) {
       release: { type: 'string' },
       deadline: { type: 'string', default: '30' },
       settle: { type: 'string', default: '0' },
-      write: { type: 'boolean', default: false },
     },
   });
   if (!values.url) {
-    console.error('usage: node probe.ts --url <http://host:port> [--release <dir>] [--deadline <s>] [--settle <s>] [--write]');
+    console.error('usage: node probe.ts --url <http://host:port> [--release <dir>] [--deadline <s>] [--settle <s>]');
     process.exit(2);
   }
   const result = await probe({
@@ -224,7 +183,6 @@ if (import.meta.main) {
     release: values.release,
     deadline: Number(values.deadline) * 1000,
     settle: Number(values.settle) * 1000,
-    write: values.write,
   });
   console.log(JSON.stringify(result));
   process.exit(result.ready ? 0 : 1);
