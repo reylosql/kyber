@@ -18,6 +18,8 @@ const plans: Record<string, Record<string, string>> = {
   "a nested loop that keeps nothing": { enable_hashjoin: "off", enable_mergejoin: "off", enable_memoize: "off", enable_material: "off", enable_bitmapscan: "off" },
   "a merge join": { enable_hashjoin: "off", enable_nestloop: "off" },
   "no scan of a whole table": { enable_seqscan: "off" },
+  "a hash join of rows in an index's order": { enable_nestloop: "off", enable_mergejoin: "off", enable_seqscan: "off", enable_bitmapscan: "off", enable_sort: "off" },
+  "a nested loop of rows in an index's order": { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off", enable_bitmapscan: "off", enable_sort: "off", enable_material: "off" },
   "no index": { enable_indexscan: "off", enable_indexonlyscan: "off", enable_bitmapscan: "off" },
   "little memory": { work_mem: "64kB", hash_mem_multiplier: "1" },
 };
@@ -61,7 +63,7 @@ describe("rows picked by another table's rows", { skip }, () => {
     await sql.query(`create table ${t.mem} (usr int not null, room ${type} not null, role text not null default 'reader', seen int not null default 0, primary key (usr, room))`);
     await sql.query(`insert into ${t.mem} select u, ${room(`(u * 5 + r * 3) % ${rooms}`)} from generate_series(0, ${users - 1}) u, generate_series(0, 2) r on conflict do nothing`);
     await sql.query(`create table ${t.msg} (id int primary key, room ${type}, usr int, done boolean not null default false, at int not null, n int not null default 0)`);
-    await sql.query(`insert into ${t.msg} select g, ${room(`g % ${rooms}`)}, g % ${users}, g % 3 = 0, g / 4 from generate_series(1, ${messages}) g`);
+    await sql.query(`insert into ${t.msg} select g * 10, ${room(`g % ${rooms}`)}, g % ${users}, g % 3 = 0, g / 4 from generate_series(1, ${messages}) g`); // with room for others between
     await sql.query(`create index on ${t.msg} (room, id)`);
     await sql.query(`create index on ${t.msg} (at)`);
     await sql.query(`analyze ${t.msg}, ${t.mem}, ${t.usr}`);
@@ -84,14 +86,18 @@ describe("rows picked by another table's rows", { skip }, () => {
     "a join, the last few": `select m.id, m.n, r.role, r.seen from ${msg} m join ${mem} r on r.room = m.room where r.usr = $1 order by m.id desc limit 5`,
     "a join by role": `select m.id, m.n from ${msg} m join ${mem} r on r.room = m.room and r.usr = $1 and r.role <> 'muted' where not m.done order by m.at desc, m.id desc limit 6`,
     "a page of two joins": `select m.id, m.n, u.name from ${msg} m left join ${usr} u on u.id = m.usr join ${mem} r on r.room = m.room and r.usr = $1 order by m.at, m.id limit 4 offset 3`,
-    "a join to a few ids": `select m.id, m.n from ${msg} m join ${mem} r on r.room = m.room and r.usr = $1 where m.id in (3, 4, 5, 6, 7) order by m.id`,
-    "a join to one id": `select m.id, m.n, m.usr from ${msg} m join ${mem} r on r.room = m.room and r.usr = $1 where m.id = 6`,
+    "a join to a few ids": `select m.id, m.n from ${msg} m join ${mem} r on r.room = m.room and r.usr = $1 where m.id in (30, 40, 50, 60, 70) order by m.id`,
+    "a join to one id": `select m.id, m.n, m.usr from ${msg} m join ${mem} r on r.room = m.room and r.usr = $1 where m.id = 60`,
     "rooms, with what is in them": `select r.room, m.id, m.n from ${mem} r left join ${msg} m on m.room = r.room and not m.done where r.usr = $1 order by r.room, m.id`,
     "rooms with nothing to do": `select r.room from ${mem} r where r.usr = $1 and not exists (select from ${msg} m where m.room = r.room and not m.done) order by r.room`,
     "counts": `select m.room, count(*) as c, sum(m.n) as s from ${msg} m join ${mem} r on r.room = m.room where r.usr = $1 group by m.room order by m.room`,
     "each user's count": `select u.id, (select count(*) from ${msg} m join ${mem} r on r.room = m.room where r.usr = u.id and m.n >= 0) as c from ${usr} u where u.id in ($1, $1 + 1, $1 + 2) order by u.id`,
+    "each user's, or another reason": `select u.id, (select count(*) from ${msg} m where m.n > 3 or m.room in (select room from ${mem} where usr = u.id)) as c from ${usr} u where u.id in ($1, $1 + 1, $1 + 2) order by u.id`,
+    "a few ids, each looked up": `select u.id, (select m.n from ${msg} m where m.id = u.id * 10 and exists (select from ${mem} r where r.room = m.room and r.usr = $1)) as n from ${usr} u order by u.id`,
+    "the end of the list": `select m.id, m.n from ${msg} m join ${mem} r on r.room = m.room and r.usr = $1 order by m.id limit 5 offset 52`,
     "among the last few": `select m.id, m.n from (select * from ${msg} order by id desc limit 8) m join ${mem} r on r.room = m.room and r.usr = $1 order by m.id`,
     "rooms among the last few": `select r.room, r.seen from ${mem} r where r.usr = $1 and exists (select from (select room from ${msg} order by id desc limit 6) m where m.room = r.room) order by r.room`,
+    "users with a room among the last few": `select u.id from ${usr} u where exists (select from (select room, usr from ${msg} order by id desc limit 4) m where m.room >= (select room from ${mem} where usr = $1 order by room limit 1) and m.usr >= u.id - 4) order by u.id`,
     "the last of each": `select r.room, x.id, x.n from ${mem} r cross join lateral (select id, n from ${msg} m where m.room = r.room order by id desc limit 2) x where r.usr = $1 order by r.room, x.id`,
   });
 
@@ -123,19 +129,21 @@ describe("rows picked by another table's rows", { skip }, () => {
         for (const [j, [plan, settings]] of ways.entries()) {
           if (type !== "int" && (i + j) % 4 !== 0) continue;
           const client = sql.as({ settings });
-          const params = [(i + j) % users];
-          lives.push({ text, params, what: `${form}, by ${plan}, as ${params[0]}`, client, live: await client.watch(text, params) });
+          // Three users of each, which one executor may run in turn.
+          for (const usr of [i + j, i + j + 3, i + j + 4]) lives.push({ text, params: [usr % users], what: `${form}, by ${plan}, as ${usr % users}`, client, live: await client.watch(text, [usr % users]) });
+          if (process.env.PLANS && type === "int") console.log(`PLAN ${form} / ${plan}: ${(await client.query<Record<string, string>>(`explain (costs off) ${text.replaceAll("$1", "3")}`)).map((r) => Object.values(r)[0]!.replace(/^( *)(->)?/, (m) => `${Math.floor(m.length / 6)}`)).filter((l) => !/^\d(Filter|Index Cond|Sort Key|Presorted|Group Key|Hash Cond|Cache|Recheck|Join Filter)/.test(l)).join(" | ")}`);
         }
       await compare(lives, "at first");
       let next = 240;
       const r = () => room(String(rand(rooms)));
-      const id = () => (rand(3) ? next - rand(12) : 1 + rand(next));
+      const id = () => 10 * (rand(3) ? next - rand(12) : 1 + rand(next));
+      const message = (id: number) => `insert into ${t.msg} (id, room, usr, done, at) values (${id}, ${r()}, ${rand(users)}, ${rand(3) === 0}, ${Math.floor(id / 40) - rand(3)}) on conflict do nothing`;
       const write = (): string => {
         switch (rand(14)) {
-          case 0:
-          case 1: return `insert into ${t.msg} (id, room, usr, done, at) values (${++next}, ${r()}, ${rand(users)}, ${rand(3) === 0}, ${Math.floor(next / 4) - rand(3)})`;
+          case 0: return message(10 * ++next);
+          case 1: return message(id() - 1 - rand(9));
           case 2: return `update ${t.msg} set room = ${rand(6) ? r() : "null"} where id = ${id()}`;
-          case 3: return `update ${t.msg} set room = ${r()} where id in (3, 5, 6)`;
+          case 3: return `update ${t.msg} set room = ${r()} where id = ${10 * (1 + rand(7))}`;
           case 4: return `update ${t.msg} set done = not done where id = ${id()}`;
           case 5: return `update ${t.msg} set n = n + 1 where id = ${id()}`;
           case 6: return `delete from ${t.msg} where id = ${id()}`;
@@ -188,7 +196,7 @@ describe("rows picked by another table's rows", { skip }, () => {
           switch (rand(6)) {
             case 0: return `insert into ${t.msg} (id, room, usr, at) select max(id) + 1, ${rand(13)}, ${rand(8)}, 0 from ${t.msg}`;
             case 1: return `update ${t.msg} set room = ${rand(13)} where id = (select max(id) - ${rand(9)} from ${t.msg})`;
-            case 2: return `update ${t.msg} set done = not done where id = ${1 + rand(240)}`;
+            case 2: return `update ${t.msg} set done = not done where id = ${10 * (1 + rand(240))}`;
             case 3: return `insert into ${t.mem} values (${rand(8)}, ${rand(13)}) on conflict do nothing`;
             case 4: return `delete from ${t.mem} where usr = ${rand(8)} and room = ${rand(13)}`;
             default: return `update ${t.mem} set role = case role when 'muted' then 'reader' else 'muted' end where usr = ${rand(8)}`;
