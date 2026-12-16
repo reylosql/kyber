@@ -46,6 +46,8 @@
  *                                    any element), n (IS NULL) or m (IS NOT NULL); the value is the
  *                                    type's binary form in hex
  *   W …                              a term as T's, of what the scan checked beside its index's keys
+ *   M …                              a term as W's, whose list is rows of another table's, such as the
+ *                                    rooms a user is in
  *   K <n> <shape> <len>\n<keys>\n     the keys of the rows the scans returned, in order, each once:
  *                                    their columns' binary forms in hex, the lengths of which are
  *                                    the shape (keypile.h)

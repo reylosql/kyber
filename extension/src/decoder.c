@@ -150,6 +150,7 @@ typedef struct DTerm
 	bool		costly;			/* it was stopped for the time it took (TERM_MS): a match the plugin presumes, as one past TERM_WORK is */
 	bool		plain;			/* its function is leakproof: one of Postgres's own comparisons, which takes time with its values' length and no more */
 	bool		filter;			/* of a scan's filter, where the rest are its index's */
+	bool		members;		/* a list another table's rows gave, such as the rooms a user is in */
 	Oid			coltype;
 	Oid			fn;
 	Oid			coll;
@@ -1023,7 +1024,8 @@ index_watcher(State *st, ByRel *br, Watcher *w)
 					skip = skip || g->atts[k] == t->att;
 				if (skip)
 					continue;
-				if (pass == 1 && bounded)
+				/* A list in the query's text is every subscriber's, and its page or window tells them apart better; a list of one's own rows is one's own. */
+				if (pass == 1 && bounded && !t->members)
 					most = Min(most, MAX_LISTED_SPANS);
 				if (!index_list(t, most / ways[i], &n, &of))
 				{
@@ -1526,7 +1528,7 @@ read_snapshot(const char **p, const char *end, Snap *snap)
  * an error: the caller watches every table instead, and says why.
  */
 static const char *
-parse_readset(DSub *sub, const char *p, const char *end)
+parse_readset(DSub *sub, const char *p, const char *end, MemoryContext terms_cxt)
 {
 	DRel	   *rel = NULL;
 	DRange	   *range = NULL;
@@ -1538,7 +1540,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 		next_line(&p, end, line, sizeof(line));
 		if (line[0] == '\0')
 			continue;
-		if (line[0] != 'T' && line[0] != 'W')
+		if (line[0] != 'T' && line[0] != 'W' && line[0] != 'M')
 			flush_terms(range, &terms);
 		switch (line[0])
 		{
@@ -1608,8 +1610,9 @@ parse_readset(DSub *sub, const char *p, const char *end)
 				break;
 			case 'T':
 			case 'W':
+			case 'M':
 				{
-					DTerm	   *t = MemoryContextAllocZero(keys_cxt, sizeof(DTerm));
+					DTerm	   *t = MemoryContextAllocZero(terms_cxt, sizeof(DTerm));
 					MemoryContext old;
 					int			att;
 					unsigned int coltype,
@@ -1620,7 +1623,8 @@ parse_readset(DSub *sub, const char *p, const char *end)
 
 					if (range == NULL || sscanf(line + 1, " %d %u %u %u %u %c %zu", &att, &coltype, &fn, &coll, &type, &t->kind, &len) < 7)
 						return "a malformed term";
-					t->filter = line[0] == 'W';
+					t->filter = line[0] != 'T';
+					t->members = line[0] == 'M';
 					t->att = att;
 					t->coltype = coltype;
 					t->fn = fn;
@@ -1633,7 +1637,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 						return "a term's kind is unknown";
 					if ((t->kind == 'v' || t->kind == 'a') && !is_hex(t->hex))
 						return "a term's value is not hex";
-					old = MemoryContextSwitchTo(keys_cxt);
+					old = MemoryContextSwitchTo(terms_cxt);
 					terms = lappend(terms, t);
 					MemoryContextSwitchTo(old);
 					break;
@@ -1652,6 +1656,18 @@ parse_readset(DSub *sub, const char *p, const char *end)
 	}
 	flush_terms(range, &terms);
 	return NULL;
+}
+
+/* parse_readset, with memory of its own for the terms of each range until they are in one piece. */
+static const char *
+parse_into(State *st, DSub *sub, const char *p, const char *end)
+{
+	const char *bad;
+
+	MemoryContextReset(st->parse_cxt);
+	bad = parse_readset(sub, p, end, st->parse_cxt);
+	MemoryContextReset(st->parse_cxt);
+	return bad;
 }
 
 /* A transaction's list of what the subtransaction `xid` reached, made if `txn` is given. */
@@ -1903,7 +1919,7 @@ kyber_decoder_set(LogicalDecodingContext *ctx, int64 id, const char *readset, Si
 		sub->id = id;
 		sub->cxt = cxt;
 		sub->hit_xid = 0;
-		if (!good || parse_readset(sub, p, end))
+		if (!good || parse_into(st, sub, p, end))
 			sub->all = true;
 		else
 		{
@@ -1982,7 +1998,7 @@ kyber_decoder_extend(LogicalDecodingContext *ctx, int64 id, const char *readset,
 	}
 	sub->has_text = false;
 	old = MemoryContextSwitchTo(sub->cxt);
-	if (!good || parse_readset(sub, p, end))
+	if (!good || parse_into(st, sub, p, end))
 		sub->all = true;
 	MemoryContextSwitchTo(old);
 	if (sub->calls_bodies && !sub->indexed_bodies)
@@ -2240,6 +2256,7 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 				break;
 			case 'T':
 			case 'W':
+			case 'M':
 				{
 					int			att;
 					unsigned int coltype,
