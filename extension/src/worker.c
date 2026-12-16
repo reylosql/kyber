@@ -11851,6 +11851,19 @@ deliver(Sub *s, const char *body, LiveResult *result, bool first, SharedBody *on
 	KyberNumber number;
 	AliasKey	key;
 
+#ifdef USE_ASSERT_CHECKING
+	/* A body in shared memory already is this one, word for word: every caller hands each subscription of a publication the same body, and only the number differs. Its length says so of any body, and its hash of one short enough to hash again for every subscriber. */
+	if (DsaPointerIsValid(one->text))
+	{
+		Assert(strlen(body) + one->tail == one->len);
+		if (one->hashed && one->len <= 64 * 1024)
+		{
+			KyberRowHash again = kyber_row_hash(body, strlen(body));
+
+			Assert(again.a == one->body_hash.a && again.b == one->body_hash.b);
+		}
+	}
+#endif
 	if (!DsaPointerIsValid(one->text))
 		initStringInfo(&tail);
 	if (result && tail.data)

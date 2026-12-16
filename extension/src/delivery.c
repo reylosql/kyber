@@ -1209,7 +1209,8 @@ kyber_channel_queue(int64 channel, Oid owner, uint64 lease, int64 seq, int64 sub
 		return KYBER_GONE;
 	}
 
-	if (logical > MaxAllocSize || TEXT_SIZE(logical) > area_limit())
+	/* A reader's copy is the body, its header, and where another follows the words that say so (copy_body). */
+	if (logical > MaxAllocSize - 64 || TEXT_SIZE(logical) > area_limit())
 		return KYBER_TOO_BIG;
 	if (!DsaPointerIsValid(*shared_text))
 	{
