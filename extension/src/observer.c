@@ -2862,9 +2862,48 @@ kyber_capture_note(KyberNotes *notes)
 	MemoryContextSwitchTo(old);
 }
 
+/* Whether two values of a type are equal only where their bytes are. */
+static bool
+equal_by_bytes(Oid type, Oid coll)
+{
+	switch (type)
+	{
+		case BOOLOID:
+		case INT2OID:
+		case INT4OID:
+		case INT8OID:
+		case OIDOID:
+		case UUIDOID:
+		case DATEOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+		case TEXTOID:
+		case VARCHAROID:
+			return OidIsValid(coll) && get_collation_isdeterministic(coll);
+		default:
+			return get_typtype(type) == TYPTYPE_ENUM;
+	}
+}
+
+/* Whether an aggregate makes its groups by this column of what it reads, each of one value, to the byte: a value dropped above it drops the groups of that value's rows, and no others. */
+static bool
+groups_by(const Agg *agg, Node *expr)
+{
+	Var		   *v = (Var *) expr;
+	int			i;
+
+	if (agg->aggstrategy == AGG_MIXED || agg->groupingSets != NIL || agg->chain != NIL || v->varno != OUTER_VAR)
+		return false;
+	for (i = 0; i < agg->numCols; i++)
+		if (agg->grpColIdx[i] == v->varattno)
+			return equal_by_bytes(v->vartype, agg->grpCollations[i]);
+	return false;
+}
+
 /*
- * The scan an expression of a plan node's takes a column of, and which, through joins and sorts: where a row of the scan
- * is dropped above them, no other row of theirs is there for it or missing for it. NULL for any other.
+ * The scan an expression of a plan node's takes a column of, and which, through joins, sorts and groups: where a row of the
+ * scan is dropped above them, no other row of theirs is there for it or missing for it. NULL for any other.
  */
 static PlanState *
 scan_below(PlanState *ps, Node *expr, AttrNumber *att)
@@ -2901,6 +2940,20 @@ scan_below(PlanState *ps, Node *expr, AttrNumber *att)
 						return NULL;
 				}
 				break;
+			case T_AggState:
+				if (!groups_by((Agg *) ps->plan, expr))
+					return NULL;
+				break;
+			case T_SubqueryScanState:
+				{
+					PlanState  *sub = ((SubqueryScanState *) ps)->subplan;
+
+					if (v->varno != ((Scan *) ps->plan)->scanrelid || v->varattno > list_length(sub->plan->targetlist))
+						return NULL;
+					expr = (Node *) ((TargetEntry *) list_nth(sub->plan->targetlist, v->varattno - 1))->expr;
+					ps = sub;
+					continue;
+				}
 			case T_SortState:
 			case T_IncrementalSortState:
 			case T_MaterialState:
@@ -3170,29 +3223,6 @@ merge_members(MergeJoinState *mj, EstateHooks *eh)
 
 	if (plan->join.jointype == JOIN_INNER || plan->join.jointype == JOIN_SEMI || plan->join.jointype == JOIN_RIGHT)
 		compared_members(&mj->js, plan->mergeclauses, eh);
-}
-
-/* Whether two values of a type are equal only where their bytes are. */
-static bool
-equal_by_bytes(Oid type, Oid coll)
-{
-	switch (type)
-	{
-		case BOOLOID:
-		case INT2OID:
-		case INT4OID:
-		case INT8OID:
-		case OIDOID:
-		case UUIDOID:
-		case DATEOID:
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-			return true;
-		case TEXTOID:
-			return OidIsValid(coll) && get_collation_isdeterministic(coll);
-		default:
-			return get_typtype(type) == TYPTYPE_ENUM;
-	}
 }
 
 /* The place of a value in the set, or the free one it would take. */
