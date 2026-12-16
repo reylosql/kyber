@@ -7,6 +7,7 @@ import { siteMeta } from 'docs-kit/site';
 import type { Route } from './+types/docs';
 import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
+import { TocLinks } from '@/components/toc-links';
 import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
 import { docsPages, ogSlugFor, pageByHref } from '@/lib/docs-pages';
@@ -60,14 +61,17 @@ export default function Docs({ loaderData }: Route.ComponentProps) {
   useSectionParam();
   const isIntro = loaderData.slug === '';
   return (
-    <DocsPage
-      data={loaderData}
-      brand={<Brand />}
-      pages={docsPages(loaderData.href)}
-      pageTitle={loaderData.navTitle}
-      titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
-      before={isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : undefined}
-      components={getMDXComponents()}
-    />
+    <>
+      <DocsPage
+        data={loaderData}
+        brand={<Brand />}
+        pages={docsPages(loaderData.href)}
+        pageTitle={loaderData.navTitle}
+        titleAside={isIntro ? <CopyAgentPrompt /> : undefined}
+        before={isIntro ? <script dangerouslySetInnerHTML={{ __html: movedAnchorsScript }} /> : undefined}
+        components={getMDXComponents()}
+      />
+      <TocLinks href={loaderData.href} />
+    </>
   );
 }

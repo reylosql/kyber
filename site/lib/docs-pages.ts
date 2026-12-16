@@ -80,6 +80,13 @@ export function slugFromOgParam(param: string): string | undefined {
   return BY_SLUG.has(param) ? param : undefined;
 }
 
+export const DOC_LINKS = [
+  { title: 'Whitepaper', href: '/whitepaper' },
+  { title: 'Benchmarks', href: 'https://github.com/reylosql/kyber/tree/main/benchmarks' },
+  { title: 'npm', href: 'https://www.npmjs.com/package/kybersql' },
+  { title: 'Reylo', href: 'https://reylo.dev' },
+] as const;
+
 /**
  * Build the left-column page list for DocsShell, matching Reylo's sidebar: top-level pages in an
  * unlabeled group, Reference below, and nested subpages (`Deployment`, `Comparison`) expanded only
@@ -119,11 +126,6 @@ export function docsPages(current: string): PageList {
     current,
     groups,
     linksLabel: 'Links',
-    links: [
-      { title: 'Whitepaper', href: '/whitepaper' },
-      { title: 'Benchmarks', href: 'https://github.com/reylosql/kyber/tree/main/benchmarks' },
-      { title: 'npm', href: 'https://www.npmjs.com/package/kybersql' },
-      { title: 'Reylo', href: 'https://reylo.dev' },
-    ],
+    links: [...DOC_LINKS],
   };
 }
