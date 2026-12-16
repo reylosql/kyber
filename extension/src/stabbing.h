@@ -1,5 +1,9 @@
 /*
- * A priority search tree per (relation, column, type). Each node takes the
+ * A priority search tree per (relation, equalities' columns, column, type).
+ * An interval beside equalities, a tenant's window, carries the hash of
+ * their values in both its ends, which sorts before anything else of them: a
+ * point with other values falls in none of its intervals, unless the hashes
+ * collide, which costs a check. Each node takes the
  * interval with the highest end out of its subtree. A separate cut partitions
  * the rest by start. On a point lookup at most one path straddles the point;
  * left of that path every node we descend through reports an interval, and
@@ -18,6 +22,7 @@ typedef struct EndPoint
 	unsigned char *bytes;
 	int			len;
 	int			side;			/* before (-1), at (0), after (+1); absent bytes mean infinity of that sign */
+	uint64		prefix;			/* the hash of the values of its group's equalities; 0 for none */
 } EndPoint;
 
 typedef struct Span
@@ -44,6 +49,7 @@ typedef struct SpanGroup
 {
 	AttrNumber	att;
 	Oid			type;
+	ValueGroup	prefix;			/* the equalities beside its intervals; of no columns for none */
 	Branch	   *root;
 } SpanGroup;
 
@@ -52,6 +58,8 @@ end_cmp(EndPoint a, EndPoint b)
 {
 	int			c;
 
+	if (a.prefix != b.prefix)
+		return a.prefix < b.prefix ? -1 : 1;
 	if (!a.bytes || !b.bytes)
 		return (a.bytes ? 0 : a.side) - (b.bytes ? 0 : b.side);
 	c = memcmp(a.bytes, b.bytes, Min(a.len, b.len));
@@ -169,13 +177,12 @@ new_leaf(Span *s)
 {
 	Branch	   *leaf = palloc0(sizeof(Branch));
 
+	leaf->cut = s->lo;
 	if (s->lo.bytes)
 	{
 		leaf->cut.bytes = palloc(s->lo.len + 1);
 		memcpy(leaf->cut.bytes, s->lo.bytes, s->lo.len);
 	}
-	leaf->cut.len = s->lo.len;
-	leaf->cut.side = s->lo.side;
 	leaf->tie = (uintptr_t) s;
 	leaf->count = 1;
 	return leaf;
@@ -279,10 +286,11 @@ bound_kind(DTerm *t)
 	return 0;
 }
 
-/* Prefer a two-sided window to a single bound. Intersect repeated bounds.
- * Other columns remain part of the candidate's full check. */
+/* Prefer a two-sided window to a single bound, and then the first. Intersect
+ * repeated bounds. Other columns remain part of the candidate's full check.
+ * `page` leaves out the filter's, for pages_by_key's interval. */
 static Span *
-choose_span(DRange *range, Watcher *w)
+choose_span(DRange *range, Watcher *w, bool page)
 {
 	int			i;
 	int			maxatt = 0;
@@ -299,10 +307,12 @@ choose_span(DRange *range, Watcher *w)
 		DTerm	   *t = &range->terms[i];
 		int			k = bound_kind(t);
 
-		if (!k || t->att < 1 || strlen(t->hex) > 16384 ||
+		if (!k || t->att < 1 || (page && t->filter) || strlen(t->hex) > 16384 ||
 			!get_func_leakproof(t->fn) || func_volatile(t->fn) != PROVOLATILE_IMMUTABLE)
 			continue;
 		sides[t->att] |= k > 0 ? 1 : 2;
+		if (att && sides[t->att] != 3)
+			continue;
 		att = t->att;
 		type = t->coltype;
 		if (sides[att] == 3)
@@ -321,7 +331,7 @@ choose_span(DRange *range, Watcher *w)
 	{
 		DTerm	   *t = &range->terms[i];
 		int			k = bound_kind(t);
-		EndPoint	e;
+		EndPoint	e = {0};
 		EndPoint   *end = k > 0 ? &s->lo : &s->hi;
 		int			size = binary_size(type);
 
@@ -348,8 +358,20 @@ choose_span(DRange *range, Watcher *w)
 	return s->lo.bytes || s->hi.bytes ? s : NULL;
 }
 
+/* The same interval again, for another value of a list beside it: in no group yet. */
+static Span *
+copy_span(Watcher *w, const Span *s)
+{
+	Span	   *c = MemoryContextAlloc(w->sub->cxt, sizeof(Span));
+
+	*c = *s;
+	c->group = NULL;
+	c->next = NULL;
+	return c;
+}
+
 static void
-link_span(State *st, Watcher *w, Span *s)
+link_span(State *st, Watcher *w, Span *s, const ValueGroup *prefix)
 {
 	MemoryContext old = MemoryContextSwitchTo(st->cxt);
 	ListCell   *lc;
@@ -359,7 +381,7 @@ link_span(State *st, Watcher *w, Span *s)
 	{
 		SpanGroup  *g = lfirst(lc);
 
-		if (s->att == g->att && s->type == g->type)
+		if (s->att == g->att && s->type == g->type && same_group(&g->prefix, prefix))
 		{
 			s->group = g;
 			break;
@@ -371,6 +393,7 @@ link_span(State *st, Watcher *w, Span *s)
 
 		g->att = s->att;
 		g->type = s->type;
+		g->prefix = *prefix;
 		w->br->spans = lappend(w->br->spans, g);
 		s->group = g;
 	}
