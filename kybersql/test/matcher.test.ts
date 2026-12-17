@@ -600,6 +600,53 @@ describe("the index by value", { skip }, () => {
     await sql.query("drop role m_member");
   });
 
+  test("a policy's hashed sub-select on a partitioned table: each identity reads by its own teams in a run they share", async () => {
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'm_parted') then create role m_parted nologin; end if; end $$");
+    await sql.query("create table m_pcrew (uid int, team int, primary key (uid, team))");
+    await sql.query("insert into m_pcrew values (1, 1), (2, 2), (3, 1), (3, 2)");
+    await sql.query("create table m_part (id int primary key, room int not null, team int, n int not null default 0) partition by range (id)");
+    await sql.query("create table m_part_a partition of m_part for values from (0) to (1000)");
+    await sql.query("create table m_part_b partition of m_part for values from (1000) to (2000)");
+    await sql.query("create table m_part_c partition of m_part for values from (2000) to (3000)");
+    await sql.query("create index on m_part (room)");
+    await sql.query("alter table m_part enable row level security");
+    // Each partition's scan holds a copy of the sub-select of its own, with a hash table of its own.
+    await sql.query("create policy member on m_part using (team in (select team from m_pcrew where uid = current_setting('app.uid')::int))");
+    await sql.query("grant select on m_part, m_pcrew to m_parted");
+    await sql.query("insert into m_part (id, room, team) select p * 1000 + g, g % 2, 1 + g % 2 from generate_series(0, 2) p, generate_series(1, 8) g");
+    await sql.query("analyze m_part, m_pcrew");
+    try {
+      const as = (uid: number) => sql.as({ role: "m_parted", settings: { "app.uid": String(uid) } });
+      const watched = [1, 2, 3, 1, 2, 3, 1, 2].flatMap((uid, w) => ["select id, n from m_part where room = $1 order by id", "select id, n from m_part where room = $1 order by id offset 0"].map((text) => ({ uid, text, room: w % 2 })));
+      const lives = await Promise.all(watched.map((w) => as(w.uid).watch<{ id: number; n: number }>(w.text, [w.room])));
+      const compare = async (what: string) => {
+        for (const [j, live] of lives.entries()) {
+          await live.sync();
+          assert.deepEqual(live.data, [...(await as(watched[j]!.uid).query(watched[j]!.text, [watched[j]!.room]))], `${what}: ${watched[j]!.text} as ${watched[j]!.uid} in room ${watched[j]!.room}`);
+        }
+      };
+      await compare("first runs");
+      let next = 100;
+      for (let round = 0; round < 12; round++) {
+        // A write every query of a room answers, so that they run one after another.
+        if (round % 3 === 0) await sql.query("update m_part set n = n + 1 where room = $1", [round % 2]);
+        else if (round % 3 === 1) await sql.query("insert into m_part (id, room, team) values ($1, $2, $3)", [(round % 3) * 1000 + ++next, round % 2, 1 + (round % 2)]);
+        else await sql.query("update m_part set team = 3 - team where id = $1", [1000 * (round % 3) + 1 + (round % 8)]);
+        await compare(`round ${round}`);
+      }
+      // A row for one team in a partition that held none for its reader's room.
+      await sql.query("delete from m_part where id >= 2000 and room = 0");
+      await compare("a partition emptied of a room");
+      await sql.query("insert into m_part (id, room, team) values (2500, 0, 2)");
+      await compare("a row in the emptied partition");
+      for (const live of lives) assert.equal(live.repairCount, 0);
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await sql.query("drop table m_part, m_pcrew");
+      await sql.query("drop role m_parted");
+    }
+  });
+
   // What can set a setting between two rows of a scan, with nothing in the WHERE to say so.
   const kindCast = ["create function m_kind_json(m_kind) returns json language sql volatile as $$ set local app.uid = '3'; select '1'::json $$", "create cast (m_kind as json) with function m_kind_json(m_kind)"];
   const setters = [
