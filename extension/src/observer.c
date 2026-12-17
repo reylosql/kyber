@@ -1460,7 +1460,7 @@ filter_members(Term *t, SubPlan *sub, const FilterOf *of)
 	foreach(lc, of->ps->subPlan)
 		if (((SubPlanState *) lfirst(lc))->subplan == sub)
 			state = lfirst(lc);
-	/* Not made yet, where no row came as far as this clause, or another run's, which this one has not made again. */
+	/* Not made yet, where no row came as far as this clause, or another run's, which this one has not made again. The mark is on the plan state every copy of the sub-select shares, and the first copy to make its table again clears it for the rest: a table another query's turn left in a second copy would pass here, and a plan with two copies takes no such turn (kyber_plan_shares_a_run). */
 	if (state == NULL || state->hashtable == NULL || state->planstate->chgParam != NULL || !bms_is_subset(state->planstate->plan->extParam, of->fixed))
 		return SAYS_NOTHING;
 	if (state->hashtable->hashtab->members > MAX_FILTER_LIST)

@@ -1075,6 +1075,7 @@ The last three are how a row-level security policy usually names its user or the
 - **Conditions most rows pass:** `<>`, `not in` and `like`.
 - **Values that differ by row:** a join's other side, or a correlated sub-select. A policy's `exists (select from members m where m.room = messages.room and …)` is recorded where Postgres hashes it, as it does `in (select …)`. Written in the statement's own `WHERE` with no `OR`, `room in (select …)` is planned as a join, and is a join's other side.
 - **A sub-select no row has asked yet:** under an `OR`, a first row the other side lets through leaves it unasked, and the range without it until the next run.
+- **A membership that changed:** the delta path reads the room joined or left as a range of that room with no list. A write to the room then reaches the query until its next run.
 - **Functions of the application's own:** a PL/pgSQL `current_user_id()` called by itself is left out, and inside `(select …)` is recorded. A bare `current_setting(…)` or `current_user` is left out too where the statement could run code that sets it between two rows. That is a function or a type that is not Postgres's own (an enum, a domain, `citext`), or a Postgres function that runs a query, such as `table_to_xml`. `(select current_setting(…))` is recorded either way, since its value is taken once.
 
 Past a limit, a range keeps fewer of its conditions, down to its index keys alone, which only widens it:
@@ -1082,6 +1083,8 @@ Past a limit, a range keeps fewer of its conditions, down to its index keys alon
 - **A range:** 16 such conditions, and a list of 64 values, since a write asks each value of every query it is checked against.
 - **Beside index keys:** a value of 32 kB.
 - **A table:** 64 ranges with conditions beside index keys, as under a nested loop, and 64 kB of their values together. Four ranges where a unique index finds each row, since the conditions would be asked of that row alone.
+
+A run keeps the key of each row its scans return, up to 20,000 rows of one table. Past that the query reads the table whole, and every write to it reaches the query.
 
 ### Safe term evaluation
 
