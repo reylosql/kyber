@@ -499,6 +499,7 @@ describe("the index by value", { skip }, () => {
     await sql.query("insert into m_crew select u, u % 5 from generate_series(0, 19) u");
     await sql.query("create function m_uid() returns int language plpgsql stable as $$ begin return current_setting('app.uid')::int; end $$");
     await sql.query("create function m_claim() returns int language sql stable as $$ select (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::int $$");
+    await sql.query("create function m_teams() returns setof int language sql stable security definer as $$ select team from public.m_crew where uid = current_setting('app.uid')::int $$");
     const policies = [
       "owner = current_setting('app.uid')::int",
       "owner = (select current_setting('app.uid')::int)",
@@ -511,7 +512,11 @@ describe("the index by value", { skip }, () => {
       "team = any(array(select team from m_crew where uid = (select current_setting('app.uid')::int)))",
       "team in (select team from m_crew where uid = current_setting('app.uid')::int)",
       "exists (select from m_crew c where c.uid = current_setting('app.uid')::int and c.team = m_note.team)",
+      "owner = current_setting('app.uid')::int or team in (select team from m_crew where uid = current_setting('app.uid')::int)",
+      "team in (select m_teams())",
     ];
+    // The policies whose sub-select Postgres hashes before any row passes: its values are the teams a user is in. Under an OR, a row the other side lets through first leaves the sub-select unasked, and the range without it.
+    const byTeam = [9, 12];
     const rand = randomFrom(Number(process.env.KYBER_ORACLE_SEED ?? 23));
     for (const [i, policy] of policies.entries()) {
       const table = `m_note_${i}`;
@@ -562,11 +567,36 @@ describe("the index by value", { skip }, () => {
         const mine = watched.filter((w) => w.room === 0 && w.uid === 2).length;
         assert.ok(now.checks - before.checks <= mine * 2, `${policy}: ${now.checks - before.checks} read sets checked for a row of one identity, with ${mine} queries`);
       }
+      // Where a table of members says who reads, a new row of one team wakes only the queries of the users in it.
+      if (byTeam.includes(i) && !(await onRing(sql))) {
+        await compare("before a row for team 2");
+        const crew = new Set((await sql.query<{ uid: number }>("select uid from m_crew where team = 2")).map((r) => r.uid));
+        const before = await server();
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a row for team 2");
+        const now = await server();
+        const theirs = watched.filter((w) => w.room === 0 && crew.has(w.uid)).length;
+        const woken = now.reruns + now.deltas - before.reruns - before.deltas;
+        assert.ok(woken <= theirs, `${policy}: ${woken} queries answered a new row of a team that ${theirs} of them can read`);
+      }
+      // A user who joins a team reads its next row, and one who leaves it reads no more of them: the teams a run recorded are that run's.
+      if (byTeam.includes(i)) {
+        const crew = new Set((await sql.query<{ uid: number }>("select uid from m_crew where team = 2")).map((r) => r.uid));
+        const joins = watched.find((w) => w.room === 0 && !crew.has(w.uid))!.uid;
+        await sql.query("insert into m_crew values ($1, 2)", [joins]);
+        await compare("a user joined team 2");
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a row for team 2, after a user joined it");
+        await sql.query("delete from m_crew where uid = $1 and team = 2", [joins]);
+        await compare("the user left team 2");
+        await sql.query(`insert into ${table} (id, room, owner, team, n) values ($1, 0, null, 2, 1)`, [++next]);
+        await compare("a row for team 2, after the user left it");
+      }
       await Promise.all(lives.map((l) => l.close()));
       await sql.query(`drop table ${table}`);
     }
     await sql.query("drop table m_crew");
-    await sql.query("drop function m_uid(), m_claim()");
+    await sql.query("drop function m_uid(), m_claim(), m_teams()");
     await sql.query("drop role m_member");
   });
 
