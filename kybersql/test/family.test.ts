@@ -83,6 +83,55 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
+  test("a sub-select each partition hashes for itself: identities whose queries run together each read by their own teams", async () => {
+    await sql.query("create table crew (uid int, team int, primary key (uid, team)) with (autovacuum_enabled = false)");
+    await sql.query("insert into crew values (1, 1), (2, 2), (3, 1), (3, 2)");
+    await sql.query("create table parted (id int primary key, room int not null, team int not null, n int not null default 0) partition by range (id)");
+    for (const p of [0, 1, 2]) await sql.query(`create table parted_${p} partition of parted for values from (${p * 1000}) to (${p * 1000 + 1000}) with (autovacuum_enabled = false)`);
+    await sql.query("create index on parted (room)");
+    await sql.query("alter table parted enable row level security");
+    // Each partition's scan holds a copy of the policy's sub-select, with a hash table of its own.
+    await sql.query("create policy member on parted using (team in (select team from crew where uid = current_setting('app.user')::int))");
+    await sql.query("grant select on parted, crew to family_user");
+    await sql.query("insert into parted (id, room, team) select p * 1000 + g, g % 2, 1 + g % 2 from generate_series(0, 2) p, generate_series(1, 8) g");
+    await sql.query("analyze parted");
+    await sql.query("analyze crew");
+    try {
+      const teams: Record<number, number[]> = { 1: [1], 2: [2], 3: [1, 2] };
+      // Under the policy as the role it binds, and with the same sub-select written into the WHERE as a role it does not.
+      const forms = [
+        { role: "family_user" as string | undefined, text: "select id, team, n from parted where room = $1 order by id" },
+        { role: undefined, text: "select id, team, n from parted where room = $1 and (team in (select team from crew where uid = current_setting('app.user')::int) or id < 0) order by id" },
+      ];
+      const as = (role: string | undefined, user: number) => sql.as({ ...(role ? { role } : {}), settings: { "app.user": String(user) } });
+      const watched = forms.flatMap((form) => [1, 2, 3].flatMap((user) => [0, 1].map((room) => ({ ...form, user, room }))));
+      const lives = await Promise.all(watched.map((w) => as(w.role, w.user).watch<{ id: number; team: number; n: number }>(w.text, [w.room])));
+      const compare = async (what: string) => {
+        for (const [j, live] of lives.entries()) {
+          const w = watched[j]!;
+          await live.sync();
+          const theirs = live.data.filter((r) => !teams[w.user]!.includes(r.team));
+          assert.deepEqual(theirs, [], `${what}: user ${w.user} reads rows of teams it is not in`);
+          assert.deepEqual(live.data, [...(await as(w.role, w.user).query(w.text, [w.room]))], `${what}: ${w.text} as ${w.user} in room ${w.room}`);
+        }
+      };
+      await compare("first runs");
+      for (let round = 0; round < 6; round++) {
+        // A write every query of a room answers, so that those of one statement run one after another.
+        await sql.query("update parted set n = n + 1 where room = $1", [round % 2]);
+        await compare(`round ${round}`);
+      }
+      // A partition with no row for one identity's room, and then one.
+      await sql.query("delete from parted where id >= 2000 and room = 0");
+      await compare("a partition emptied of a room");
+      await sql.query("insert into parted (id, room, team) values (2500, 0, 2)");
+      await compare("a row in the emptied partition");
+      await Promise.all(lives.map((l) => l.close()));
+    } finally {
+      await sql.query("drop table parted, crew");
+    }
+  });
+
   test("a setting Postgres itself reads keeps a plan per value: it can change what the statement parses to", async (t) => {
     const at = (zone: string) => sql.as({ settings: { TimeZone: zone } }).watch<{ t: string }>("select '2020-01-01 00:00'::timestamptz::text as t from notes limit 1", []);
     const counts = await settling(t);
