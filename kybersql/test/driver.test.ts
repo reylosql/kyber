@@ -976,7 +976,7 @@ describe("as an identity", { skip }, () => {
   });
 
   test("an identity is a role and settings of text, none that changes the text a value is read from", async () => {
-    assert.throws(() => sql.as({ user: "x" } as never), /a role and settings, not user/);
+    assert.throws(() => sql.as({ user: "x" } as never), /a role, settings and expiresAt, not user/);
     assert.throws(() => sql.as({ role: "" }), /role's name/);
     assert.throws(() => sql.as({ settings: { "app.n": 1 as never } }), /is text/);
     assert.throws(() => sql.as({ settings: { role: "kyber_as_alice" } }), /role is its role/);

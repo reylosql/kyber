@@ -466,7 +466,7 @@ class Scope implements Queryable {
     this.#lanes = lanes;
     this.#replicas = replicas;
     this.#as = identity && identityOf(identity);
-    this.#identity = this.#as && identity;
+    this.#identity = this.#as || identity?.expiresAt !== undefined ? identity : undefined;
   }
 
   query(q: unknown, input?: unknown, options?: QueryOptions): Promise<any> {

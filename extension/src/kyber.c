@@ -73,6 +73,7 @@ int			kyber_pass_gap_ms = -1;
 char	   *kyber_core_mode = "auto";
 bool		kyber_qual_capture = true;
 char	   *kyber_subscribe_after = "";
+char	   *kyber_expires_at = "";
 
 #ifdef KYBER_FAULTS
 /* A build for tests only: how many values the delta path is to build wrong, so that a test can see the check find them. */
@@ -188,6 +189,10 @@ _PG_init(void)
 							"How often, at most, a live query subscribed under it delivers: once a tick of this many milliseconds, with every commit since; 0 for every commit.",
 							"Read as kyber.subscribe runs, from its session or from its settings. Every live query with one throttle ticks together, so the worker reruns them in one pass; a commit that finds its query's tick unused is delivered at once, and the next waits for the next tick. A first result is never held. A throttled query also neither waits for nor holds back the others on its client, as with kyber.deliver_together off.",
 							&kyber_throttle, 0, 0, KYBER_THROTTLE_MAX_MS, PGC_USERSET, GUC_UNIT_MS, NULL, NULL, NULL);
+	DefineCustomStringVariable("kyber.expires_at",
+							   "When a live query subscribed under it ends: a timestamptz, after which the worker delivers it nothing more and ends it with an error; empty for never.",
+							   "Read as kyber.subscribe runs, from its session or from its settings, as a timestamptz literal is read in that session. Once the server's clock reaches it, the subscription gets a last body, an error with SQLSTATE KY001, and is gone. A subscription asked for past it gets that error as its first body. It does not split the query: subscriptions with different deadlines share its runs.",
+							   &kyber_expires_at, "", PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.read_ahead",
 							 "Whether a client may send reads of its live queries' results ahead of the last read's reply, on one connection, so that one always waits while results come faster than a round trip.",
 							 "Read by the client, from its session: kybersql reads ahead only where this is on. This library answers a read sent ahead either way.",

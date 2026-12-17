@@ -99,9 +99,30 @@ In `kybersql`, `sql.as()` also isolates ordinary queries and transactions sent o
 
 ## Session, JWT, and revocation lifecycle
 
-Kyber stores the `role` and `settings` passed at subscribe time and replays them on every rerun and automatic reconnect, without reauthenticating. Neither `kybersql` nor `kyber.subscribe()` verifies JWT signatures, enforces token expiry, or checks external revocation lists.
+Kyber stores the `role` and `settings` passed at subscribe time and replays them on every rerun and automatic reconnect, without reauthenticating. Neither `kybersql` nor `kyber.subscribe()` verifies JWT signatures or checks revocation lists.
 
-Derive `role` and `settings` on your server from verified credentials rather than forwarding client-supplied claims. Tie each socket's watches to a server-side `AbortController` so your server stops forwarding results on expiry, logout, revocation, disconnect, or account switch:
+Pass the session's end as `expiresAt`, and Postgres stops delivering at that time:
+
+```ts
+const user = sql.as({
+  role: "authenticated",
+  settings: { "request.jwt.claims": JSON.stringify(claims) },
+  expiresAt: new Date(claims.exp * 1000),
+});
+```
+
+Every watch made through `user` ends then with a `LiveError` whose `code` is `KY001`, even after a reconnect or a worker restart. A watch's own `expiresAt` can end it sooner, never later. Plain queries through `user` aren't affected.
+
+A deadline is a backstop for a timer your server forgets. Your server still owns the rest:
+
+| | Who handles it |
+| --- | --- |
+| Verifying the token's signature and claims | Your server, before `sql.as()` |
+| Stopping delivery once `exp` passes | Postgres, from `expiresAt` |
+| Logout and revocation before `exp` | Your server, by closing the watch |
+| Refreshing the token before `exp` | Your server, by opening new watches with the new deadline |
+
+Tie each socket's watches to a server-side `AbortController` so your server stops forwarding results on logout, revocation, disconnect, or account switch:
 
 ```ts
 type SocketSession = {
@@ -157,6 +178,7 @@ async function attachSession(socket: WebSocket, token: string) {
   const user = sql.as({
     role: "authenticated",
     settings: { "request.jwt.claims": JSON.stringify(claims) },
+    expiresAt: new Date(claims.exp * 1000), // Postgres stops delivering at exp, even if the timer above never fires
   });
 
   const live = await user<{ id: number; title: string }[]>`
@@ -171,16 +193,22 @@ async function attachSession(socket: WebSocket, token: string) {
   // clear previous user data on the client before showing the new snapshot
   socket.send(JSON.stringify({ type: "reset", rows: live.initialData }));
 
-  for await (const batch of live.batches()) {
-    if (sessions.get(socket)?.version !== version) break;
-    socket.send(JSON.stringify({ type: "batch", events: batch.events }));
+  try {
+    for await (const batch of live.batches()) {
+      if (sessions.get(socket)?.version !== version) break;
+      socket.send(JSON.stringify({ type: "batch", events: batch.events }));
+    }
+  } catch (err) {
+    if (!(err instanceof LiveError && err.code === "KY001")) throw err;
+    teardown(socket); // the deadline passed before the timer fired
+    socket.close(4401, "Token expired");
   }
 }
 
 // call teardown(socket) on logout, known revocation, or socket close
 ```
 
-Python, Go, and Rust servers own the same lifecycle around `kyber.unsubscribe()`. Keep four details in mind when wiring teardown:
+Python, Go, and Rust servers own the same lifecycle around `kyber.unsubscribe()`, and pass the deadline as `'kyber.expires_at'` in `kyber.subscribe()`'s settings. Keep four details in mind when wiring teardown:
 
 - **Token refresh and account switches.** Verify the replacement token before opening new watches, tear down the session if refresh fails, and clear the prior user's state on the client before sending the new identity's `initialData`.
 - **In-flight deliveries after teardown.** Guard send paths with a session version check or `controller.signal.aborted` so deliveries queued before teardown cannot reach a closed or switched socket.
@@ -195,7 +223,7 @@ Policies that query a Postgres table update automatically when that table change
 | --- | --- | --- |
 | Membership or permissions table in RLS (`EXISTS (SELECT 1 FROM room_members …)`) | Yes | Deleting or updating a membership row reruns affected watches, even when no protected data row changed |
 | Static JWT claim in `settings` (`request.jwt.claims`) | No | Closing the watch and resubscribing with refreshed `settings` |
-| Wall-clock check in RLS (`expires_at > now()`, `current_timestamp`) | Refused at subscribe time | App-side expiry timer, or deleting expired rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) |
+| Wall-clock check in RLS (`expires_at > now()`, `current_timestamp`) | Refused at subscribe time | `expiresAt` on the watch, an app-side timer, or deleting expired rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) |
 
 With a membership policy like this, deleting a row from `room_members` removes that room's messages from the user's live query immediately:
 

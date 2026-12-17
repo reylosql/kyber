@@ -566,6 +566,22 @@ The driver sends this as `kyber.throttle` in the subscription's settings, and th
 
 Against a worker without `kyber.throttle`, the driver holds deliveries to the same ticks itself. That limits events, but saves no work on the server.
 
+#### Expiring subscriptions
+
+To end a live query at a deadline, pass `expiresAt`:
+
+```ts
+const todos = await sql`select id, title from todos order by id`.watch({ expiresAt: new Date(claims.exp * 1000) });
+```
+
+The driver sends this as `kyber.expires_at`, which the backend reads as a `timestamptz` in the subscribing session and hands the worker as an instant:
+
+- **Ending:** the worker keeps each deadline in a heap and wakes for the soonest, commit or no commit. Before each batch it ends every subscription whose deadline has come: one error body with SQLSTATE `KY001`, then nothing. A delivery already being written in that pass can land just after the deadline.
+- **Resubscribing:** a subscription asked for past its deadline ends on its first body. The driver sends the same deadline whenever it subscribes again, so a restarted worker or a lost lease cannot extend it.
+- **Sharing:** the deadline belongs to the subscription, not the query. Subscriptions with different deadlines share one query, one plan and one rerun, and each ends at its own. In the driver, handles with different deadlines get subscriptions of their own.
+
+Against a worker without `kyber.expires_at`, the driver refuses a live query with a deadline rather than deliver past it.
+
 ### Pipelined read-ahead
 
 Over a network, reading one reply at a time caps delivery at one publication per round trip. The driver instead pipelines reads ahead on the same connection ([protocol](protocol.md#reading-ahead)), keeping one read in flight per publication arriving per round trip (averaged over the last four round trips) plus one, up to 16; below one publication per round trip (as on localhost), it reads one at a time.

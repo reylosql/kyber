@@ -215,6 +215,15 @@ with v as materialized (select kyber.version())
 select current_setting('kyber.throttle', true) is not null from v;
 ```
 
+Add `'kyber.expires_at', '2026-12-16T20:00:00Z'` to end the subscription at that time, by the server's clock. The value is any `timestamptz` the subscribing session reads, so send an offset. `'infinity'` means no deadline. A value that is no `timestamptz` fails `kyber.subscribe` with SQLSTATE class `22`. At the deadline the subscription gets one last body, an error with code `KY001`, and nothing after it. A subscription asked for past its deadline gets that error as its first body, so resubscribing after a restart or a lost lease cannot outlive it. Subscriptions with different deadlines still share one query.
+
+Older workers ignore the setting. To tell them apart, load the library, then look for it (`false` means the server cannot enforce a deadline):
+
+```sql
+with v as materialized (select kyber.version())
+select current_setting('kyber.expires_at', true) is not null from v;
+```
+
 Pass `as_role` (or `NULL` for the calling role) to run under another role the caller may `SET ROLE` to, preserving exact identifier case:
 
 ```sql
@@ -305,7 +314,7 @@ Server edits match rows by full content, so updates arrive as a remove plus an a
 
 | Body | Meaning |
 | --- | --- |
-| `{"error":<message>,"code":<SQLSTATE>,"n":…}` | Subscription terminated |
+| `{"error":<message>,"code":<SQLSTATE>,"n":…}` | Subscription terminated; `KY001` when its `kyber.expires_at` passed |
 | `{"warning":{"kind":"slow"\|"delayed","ms":…,"message":…}}` | Non-fatal warning (no `n`); log it and ignore unknown kinds |
 
 **Channel notices** (sub `0`):

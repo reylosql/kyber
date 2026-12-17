@@ -559,7 +559,9 @@ function callable(call: (...args: any[]) => unknown, from: PgSql, members: Recor
  */
 function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, identity: Identity | undefined): PgSql {
   const as = identity && identityOf(identity);
-  const watch = watcher(p, as ? identity : undefined);
+  // An identity's deadline reaches its live queries, though it sets nothing on a statement.
+  const watching = as || identity?.expiresAt !== undefined ? identity : undefined;
+  const watch = watcher(p, watching);
   // As the client's own role, with no replicas and neither statement option, a query runs where postgres.js sends it, untouched.
   const route = as || p.replicas || p.isolateCancels || !p.prepareWrites ? router(p, as) : undefined;
   const inner = p.pg;
@@ -568,7 +570,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
     if (route) q.handler = route;
     return q;
   };
-  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, as ? identity : undefined, q, rest);
+  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, watching, q, rest);
   const sql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = inner(strings, ...args);
@@ -588,7 +590,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
         : inner.batch,
       notify: as ? async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})` : inner.notify,
       begin: as ? (mode: unknown, fn?: unknown) => beginAs(p, as, mode, fn) : (mode: unknown, fn?: unknown) => (fn === undefined ? inner.begin(inTransaction(p, mode as Fn)) : inner.begin(mode, inTransaction(p, fn as Fn))),
-      reserve: async () => (as ? reservedAs(p, as, identity!, watch) : reserved(p, await inner.reserve(), watch)),
+      reserve: async () => (as ? reservedAs(p, as, identity!, watch) : reserved(p, await inner.reserve(), watch, watching)),
       as: (other: Identity) => client(p, end, other),
       openConnection: () => p.connections.open(),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),

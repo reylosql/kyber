@@ -1,0 +1,4 @@
+[
+{"case":"ends at its deadline","query":"select id, value from cells order by id","settings":["TimeZone","UTC","DateStyle","ISO, MDY","kyber.expires_at","2026-12-17T07:36:25.502Z"],"bodies":["{\"cols\":[[\"id\",23],[\"value\",23]],\"rows\":[[\"1\",\"6\"],[\"3\",\"1\"]],\"txids\":[],\"n\":1,\"digest\":\"2:4774b0aa243d6237:57af4ea22f2d0ce8:10dbfe080b106edf\"}","{\"error\":\"the live query's subscription expired at 2026-12-17T07:36:25.502Z (kyber.expires_at)\",\"code\":\"KY001\",\"n\":2}"]},
+{"case":"asked for past its deadline","query":"select id, value from cells order by id","settings":["TimeZone","UTC","DateStyle","ISO, MDY","kyber.expires_at","2000-01-01T00:00:00Z"],"bodies":["{\"error\":\"the live query's subscription expired at 2000-01-01T00:00:00Z (kyber.expires_at)\",\"code\":\"KY001\",\"n\":1}"]}
+]

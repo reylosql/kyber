@@ -166,6 +166,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>(
     onWaiting(wait) {}, // client-side: called while waiting for the worker slot
     share: true, // client-side: share one subscription across identical watches
     throttle: 100, // server-side (`kyber.throttle`): deliver at most once per 100 ms
+    expiresAt: new Date(Date.now() + 3_600_000), // server-side (`kyber.expires_at`): end in an hour
   },
 );
 
@@ -207,12 +208,12 @@ await using live = await sql<Todo[]>`
 </Tab>
 </Tabs>
 
-Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row callbacks are `kybersql` client conveniences, while `throttle` maps directly to the server-side `kyber.throttle` setting in `kyber.subscribe()`. You can also pass a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`).
+Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row callbacks are `kybersql` client conveniences, while `throttle` and `expiresAt` map directly to the server-side `kyber.throttle` and `kyber.expires_at` settings in `kyber.subscribe()`. You can also pass a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`).
 
 <Details summary="Failures, reconnects, and slow readers">
 
 - **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume reading `kyber.next()` with the same channel, `after`, and `epoch`; `kybersql` reconnects automatically, sets `status` to `connecting`, and delivers a full snapshot with `resynced: true` on `live.batches()` after slot loss or worker restarts. Reconnects and resubscriptions replay the original role and settings rather than reauthenticating expired JWTs; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
-- **Terminal errors.** A runtime SQL error, revoked role grant, or dropped extension emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
+- **Terminal errors.** A runtime SQL error, revoked role grant, dropped extension, or passed `expiresAt` (code `KY001`) emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
 - **Slow readers.** On the server, an unacknowledged channel expires after 60 seconds and emits `{"expired":true}` on sub `0`. In `kybersql`, unread async iterators buffer up to ~256 MB before throwing `LiveError` while `live.data` keeps running.
 - **Warnings.** Slow reruns and share-throttled queries emit `{"warning": ...}` bodies (surfaced as `KyberWarning` at most once per minute in `kybersql`).
 
@@ -293,6 +294,84 @@ let sub = db.query_one(
 </Tabs>
 
 Commits that arrive between ticks are combined into one batch of net changes. Read-your-writes waits for the next tick to deliver.
+
+## Expiring subscriptions
+
+To end a live query at a set time, set `kyber.expires_at` to a `timestamptz`, or pass `expiresAt` in `kybersql`:
+
+<Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
+<Tab value="SQL">
+
+```sql
+select id, epoch from kyber.subscribe(
+  42,
+  $$select id, title from todos order by id$$,
+  null,
+  array['kyber.expires_at', '2026-12-16T20:00:00Z']
+);
+```
+
+</Tab>
+<Tab value="TypeScript">
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+const claims = { exp: 1797451200 };
+// ---cut---
+await using todos = await sql.watch<{ id: number; title: string }[]>(
+  "select id, title from todos order by id",
+  [],
+  { expiresAt: new Date(claims.exp * 1000) },
+);
+```
+
+</Tab>
+<Tab value="Python">
+
+```python
+sub_id, epoch = db.execute(
+    "select id, epoch from kyber.subscribe(%s, %s, %s, %s)",
+    (channel, "select id, title from todos order by id", None, ["kyber.expires_at", expires.isoformat()]),
+).fetchone()
+```
+
+</Tab>
+<Tab value="Go">
+
+```go
+var subID, epoch int64
+db.QueryRow(
+	ctx,
+	"select id, epoch from kyber.subscribe($1, $2, $3, $4)",
+	channel,
+	"select id, title from todos order by id",
+	nil,
+	[]string{"kyber.expires_at", expires.UTC().Format(time.RFC3339Nano)},
+).Scan(&subID, &epoch)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let sub = db.query_one(
+    "select id, epoch from kyber.subscribe($1, $2, $3, $4)",
+    &[
+        &channel,
+        &"select id, title from todos order by id",
+        &None::<Vec<String>>,
+        &&["kyber.expires_at", &expires.to_rfc3339()][..],
+    ],
+).await?;
+```
+
+</Tab>
+</Tabs>
+
+At that time the worker ends the subscription with an error, code `KY001`, and delivers nothing after it. The deadline goes by the server's clock, with or without new commits. A subscription asked for past its deadline ends on its first body, so reconnecting after an outage can't revive one. In `kybersql`, `status` becomes `error` and readers throw `LiveError`.
+
+Subscriptions with different deadlines still share one query and one rerun. Pair a deadline with a verified session in [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
 
 ## Read-your-writes
 

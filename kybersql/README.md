@@ -277,7 +277,7 @@ await using live = await sql.watch<{ id: number; title: string }[]>`
 await using live2 = await sql.watch<{ id: number; title: string }[]>(
   "select id, title from todos where owner = $1 order by id",
   ["ada"],
-  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, throttle, onAdded/onChanged/onRemoved/onValue/onError
+  { key: (r) => r.id },                                            // optional: key, signal, onWaiting, share, together, throttle, expiresAt, onAdded/onChanged/onRemoved/onValue/onError
 );
 await using live3 = await sql.watch(listTodos, { owner: "ada" }, { // a Standard Query; resolves once its first result is in
   onAdded(e) {},                                                   // { row, newIndex, key, txids }
@@ -327,6 +327,15 @@ await using cells = await sql`select id, value from cells where board = ${board}
 
 Each batch is the net change since the last, and `sync()` waits for the next one ([design.md](../docs/design.md#throttled-queries)).
 
+To end a live query when a session does, pass `expiresAt`. Postgres stops delivering at that time and ends the query with a `LiveError` whose `code` is `KY001`:
+
+```ts
+const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) }, expiresAt: new Date(claims.exp * 1000) });
+await using todos = await user`select id, title from todos order by id`.watch();
+```
+
+A deadline on `sql.as()` covers every live query made as that identity, and the earlier of it and a watch's own wins ([design.md](../docs/design.md#expiring-subscriptions)).
+
 #### Lifecycle, status, and errors
 
 | `status` | When |
@@ -336,7 +345,7 @@ Each batch is the net change since the last, and `sync()` waits for the next one
 | `closed` | After `close()`. |
 | `error` | The live query terminated due to an error. |
 
-- **Terminal errors:** Runtime SQL failures, refusals, schema/column mismatches on typed queries, revoked permissions, dropped extension, or an uncaught error/rejection in a callback set `status` to `"error"`, call `onError`, and fail active readers, `sync()`, and `awaitTxId()` with `LiveError`. Its `code` is the server's SQLSTATE when the server ended the query (`42501` for a revoked grant, `0A000` for a refusal). Without `onError` or an active reader, Node emits a process warning.
+- **Terminal errors:** Runtime SQL failures, refusals, schema/column mismatches on typed queries, revoked permissions, dropped extension, or an uncaught error/rejection in a callback set `status` to `"error"`, call `onError`, and fail active readers, `sync()`, and `awaitTxId()` with `LiveError`. Its `code` is the server's SQLSTATE when the server ended the query (`42501` for a revoked grant, `0A000` for a refusal, `KY001` for a passed `expiresAt`). Without `onError` or an active reader, Node emits a process warning.
 - **Reconnects and worker restarts:** Dropped connections and worker restarts are not errors — `status` becomes `"connecting"`, `live.data` keeps the last known state, and the client resyncs automatically once the new worker's slot catches up past any open transactions.
 - **Backpressure:** A stalled `for await` iterator buffers up to ~256 MB before dropping updates and throwing `LiveError` on its next read (the handle and `live.data` stay alive, and a new loop resumes cleanly). Callbacks run synchronously as batches arrive and never buffer.
 - **Warnings:** Slow-rerun and worker-share warnings emit `KyberWarning` process warnings at most once per minute while the query keeps running. On first startup, `onWaiting` receives slot-wait blockers (or emits a process warning if unset).

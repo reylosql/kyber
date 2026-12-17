@@ -315,6 +315,29 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
    * the next tick. 0, the default, delivers every commit; at most 60000.
    */
   throttle?: number;
+  /**
+   * When the live query ends, by the database server's clock: from then on the server delivers it
+   * nothing, and it ends with a `LiveError` whose `code` is `KY001`, as `status` becomes `error`. A
+   * deadline already past ends it at once, so `watch()` rejects with that error, and so does
+   * subscribing again after a lost connection or a restarted worker. Give it the end of the session
+   * that `as()` verified, such as a JWT's `exp`: `new Date(exp * 1000)`. Where `as()` gives one too,
+   * the earlier wins.
+   */
+  expiresAt?: Date;
+}
+
+/** A live query's deadline, `expiresAt` or its identity's, whichever is earlier, in epoch milliseconds; undefined for none. */
+function deadlineOf(options: { expiresAt?: unknown; as?: { expiresAt?: unknown } | undefined }): number | undefined {
+  const own = options.expiresAt === undefined ? undefined : expiresAtOf(options.expiresAt);
+  const identity = options.as?.expiresAt === undefined ? undefined : expiresAtOf(options.as.expiresAt);
+  return own === undefined ? identity : identity === undefined ? own : Math.min(own, identity);
+}
+
+/** A deadline as epoch milliseconds, refused where it is not a valid Date. */
+export function expiresAtOf(value: unknown): number {
+  const ms = value instanceof Date ? value.getTime() : Number.NaN;
+  if (!Number.isFinite(ms)) throw new TypeError(`expiresAt is a valid Date, not ${value instanceof Date ? "an invalid one" : String(value)}: for a JWT's exp, new Date(exp * 1000)`);
+  return ms;
 }
 
 /**
@@ -343,7 +366,7 @@ export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T,
 export const closeOnOverflow = Symbol("closeOnOverflow");
 
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string> }; [closeOnOverflow]?: boolean };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Date }; [closeOnOverflow]?: boolean };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -374,6 +397,8 @@ const WHOLE_MISMATCHES = 3;
 const THROTTLE_MAX_MS = 60_000;
 /** Whether the server's worker throttles (kyber.throttle): a library that defines the setting once kyber.version() has loaded it. */
 const THROTTLES = "with v as materialized (select kyber.version()) select pg_catalog.current_setting('kyber.throttle', true) is not null from v";
+/** Whether the server's worker ends a live query at its deadline (kyber.expires_at): a library that defines the setting once kyber.version() has loaded it. */
+const EXPIRES = "with v as materialized (select kyber.version()) select pg_catalog.current_setting('kyber.expires_at', true) is not null from v";
 /** How long a body for a subscription not known yet waits for the kyber.subscribe calls in flight. */
 const MAKING_WAIT_MS = 5_000;
 
@@ -1052,12 +1077,20 @@ class Subscription<T> {
   /** What arrived since then, held for the next tick: the latest result, every transaction it covers, and whether one was a resync. */
   held: { run: Run; txids: string[]; resynced: boolean; timer: NodeJS.Timeout; waiters?: Set<() => void> } | undefined;
 
-  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean, throttle: number) {
+  /** Its deadline, in epoch milliseconds: undefined for none. */
+  readonly expiresAt: number | undefined;
+
+  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean, throttle: number, expiresAt?: number) {
     this.id = id;
     this.statement = statement;
     this.role = as?.role;
     this.throttle = throttle;
-    const own = { ...(apart ? { "kyber.deliver_together": "off" } : {}), ...(throttle > 0 && !faults.unthrottled ? { "kyber.throttle": String(throttle) } : {}) };
+    this.expiresAt = expiresAt;
+    const own = {
+      ...(apart ? { "kyber.deliver_together": "off" } : {}),
+      ...(throttle > 0 && !faults.unthrottled ? { "kyber.throttle": String(throttle) } : {}),
+      ...(expiresAt !== undefined ? { "kyber.expires_at": new Date(expiresAt).toISOString() } : {}),
+    };
     this.settings = Object.keys(own).length ? { ...as?.settings, ...own } : as?.settings;
     this.key = key;
   }
@@ -1424,12 +1457,13 @@ export class LiveManager {
     let source = this.#sources.get(statement.source);
     if (source === undefined) this.#sources.set(statement.source, (source = this.#nextSource++));
     const as = options.as;
-    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null, options.together === false, options.throttle ?? 0]);
+    return JSON.stringify([source, statement.text, statement.params, as?.role ?? null, as?.settings ? Object.entries(as.settings) : null, options.together === false, options.throttle ?? 0, deadlineOf(options) ?? null]);
   }
 
   open<T>(statement: Statement<T>, options: WatchOptions<T> & Subscribed<T>, handle: LiveHandle<T>): Subscription<T> {
     const throttle = options.throttle ?? 0;
     if (!Number.isInteger(throttle) || throttle < 0 || throttle > THROTTLE_MAX_MS) throw new TypeError(`A live query's throttle is a whole number of milliseconds from 0 to ${THROTTLE_MAX_MS}, not ${String(options.throttle)}`);
+    const expiresAt = deadlineOf(options);
     const key = this.#keyOf(statement, options as LiveQueryOptions<unknown> & Subscribed<unknown>);
     const shared = key === undefined ? undefined : (this.#shared.get(key) as Subscription<T> | undefined);
     if (shared) {
@@ -1440,7 +1474,7 @@ export class LiveManager {
       }
       return shared;
     }
-    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false, throttle);
+    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false, throttle, expiresAt);
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
@@ -2236,6 +2270,8 @@ interface Held {
 export const faults: {
   /** A server whose worker does not throttle, as one before kyber.throttle: no live query sends the setting, and this client throttles them. */
   unthrottled?: boolean | undefined;
+  /** A server whose worker predates kyber.expires_at: a live query with a deadline is refused. */
+  unexpiring?: boolean | undefined;
   /** After a wait admits a retry, before it starts the next attempt. */
   retry?: ((cause: unknown, timeout?: number) => void) | undefined;
   status?: ((txid: string) => void) | undefined;
@@ -2415,6 +2451,8 @@ class Server {
   #checked = false;
   /** Whether its worker throttles live queries (kyber.throttle): undefined until a throttled one asks. Where it does not, this client throttles them. */
   throttles: boolean | undefined;
+  /** Whether its worker ends live queries at their deadline (kyber.expires_at): undefined until one with a deadline asks. Where it does not, those are refused. */
+  expires: boolean | undefined;
   #first = true;
   readonly #routed: boolean;
   #stopped = false;
@@ -2940,6 +2978,11 @@ class Server {
     faults.channel?.(this.channel);
     void this.#nudgePrimary();
     try {
+      // A worker that predates kyber.expires_at would take it for a setting of the query's and deliver past it: such a live query is refused, before anything is delivered.
+      if (sub.expiresAt !== undefined) {
+        this.expires ??= faults.unexpiring ? false : await execute(this.#link.sql, EXPIRES, [], true).then((r) => r.rows[0]?.[0] === "t");
+        if (!this.expires) return this.#fail(sub, new LiveError("This server's kyber extension predates expiresAt (kyber.expires_at), so it would deliver past the deadline: update the extension"));
+      }
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.
       // DateStyle whole, its order with it: a connection's own `ISO` keeps the order the server's file gives, since a startup parameter outranks the role's and the database's, where the worker applies those first and then `ISO` keeps theirs, reading '01/02/2026' as another day.
       const reported = this.#reported;
@@ -3024,8 +3067,9 @@ class Server {
     if (epoch === this.#epoch) return;
     const again = this.#epoch !== "0" ? [...this.#ids.keys()] : [];
     this.#epoch = epoch;
-    // Another worker may be another version's: the next throttled live query made asks again.
+    // Another worker may be another version's: the next throttled live query made asks again, and the next with a deadline.
     this.throttles = undefined;
+    this.expires = undefined;
     this.#told = 0;
     this.#heard = false;
     this.#after = "0";

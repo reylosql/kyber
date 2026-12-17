@@ -299,6 +299,38 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("a live query on the standby ends at its expiresAt by the standby's clock, while writes on the primary go on reaching another", async () => {
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    const text = "select id, title from items where owner = 4 order by id";
+    const deadline = new Date(Date.now() + 1500);
+    const ending = await sql.watch<{ id: number; title: string }>(text, [], { expiresAt: deadline, share: false });
+    const plain = await sql.watch<{ id: number; title: string }>(text, [], { share: false });
+    let writing = true;
+    const writer = (async () => {
+      for (let i = 0; writing; i++) {
+        await sql.query("update items set title = $1 where id = 4", [`expiring ${i}`]);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    })();
+    const ended = await (async () => {
+      try {
+        for await (const _ of ending.batches());
+      } catch (e) {
+        return e as { code?: string };
+      }
+    })();
+    writing = false;
+    await writer;
+    assert.equal(ended?.code, "KY001");
+    assert.ok(Date.now() - deadline.getTime() < 500, `ended ${Date.now() - deadline.getTime()} ms after its deadline`);
+    await sql.query("update items set title = 'after' where id = 4");
+    await plain.sync();
+    assert.equal(plain.data[0]!.title, "after");
+    await assert.rejects(sql.watch(text, [], { expiresAt: new Date(Date.now() - 1) }), (e: { code?: string }) => e.code === "KY001");
+    await plain.close();
+    await sql.end();
+  });
+
   test("reads on the standby of a materialized view take each refresh on the primary, plain or concurrent", async () => {
     await primary.query("create table refreshed (id int primary key, owner int not null)");
     await primary.query("insert into refreshed select g, g % 3 from generate_series(1, 30) g");

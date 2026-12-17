@@ -42,6 +42,17 @@ test("a throttled subscription's one body for several commits is their net chang
   assert.deepEqual(edits.at(-1)!.txids, xids);
 });
 
+test("a subscription past its kyber.expires_at ends with an error body of SQLSTATE KY001, numbered as any body", () => {
+  for (const v of vectors("expires.json") as { case: string; settings: string[]; bodies: string[] }[]) {
+    assert.ok(v.settings.includes("kyber.expires_at"), v.case);
+    const bodies = v.bodies.map((b) => JSON.parse(b) as { error?: string; code?: string; n: number });
+    const last = bodies.at(-1)!;
+    assert.equal(last.code, "KY001", v.case);
+    assert.match(last.error!, /expired at \d{4}-\d\d-\d\dT[\d:.]+Z/, v.case);
+    bodies.forEach((b, i) => assert.equal(b.n, i + 1, v.case));
+  }
+});
+
 test("the recorded channel, read as docs/protocol.md says, ends at each subscription's fresh result", () => {
   const session = vectors("session.json") as {
     subscriptions: { name: string; id: string }[];

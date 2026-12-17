@@ -2,7 +2,7 @@
 //
 //   KYBER_TEST_PG=<url> node conformance/generate.ts
 //
-// digest.json, throttle.json and session.json come from a real worker, in a database this script makes and drops on
+// digest.json, throttle.json, expires.json and session.json come from a real worker, in a database this script makes and drops on
 // that server (kyber_conformance). diff.json and settings.json come from kybersql's own functions,
 // which define those parts of a client. Run it again whenever a body's shape or the digest changes.
 import assert from "node:assert/strict";
@@ -119,6 +119,27 @@ try {
     assert.equal(held.length, 1, "one body answers the three commits");
     assert.deepEqual((JSON.parse(held[0]![2]) as { txids: string[] }).txids, xids);
     write("throttle.json", { query, settings: throttled, bodies: [whole, first!, held[0]!].map(([, , body]) => body), xids, final: [["1", "6"], ["3", "1"]] });
+  }
+
+  // expires.json: a subscription under kyber.expires_at, its whole result and then, at its deadline, the error that ends it; and one asked for past its deadline, whose first body is that error.
+  {
+    const query = "select id, value from cells order by id";
+    const [{ deadline }] = await sql.unsafe<{ deadline: string }[]>("select to_char((clock_timestamp() + interval '1.5 seconds') at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as deadline");
+    const ending = [...settings, "kyber.expires_at", deadline!];
+    const past = [...settings, "kyber.expires_at", "2000-01-01T00:00:00Z"];
+    const [sub] = await sql.unsafe<{ id: string; epoch: string }[]>("select id::text, epoch::text from kyber.subscribe(60, $1, null, $2::text[])", [query, ending]);
+    const [late] = await sql.unsafe<{ id: string }[]>("select id::text from kyber.subscribe(60, $1, null, $2::text[])", [query, past]);
+    await sql.unsafe("select pg_sleep(2)");
+    const read = await drain(60, "0", sub!.epoch);
+    const of = (id: string) => read.filter(([, s]) => s === id).map(([, , body]) => body);
+    const bodies = of(sub!.id);
+    assert.equal(bodies.length, 2, "a whole result, then the expiry");
+    assert.equal((JSON.parse(bodies[1]!) as { code: string }).code, "KY001");
+    assert.equal((JSON.parse(of(late!.id)[0]!) as { code: string }).code, "KY001");
+    write("expires.json", [
+      { case: "ends at its deadline", query, settings: ending, bodies },
+      { case: "asked for past its deadline", query, settings: past, bodies: of(late!.id) },
+    ]);
   }
 
   // session.json: one channel's every read through a run of commits, and each subscription's result at the end.

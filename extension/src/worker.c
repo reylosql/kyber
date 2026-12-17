@@ -104,6 +104,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "lib/ilist.h"
+#include "lib/pairingheap.h"
 #include "lib/stringinfo.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
@@ -153,6 +154,7 @@
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/datum.h"
+#include "utils/datetime.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
@@ -1318,6 +1320,75 @@ parse_throttle(const char *value)
 	return ms;
 }
 
+/* A settings array's elements in a request, as append_items, leaving out every pair that names `skip`. */
+static int
+append_settings_except(StringInfo data, Datum array, bool isnull, const char *skip)
+{
+	Datum	   *elems;
+	bool	   *nulls;
+	int			n = 0;
+	int			kept = 0;
+	int			i;
+
+	if (isnull)
+		return 0;
+	deconstruct_array(DatumGetArrayTypeP(array), TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+	for (i = 0; i < n; i++)
+	{
+		char	   *v;
+
+		if (i % 2 == 0 && i + 1 < n && !nulls[i])
+		{
+			char	   *name = TextDatumGetCString(elems[i]);
+			bool		same = pg_strcasecmp(name, skip) == 0;
+
+			pfree(name);
+			if (same)
+			{
+				i++;
+				continue;
+			}
+		}
+		kept++;
+		if (nulls[i])
+		{
+			appendStringInfoChar(data, 'n');
+			continue;
+		}
+		v = TextDatumGetCString(elems[i]);
+		appendStringInfoChar(data, 'v');
+		appendBinaryStringInfo(data, v, strlen(v) + 1);
+		pfree(v);
+	}
+	return kept;
+}
+
+static void
+expires_at_context(void *arg)
+{
+	errcontext("reading kyber.expires_at \"%s\"", (const char *) arg);
+}
+
+/*
+ * A deadline as kyber.expires_at reads it: a timestamptz, read here, in the subscribing session, as any literal of one is read there, so that the worker holds an instant and no text its own TimeZone or DateStyle could read otherwise. DT_NOEND for none: empty, or 'infinity'.
+ */
+static TimestampTz
+parse_expires_at(const char *value)
+{
+	ErrorContextCallback context;
+	TimestampTz at;
+
+	if (value == NULL || value[0] == '\0')
+		return DT_NOEND;
+	context.callback = expires_at_context;
+	context.arg = unconstify(char *, value);
+	context.previous = error_context_stack;
+	error_context_stack = &context;
+	at = DatumGetTimestampTz(DirectFunctionCall3(timestamptz_in, CStringGetDatum(value), ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1)));
+	error_context_stack = context.previous;
+	return at;
+}
+
 /* Keeps a request for the end of this transaction. */
 static void
 request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner, bool drop, const char *query, Datum params, bool noparams, Datum settings, bool nosettings, XLogRecPtr after)
@@ -1340,7 +1411,27 @@ request(KyberDb *db, uint64 epoch, int64 id, int64 channel, Oid role, Oid owner,
 	if (query)
 		appendBinaryStringInfo(&data, query, strlen(query) + 1);
 	nparams = append_items(&data, params, noparams);
-	nsettings = append_items(&data, settings, nosettings);
+	nsettings = query ? append_settings_except(&data, settings, nosettings, "kyber.expires_at") : append_items(&data, settings, nosettings);
+	/*
+	 * The deadline, from its settings or else the session's, as one setting the worker takes off the query (expiry_of): an instant in microseconds, so that one deadline is one value however it was written. None, or 'infinity', sends none.
+	 */
+	if (query)
+	{
+		char	   *named = setting_named(settings, nosettings, "kyber.expires_at");
+		TimestampTz at = parse_expires_at(named != NULL ? named : kyber_expires_at);
+
+		if (at != DT_NOEND)
+		{
+			char		us[32];
+
+			snprintf(us, sizeof(us), INT64_FORMAT, (int64) at);
+			appendStringInfoChar(&data, 'v');
+			appendBinaryStringInfo(&data, "kyber.expires_at", sizeof("kyber.expires_at"));
+			appendStringInfoChar(&data, 'v');
+			appendBinaryStringInfo(&data, us, strlen(us) + 1);
+			nsettings += 2;
+		}
+	}
 	/*
 	 * The session's kyber.throttle, where its settings do not name it, as kyber.deliver_together below: in milliseconds, so that one throttle is one key however it came. One its settings name is checked here.
 	 */
@@ -2727,6 +2818,7 @@ typedef struct Sub
 	TimestampTz warned[2];		/* when it was last warned of each kind (WarningKind) */
 	Oid			owner;			/* the role that subscribed, which reads its results */
 	bool		fresh;			/* has no result yet: the next run sends it the whole one */
+	bool		expires;		/* has a deadline, kyber.expires_at: it is in `expiries` */
 } Sub;
 
 StaticAssertDecl(sizeof(Sub) <= 64, "a subscription fits the allocator's chunk of 64 bytes");
@@ -2772,6 +2864,19 @@ typedef struct KeyEntry
 
 static MemoryContext worker_cxt = NULL;
 static HTAB *subs = NULL;
+
+/*
+ * A subscription's deadline (kyber.expires_at), by its id, and in a heap whose top is the soonest. Only a subscription with one has an entry, so the rest pay a flag; dynahash never moves an entry, so the heap links them where they are.
+ */
+typedef struct Expiry
+{
+	int64		id;
+	pairingheap_node node;
+	TimestampTz at;
+} Expiry;
+
+static HTAB *expiries = NULL;
+static pairingheap *expiry_heap = NULL;
 static HTAB *queries = NULL;
 static HTAB *keys = NULL;
 /*
@@ -5220,6 +5325,137 @@ static void ring_pending_list(LiveQuery *q);
 static void ring_pending_unlist(LiveQuery *q);
 #endif
 
+static void deliver_error(List *to, const char *message, int code);
+static void wake_clients(void);
+static void drop_sub(Sub *s);
+
+/* The heap's order: the soonest deadline on top. */
+static int
+expiry_compare(const pairingheap_node *a, const pairingheap_node *b, void *arg)
+{
+	TimestampTz x = pairingheap_const_container(Expiry, node, a)->at;
+	TimestampTz y = pairingheap_const_container(Expiry, node, b)->at;
+
+	return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* A subscription's deadline, kept until it passes or the subscription goes. */
+static void
+expiry_keep(Sub *s, TimestampTz at)
+{
+	Expiry	   *e = hash_search(expiries, &s->id, HASH_ENTER, NULL);
+
+	e->at = at;
+	pairingheap_add(expiry_heap, &e->node);
+	s->expires = true;
+}
+
+/* A subscription that goes takes its deadline with it. */
+static void
+expiry_forget(Sub *s)
+{
+	Expiry	   *e;
+
+	if (!s->expires)
+		return;
+	e = hash_search(expiries, &s->id, HASH_FIND, NULL);
+	if (e)
+	{
+		pairingheap_remove(expiry_heap, &e->node);
+		hash_search(expiries, &s->id, HASH_REMOVE, NULL);
+	}
+	s->expires = false;
+}
+
+/* The soonest deadline, 0 for none: the worker's wait ends then. */
+static TimestampTz
+expiry_next(void)
+{
+	return pairingheap_is_empty(expiry_heap) ? 0 : pairingheap_container(Expiry, node, pairingheap_first(expiry_heap))->at;
+}
+
+/* Why a subscription ended at its deadline: the deadline, as ISO 8601 in UTC, whatever the worker's TimeZone. */
+static char *
+expiry_message(TimestampTz at)
+{
+	struct pg_tm tm;
+	fsec_t		fsec;
+	char		when[MAXDATELEN + 1];
+
+	if (TIMESTAMP_NOT_FINITE(at) || timestamp2tm(at, NULL, &tm, &fsec, NULL, NULL) != 0)
+		strlcpy(when, "-infinity", sizeof(when));
+	else
+	{
+		EncodeDateTime(&tm, fsec, false, 0, NULL, USE_XSD_DATES, when);
+		strlcat(when, "Z", sizeof(when));
+	}
+	return psprintf("the live query's subscription expired at %s (kyber.expires_at)", when);
+}
+
+/* The deadline the worker took off a subscription's settings (request), and the settings without it; DT_NOEND for none. */
+static TimestampTz
+expiry_of(int *nsettings, char **settings)
+{
+	TimestampTz at = DT_NOEND;
+	int			kept = 0;
+	int			i;
+
+	for (i = 0; i < *nsettings; i++)
+	{
+		if (i % 2 == 0 && i + 1 < *nsettings && settings[i] && pg_strcasecmp(settings[i], "kyber.expires_at") == 0)
+		{
+			/* Written by request as microseconds: anything else would be no backend's, and expires at once rather than never. */
+			char	   *end = NULL;
+			int64		us = settings[i + 1] ? (int64) strtoll(settings[i + 1], &end, 10) : 0;
+
+			at = end != NULL && end != settings[i + 1] && *end == '\0' ? (TimestampTz) us : DT_NOBEGIN;
+			i++;
+			continue;
+		}
+		settings[kept++] = settings[i];
+	}
+	*nsettings = kept;
+	return at;
+}
+
+/*
+ * Ends every subscription whose deadline has come: a last body, the error its client ends it with, then nothing. Before each batch, so that no run starts for one past its deadline.
+ */
+static void
+expire_due(TimestampTz now)
+{
+	bool		any = false;
+
+	while (!pairingheap_is_empty(expiry_heap))
+	{
+		Expiry	   *e = pairingheap_container(Expiry, node, pairingheap_first(expiry_heap));
+		int64		id = e->id;
+		TimestampTz at = e->at;
+		Sub		   *s;
+
+		if (at > now)
+			break;
+		(void) pairingheap_remove_first(expiry_heap);
+		hash_search(expiries, &id, HASH_REMOVE, NULL);
+		s = get_sub(id);
+		if (s == NULL)
+			continue;
+		{
+			List	   *to = list_make1(s);
+			char	   *message = expiry_message(at);
+
+			s->expires = false;
+			deliver_error(to, message, ERRCODE_KYBER_EXPIRED);
+			list_free(to);
+			pfree(message);
+		}
+		drop_sub(s);
+		any = true;
+	}
+	if (any)
+		wake_clients();
+}
+
 /* A query and every subscription on it. */
 static void
 drop_query(LiveQuery *q)
@@ -5232,6 +5468,7 @@ drop_query(LiveQuery *q)
 	{
 		Sub		   *s = lfirst(lc);
 
+		expiry_forget(s);
 		hash_search(subs, &s->id, HASH_REMOVE, NULL);
 		pfree(s);
 	}
@@ -5275,6 +5512,7 @@ drop_sub(Sub *s)
 {
 	LiveQuery	   *q = s->query;
 
+	expiry_forget(s);
 	hash_search(subs, &s->id, HASH_REMOVE, NULL);
 	q->members = list_delete_ptr(q->members, s);
 	pfree(s);
@@ -7482,6 +7720,8 @@ read_requests(void)
 			LiveQuery  *q;
 			Sub		   *s;
 			int			n;
+			int			nsettings;
+			TimestampTz expires;
 
 			at += strlen(at) + 1;
 			for (n = 0; n < r->nparams + r->nsettings; n++)
@@ -7494,8 +7734,24 @@ read_requests(void)
 					at += strlen(at) + 1;
 				}
 			}
+			nsettings = r->nsettings;
+			expires = expiry_of(&nsettings, settings);
+
+			/* Asked for past its deadline, as a client subscribing again after a restart or a lost lease is: it ends as it would have. */
+			if (expires != DT_NOEND && expires <= now)
 			{
-				const char *why = zone_refusal(r->nsettings, settings);
+				s = palloc0(sizeof(Sub));
+				s->id = r->id;
+				s->channel = r->channel;
+				s->owner = r->owner;
+				s->lease = kyber_channel_lease(r->channel, r->owner);
+				deliver_error(list_make1(s), expiry_message(expires), ERRCODE_KYBER_EXPIRED);
+				wake_clients();
+				free_request(my_db, r);
+				continue;
+			}
+			{
+				const char *why = zone_refusal(nsettings, settings);
 
 				if (why != NULL)
 				{
@@ -7510,7 +7766,7 @@ read_requests(void)
 					continue;
 				}
 			}
-			q = find_query(r->role, r->max_rows, r->max_bytes, r->rerun_timeout, r->rerun_share, query, r->nparams, params, r->nsettings, settings);
+			q = find_query(r->role, r->max_rows, r->max_bytes, r->rerun_timeout, r->rerun_share, query, r->nparams, params, nsettings, settings);
 			s = MemoryContextAllocZero(worker_cxt, sizeof(Sub));
 			s->id = r->id;
 			s->channel = r->channel;
@@ -7526,6 +7782,8 @@ read_requests(void)
 			q->throttle_fresh = q->throttle_ms > 0;
 			mark_dirty(q);
 			((SubEntry *) hash_search(subs, &r->id, HASH_ENTER, NULL))->sub = s;
+			if (expires != DT_NOEND)
+				expiry_keep(s, expires);
 			budget_charge(q);
 		}
 		free_request(my_db, r);
@@ -12480,6 +12738,15 @@ name_late(void)
 /* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
 static TimestampTz next_due = 0;
 
+/* When the worker's wait ends by itself: the soonest a query put off is due, or a subscription's deadline comes (expiry_next); 0 for neither. */
+static TimestampTz
+wake_due(void)
+{
+	TimestampTz expiry = expiry_next();
+
+	return next_due == 0 ? expiry : expiry == 0 ? next_due : Min(next_due, expiry);
+}
+
 /* The timer that ends the worker's wait at next_due (wait_latch); MAX_TIMEOUTS before it is registered. */
 static TimeoutId due_timeout = MAX_TIMEOUTS;
 
@@ -12908,6 +13175,7 @@ deliver_error(List *to, const char *message, int code)
 	foreach(lc, to)
 		(void) deliver(lfirst(lc), body.data, NULL, false, &one);
 	release_body(&one);
+	pfree(body.data);
 }
 
 typedef enum WarningKind
@@ -20105,6 +20373,14 @@ kyber_worker_main(Datum arg)
 	ctl.entrysize = sizeof(SubEntry);
 	ctl.hcxt = worker_cxt;
 	subs = hash_create("kyber worker subscriptions", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	ctl.entrysize = sizeof(Expiry);
+	expiries = hash_create("kyber worker subscription deadlines", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	{
+		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
+
+		expiry_heap = pairingheap_allocate(expiry_compare, NULL);
+		MemoryContextSwitchTo(old);
+	}
 	ctl.entrysize = sizeof(QueryEntry);
 	queries = hash_create("kyber worker queries", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	ctl.keysize = sizeof(uint64);
@@ -20263,6 +20539,7 @@ kyber_worker_main(Datum arg)
 		/* Between batches, before it reads requests it would have to refuse. */
 		recycle_if_due();
 		requests = read_requests();
+		expire_due(GetCurrentTimestamp());
 		sweep_catalog_changes(decoded);
 		{
 			double		before_cpu = scrubbing ? worker_cpu_us() : 0;
@@ -20339,8 +20616,8 @@ kyber_worker_main(Datum arg)
 		{
 			long		wait = IDLE_WAIT_MS;
 
-			if (next_due != 0)
-				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			if (wake_due() != 0)
+				wait = Min(wait, Max((wake_due() - GetCurrentTimestamp() + 999) / 1000, 1));
 			/* A frame waits for its commit's flush, which may be the WAL writer's, and which wakes nothing here. */
 			if (ring_held > 0)
 				wait = Min(wait, POLL_WAIT_MS);
@@ -20358,7 +20635,7 @@ kyber_worker_main(Datum arg)
 				ConditionVariableCancelSleep();
 				continue;
 			}
-			wait_latch(wait, next_due);
+			wait_latch(wait, wake_due());
 			ResetLatch(MyLatch);
 			ConditionVariableCancelSleep();
 			continue;
@@ -20383,8 +20660,8 @@ kyber_worker_main(Datum arg)
 				wait = POLL_WAIT_MS;
 #endif
 			/* A query put off runs when its time comes, though no commit wakes the worker. */
-			if (next_due != 0)
-				wait = Min(wait, Max((next_due - GetCurrentTimestamp() + 999) / 1000, 1));
+			if (wake_due() != 0)
+				wait = Min(wait, Max((wake_due() - GetCurrentTimestamp() + 999) / 1000, 1));
 			/*
 			 * A flush comes before its commit is visible, and no commit callback says when it is: a
 			 * query still dirty looks again soon, for as long as a synchronous standby does not answer.
@@ -20406,7 +20683,7 @@ kyber_worker_main(Datum arg)
 			}
 			else
 				finishing_ms = 1;
-			wait_latch(wait, next_due);
+			wait_latch(wait, wake_due());
 		}
 		ResetLatch(MyLatch);
 #if PG_VERSION_NUM >= 160000

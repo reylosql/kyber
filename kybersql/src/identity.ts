@@ -1,5 +1,6 @@
 // Identities (`as()`), and putting a session back after one.
 import { type As, as as identityAs, control, type PgHandle, SESSION_RESET } from "./client.ts";
+import { expiresAtOf } from "./live.ts";
 
 /**
  * Whom statements run as: a role the client's own may `SET ROLE` to, and settings for it
@@ -8,6 +9,12 @@ import { type As, as as identityAs, control, type PgHandle, SESSION_RESET } from
 export interface Identity {
   role?: string;
   settings?: Record<string, string>;
+  /**
+   * When the session this identity stands for ends: every live query made as it ends then, as the
+   * earlier of this and its own `expiresAt` (`LiveQueryOptions.expiresAt`). Other queries are not
+   * affected.
+   */
+  expiresAt?: Date;
 }
 
 /**
@@ -22,9 +29,10 @@ const DECODING = new Set(["datestyle", "intervalstyle", "extra_float_digits", "c
 /** An identity as set_config's names and values, refused where it is not one; undefined where it sets nothing. */
 export function identityOf(identity: unknown): As | undefined {
   if (identity === null || typeof identity !== "object") throw new TypeError("as() takes an identity: { role, settings }");
-  const { role, settings, ...rest } = identity as Identity;
+  const { role, settings, expiresAt, ...rest } = identity as Identity;
   const extra = Object.keys(rest);
-  if (extra.length) throw new TypeError(`An identity has a role and settings, not ${extra.join(", ")}`);
+  if (extra.length) throw new TypeError(`An identity has a role, settings and expiresAt, not ${extra.join(", ")}`);
+  if (expiresAt !== undefined) expiresAtOf(expiresAt);
   if (role !== undefined && (typeof role !== "string" || role === "")) throw new TypeError("An identity's role is a role's name");
   const names: string[] = [];
   const values: string[] = [];
