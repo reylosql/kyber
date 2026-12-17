@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, restartWorker, sameAsRun } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, restartWorker, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -683,7 +683,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     describe("code a type runs for its values keeps every query's run to itself", () => {
       type Typed = { id: number; owner: number; seen: string | null };
       // Each leaves the identity it ran as in app.seen, as leaves_a_mark does above, in an expression no plan of the executor's runs: only a rollback undoes it.
-      const marks = "ignored := set_config('app.seen', current_setting('app.user'), false);";
+      const marks = "ignored := set_config('app.seen', coalesce(current_setting('app.user', true), ''), false);";
       const watchTyped = (t: TestContext, text: string, users = [0, 1, 2]) =>
         Promise.all(users.map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Typed>(text, [], { key: (r) => r.id }))).then((lives) => closing(t, lives));
       const write = (table: string) => `update ${table} set n = n + 1 where id <= 12`;
@@ -808,6 +808,112 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           await sql.query("drop cast (f_kind as json)");
           await sql.query("drop function f_kind_json(f_kind)");
         }
+      });
+
+      test("a row filled from JSON makes a value of a type that only a column names", async (t) => {
+        // A record built in place keeps its column's domain, and jsonb_populate_record_valid returns a boolean: no node's own type is the domain's.
+        const texts = [`select id, owner, current_setting('app.seen', true) as seen, jsonb_populate_record(row(label), '{"f1": "y"}') is not null as ok from typed order by id`];
+        const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int as version")) as [{ version: number }];
+        if (version >= 170000) texts.push(`select id, owner, current_setting('app.seen', true) as seen, jsonb_populate_record_valid(typed, '{"label": "y"}') as ok from typed order by id`);
+        for (const text of texts) {
+          const lives = await watchTyped(t, text);
+          await warm(lives, write("typed"));
+          await alone(lives, "typed", text);
+          await Promise.all(lives.map((l) => l.close()));
+        }
+      });
+
+      test("a type's input called as a function, for a type its argument names", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, record_in('(y,1)', 'f_comp'::regtype, -1) is not null as ok from typed order by id");
+        await warm(lives, write("typed"));
+        await alone(lives, "typed", "record_in");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a domain is found however deep a type holds it", async (t) => {
+        await sql.query("create type f_outer as (c f_comp, k int)");
+        await sql.query("create type f_list as (vs f_marked[], k int)");
+        await sql.query("create domain f_num as int check (f_marks(value::text))");
+        await sql.query("create type f_nums as range (subtype = f_num, multirange_type_name = f_numm)");
+        await sql.query("create type f_ranged as (r f_nums, k int)");
+        await sql.query("create type f_multi as (m f_numm, k int)");
+        await sql.query("create domain f_checked as f_pair check (f_marks(((value).a)::text))");
+        t.after(async () => {
+          await sql.query("drop domain f_checked");
+          await sql.query("drop type f_outer, f_list, f_ranged, f_multi");
+          await sql.query("drop type f_nums");
+          await sql.query("drop domain f_num");
+        });
+        const filled = (type: string, json: string, field: string) => `select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::${type}, '${json}')).${field} as n from typed order by id`;
+        const texts: [string, string][] = [
+          ["a composite's composite", filled("f_outer", '{"c": {"v": "y", "n": 1}, "k": 1}', "k")],
+          ["an array", filled("f_list", '{"vs": ["y"], "k": 1}', "k")],
+          ["a range's subtype", filled("f_ranged", '{"r": "[1,3)", "k": 1}', "k")],
+          ["a multirange", filled("f_multi", '{"m": "{[1,3)}", "k": 1}', "k")],
+          ["a domain of a composite", filled("f_checked", '{"a": 1, "b": 2}', "a")],
+          // The subquery reads the mark for a row before the function fills that row's columns.
+          ["a FROM item's column list", "select t.id, t.owner, t.seen, x.n from (select id, owner, data, current_setting('app.seen', true) as seen from typed offset 0) t, jsonb_to_record(t.data) as x(v f_marked, n int) order by t.id"],
+        ];
+        for (const [what, text] of texts) {
+          const lives = await watchTyped(t, text);
+          await warm(lives, write("typed"));
+          await alone(lives, "typed", what);
+          await Promise.all(lives.map((l) => l.close()));
+        }
+      });
+
+      test("a range's canonical function whose body its owner replaced", async (t) => {
+        // Made from one of Postgres's own, as a superuser makes a discrete range's, and then given a body in a language any role can write.
+        await sql.query("create type f_disc");
+        await sql.query("create function f_disc_canon(f_disc) returns f_disc immutable strict language internal as 'int4range_canonical'");
+        await sql.query("create type f_disc as range (subtype = int4, canonical = f_disc_canon)");
+        t.after(async () => {
+          await sql.query("drop table if exists ranged");
+          await sql.query("drop type f_disc cascade");
+        });
+        await marked("ranged", "disc f_disc");
+        await sql.query("update ranged set disc = f_disc(id, id + 5)");
+        await sql.query("analyze ranged");
+        await sql.query(`create or replace function f_disc_canon(f_disc) returns f_disc immutable strict language plpgsql as $$ declare ignored text; begin ${marks} return $1; end $$`);
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, isempty(disc * disc) as e from ranged order by id");
+        await warm(lives, write("ranged"));
+        await alone(lives, "ranged", "a canonical function");
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a literal the parser checked and the planner folded away gives each identity a plan of its own", async (t) => {
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen from typed where ('(y,1)'::f_comp).n = 1 order by id");
+        await warm(lives, write("typed"));
+        for (let round = 0; round < 3; round++) {
+          // A message that names no table of the statement's: the worker empties its caches, and the plan cache parses the statement again in the turn of whichever query runs first.
+          await sql.query("analyze rows_f");
+          await alone(lives, "typed", "a folded literal");
+        }
+        await Promise.all(lives.map((l) => l.close()));
+      });
+
+      test("a sub-select hashed on a domain's column shares a run: its values are only handed on", async (t) => {
+        await sql.query("create domain f_room as int");
+        await sql.query("create table f_members (usr int not null, room f_room not null, primary key (usr, room)) with (autovacuum_enabled = false)");
+        await sql.query("insert into f_members select u, r from generate_series(0, 2) u, generate_series(1, 6) r where (u + r) % 2 = 0");
+        await sql.query("create table f_posts (id int primary key, room f_room not null, n int not null default 0) with (autovacuum_enabled = false)");
+        await sql.query("insert into f_posts (id, room) select g, g % 6 + 1 from generate_series(1, 60) g");
+        await sql.query("grant select on f_members, f_posts to family_user");
+        await sql.query("alter table f_posts enable row level security");
+        await sql.query("create policy rooms on f_posts using (room in (select m.room from f_members m where m.usr = current_setting('app.user')::int))");
+        await sql.query("analyze f_members");
+        await sql.query("analyze f_posts");
+        t.after(async () => {
+          await sql.query("drop table f_posts, f_members");
+          await sql.query("drop domain f_room");
+        });
+        const text = "select id, room, n from f_posts order by id";
+        const lives = closing(t, await Promise.all([0, 1, 2].map((u) => sql.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<{ id: number; room: number; n: number }>(text, [], { key: (r) => r.id }))));
+        const posted = "update f_posts set n = n + 1 where id <= 12";
+        await warm(lives, posted);
+        await asFamily(lives, posted);
+        lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => (u + r.room) % 2 === 0), JSON.stringify(l.data)));
+        await Promise.all(lives.map((l) => l.close()));
       });
     });
 
@@ -1006,3 +1112,98 @@ describe("queries that differ by parameters or identity", { skip }, () => {
     });
   });
 });
+
+faultsTest("a type given code under a batch that has its snapshot keeps that batch's queries to themselves", { skip, timeout: 240_000 }, async () => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_family_late";
+  type Late = { id: number; owner: number; seen: string | null };
+  try {
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // Each batch stops once it has its snapshot. DDL committed then is one the snapshot does not show, so the batch does not wait for decoding to reach it: its first run takes the message in, after its queries were grouped, and the plan cache keeps the plan they share through it, since no plan depends on a cast or on a composite type's attributes.
+    for (const setting of ["kyber.catch_up_pause = 1000", "kyber.delta_path = off", "kyber.rerun_max_share = 100"]) await admin.query(`alter database ${name} set ${setting}`);
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
+    try {
+      const slow = ((await admin.query<{ debug_assertions: string }>("show debug_assertions")) as [{ debug_assertions: string }])[0].debug_assertions === "on";
+      const marks = "ignored := set_config('app.seen', coalesce(current_setting('app.user', true), ''), false);";
+      await db.query("create extension kyber");
+      await db.query("do $$ begin if not exists (select from pg_roles where rolname = 'family_user') then create role family_user nologin; end if; end $$");
+      await db.query("create type late_kind as enum ('a', 'b')");
+      await db.query("create type late_box as (n int)");
+      await db.query(`create function late_kind_json(late_kind) returns json stable language plpgsql as $$
+        declare seen text := current_setting('app.seen', true); ignored text;
+        begin ${marks} return to_json(coalesce(seen, '')); end $$`);
+      await db.query(`create function late_marks(text) returns boolean stable language plpgsql as $$ declare ignored text; begin ${marks} return true; end $$`);
+      await db.query("create domain late_marked as text check (late_marks(value))");
+      await db.query(`create table late (id int primary key, owner int not null, n int not null default 0, kind late_kind not null default 'a', data jsonb not null default '{"n": 1, "v": "y"}') with (autovacuum_enabled = false)`);
+      await db.query("create index on late (owner)");
+      await db.query("insert into late (id, owner) select g, g % 3 from generate_series(1, 30) g");
+      await db.query("grant select on late to family_user");
+      await db.query("alter table late enable row level security");
+      await db.query("create policy mine on late using (owner = current_setting('app.user')::int)");
+      await db.query("analyze late");
+      const families = async () => (JSON.parse(((await db.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { families: number }).families;
+      const write = "update late set n = n + 1 where id <= 12";
+      /** The worker's stop after a batch's snapshot it is in, counted from its start, or 0. */
+      const stop = async () => {
+        const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
+        return Number(/^kyber\.catch_up_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+      };
+      /** Until the worker is in no such stop, or in one, which it returns. */
+      const stopped = async (wanted: boolean) => {
+        for (let i = 0; i < 3000; i++) {
+          const n = await stop();
+          if ((n > 0) === wanted) return n;
+          await sleep(5);
+        }
+        return assert.fail(wanted ? "the worker never stopped after a batch's snapshot" : "the worker never left its stop");
+      };
+      const cases: [string, string, string, string][] = [
+        ["a cast to json", "select id, owner, to_json(kind) #>> '{}' as seen from late order by id", "create cast (late_kind as json) with function late_kind_json(late_kind)", "drop cast (late_kind as json)"],
+        ["an attribute of a domain", "select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::late_box, data)).n as n from late order by id", "alter type late_box add attribute v late_marked", "alter type late_box drop attribute v"],
+      ];
+      for (const [what, text, ddl, undo] of cases) {
+        const lives = await Promise.all([0, 1, 2].map((u) => db.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Late>(text, [], { key: (r) => r.id })));
+        try {
+          // The plan cache's generic plan, and a family on it: the type runs none of the database's code yet.
+          let shared = slow;
+          for (let i = 0; i < 16 && !shared; i++) {
+            const before = await families();
+            await db.query(write);
+            await Promise.all(lives.map((l) => l.sync()));
+            shared = (await families()) > before;
+          }
+          assert.ok(shared, `${what}: no write ran its queries as a family`);
+          for (let attempt = 1; ; attempt++) {
+            // The stop that follows is of the batch that runs for this write: the worker was in none when it was made.
+            await stopped(false);
+            const before = await families();
+            await db.query(write);
+            const at = await stopped(true);
+            await db.query(ddl);
+            const within = (await stop()) === at;
+            await Promise.all(lives.map((l) => l.sync()));
+            if (within) {
+              // The count is what shows a family that ran on the plan's old answer: the rows it delivered are replaced, before the sync returns, by the runs the DDL's own sweep makes.
+              assert.equal((await families()) - before, 0, `${what}: its queries shared a run`);
+              lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => !r.seen || r.seen === String(u)), `${what}: ${JSON.stringify(l.data)}`));
+              break;
+            }
+            // The stop ended before the DDL committed, on a machine that slow: undone, and tried again.
+            assert.ok(attempt < 5, `${what}: no DDL committed within the worker's stop`);
+            await db.query(undo);
+            await Promise.all(lives.map((l) => l.sync()));
+          }
+        } finally {
+          await Promise.all(lives.map((l) => l.close()));
+        }
+      }
+    } finally {
+      await db.end();
+    }
+  } finally {
+    await dropWithWorker(admin, name);
+    await admin.end();
+  }
+});
+

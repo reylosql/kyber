@@ -4267,6 +4267,8 @@ static bool ring_types_bodies = false;
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
+	/* A composite type's attributes are a relation's, and no plan depends on it: whatever a cache forgot, a plan's verdict asks again. */
+	kyber_verdicts_moved();
 	/* Emptying the caches changes no catalog: what changed one came as its own message. */
 	if (emptying_caches)
 		return;
@@ -4291,6 +4293,8 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 	int			i;
 	uint64		name_key = watch_key(RELNAMENSP, hashvalue);
 
+	/* A cast, a function's language, a type: what a plan's verdict read and no plan depends on. */
+	kyber_verdicts_moved();
 	if (emptying_caches)
 		return;
 	/*
@@ -8451,7 +8455,7 @@ rows_noop(DestReceiver *self)
 }
 
 /*
- * Whether planning this statement could fold a function's result into the plan: a function of the database's own that says it is IMMUTABLE, which the planner calls once and replaces by what it returned. One that reads a setting makes a plan made for one identity answer for another (keep_types), and one whose body holds a table's row type leaves no plan that names it (kyber_capture_note_bodies). Nothing shows that the planner did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in.
+ * Whether planning this statement could fold a function's result into the plan: a function of the database's own that says it is IMMUTABLE, which the planner calls once and replaces by what it returned. One that reads a setting makes a plan made for one identity answer for another (keep_types), and one whose body holds a table's row type leaves no plan that names it (kyber_capture_note_bodies). Nothing shows that the planner did, so any such function reachable from the statement counts: in its rewritten form, so views and row-level security policies are in it, and through the bodies of SQL functions, which the planner inlines. An extension's function is taken at its word. A body that cannot be read counts too, and so does any on a standby, where a run may take no subtransaction to read one in. A literal of a type whose values run the database's code as they are made counts as well (`'(y,1)'::pair`, where an attribute is of a domain): the parser ran the check, the planner can fold the literal away and leave no node of its type (`('(y,1)'::pair).n`), and whichever query's turn parses the statement again runs the check again. With a plan to each identity, that turn is one of its own.
  */
 typedef struct FoldCheck
 {
@@ -8553,6 +8557,9 @@ fold_walker(Node *node, void *context)
 	if (node == NULL)
 		return false;
 	if (check_functions_in_node(node, function_folds, context))
+		return true;
+	/* A literal of a type whose values run the database's code as they are made (kyber_type_runs_own) ran it as the statement was parsed, and the planner may leave no node of its type. */
+	if (IsA(node, Const) && !((Const *) node)->constisnull && ((Const *) node)->consttype >= FirstNormalObjectId && kyber_type_runs_own(((Const *) node)->consttype))
 		return true;
 	if (IsA(node, Query))
 		return query_tree_walker((Query *) node, fold_walker, context, 0);
@@ -17165,8 +17172,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					}
 					/* 2. Secondary probe: find any driving rows that NOW join each changed secondary key. */
 					sstmt = kyber_sec_probe_stmt(k->delta, s, k->plan, q->nptypes);
-					/* Its executor is this query's alone, for this query's keys at this snapshot, so copies of a hashed sub-select in it keep nothing another query read (kyber_plan_probes_alone). */
-					if (!kyber_plan_keeps_session(sstmt) || !kyber_plan_probes_alone(sstmt))
+					if (!kyber_plan_shares_a_run(sstmt))
 					{
 						kyber_delta_sec_unprobeable(k->delta, s);
 						answered = false;
@@ -18581,7 +18587,7 @@ again:
 		}
 		ran_cheap = q->last_ms != 0;
 		/*
-		 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it leaves the session as it found it (kyber_plan_keeps_session), as a family's members do, and the next query after one that may not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
+		 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it shares a run (kyber_plan_shares_a_run), as a family's members do, and the next query after one that does not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
 		 */
 		if (runs > 0 && in_recovery && kyber_turn_tainted && !(delta_usable(q) && q->delta->outcome &&
 															   q->delta->outcome->snapshot_number == snapshot_number))
