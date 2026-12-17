@@ -15307,24 +15307,6 @@ force_rescan(PlanState *ps, void *context)
 	return false;
 }
 
-/*
- * Whether reading a parameter of this type runs nothing but the type's input function: a domain's check can call anything, and a composite's or range's fields can be of a domain.
- */
-static bool
-parameter_runs_no_check(Oid type)
-{
-	char		typtype;
-
-	if (type < FirstNormalObjectId)
-		return true;
-	typtype = get_typtype(type);
-	if (typtype == TYPTYPE_ENUM)
-		return true;
-	if (typtype != TYPTYPE_BASE)
-		return false;
-	return !OidIsValid(get_element_type(type)) || parameter_runs_no_check(get_element_type(type));
-}
-
 /* Whether the plan cache gives its generic plan to every run now, as choose_custom_plan says under this plan_cache_mode, whatever the values. */
 static bool
 generic_plan_chosen(CachedPlanSource *ps, int mode)
@@ -15410,8 +15392,9 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		cplan = verified && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
+		/* A parameter's value is read in its query's turn, by its type's input, and by whatever that runs. */
 		for (i = 0; i < first->nptypes && can_share; i++)
-			can_share = parameter_runs_no_check(first->ptypes[i]);
+			can_share = !kyber_type_runs_own(first->ptypes[i]);
 		if (!can_share)
 		{
 			if (verified)
@@ -16683,7 +16666,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		}
 		can_share = kyber_plan_shares_a_run(stmt);
 		for (i = 0; i < q->nptypes && can_share; i++)
-			can_share = parameter_runs_no_check(q->ptypes[i]);
+			can_share = !kyber_type_runs_own(q->ptypes[i]);
 		/* A plan that calls a function of the database's own, or a domain's check, a parameter's among them, serves q's keys alone, in this subtransaction of q's (on a standby, at this nest level of q's): the others probe in their own turns. */
 		alone = !can_share && kyber_plan_probes_alone(stmt);
 		if (!can_share && !alone)
@@ -17182,7 +17165,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					}
 					/* 2. Secondary probe: find any driving rows that NOW join each changed secondary key. */
 					sstmt = kyber_sec_probe_stmt(k->delta, s, k->plan, q->nptypes);
-					if (!kyber_plan_shares_a_run(sstmt))
+					/* Its executor is this query's alone, for this query's keys at this snapshot, so copies of a hashed sub-select in it keep nothing another query read (kyber_plan_probes_alone). */
+					if (!kyber_plan_keeps_session(sstmt) || !kyber_plan_probes_alone(sstmt))
 					{
 						kyber_delta_sec_unprobeable(k->delta, s);
 						answered = false;
@@ -18597,7 +18581,7 @@ again:
 		}
 		ran_cheap = q->last_ms != 0;
 		/*
-		 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it shares a run (kyber_plan_shares_a_run), as a family's members do, and the next query after one that does not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
+		 * On a standby only the end of a transaction undoes what a run left that the transaction scopes: a cursor a function opened, an advisory lock it took (a run's settings are undone at a nest level of its own). So a turn goes on while every plan run in it leaves the session as it found it (kyber_plan_keeps_session), as a family's members do, and the next query after one that may not takes a transaction of its own. The outcomes a probe group worked out stay on the snapshot they were worked out on.
 		 */
 		if (runs > 0 && in_recovery && kyber_turn_tainted && !(delta_usable(q) && q->delta->outcome &&
 															   q->delta->outcome->snapshot_number == snapshot_number))

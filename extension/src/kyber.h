@@ -180,8 +180,10 @@ extern void kyber_capture_note_bodies(void);
 extern bool kyber_capture_refused(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
+extern bool kyber_plan_keeps_session(struct PlannedStmt *stmt);
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
-/* On a standby's worker: whether an executor started in the turn's transaction ran a plan that does not share a run, so that the next query takes a transaction of its own. */
+extern bool kyber_type_runs_own(Oid type);
+/* On a standby's worker: whether an executor started in the turn's transaction ran a plan that may not leave the session as it found it (kyber_plan_keeps_session), so that the next query takes a transaction of its own. */
 extern bool kyber_turn_watch;
 extern bool kyber_turn_tainted;
 extern bool kyber_plan_probes_alone(struct PlannedStmt *stmt);

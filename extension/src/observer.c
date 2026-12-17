@@ -335,10 +335,10 @@ typedef struct PlanVerdict
 	int			nrelations;
 	int			len;
 	char	   *refusal;		/* NULL when it reads nothing that changes with no write */
-	bool		cannot_share;	/* see kyber_plan_shares_a_run */
 	bool		cannot_probe;	/* see kyber_plan_probes_alone */
+	bool		copies;			/* two expressions hash one sub-select: see kyber_plan_shares_a_run */
 	bool		calls_bodies;	/* it calls a function whose body no plan shows: see any_procedural_function */
-	bool		may_set;		/* it calls what could set a setting or the role under the run: see session_fixed */
+	bool		may_set;		/* it calls what could set a setting or the role under the run, or leave the session otherwise than it found it: see session_fixed and kyber_plan_keeps_session */
 	Bitmapset  *cast_params;	/* the parameters a cast reads as a date or a time at each run: see cast_reads */
 	Oid		   *types;			/* the types of the plan's values that are not Postgres's own: see made_type */
 	int			ntypes;
@@ -1210,7 +1210,7 @@ plain_type(Oid type)
 }
 
 /*
- * Whether a setting and the role are for the whole run what they are now: nothing the run calls could set one between two rows of a scan. A function of the database's own can: a SQL function's body by a SET, a procedural one's by an expression no executor sees. So can whatever runs one with no plan naming it: a domain's check, a function of a type that is not Postgres's own (its cast to json, its comparison under a sort), a type a FROM item's column list names, a query that one of Postgres's own functions runs (table_to_xml and its kind, none of them parallel safe), a type's input run by name (pg_input_is_valid), a custom scan. A statement's own plan is noted before any of its scans reads a filter, and every other plan of the run is one of those started. set_config itself is refused. What only a superuser can add is not counted: an operator class's support function over one of Postgres's own types.
+ * Whether a setting and the role are for the whole run what they are now: nothing the run calls could set one between two rows of a scan. A function of the database's own can: a SQL function's body by a SET, a procedural one's by an expression no executor sees. So can whatever runs one with no plan naming it: a domain's check, what a type runs for its values (type_code: its cast to json, a range's difference function, the check of a domain a composite holds), for the types of the plan's values and those a FROM item's column list names, a query that one of Postgres's own functions runs (table_to_xml and its kind, none of them parallel safe), a type's input run by name (pg_input_is_valid), a custom scan. A type that runs none leaves the session fixed: an enum, a composite of Postgres's own types, a domain's column only read. A statement's own plan is noted before any of its scans reads a filter, and every other plan of the run is one of those started. set_config itself is refused. What only a superuser can add is not counted: a base type's input, output and comparison, a range's canonical function, and an operator class's support function.
  */
 static bool
 session_fixed(void)
@@ -3000,9 +3000,10 @@ typedef struct PlanCalls
 	List	   *aggs;			/* each Aggref's aggregate */
 	List	   *wins;			/* each WindowFunc's function */
 	List	   *support;		/* the support functions of each aggregate, its final function among them, which no expression names */
-	List	   *types;			/* each type a node makes a value of, but for Postgres's own: see made_type */
+	List	   *types;			/* each type a node has a value of, but for Postgres's own: see made_type */
+	List	   *made;			/* those of them that are not only a column's, which hands on a value a write made: see type_code */
 	bool		clock;			/* CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIME and the like */
-	bool		domain;			/* a domain's check */
+	bool		domain;			/* a value coerced to a domain, which its check is run on: a domain a type holds is type_code's to find */
 	bool		pruning;		/* partitions pruned as the executor starts or runs */
 	bool		cte;
 	bool		function_scan;
@@ -3352,7 +3353,11 @@ calls_walker(Node *node, void *context)
 	/* Postgres's own types never change. */
 	type = made_type(node);
 	if (type >= FirstNormalObjectId)
+	{
 		c->types = list_append_unique_oid(c->types, type);
+		if (!IsA(node, Var))
+			c->made = list_append_unique_oid(c->made, type);
+	}
 	switch (nodeTag(node))
 	{
 		case T_Const:
@@ -3440,7 +3445,7 @@ walk_plans(List *plans, PlanCalls *c)
 }
 
 /*
- * The types a FROM item's column list names (`as x(k kind)`, XMLTABLE's COLUMNS). The executor makes a row of them, and what fills or reads that row runs their code, a domain's check with it, while no node of the plan makes a value of one: a reference to the row whole has the type record.
+ * The types a FROM item's column list names (`as x(k kind)`, XMLTABLE's COLUMNS). The executor makes a row of them, and what fills or reads that row runs their code (type_code), while no node of the plan makes a value of one: a reference to the row whole has the type record.
  */
 static void
 note_column_types(List *types, PlanCalls *c)
@@ -3448,16 +3453,11 @@ note_column_types(List *types, PlanCalls *c)
 	ListCell   *lc;
 
 	foreach(lc, types)
-	{
-		Oid			type = lfirst_oid(lc);
-		Oid			element = get_element_type(type);
-
-		if (type < FirstNormalObjectId)
-			continue;
-		c->types = list_append_unique_oid(c->types, type);
-		if (get_typtype(type) == TYPTYPE_DOMAIN || (OidIsValid(element) && get_typtype(element) == TYPTYPE_DOMAIN))
-			c->domain = true;
-	}
+		if (lfirst_oid(lc) >= FirstNormalObjectId)
+		{
+			c->types = list_append_unique_oid(c->types, lfirst_oid(lc));
+			c->made = list_append_unique_oid(c->made, lfirst_oid(lc));
+		}
 }
 
 /* The expressions run-time pruning compares partitions' bounds with. */
@@ -3677,6 +3677,7 @@ free_plan_calls(PlanCalls *c)
 	list_free(c->wins);
 	list_free(c->support);
 	list_free(c->types);
+	list_free(c->made);
 	list_free(c->hashed);
 	bms_free(c->cast_params);
 	if (c->cast_text)
@@ -3850,8 +3851,7 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
 
 		bool		named = strstr(text, tags[i].tag) != NULL;
 
-		/* A domain in a FROM item's column list is checked with no node of the plan to say so (note_column_types). */
-		if (tags[i].flag == 0 ? named && !walked : named != walked)
+		if (named != walked)
 			elog(WARNING, "kyber: the plan walk and the text disagree on %s in: %s", tags[i].tag, debug_query_string ? debug_query_string : "");
 	}
 	{
@@ -3868,11 +3868,208 @@ check_plan_walk(PlannedStmt *stmt, PlanCalls *c)
 }
 #endif
 
-/* Whether a plan calls a function or makes a value of a type that is not Postgres's own, checks a domain, or holds a node kyber does not know: what can run code of the database's own. */
+/*
+ * A type and every type a value of it holds: the type under a domain, an array's elements, a range's subtype, a multirange's range, a composite's attributes, and each of those in turn. `visit` is called once for each, the type itself first, with its row in pg_type, and the walk ends where it returns true, which this returns then. `seen` keeps the types looked into, across calls. A type below `floor` is neither visited nor looked into: under FirstNormalObjectId they are Postgres's own, which never change and hold none of the database's.
+ *
+ * Whatever is asked of what a type holds is asked through this one walk, so that no answer looks less deep than another: the relations a composite's attributes live in (type_relations), whether a value holds a date (holds_dates), and the code a type runs that no plan names (type_code).
+ */
+typedef bool (*TypeVisit) (Oid type, Form_pg_type row, void *arg);
+
 static bool
-calls_own(const PlanCalls *c)
+walk_type(Oid type, Oid floor, List **seen, TypeVisit visit, void *arg)
 {
-	return c->unknown != T_Invalid || c->domain || c->types != NIL || any_own_function(c->funcs) || any_own_function(c->opfuncs) || any_own_function(c->aggs) || any_own_function(c->wins) ||
+	HeapTuple	tp;
+	Form_pg_type t;
+	char		kind;
+	Oid			element;
+	Oid			base;
+	bool		stop;
+
+	if (type < floor || list_member_oid(*seen, type))
+		return false;
+	check_stack_depth();
+	*seen = lappend_oid(*seen, type);
+	tp = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+	/* A type dropped under a plan that still names it: the run says so, or never reads it. */
+	if (!HeapTupleIsValid(tp))
+		return false;
+	t = (Form_pg_type) GETSTRUCT(tp);
+	kind = t->typtype;
+	element = t->typelem;
+	base = t->typbasetype;
+	stop = visit(type, t, arg);
+	ReleaseSysCache(tp);
+	if (stop)
+		return true;
+	switch (kind)
+	{
+		case TYPTYPE_COMPOSITE:
+			{
+				TupleDesc	desc = lookup_rowtype_tupdesc_noerror(type, -1, true);
+				Oid		   *attributes;
+				int			n = 0;
+				int			i;
+
+				if (desc == NULL)
+					return false;
+				/* Copied, so that no descriptor is held while the attributes' own are read. */
+				attributes = palloc(sizeof(Oid) * Max(desc->natts, 1));
+				for (i = 0; i < desc->natts; i++)
+					if (!TupleDescAttr(desc, i)->attisdropped)
+						attributes[n++] = TupleDescAttr(desc, i)->atttypid;
+				ReleaseTupleDesc(desc);
+				for (i = 0; i < n && !stop; i++)
+					stop = walk_type(attributes[i], floor, seen, visit, arg);
+				pfree(attributes);
+				return stop;
+			}
+		case TYPTYPE_DOMAIN:
+			return walk_type(base, floor, seen, visit, arg);
+		case TYPTYPE_RANGE:
+			return walk_type(get_range_subtype(type), floor, seen, visit, arg);
+		case TYPTYPE_MULTIRANGE:
+			return walk_type(get_multirange_range(type), floor, seen, visit, arg);
+		default:
+			return OidIsValid(element) && walk_type(element, floor, seen, visit, arg);
+	}
+}
+
+typedef struct TypeRelations
+{
+	List	  **rels;
+	int			max;
+} TypeRelations;
+
+static bool
+type_relations_visit(Oid type, Form_pg_type row, void *arg)
+{
+	TypeRelations *r = arg;
+
+	if (row->typtype == TYPTYPE_COMPOSITE && OidIsValid(row->typrelid))
+		*r->rels = list_append_unique_oid(*r->rels, row->typrelid);
+	return list_length(*r->rels) > r->max;
+}
+
+/*
+ * The relations that hold the attributes of every composite type a value of this type has in it (walk_type). ALTER TYPE writes a composite type's attributes there as ALTER TABLE writes a table's columns, and a table's row type is the table. No plan depends on such a relation and no row is written to it, so its invalidation alone says that a value changed its shape, or an attribute its name. `seen` keeps the types looked into, and the search ends once it has found more than `max`.
+ */
+static void
+type_relations(Oid type, List **seen, List **rels, int max)
+{
+	TypeRelations r = {rels, max};
+
+	if (list_length(*rels) <= max)
+		(void) walk_type(type, FirstNormalObjectId, seen, type_relations_visit, &r);
+}
+
+static bool
+holds_dates_visit(Oid type, Form_pg_type row, void *arg)
+{
+	switch (type)
+	{
+		case DATEOID:
+		case TIMEOID:
+		case TIMETZOID:
+		case TIMESTAMPOID:
+		case TIMESTAMPTZOID:
+			return true;
+	}
+	return false;
+}
+
+/* Whether a value of this type is, or holds, a date or a time (walk_type): its input reads the words has_clock_word knows. Postgres's own types hold them too, a range of dates among them. */
+static bool
+holds_dates(Oid type)
+{
+	List	   *seen = NIL;
+	bool		holds = walk_type(type, InvalidOid, &seen, holds_dates_visit, NULL);
+
+	list_free(seen);
+	return holds;
+}
+
+/*
+ * The code of the database's own that a value's type runs with no node of a plan to name it, which any role can give a type it owns. A domain's check runs when a value is made: by the type's input (a cast through text, record_in for a composite that holds it, jsonb_populate_record, XMLTABLE's columns, a parameter as it is bound, a literal as the statement is parsed) and by whatever of Postgres's own returns one. A column's value was made by a write, and reading it checks nothing. A type's cast to json runs for a value however it came: to_json and its kind look it up for themselves. So does a range's difference function, which the planner calls to estimate a condition on a column of the range. A base type's own functions (its input and output, its comparison and hash) are not counted, nor a range's canonical function, nor an operator class's: only a superuser can make one, and they are taken to do what they are for.
+ */
+typedef struct TypeCode
+{
+	bool		made;			/* the types are of values being made, not only read */
+	bool		domain;			/* a domain is among them, whose check can call anything */
+	List	   *fns;			/* the functions they run */
+} TypeCode;
+
+static void
+type_code_fn(TypeCode *code, Oid fn)
+{
+	if (OidIsValid(fn))
+		code->fns = list_append_unique_oid(code->fns, fn);
+}
+
+static bool
+type_code_visit(Oid type, Form_pg_type row, void *arg)
+{
+	TypeCode   *code = arg;
+	Oid			cast;
+
+	if (row->typtype == TYPTYPE_DOMAIN)
+	{
+		/* Nothing under a domain adds to what its check can do. Read, it is its base type's value, and json.c looks there for a cast. */
+		if (code->made)
+			code->domain = true;
+		return code->made;
+	}
+	/* As json.c looks for it. An array's and a composite's it takes apart first, and theirs is asked for all the same: the answer can only be wider. */
+	if (find_coercion_pathway(JSONOID, type, COERCION_EXPLICIT, &cast) == COERCION_PATH_FUNC)
+		type_code_fn(code, cast);
+	if (row->typtype == TYPTYPE_RANGE)
+		type_code_fn(code, lookup_type_cache(type, TYPECACHE_RANGE_INFO)->rng_subdiff_finfo.fn_oid);
+	return false;
+}
+
+/* That code for every type in `types` and every type they hold (walk_type), added to `code`: for values being made where `made`, and for values only read where not. Postgres's own types run none of the database's. */
+static void
+type_code(List *types, bool made, TypeCode *code)
+{
+	List	   *seen = NIL;
+	ListCell   *lc;
+
+	code->made = made;
+	foreach(lc, types)
+		if (walk_type(lfirst_oid(lc), FirstNormalObjectId, &seen, type_code_visit, code))
+			break;
+	list_free(seen);
+}
+
+/* The code a plan's values run: of every type its nodes have a value of, and of those that are not a column's (PlanCalls). */
+static void
+plan_type_code(const PlanCalls *c, TypeCode *code)
+{
+	memset(code, 0, sizeof(TypeCode));
+	type_code(c->types, false, code);
+	type_code(c->made, true, code);
+}
+
+/* Whether making a value of this type runs code of the database's own (type_code): a parameter of such a type is made as it is bound, in the turn of the query that binds it. */
+bool
+kyber_type_runs_own(Oid type)
+{
+	List	   *types = list_make1_oid(type);
+	TypeCode	code;
+	bool		own;
+
+	memset(&code, 0, sizeof(TypeCode));
+	type_code(types, true, &code);
+	own = code.domain || any_own_function(code.fns);
+	list_free(code.fns);
+	list_free(types);
+	return own;
+}
+
+/* Whether a plan calls a function of the database's own, has a value whose type runs one (type_code), checks a domain, or holds a node kyber does not know: what can run code of the database's own. */
+static bool
+calls_own(const PlanCalls *c, const TypeCode *code)
+{
+	return c->unknown != T_Invalid || c->domain || code->domain || any_own_function(code->fns) || any_own_function(c->funcs) || any_own_function(c->opfuncs) || any_own_function(c->aggs) || any_own_function(c->wins) ||
 		any_own_function(c->support);
 }
 
@@ -3880,9 +4077,10 @@ calls_own(const PlanCalls *c)
  * Why a plan reads something no write changes, or NULL. Every expression of the plan counts, a SQL function's inlined body included, and an aggregate's support functions.
  */
 static char *
-plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *calls_bodies, bool *may_set, Bitmapset **cast_params, List **types)
+plan_refusal(PlannedStmt *stmt, bool *cannot_probe, bool *copies, bool *calls_bodies, bool *may_set, Bitmapset **cast_params, List **types)
 {
 	PlanCalls	c;
+	TypeCode	code;
 	char	   *why;
 
 	if (!clock_oids_ready)
@@ -3891,13 +4089,16 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_share, bool *cannot_probe, bool *ca
 #ifdef KYBER_CHECK_PLAN_WALK
 	check_plan_walk(stmt, &c);
 #endif
+	plan_type_code(&c, &code);
 	*cannot_probe = c.unknown != T_Invalid || any_unrepeatable_function(c.funcs) || any_unrepeatable_function(c.opfuncs) || any_unrepeatable_function(c.aggs) || any_unrepeatable_function(c.wins) ||
 		c.pruning || c.cte || c.function_scan || c.custom || c.gather || c.cast_params != NULL;
-	*cannot_share = *cannot_probe || any_own_function(c.funcs) || any_own_function(c.opfuncs) || any_own_function(c.aggs) || any_own_function(c.wins) || c.domain || c.hashed_twice;
-	/* A domain's check is an expression no plan holds, which can call anything. */
-	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain;
+	*copies = c.hashed_twice;
+	/* A domain's check is an expression no plan holds, which can call anything, and so is what a type runs for its values (type_code). */
+	*calls_bodies = any_procedural_function(c.funcs) || any_procedural_function(c.opfuncs) || any_procedural_function(c.support) || any_procedural_function(c.wins) || c.domain || code.domain || any_procedural_function(code.fns);
 	/* See session_fixed. pg_input_is_valid and its kind are among the unrepeatable. */
-	*may_set = calls_own(&c) || c.custom || any_unrepeatable_function(c.funcs) || any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) || any_unsafe_function(c.support);
+	*may_set = calls_own(&c, &code) || c.custom || any_unrepeatable_function(c.funcs) || any_unrepeatable_function(c.opfuncs) || any_unrepeatable_function(c.aggs) || any_unrepeatable_function(c.wins) ||
+		any_unsafe_function(c.funcs) || any_unsafe_function(c.opfuncs) || any_unsafe_function(c.aggs) || any_unsafe_function(c.wins) || any_unsafe_function(c.support);
+	list_free(code.fns);
 	*cast_params = bms_copy(c.cast_params);
 	*types = list_copy(c.types);
 	why = unobserved_call(c.funcs);
@@ -4088,13 +4289,13 @@ plan_verdict(PlannedStmt *stmt)
 	}
 	if (v == NULL)
 	{
-		bool		cannot_share;
 		bool		cannot_probe;
+		bool		copies;
 		bool		calls_bodies;
 		bool		may_set;
 		Bitmapset  *cast_params;
 		List	   *types;
-		char	   *why = plan_refusal(stmt, &cannot_share, &cannot_probe, &calls_bodies, &may_set, &cast_params, &types);
+		char	   *why = plan_refusal(stmt, &cannot_probe, &copies, &calls_bodies, &may_set, &cast_params, &types);
 		MemoryContextCallback *cb;
 		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
 		char	   *kept_why = why ? pstrdup(why) : NULL;
@@ -4122,8 +4323,8 @@ plan_verdict(PlannedStmt *stmt)
 		v->nrelations = list_length(stmt->relationOids);
 		v->len = stmt->stmt_len;
 		v->refusal = kept_why;
-		v->cannot_share = cannot_share;
 		v->cannot_probe = cannot_probe;
+		v->copies = copies;
 		v->calls_bodies = calls_bodies;
 		v->may_set = may_set;
 		v->cast_params = kept_params;
@@ -4175,43 +4376,6 @@ has_clock_word(const char *s)
 			if (strlen(words[i]) == n && pg_strncasecmp(s, words[i], n) == 0)
 				return true;
 		s += Max(n, 1);
-	}
-	return false;
-}
-
-/* Whether a value of this type is, or holds, a date or a time: its input reads the words above. */
-static bool
-holds_dates(Oid type)
-{
-	Oid			base = getBaseType(type);
-	Oid			element;
-
-	switch (base)
-	{
-		case DATEOID:
-		case TIMEOID:
-		case TIMETZOID:
-		case TIMESTAMPOID:
-		case TIMESTAMPTZOID:
-			return true;
-	}
-	element = get_element_type(base);
-	if (OidIsValid(element))
-		return holds_dates(element);
-	if (type_is_range(base))
-		return holds_dates(get_range_subtype(base));
-	if (type_is_multirange(base))
-		return holds_dates(get_range_subtype(get_multirange_range(base)));
-	if (base != RECORDOID && type_is_rowtype(base))
-	{
-		TupleDesc	desc = lookup_rowtype_tupdesc(base, -1);
-		bool		holds = false;
-		int			i;
-
-		for (i = 0; i < desc->natts && !holds; i++)
-			holds = !TupleDescAttr(desc, i)->attisdropped && holds_dates(TupleDescAttr(desc, i)->atttypid);
-		ReleaseTupleDesc(desc);
-		return holds;
 	}
 	return false;
 }
@@ -4456,12 +4620,21 @@ kyber_sql_body_clock_literal(const char *source)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile, after inlining, so a policy's own count too, and no domain's check, which can call anything. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start. Nor do they share a plan in which two expressions hash one sub-select, as the copies of a policy's `in (select …)` in each partition's scan do: each copy keeps a hash table of its own, the one plan under them says once that it is to run again, the first copy asked takes that, and the others would go on reading the last query's rows.
+ * Whether a run of this plan leaves the session as it found it, so that another identity's turn can follow with no rollback between them. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE): the plan calls only built-in functions that are not volatile and are parallel safe, after inlining, so a policy's own count too, and has no value whose type runs code of the database's own with no node to name it (type_code): a domain's check as a value is made, a composite's that holds one, a type's cast to json. It is session_fixed's question of a whole plan, and one answer serves both: what could set a setting between two rows of a scan could leave it set for the next query.
+ */
+bool
+kyber_plan_keeps_session(PlannedStmt *stmt)
+{
+	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->may_set;
+}
+
+/*
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. One query's turn must not reach the next's, across identities, so the plan leaves the session as it found it (kyber_plan_keeps_session). And its executor must serve a change of parameters (kyber_plan_probes_alone): the plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start. Nor do they share a plan in which two expressions hash one sub-select, as the copies of a policy's `in (select …)` in each partition's scan do: each copy keeps a hash table of its own, the one plan under them says once that it is to run again, the first copy asked takes that, and the others would go on reading the last query's rows.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)
 {
-	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_share;
+	return kyber_plan_keeps_session(stmt) && !plan_verdict(stmt)->cannot_probe && !plan_verdict(stmt)->copies;
 }
 
 /*
@@ -4471,76 +4644,6 @@ bool
 kyber_plan_probes_alone(PlannedStmt *stmt)
 {
 	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_probe;
-}
-
-/*
- * The relations that hold the attributes of every composite type a value of this type has in it: the type's own, the type of an array's elements, the one under a domain or a range, and each attribute's in turn. ALTER TYPE writes a composite type's attributes there as ALTER TABLE writes a table's columns, and a table's row type is the table. No plan depends on such a relation and no row is written to it, so its invalidation alone says that a value changed its shape, or an attribute its name. `seen` keeps the types looked into, and the search ends once it has found more than `max`.
- */
-static void
-type_relations(Oid type, List **seen, List **rels, int max)
-{
-	HeapTuple	tp;
-	Form_pg_type t;
-	char		kind;
-	Oid			relid;
-	Oid			element;
-	Oid			base;
-
-	/* Postgres's own types never change, and a row with no type of its own is made of values this is called for. */
-	if (type < FirstNormalObjectId || list_length(*rels) > max || list_member_oid(*seen, type))
-		return;
-	check_stack_depth();
-	*seen = lappend_oid(*seen, type);
-	tp = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
-	/* A type dropped under a plan that still names it: the run says so, or never reads it. */
-	if (!HeapTupleIsValid(tp))
-		return;
-	t = (Form_pg_type) GETSTRUCT(tp);
-	kind = t->typtype;
-	relid = t->typrelid;
-	element = t->typelem;
-	base = t->typbasetype;
-	ReleaseSysCache(tp);
-	switch (kind)
-	{
-		case TYPTYPE_COMPOSITE:
-			{
-				TupleDesc	desc;
-				Oid		   *attributes;
-				int			n = 0;
-				int			i;
-
-				if (!OidIsValid(relid))
-					return;
-				*rels = list_append_unique_oid(*rels, relid);
-				desc = lookup_rowtype_tupdesc_noerror(type, -1, true);
-				if (desc == NULL)
-					return;
-				/* Copied, so that no descriptor is held while the attributes' own are read. */
-				attributes = palloc(sizeof(Oid) * Max(desc->natts, 1));
-				for (i = 0; i < desc->natts; i++)
-					if (!TupleDescAttr(desc, i)->attisdropped)
-						attributes[n++] = TupleDescAttr(desc, i)->atttypid;
-				ReleaseTupleDesc(desc);
-				for (i = 0; i < n; i++)
-					type_relations(attributes[i], seen, rels, max);
-				pfree(attributes);
-			}
-			break;
-		case TYPTYPE_DOMAIN:
-			type_relations(base, seen, rels, max);
-			break;
-		case TYPTYPE_RANGE:
-			type_relations(get_range_subtype(type), seen, rels, max);
-			break;
-		case TYPTYPE_MULTIRANGE:
-			type_relations(get_multirange_range(type), seen, rels, max);
-			break;
-		default:
-			if (OidIsValid(element))
-				type_relations(element, seen, rels, max);
-			break;
-	}
 }
 
 /* Those relations for every type a plan's values have (made_type) and every type in `ptypes`, a statement's parameters: a value bound to one is read as its type is then, whether or not the plan kept it. */
@@ -4952,7 +5055,7 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		cap_widened = false;
 		set_config_option("max_parallel_workers_per_gather", "0", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, 0, false);
 	}
-	if (kyber_turn_watch && !kyber_turn_tainted && !kyber_plan_shares_a_run(queryDesc->plannedstmt))
+	if (kyber_turn_watch && !kyber_turn_tainted && !kyber_plan_keeps_session(queryDesc->plannedstmt))
 		kyber_turn_tainted = true;
 	if (!capturing || (eflags & EXEC_FLAG_EXPLAIN_ONLY))
 		return;
@@ -5023,12 +5126,15 @@ static bool
 plan_calls_own(PlannedStmt *stmt)
 {
 	PlanCalls	c;
+	TypeCode	code;
 	bool		own;
 
 	if (!clock_oids_ready)
 		load_clock_oids();
 	plan_calls(stmt, &c);
-	own = calls_own(&c);
+	plan_type_code(&c, &code);
+	own = calls_own(&c, &code);
+	list_free(code.fns);
 	free_plan_calls(&c);
 	return own;
 }

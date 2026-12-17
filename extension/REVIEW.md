@@ -454,6 +454,17 @@ The plugin and the worker's own code run as the worker, under the server's setti
   - Every function the plugin calls is `PROVOLATILE_IMMUTABLE` (`callable_term`), and the capture leaves a term on any other out of its range (`record_range`).
   - A new evaluation outside a rerun (a comparison, a sort, a cast) uses immutable functions only, or runs under the query's role and settings.
 
+### Code a value's type runs
+
+Postgres's own functions run a user's code for a value's type with no node of the plan to name it: a domain's check as a value is made, a type's cast to json, a range's difference function. One answer says whether a plan can run code of the database's own, and every rule that turns on it reads that answer: whether a setting is the run's own (`session_fixed`), whether another identity's turn can follow with no rollback (`kyber_plan_keeps_session`), and whether a table's shape reaches a body the run called (`calls_bodies`).
+
+- **Taught by:** each rule kept its own list of what could run such code, and the lists drifted. A type's code counted where a setting is read between two rows and not where identities share a run, so a composite's domain check under `jsonb_populate_record`, a composite column of XMLTABLE and an enum's cast under `to_json` each ran in a family, and what one identity's turn set reached the next's rows. A domain was looked for one level into a type, and a parameter's type by a third rule in the worker.
+- **Check:**
+  - A new way for a run to call code goes into the plan's walk (`PlanCalls`) or into `type_code`, never into one flag's own condition.
+  - Whatever is asked of what a type holds is asked through `walk_type`.
+  - A function of Postgres's own that finds code for a type by itself, as `to_json` finds a cast, adds that code to `type_code`.
+  - Code only a superuser can attach to a type (a base type's input and comparison, a range's canonical function, an operator class) is not counted. Code any role can attach is.
+
 ### Role changes
 
 Undo a role change in the reverse order of making it: restore the user and security context set for a rerun before setting the session user back.
