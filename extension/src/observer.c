@@ -1422,8 +1422,10 @@ filter_comparison(Term *t, Var *v, Oid opno, Oid coll, Node *rhs, bool list, con
 /*
  * `column in (select …)` where the executor hashed what the sub-select returned, as it does for a row-level security
  * policy on a table of members: the rows the scan returns have one of those values in the column. A change to what the
- * sub-select read reaches the query by what that read, and the run or the probe that follows records the values it has
- * then. The values are a list like any other a filter has, and past as many, the range is the wider one without.
+ * sub-select read reaches the query by what that read. A run that follows records the values it has then. On the delta
+ * path nothing records them until a run: the probe for the changed member's value (kyber_sec_probe_stmt) adds a range of
+ * that value with no list, beside the ranges that keep the last run's. The values are a list like any other a filter has,
+ * and past as many, the range is the wider one without.
  */
 static FilterSays
 filter_members(Term *t, SubPlan *sub, const FilterOf *of)
