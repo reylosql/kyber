@@ -463,10 +463,10 @@ Postgres's own functions run a user's code for a value's type with no node of th
   - A new way for a run to call code goes into the plan's walk (`PlanCalls`) or into `type_code`, never into one flag's own condition.
   - Whatever is asked of what a type holds is asked through `walk_type`.
   - A function of Postgres's own that finds code for a type by itself, as `to_json` finds a cast, adds that code to `type_code`.
-  - A function a type runs counts unless it is in C or internal. Who can attach one says less: PL/Tcl compiles a range's canonical function for any role, and a function's owner can replace a C body in PL/pgSQL.
+  - A function a type runs counts unless it is in C or internal. Who can attach one says less: PL/Tcl compiles a range's canonical function for any role, and a function's owner can replace a C body in PL/pgSQL. Of a type's operator classes only its defaults are asked. A class an index or `ORDER BY … USING` names is not counted, and a default class made only of functions its family already holds changes no verdict until the plan is made again, since `pg_opclass` has no callback here. Both take a superuser, which is the limit of the rule and not a reason the code is safe.
   - A value is made by every node but those that only hand one on (`hands_on`). A function of Postgres's own that makes a value of a type its result does not name, as `jsonb_populate_record_valid` and `record_in` do, goes into `note_makers`.
   - The parser makes a literal's value, and the planner can fold its node away: `statement_folds` gives each identity a plan of its own for one.
-  - A verdict read from the catalog holds only as of the invalidations taken in (`verdict_epoch`). The plan cache keeps a plan through a new cast, a composite type's new attribute and a function's new language, so the plan's lifetime is not the verdict's.
+  - A verdict read from the catalog holds only as of the invalidations taken in (`verdict_epoch`). The plan cache keeps a plan through a new cast, a send function given to a type and the new language of a function no node names, so the plan's lifetime is not the verdict's. Every message the worker hears moves it. Sorting a temporary table's messages from the rest was built and measured, and bought nothing.
 
 ### Role changes
 

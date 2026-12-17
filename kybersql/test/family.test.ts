@@ -769,6 +769,11 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await asFamily(lives, write("typed"));
         lives.forEach((l, u) => assert.deepEqual([...new Set(l.data.map((r) => r.owner))], [u]));
         await Promise.all(lives.map((l) => l.close()));
+        // A row filled from JSON, as the statements below that run alone fill one: its type holds no domain, so the family forms.
+        const filled = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::f_pair, data)).a as a from typed order by id");
+        await warm(filled, write("typed"));
+        await asFamily(filled, write("typed"));
+        await Promise.all(filled.map((l) => l.close()));
         // A parameter's value is made by record_in, which runs int4in and nothing else.
         const keyed = "select id from rows_f where owner = ($1::f_pair).a order by id";
         const pairs = closing(t, await Promise.all([31, 32].map((o) => sql.watch<{ id: number }>(keyed, [`(${o},0)`], { key: (r) => r.id }))));
@@ -808,6 +813,29 @@ describe("queries that differ by parameters or identity", { skip }, () => {
           await sql.query("drop cast (f_kind as json)");
           await sql.query("drop function f_kind_json(f_kind)");
         }
+      });
+
+      test("a type given a send function its owner wrote, after its queries shared a run: no plan depends on a type's row, and no sweep follows", async (t) => {
+        // A base type made of Postgres's own functions, as a superuser makes one.
+        await sql.query("create type f_code");
+        await sql.query("create function f_code_in(cstring) returns f_code immutable strict language internal as 'int4in'");
+        await sql.query("create function f_code_out(f_code) returns cstring immutable strict language internal as 'int4out'");
+        await sql.query("create type f_code (input = f_code_in, output = f_code_out, like = int4)");
+        await sql.query(`create function f_code_send(f_code) returns bytea stable strict language plpgsql as $$ declare ignored text; begin ${marks} return int4send(0); end $$`);
+        t.after(async () => {
+          await sql.query("drop table if exists sent");
+          await sql.query("drop type f_code cascade");
+        });
+        await marked("sent", "code f_code not null default '1'");
+        // The column itself: from Postgres 19 the planner folds a test for NULL on a NOT NULL column away, and with it the statement's one value of the type.
+        const lives = await watchTyped(t, "select id, owner, current_setting('app.seen', true) as seen, code from sent order by id");
+        await warm(lives, write("sent"));
+        await asFamily(lives, write("sent"));
+        await sql.query("alter type f_code set (send = f_code_send)");
+        // Each query runs alone once after any catalog message, which says nothing of the plan's answer: the writes that follow are grouped by it.
+        await warm(lives, write("sent"));
+        await alone(lives, "sent", "a send function");
+        await Promise.all(lives.map((l) => l.close()));
       });
 
       test("a row filled from JSON makes a value of a type that only a column names", async (t) => {
@@ -893,7 +921,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       });
 
       test("a sub-select hashed on a domain's column shares a run: its values are only handed on", async (t) => {
-        await sql.query("create domain f_room as int");
+        await sql.query("create domain f_room as int check (value > 0)");
         await sql.query("create table f_members (usr int not null, room f_room not null, primary key (usr, room)) with (autovacuum_enabled = false)");
         await sql.query("insert into f_members select u, r from generate_series(0, 2) u, generate_series(1, 6) r where (u + r) % 2 = 0");
         await sql.query("create table f_posts (id int primary key, room f_room not null, n int not null default 0) with (autovacuum_enabled = false)");
@@ -1113,14 +1141,14 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   });
 });
 
-faultsTest("a type given code under a batch that has its snapshot keeps that batch's queries to themselves", { skip, timeout: 240_000 }, async () => {
+faultsTest("a cast to json made for a type under a batch that has its snapshot keeps that batch's queries to themselves", { skip, timeout: 240_000 }, async () => {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_family_late";
   type Late = { id: number; owner: number; seen: string | null };
   try {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
-    // Each batch stops once it has its snapshot. DDL committed then is one the snapshot does not show, so the batch does not wait for decoding to reach it: its first run takes the message in, after its queries were grouped, and the plan cache keeps the plan they share through it, since no plan depends on a cast or on a composite type's attributes.
+    // Each batch stops once it has its snapshot. DDL committed then is one the snapshot does not show, so the batch does not wait for decoding to reach it: its first run takes the message in, after its queries were grouped, and the plan cache keeps the plan they share through it, since no plan depends on a cast.
     for (const setting of ["kyber.catch_up_pause = 1000", "kyber.delta_path = off", "kyber.rerun_max_share = 100"]) await admin.query(`alter database ${name} set ${setting}`);
     const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
     try {
@@ -1129,13 +1157,10 @@ faultsTest("a type given code under a batch that has its snapshot keeps that bat
       await db.query("create extension kyber");
       await db.query("do $$ begin if not exists (select from pg_roles where rolname = 'family_user') then create role family_user nologin; end if; end $$");
       await db.query("create type late_kind as enum ('a', 'b')");
-      await db.query("create type late_box as (n int)");
       await db.query(`create function late_kind_json(late_kind) returns json stable language plpgsql as $$
         declare seen text := current_setting('app.seen', true); ignored text;
         begin ${marks} return to_json(coalesce(seen, '')); end $$`);
-      await db.query(`create function late_marks(text) returns boolean stable language plpgsql as $$ declare ignored text; begin ${marks} return true; end $$`);
-      await db.query("create domain late_marked as text check (late_marks(value))");
-      await db.query(`create table late (id int primary key, owner int not null, n int not null default 0, kind late_kind not null default 'a', data jsonb not null default '{"n": 1, "v": "y"}') with (autovacuum_enabled = false)`);
+      await db.query("create table late (id int primary key, owner int not null, n int not null default 0, kind late_kind not null default 'a') with (autovacuum_enabled = false)");
       await db.query("create index on late (owner)");
       await db.query("insert into late (id, owner) select g, g % 3 from generate_series(1, 30) g");
       await db.query("grant select on late to family_user");
@@ -1158,45 +1183,44 @@ faultsTest("a type given code under a batch that has its snapshot keeps that bat
         }
         return assert.fail(wanted ? "the worker never stopped after a batch's snapshot" : "the worker never left its stop");
       };
-      const cases: [string, string, string, string][] = [
-        ["a cast to json", "select id, owner, to_json(kind) #>> '{}' as seen from late order by id", "create cast (late_kind as json) with function late_kind_json(late_kind)", "drop cast (late_kind as json)"],
-        ["an attribute of a domain", "select id, owner, current_setting('app.seen', true) as seen, (jsonb_populate_record(null::late_box, data)).n as n from late order by id", "alter type late_box add attribute v late_marked", "alter type late_box drop attribute v"],
-      ];
-      for (const [what, text, ddl, undo] of cases) {
-        const lives = await Promise.all([0, 1, 2].map((u) => db.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Late>(text, [], { key: (r) => r.id })));
-        try {
-          // The plan cache's generic plan, and a family on it: the type runs none of the database's code yet.
-          let shared = slow;
-          for (let i = 0; i < 16 && !shared; i++) {
-            const before = await families();
-            await db.query(write);
-            await Promise.all(lives.map((l) => l.sync()));
-            shared = (await families()) > before;
-          }
-          assert.ok(shared, `${what}: no write ran its queries as a family`);
-          for (let attempt = 1; ; attempt++) {
-            // The stop that follows is of the batch that runs for this write: the worker was in none when it was made.
-            await stopped(false);
-            const before = await families();
-            await db.query(write);
-            const at = await stopped(true);
-            await db.query(ddl);
-            const within = (await stop()) === at;
-            await Promise.all(lives.map((l) => l.sync()));
-            if (within) {
-              // The count is what shows a family that ran on the plan's old answer: the rows it delivered are replaced, before the sync returns, by the runs the DDL's own sweep makes.
-              assert.equal((await families()) - before, 0, `${what}: its queries shared a run`);
-              lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => !r.seen || r.seen === String(u)), `${what}: ${JSON.stringify(l.data)}`));
-              break;
-            }
-            // The stop ended before the DDL committed, on a machine that slow: undone, and tried again.
-            assert.ok(attempt < 5, `${what}: no DDL committed within the worker's stop`);
-            await db.query(undo);
-            await Promise.all(lives.map((l) => l.sync()));
-          }
-        } finally {
-          await Promise.all(lives.map((l) => l.close()));
+      const ddl = "create cast (late_kind as json) with function late_kind_json(late_kind)";
+      const lives = await Promise.all(
+        [0, 1, 2].map((u) => db.as({ role: "family_user", settings: { "app.user": String(u) } }).watch<Late>("select id, owner, to_json(kind) #>> '{}' as seen from late order by id", [], { key: (r) => r.id })),
+      );
+      try {
+        // The plan cache's generic plan, and a family on it: the type runs none of the database's code yet.
+        let shared = false;
+        for (let i = 0; i < 16 && !shared; i++) {
+          const before = await families();
+          await db.query(write);
+          await Promise.all(lives.map((l) => l.sync()));
+          shared = (await families()) > before;
         }
+        // A server with assertions can take past 10 ms over any statement, and a query that does runs alone: where none of these writes made a family, there is none for the cast to reach.
+        if (!shared && slow) return;
+        assert.ok(shared, "no write ran the queries as a family");
+        for (let attempt = 1; ; attempt++) {
+          // The stop that follows is of the batch that runs for this write: the worker was in none when it was made.
+          await stopped(false);
+          const before = await families();
+          await db.query(write);
+          const at = await stopped(true);
+          await db.query(ddl);
+          const within = (await stop()) === at;
+          await Promise.all(lives.map((l) => l.sync()));
+          if (within) {
+            // The count is what shows a family that ran on the plan's old answer: the rows it delivered are replaced, before the sync returns, by the runs the cast's own sweep makes.
+            assert.equal((await families()) - before, 0, "the queries shared a run");
+            lives.forEach((l, u) => assert.ok(l.data.length > 0 && l.data.every((r) => !r.seen || r.seen === String(u)), JSON.stringify(l.data)));
+            break;
+          }
+          // The stop ended before the cast committed, on a machine that slow: undone, and tried again.
+          assert.ok(attempt < 5, "no cast committed within the worker's stop");
+          await db.query("drop cast (late_kind as json)");
+          await Promise.all(lives.map((l) => l.sync()));
+        }
+      } finally {
+        await Promise.all(lives.map((l) => l.close()));
       }
     } finally {
       await db.end();

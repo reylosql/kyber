@@ -348,7 +348,9 @@ typedef struct PlanVerdict
 static HTAB *plan_verdicts = NULL;
 
 /*
- * Counts the cache invalidations that could change a verdict of a plan the plan cache keeps: the plan cache makes a plan again for a function the plan names or a relation it reads, and for nothing a type's values run with no node to name it (type_code). A cast to json made for a type, an attribute added to a composite, a function's body replaced in another language: each leaves the plan as it was and its verdict wrong. So a verdict is of the catalog as of the messages taken in when it was worked out, and is worked out again after any other (plan_verdict).
+ * Counts the cache invalidations that could change a verdict of a plan the plan cache keeps: the plan cache makes a plan again for a function the plan names or a relation it reads, and for nothing a type's values run with no node to name it (type_code). A cast to json made for a type, a send function given to one, a function's body replaced in another language: each leaves the plan as it was and its verdict wrong. So a verdict is of the catalog as of the messages taken in when it was worked out, and is worked out again after any other (plan_verdict).
+ *
+ * Every message counts, a CREATE TEMP TABLE's among them, which other sessions send all the time. Counting only those that name a type or a composite's relation a verdict read was built and measured: under 100 temporary tables a second neither cost more than no count at all, on any workload, so the count stays the one with nothing to get wrong.
  */
 static uint64 verdict_epoch = 0;
 
@@ -1222,7 +1224,7 @@ plain_type(Oid type)
 }
 
 /*
- * Whether a setting and the role are for the whole run what they are now: nothing the run calls could set one between two rows of a scan. A function of the database's own can: a SQL function's body by a SET, a procedural one's by an expression no executor sees. So can whatever runs one with no plan naming it: a domain's check, what a type runs for its values (type_code: its cast to json, a range's own functions, a base type's, the check of a domain a composite holds), for the types of the plan's values and those a FROM item's column list names, a query that one of Postgres's own functions runs (table_to_xml and its kind, none of them parallel safe), a type's input run by the type's name or OID (pg_input_is_valid, record_in), a custom scan. A type that runs none leaves the session fixed: an enum, a composite of Postgres's own types, a domain's column only read, an extension's type whose functions are in C. A statement's own plan is noted before any of its scans reads a filter, and every other plan of the run is one of those started. set_config itself is refused. An operator class that is not its type's default is not counted: only a superuser makes one.
+ * Whether a setting and the role are for the whole run what they are now: nothing the run calls could set one between two rows of a scan. A function of the database's own can: a SQL function's body by a SET, a procedural one's by an expression no executor sees. So can whatever runs one with no plan naming it: a domain's check, what a type runs for its values (type_code: its cast to json, a range's own functions, a base type's, the check of a domain a composite holds), for the types of the plan's values and those a FROM item's column list names, a query that one of Postgres's own functions runs (table_to_xml and its kind, none of them parallel safe), a type's input run by the type's name or OID (pg_input_is_valid, record_in), a custom scan. A type that runs none leaves the session fixed: an enum, a composite of Postgres's own types, a domain's column only read, an extension's type whose functions are in C. A statement's own plan is noted before any of its scans reads a filter, and every other plan of the run is one of those started. set_config itself is refused. Of a type's operator classes only its defaults are asked: a class an index or ORDER BY ... USING names is not counted, and a default class made of functions its family already holds writes only pg_opclass, whose message no callback here hears. Each takes a superuser. That is where the rule stops, and no argument that such a function does no harm.
  */
 static bool
 session_fixed(void)
@@ -4115,17 +4117,17 @@ type_code_visit(Oid type, Form_pg_type row, void *arg)
 		type_code_fn(code, range->rng_cmp_proc_finfo.fn_oid);
 		type_code_fn(code, range->rng_subdiff_finfo.fn_oid);
 	}
-	else if (row->typtype == TYPTYPE_BASE)
+	/* Its default classes' functions, which sort, group and hash it. An array's, a composite's, an enum's and a range's are Postgres's own, which ask their elements' in turn (walk_type), until a class is made for the type itself. A shell has none to ask for. */
+	if (row->typisdefined && row->typtype != TYPTYPE_PSEUDO)
 	{
-		/* An array's, a composite's and an enum's are Postgres's own, which ask their elements' in turn (walk_type). */
-		TypeCacheEntry *base = lookup_type_cache(type, TYPECACHE_EQ_OPR | TYPECACHE_LT_OPR | TYPECACHE_GT_OPR | TYPECACHE_CMP_PROC | TYPECACHE_HASH_PROC | TYPECACHE_HASH_EXTENDED_PROC);
+		TypeCacheEntry *own = lookup_type_cache(type, TYPECACHE_EQ_OPR | TYPECACHE_LT_OPR | TYPECACHE_GT_OPR | TYPECACHE_CMP_PROC | TYPECACHE_HASH_PROC | TYPECACHE_HASH_EXTENDED_PROC);
 
-		type_code_op(code, base->eq_opr);
-		type_code_op(code, base->lt_opr);
-		type_code_op(code, base->gt_opr);
-		type_code_fn(code, base->cmp_proc);
-		type_code_fn(code, base->hash_proc);
-		type_code_fn(code, base->hash_extended_proc);
+		type_code_op(code, own->eq_opr);
+		type_code_op(code, own->lt_opr);
+		type_code_op(code, own->gt_opr);
+		type_code_fn(code, own->cmp_proc);
+		type_code_fn(code, own->hash_proc);
+		type_code_fn(code, own->hash_extended_proc);
 	}
 	return false;
 }
@@ -4740,7 +4742,7 @@ kyber_sql_body_clock_literal(const char *source)
 }
 
 /*
- * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile and are parallel safe, after inlining, so a policy's own count too, and has no value whose type runs code of the database's own with no node to name it (type_code): a domain's check as a value is made, a composite's that holds one, a type's cast to json. That is session_fixed's question of a whole plan, and one answer serves both (may_set): what could set a setting between two rows of a scan could leave it set for the next query. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start. Nor do they share a plan in which two expressions hash one sub-select, as the copies of a policy's `in (select …)` in each partition's scan do: each copy keeps a hash table of its own, the one plan under them says once that it is to run again, the first copy asked takes that, and the others would go on reading the last query's rows.
+ * Whether several queries, differing by parameters and placeholder settings, can run this plan one after another on one executor state in one subtransaction. Only a rollback undoes what a function did to the session, and a function need not be volatile to do it (a STABLE PL/pgSQL function can call a volatile one that runs SET or PREPARE), so one query's turn could reach the next's, across identities: the plan calls only built-in functions that are not volatile and are parallel safe, after inlining, so a policy's own count too, and has no value whose type runs code of the database's own with no node to name it (type_code): a domain's check as a value is made, a composite's that holds one, a function not in C that a type runs for its values. That is session_fixed's question of a whole plan, and one answer serves both (may_set): what could set a setting between two rows of a scan could leave it set for the next query. The plan cache's generic plan is the one each would run; partitions pruned as the executor starts are pruned by the first query's parameters, and a WITH query's plan and a function in FROM are run again only for a change of the plan's own parameters, so a plan with any of these runs for each query alone. So does a custom scan, whose rescan is its own, and a Gather, which hands its workers the parameters once, as they start. Nor do they share a plan in which two expressions hash one sub-select, as the copies of a policy's `in (select …)` in each partition's scan do: each copy keeps a hash table of its own, the one plan under them says once that it is to run again, the first copy asked takes that, and the others would go on reading the last query's rows.
  */
 bool
 kyber_plan_shares_a_run(PlannedStmt *stmt)

@@ -4267,7 +4267,7 @@ static bool ring_types_bodies = false;
 static void
 count_relcache_invalidation(Datum arg, Oid relid)
 {
-	/* A composite type's attributes are a relation's, and no plan depends on it: whatever a cache forgot, a plan's verdict asks again. */
+	/* A composite type's attributes are a relation's, which a plan's verdict read: whatever a cache forgot, the verdict asks again. */
 	kyber_verdicts_moved();
 	/* Emptying the caches changes no catalog: what changed one came as its own message. */
 	if (emptying_caches)
