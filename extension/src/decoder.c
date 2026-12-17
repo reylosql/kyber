@@ -1158,7 +1158,7 @@ snap_shows(Snap *s, TransactionId xid)
 	return true;
 }
 
-/* A range's terms, read into the parse's own memory, in one piece in the subscription's. */
+/* A range's terms in one piece, and each as its line was read let go of: the subscription's memory keeps one copy. */
 static void
 flush_terms(DRange *range, List **terms)
 {
@@ -1171,6 +1171,7 @@ flush_terms(DRange *range, List **terms)
 	range->terms = palloc(sizeof(DTerm) * range->nterms);
 	foreach(lc, *terms)
 		range->terms[i++] = *(DTerm *) lfirst(lc);
+	list_free_deep(*terms);
 	*terms = NIL;
 }
 
@@ -1299,8 +1300,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 				break;
 			case 'T':
 				{
-					DTerm	   *t = MemoryContextAllocZero(keys_cxt, sizeof(DTerm));
-					MemoryContext old;
+					DTerm	   *t = palloc0(sizeof(DTerm));
 					int			att;
 					unsigned int coltype,
 								fn,
@@ -1322,9 +1322,7 @@ parse_readset(DSub *sub, const char *p, const char *end)
 						return "a term's kind is unknown";
 					if ((t->kind == 'v' || t->kind == 'a') && !is_hex(t->hex))
 						return "a term's value is not hex";
-					old = MemoryContextSwitchTo(keys_cxt);
 					terms = lappend(terms, t);
-					MemoryContextSwitchTo(old);
 					break;
 				}
 			case 'K':
