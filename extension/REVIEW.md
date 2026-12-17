@@ -489,7 +489,7 @@ A rescan through `ExecReScan` works out again only what depends on a changed par
 
 - **Taught by:**
   - A family's runs returned the previous query's rows (9f9ff59).
-  - Under a policy's `team in (select …)` on a partitioned table, each partition's scan held a copy of the sub-select. The first copy asked rebuilt its table and cleared the shared plan's mark, and the other partitions filtered the next identity's rows by the last one's teams.
+  - Under a policy's `team in (select …)` on a partitioned table, each partition's scan held a copy of the sub-select. The first copy asked rebuilt its table and cleared the shared plan's mark, and the other partitions filtered the next identity's rows by the last one's teams. Postgres's own fix for copies (5b730e81fb, in the minor releases of November 2026) gives each copy a flag, set as its node is rescanned while the plan under it is still marked: a node rescanned after the first copy rebuilt finds no mark, so the flag does not help a rescan the worker forces.
 - **Check:**
   - Code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM`, a `WITH` query or a Gather, which hands its workers the parameters once, as they start (`kyber_plan_probes_alone`).
   - A plan in which two expressions hash one sub-select runs for one identity alone (`kyber_plan_shares_a_run`). New executor state kept by an expression, not by a plan node, needs the same question: what tells each copy to start over.
