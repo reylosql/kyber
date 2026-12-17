@@ -156,7 +156,7 @@ typedef struct DTerm
 	int			nelems;
 	char	   *hex;
 	Size		bytes;			/* its value's length, as the read set gave it */
-	FmgrInfo   *finfo;			/* looked up with its value, when a change is first compared with it */
+	FmgrInfo	finfo;
 	Datum		value;
 	Datum	   *elems;
 	bool	   *elemnulls;
@@ -2233,8 +2233,7 @@ prepare_term(DTerm *t, MemoryContext cxt)
 		MemoryContextSwitchTo(old);
 		return;
 	}
-	t->finfo = palloc(sizeof(FmgrInfo));
-	fmgr_info_cxt(t->fn, t->finfo, cxt);
+	fmgr_info_cxt(t->fn, &t->finfo, cxt);
 	getTypeBinaryInputInfo(type, &recv, &ioparam);
 	t->bytes = len;
 	/* As long as its bytes, and let go of once read: a StringInfo of its own would keep 1 kB for each term. */
@@ -2386,11 +2385,11 @@ term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cx
 		int			i;
 
 		for (i = 0; i < t->nelems; i++)
-			if (!t->elemnulls[i] && DatumGetBool(FunctionCall2Coll(t->finfo, t->coll, v, t->elems[i])))
+			if (!t->elemnulls[i] && DatumGetBool(FunctionCall2Coll(&t->finfo, t->coll, v, t->elems[i])))
 				return true;
 		return false;
 	}
-	return DatumGetBool(FunctionCall2Coll(t->finfo, t->coll, v, t->value));
+	return DatumGetBool(FunctionCall2Coll(&t->finfo, t->coll, v, t->value));
 }
 
 /*

@@ -5936,8 +5936,12 @@ kyber_delta_tuple_key(DeltaPlan *p, int sec_idx, HeapTuple tuple, StringInfo key
 	}
 	else
 	{
-		DeltaSecondary *sec = &p->sec[sec_idx];
+		DeltaSecondary *sec;
 
+		/* One the plan does not have: the index was made with another classification, as the ring's are until their query's next run, and the plan holds no more secondaries than it has. No key is one the caller takes for a hit. */
+		if (sec_idx >= p->nsec)
+			return false;
+		sec = &p->sec[sec_idx];
 		if (!sec->keysend_ready)
 		{
 			if (!IsTransactionState())
