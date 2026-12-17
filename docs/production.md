@@ -306,10 +306,10 @@ Each database with live queries runs one single-core worker. Per-query worker me
 
 | Rows in each result | Per live query, delta path off | On it, after a change | Live queries in 64 MB, off, on |
 | --- | --- | --- | --- |
-| 1 | 4.7 KB | 7.1 KB | 14,000, 9,200 |
-| 20 | 6.1 KB | 10.0 KB | 10,700, 6,500 |
-| 100 | 11.3 KB | 17.8 KB | 5,800, 3,700 |
-| 10,000 | 200 KB | 611 KB | 327, 107 |
+| 1 | 4.7 KB | 7.0 KB | 14,000, 9,400 |
+| 20 | 6.1 KB | 9.9 KB | 10,700, 6,600 |
+| 100 | 11.3 KB | 17.7 KB | 5,800, 3,700 |
+| 10,000 | 200 KB | 610 KB | 327, 107 |
 
 How memory adds up in practice:
 
