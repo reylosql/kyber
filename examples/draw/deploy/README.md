@@ -69,6 +69,19 @@ DRAW_SSH=<command> examples/draw/deploy/rollout.sh adopt
 journalctl -t kyber-canvas-rollout
 ```
 
+## The doodles
+
+`demo-bot.ts` draws on the live canvas as the visitor `kyber-bot`. It runs on the host as its own service, [`kyber-draw-bot`](kyber-draw-bot.service), which no rollout touches. To install or update it:
+
+```sh
+COPYFILE_DISABLE=1 tar -C examples/draw -cf - demo-bot.ts deploy/kyber-draw-bot.service | <DRAW_SSH> '
+  sudo install -d /opt/kyber-draw-bot && sudo tar -C /opt/kyber-draw-bot -xf - &&
+  sudo install -m 644 /opt/kyber-draw-bot/deploy/kyber-draw-bot.service /etc/systemd/system/ &&
+  sudo systemctl daemon-reload && sudo systemctl enable kyber-draw-bot && sudo systemctl restart kyber-draw-bot'
+```
+
+The viewer count includes it. `systemctl disable --now kyber-draw-bot` stops it.
+
 ## Tests
 
 `host.test.ts` runs `cutover.sh` and `rollout.sh` against a container with systemd, set up as the host was before adoption. It covers refusals, page-only releases, a server that can't start and one with a broken feed, both stopped at the dark start, failures after the cutover, a dropped connection, and rollback:

@@ -887,7 +887,7 @@ type Beat = {
 };
 
 export function HomeLanding() {
-  const [demoStatus, setDemoStatus] = useState<DemoStatus>({ state: 'connecting' });
+  const [demoStatus, setDemoStatus] = useState<DemoStatus>();
 
   const beats: Beat[] = [
     {
@@ -947,17 +947,17 @@ export function HomeLanding() {
         <>
           <HeroDemo onStatus={setDemoStatus} />
           <p className="kh-demo-meta">
-            <span className="kh-demo-dot" data-state={demoStatus.state} aria-hidden="true" />
-            {demoStatus.state === 'live' ? (
-              <>
-                All state stored in Postgres {demoStatus.pg?.split('.')[0] ?? '19'} <span className="kh-nowrap">(us-west2)</span>
-              </>
-            ) : demoStatus.state === 'connecting' ? (
+            <span className="kh-demo-dot" data-state={demoStatus?.state} aria-hidden="true" />
+            {demoStatus?.state === 'connecting' ? (
               <>
                 Connecting to Postgres 19 <span className="kh-nowrap">(us-west2)…</span>
               </>
-            ) : (
+            ) : demoStatus?.state === 'offline' ? (
               'Demo backend offline'
+            ) : (
+              <>
+                All state stored in Postgres {demoStatus?.pg?.split('.')[0] ?? '19'} <span className="kh-nowrap">(us-west2)</span>
+              </>
             )}
           </p>
         </>

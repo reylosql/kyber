@@ -1,0 +1,15 @@
+# The doodles on draw.kybersql.com, so a visitor always finds someone drawing. Installed by hand: see README.md.
+[Unit]
+Description=Kyber shared canvas doodles (examples/draw/demo-bot.ts)
+After=kyber-canvas.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+[Service]
+Environment=DEMO_WS=ws://127.0.0.1:3415/api/demo/events
+ExecStart=/opt/node/bin/node /opt/kyber-draw-bot/demo-bot.ts
+Restart=always
+RestartSec=5
+DynamicUser=yes
+MemoryMax=128M
+[Install]
+WantedBy=multi-user.target

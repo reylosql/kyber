@@ -89,33 +89,12 @@ function PeerCursors({ board, isDark }: { board: SharedCanvas; isDark: boolean }
  * monochrome terminal showing the stdout produced by `node tail-prod.ts`.
  */
 export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) {
-  const bandRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<'terminal' | 'watch' | 'query'>('terminal');
   const [isDark, setIsDark] = useState(true);
-  const [active, setActive] = useState(false);
-
-  // Defer opening the live Postgres stream until the demo band is near the viewport so initial
-  // above-the-fold loads stay free of background SSE/WebSocket traffic.
-  useEffect(() => {
-    const el = bandRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') {
-      setActive(true);
-      return;
-    }
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setActive(true);
-          obs.disconnect();
-        }
-      },
-      { rootMargin: '400px 0px' },
-    );
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
+  // Nothing is asked of draw.kybersql.com until Play, so a visitor who only reads the page isn't one of its viewers.
+  const [playing, setPlaying] = useState(false);
 
   const demoApi =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
@@ -125,7 +104,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
     api: demoApi,
     canvasRef,
     dark: isDark,
-    enabled: active,
+    enabled: playing,
   });
   const status: Status = board?.status ?? CONNECTING_STATUS;
   const events = board?.log ?? EMPTY_LOG;
@@ -143,8 +122,8 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   }, []);
 
   useEffect(() => {
-    onStatus?.(status);
-  }, [status]);
+    if (playing) onStatus?.(status);
+  }, [playing, status]);
 
   useEffect(() => {
     const el = logRef.current;
@@ -194,12 +173,12 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const [activeHex] = swatchStops(color, isDark);
 
   return (
-    <div ref={bandRef} className="kd-band">
+    <div className="kd-band">
       <div className="kd-draw-grid">
         {/* Left pane: shared canvas with flush hairline toolbar (colors, sizes, viewers, pop-out) */}
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-pane-bar">
-            <div className="kd-pane-controls">
+            <div className="kd-pane-controls" data-idle={!playing || undefined}>
               <div className="kd-bar-group" role="group" aria-label="Pen color">
                 {COLORS.map((c) => {
                   const [c0, c1] = isDark ? c.dark : c.light;
@@ -210,7 +189,8 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                       className="kd-swatch"
                       title={c.label}
                       aria-label={c.label}
-                      aria-pressed={color === c.name}
+                      aria-pressed={playing && color === c.name}
+                      disabled={!playing}
                       style={{ '--swatch': c0, '--swatch-end': c1 } as React.CSSProperties}
                       onClick={() => board?.pickColor(c.name)}
                     />
@@ -233,7 +213,8 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
                     className="kd-size"
                     title={`${w}px`}
                     aria-label={`${w}px pen`}
-                    aria-pressed={width === w}
+                    aria-pressed={playing && width === w}
+                    disabled={!playing}
                     onClick={() => board?.pickWidth(w)}
                   >
                     <i style={{ width: `${Math.max(4, w)}px`, height: `${Math.max(4, w)}px` }} />
@@ -284,9 +265,22 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               </div>
             )}
 
-            <div className="kd-key-hint" data-active={keyDrawing || undefined} aria-hidden="true">
-              Hold <kbd>D</kbd> to draw
-            </div>
+            {playing ? (
+              <div className="kd-key-hint" data-active={keyDrawing || undefined} aria-hidden="true">
+                Hold <kbd>D</kbd> to draw
+              </div>
+            ) : (
+              <button type="button" className="kd-play" aria-label="Play the live demo" onClick={() => setPlaying(true)}>
+                {/* Hidden images with loading="lazy" are never fetched, so only the theme's own is. */}
+                <img className="kd-poster kd-poster-light" src="/draw-poster-light.webp" alt="" loading="lazy" width="720" height="380" />
+                <img className="kd-poster kd-poster-dark" src="/draw-poster-dark.webp" alt="" loading="lazy" width="720" height="380" />
+                <span className="kd-play-disc">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5Z" />
+                  </svg>
+                </span>
+              </button>
+            )}
           </div>
         </section>
 
@@ -327,7 +321,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
               <pre className="kd-term-out">
                 <span className="kd-term-prompt">$</span> node tail-prod.ts
                 {'\n'}
-                {status.state === 'offline' ? (
+                {!playing ? null : status.state === 'offline' ? (
                   'Reconnecting…'
                 ) : (
                   <>

@@ -120,7 +120,8 @@
 .ml-copybtn:focus-visible,
 .kd-popout-btn:focus-visible,
 .kd-swatch:focus-visible,
-.kd-size:focus-visible {
+.kd-size:focus-visible,
+.kd-play:focus-visible .kd-play-disc {
   outline: 2px solid var(--color-fd-ring);
   outline-offset: 2px;
 }
@@ -702,6 +703,14 @@
   cursor: pointer;
 }
 
+.kd-pane-controls[data-idle] {
+  opacity: 0.45;
+}
+
+.kd-pane-controls button:disabled {
+  cursor: default;
+}
+
 .kd-swatch {
   background: linear-gradient(135deg, var(--swatch), var(--swatch-end, var(--swatch)));
   box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.14);
@@ -743,6 +752,77 @@
 .kd-canvas-wrap[data-loaded] .kd-canvas {
   opacity: 1;
   cursor: crosshair;
+}
+
+/* Before Play: a still of the canvas, in the theme's own colors, under one button the size of the pane. */
+.kd-play {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.kd-play:focus-visible {
+  outline: none;
+}
+
+.kd-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
+  opacity: 0.7;
+}
+
+.kd-poster-dark,
+.dark .kd-poster-light {
+  display: none;
+}
+
+.dark .kd-poster-dark {
+  display: block;
+}
+
+.kd-play-disc {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 4rem;
+  height: 4rem;
+  border-radius: 999px;
+  background: var(--dk-accent);
+  color: #ffffff;
+  box-shadow: 0 10px 28px -8px color-mix(in srgb, var(--dk-accent) 60%, transparent);
+  transition: transform 140ms ease-out;
+}
+
+.kd-play:hover .kd-play-disc {
+  transform: scale(1.06);
+}
+
+.kd-play-disc svg {
+  width: 1.5rem;
+  height: 1.5rem;
+  fill: currentColor;
+}
+
+/* The still shrinks with the pane on a phone; the button shrinks too, to stay clear of the doodles around it. */
+@media (max-width: 640px) {
+  .kd-play-disc {
+    width: 3rem;
+    height: 3rem;
+  }
+
+  .kd-play-disc svg {
+    width: 1.125rem;
+    height: 1.125rem;
+  }
 }
 
 .kd-canvas-hint {
