@@ -99,9 +99,7 @@ In `kybersql`, `sql.as()` also isolates ordinary queries and transactions sent o
 
 ## Session, JWT, and revocation lifecycle
 
-Kyber stores the `role` and `settings` passed at subscribe time and replays them on every rerun and automatic reconnect, without reauthenticating. Neither `kybersql` nor `kyber.subscribe()` verifies JWT signatures or checks revocation lists.
-
-Pass the session's end as `expiresAt`, and Postgres stops delivering at that time:
+Kyber stores the `role` and `settings` passed at subscribe time and replays them on reruns and reconnects, without verifying JWT signatures or checking revocation lists. Pass a session deadline as `expiresAt` (such as a JWT's `exp` in epoch seconds; epoch milliseconds are refused) so Postgres stops delivering when the session expires:
 
 ```ts
 const user = sql.as({
@@ -111,11 +109,9 @@ const user = sql.as({
 });
 ```
 
-Every watch made through `user` ends then with a `LiveError` whose `code` is `KY001`, even after a reconnect or a worker restart. A watch's own `expiresAt` can end it sooner, never later. Plain queries through `user` aren't affected.
+Every watch opened on that identity ends at the deadline with a `LiveError` (code `KY001`), even across reconnects or worker restarts, though a delivery already being written in that pass can land just after. A watch's own `expiresAt` can end it earlier, never later, and ordinary queries on that identity are unaffected. Because a deadline is a backstop, your server still handles the rest:
 
-A deadline is a backstop for a timer your server forgets. Your server still owns the rest:
-
-| | Who handles it |
+| Responsibility | Where it runs |
 | --- | --- |
 | Verifying the token's signature and claims | Your server, before `sql.as()` |
 | Stopping delivery once `exp` passes | Postgres, from `expiresAt` |
@@ -240,7 +236,7 @@ create policy room_members_only on messages
 
 Clock passage is not a Postgres commit, so no WAL event fires when a timestamp crosses `now()`. Kyber refuses `now()`, `current_timestamp`, and clock-reading PL/pgSQL helpers inside live RLS policies at subscribe time (`LiveError`, SQLSTATE `0A000`).
 
-Deleting expired session rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) produces an ordinary commit that updates live queries reading that table. Because the sweeper runs on an interval (`100ms` by default) and yields to table locks, enforce exact token expiry with `expiresAt` instead.
+Deleting expired session rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) produces an ordinary commit that updates live queries reading that table. Because the sweeper runs on an interval (`100ms` by default) and yields to table locks, bound subscriptions with `expiresAt` alongside your app server's session checks.
 
 ## Reconnects, lease expiry, and slot loss
 
@@ -249,4 +245,4 @@ Channel lease expiry, worker restarts, and WAL-slot invalidation are transport a
 - **Channel lease expiry.** If a client stops acknowledging `kyber.next()` for 60 seconds or gets evicted under `kyber.delivery_memory` pressure, the server emits `{"expired":true}` on sub `0` and drops the channel's subscriptions.
 - **Worker restart or slot loss.** If the worker restarts or Postgres invalidates its temporary slot (for example, past `max_slot_wal_keep_size`), the worker `epoch` advances and clients resubscribe to a fresh slot.
 - **No replay of missed commits.** Recovery delivers the post-outage state as a resync batch (`batch.resynced === true` on `live.batches()`), not every intermediate commit from the outage.
-- **Re-check session validity after outages.** Because recovery replays the original `settings` without reauthenticating, verify that the session hasn't been revoked on a `resynced` batch. A watch with `expiresAt` can't outlive its deadline across a resubscribe.
+- **Re-check session validity after outages.** Because recovery replays the original `settings` without reauthenticating, verify that the session has not been revoked on a `resynced` batch. A watch with `expiresAt` cannot outlive its deadline across a resubscribe.

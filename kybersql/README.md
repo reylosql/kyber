@@ -327,14 +327,14 @@ await using cells = await sql`select id, value from cells where board = ${board}
 
 Each batch is the net change since the last, and `sync()` waits for the next one ([design.md](../docs/design.md#throttled-queries)).
 
-To end a live query when a session does, pass `expiresAt`. Postgres stops delivering at that time and ends the query with a `LiveError` whose `code` is `KY001`:
+To end a live query when a session ends, pass `expiresAt`. At that deadline (by Postgres's clock), the worker stops delivering and ends the watch with a `LiveError` (code `KY001`):
 
 ```ts
 const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) }, expiresAt: claims.exp });
 await using todos = await user`select id, title from todos order by id`.watch();
 ```
 
-A deadline on `sql.as()` covers every live query made as that identity, and the earlier of it and a watch's own wins ([design.md](../docs/design.md#expiring-subscriptions)).
+Pass `expiresAt` as epoch seconds (a JWT's `exp`), a `Date`, a `Temporal.Instant`, or an ISO string with an offset (epoch milliseconds are refused). An identity deadline covers every live query on that identity, and the earlier of the identity's deadline and a watch's own deadline wins ([design.md](../docs/design.md#expiring-subscriptions)).
 
 #### Lifecycle, status, and errors
 

@@ -215,9 +215,13 @@ with v as materialized (select kyber.version())
 select current_setting('kyber.throttle', true) is not null from v;
 ```
 
-Add `'kyber.expires_at', '2026-12-16T20:00:00Z'` to end the subscription at that time, by the server's clock. The value is epoch seconds, as a JWT's `exp` is, or any `timestamptz` the subscribing session reads, so send an offset. Epoch milliseconds are refused. `'infinity'` means no deadline. Any other value fails `kyber.subscribe` with SQLSTATE class `22`. At the deadline the subscription gets one last body, an error with code `KY001`, and nothing after it. A subscription asked for past its deadline gets that error as its first body, so resubscribing after a restart or a lost lease cannot outlive it. Subscriptions with different deadlines still share one query.
+Pass `'kyber.expires_at', '2026-12-16T20:00:00Z'` in `settings` to end a subscription at that deadline by the server's clock:
 
-Older workers ignore the setting. To tell them apart, load the library, then look for it (`false` means the server cannot enforce a deadline):
+- **Accepted values:** Epoch seconds (such as a JWT's `exp`), any `timestamptz` the subscribing session parses (include an offset), or `'infinity'` for no deadline. Epoch milliseconds are refused, and invalid values fail `kyber.subscribe` with SQLSTATE class `22`.
+- **Expiration and reconnects:** At the deadline (commits or not), the worker sends a final error body with code `KY001` (a delivery already being written in that pass can land just after). Subscribing past the deadline returns that error as the first body, so resubscribing after a restart or lost lease cannot extend it.
+- **Sharing:** Subscriptions with different deadlines share one query and one rerun.
+
+Older workers ignore `kyber.expires_at`. To detect support, load the library and check for the setting (`false` means the server cannot enforce a deadline):
 
 ```sql
 with v as materialized (select kyber.version())

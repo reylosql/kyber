@@ -179,7 +179,7 @@ Kyber walks the planned query (and checks clock, random, and session functions i
 
 <Callout title="Row-level security with JWT claims and expiring sessions" type="info">
 
-RLS policies reading `nullif(current_setting('request.jwt.claims', true), '')` or `auth.uid()` work with `sql.as({ role, settings })` (`nullif` handles Postgres retaining placeholder settings as empty strings across runs). Putting `expires_at > now()` inside an RLS policy is refused because no commit fires when a token expires. Pass the token's `exp` as `expiresAt` and Postgres ends the live query then, even across reconnects; logout and revocation still close it from your app server; for sliding time windows, pass a fixed timestamp parameter (`WHERE created_at > $1`) and resubscribe on a schedule.
+RLS policies reading `nullif(current_setting('request.jwt.claims', true), '')` or `auth.uid()` work with `sql.as({ role, settings })` (`nullif` handles Postgres retaining placeholder settings as empty strings across runs). Putting `expires_at > now()` inside an RLS policy is refused because no commit fires when a token expires. Pass the token's `exp` as `expiresAt` so Postgres ends the live query at that deadline, even across reconnects, while your app server still closes watches on logout or revocation. For sliding time windows, pass a fixed timestamp parameter (`WHERE created_at > $1`) and resubscribe on a schedule.
 
 </Callout>
 
