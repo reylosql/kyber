@@ -1,11 +1,13 @@
 // A fuzz of statements on the delta path across table layouts: keys of many types, their index's column order against their numbers, a dropped column, stored and virtual generated columns, columns added with a default, each replica identity. After each round of transactions every result must equal a fresh run. It found what the oracle's fixed statements did not.
 //
-//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own|window] [FUZZ_FANOUT=<k>] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
+//   FUZZ_PG=postgres://… [FUZZ_SHAPE=table|partitioned|view|function|call|own|window|ties] [FUZZ_FANOUT=<k>] env -u NODE_COMPAT nub bench/delta-fuzz.ts <seed> <rounds>
 //
 // FUZZ_PG names a server with kyber preloaded; it makes and drops a database of its own. A seed picks one layout. FUZZ_SHAPE makes the table one partitioned by hash of its key's first column, or has the statements read it through a view, or through a SQL function Postgres inlines, or makes each statement a SQL function whose body it is, watched as a call alone (`select * from c1()`), as a function server sends one, or has each statement call PL/pgSQL functions of the database's own, one reading another table and one that runs SET and says whether it found another identity's, each statement watched under two identities that share its plan. It exits nonzero on a difference.
 // FUZZ_FANOUT=k (not with call) gives each statement a parameter in its WHERE, and now and then one in a column, and watches it under k sets of them: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
-import { ordered } from "../test/helpers.ts";
+import { LiveError } from "../src/index.ts";
+import { ordered, probationBuilt } from "../test/helpers.ts";
+import { finish } from "./fuzz-verdict.ts";
 import { Postgres } from "../test/reference/index.ts";
 import { standbyFor } from "../test/standby.ts";
 
@@ -20,7 +22,7 @@ const freshDb = async (name: string) => {
   await admin.query(`drop database if exists ${name} with (force)`);
   await admin.query(`create database ${name}`);
   // What is held against a fresh run is the path's own work: no change is run on probation, and no scrub repairs a result first.
-  await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
+  if (await probationBuilt(admin)) await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
   await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
   await admin.end();
   const db = new Postgres(dbUrl(name), { max: 6, ...(replica && { watchUrl: replica.url }) });
@@ -176,6 +178,7 @@ const call = async (body: string, i: number) => {
 await replica?.replayed(db);
 const lives: { text: string; params: unknown[]; live: any; as: any; bag: boolean }[] = [];
 const texts = new Set<string>();
+let refused = 0;
 for (let i = 0; i < 40; i++) {
   const body = i % 4 === 3 ? singles() : stmt();
   if (texts.has(body)) continue;
@@ -185,7 +188,13 @@ for (let i = 0; i < 40; i++) {
   for (const as of sessions)
     for (let p = 0; p < Math.max(fanout, 1); p++) {
       const params = paramsOf(text, p);
-      try { lives.push({ text, params, live: await as.watch(text, params), as, bag: !ordered(body) }); } catch (e) { console.log("refused", (e as Error).message.slice(0,100), text); }
+      try {
+        lives.push({ text, params, live: await as.watch(text, params), as, bag: !ordered(body) });
+      } catch (e) {
+        if (!(e instanceof LiveError)) throw e;
+        refused++;
+        console.log("refused", e.message.slice(0, 100), text);
+      }
     }
 }
 const hist: string[] = [];
@@ -203,11 +212,20 @@ const write = () => {
   const c2 = pick(cols);
   return `update t set ${c} = ${vals[c]!()}${c2 !== c ? `, ${c2} = ${vals[c2]!()}` : ""} where ${where}`;
 };
-let bad = 0;
+let bad = 0, compared = 0, commits = 0;
+const watched = [...lives];
 const before = await server(replica?.worker ?? db);
-for (let r = 0; r < rounds; r++) {
+// Compare the new view before an ordinary write can hide a missed invalidation.
+for (let r = shape === "view" ? -1 : 0; r < rounds; r++) {
   let last: string | undefined;
-  const n = 1 + rnd(4);
+  const n = r < 0 ? 0 : 1 + rnd(4);
+  if (r < 0) {
+    const ddl = "create or replace view v as select * from t where owner < 3";
+    hist.push(ddl);
+    await db.query(ddl);
+    await replica?.replayed(db);
+    commits++;
+  }
   for (let t = 0; t < n; t++) {
     const m = 1 + rnd(5);
     const list: string[] = [];
@@ -223,12 +241,16 @@ for (let r = 0; r < rounds; r++) {
         }
         return (await tx.query("select pg_current_xact_id()::text as x"))[0].x;
       });
-    } catch (e) { /* a unique violation or domain's refusal rolls it back */ }
+      commits++;
+    } catch (e) {
+      if (!["23505", "23514"].includes((e as { code: string }).code)) throw e;
+    }
   }
-  await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 30000 }) : l.live.sync({ timeout: 30000 })).catch((e: Error) => { if (l.live.status !== "error") console.log("sync:", e.message, l.text); })));
+  await Promise.all(lives.map((l, i) => last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 30000 }) : l.live.sync({ timeout: 30000 })));
   for (const l of lives) {
     if (l.live.status === "error") continue;
     const fresh = await l.as.query(l.text, l.params);
+    compared++;
     const rows = (x: unknown[]) => (l.bag ? J(x.map((r) => J(r)).sort()) : J(x));
     if (rows(l.live.data) !== rows(fresh)) {
       bad++;
@@ -240,10 +262,36 @@ for (let r = 0; r < rounds; r++) {
   }
 }
 const after = await server(replica?.worker ?? db);
+let repairs = watched.reduce((n, l) => n + l.live.repairCount, 0);
+const failed = watched.filter((l) => l.live.status === "error").length;
 console.log(`seed ${seed} shape ${shape} key "${kk.def}" ident "${ident}" queries ${lives.length} failed ${lives.filter((l) => l.live.status === "error").length} bad ${bad}; deltas ${after.deltas - before.deltas} reruns ${after.reruns - before.reruns} member_seeds ${after.member_seeds - before.member_seeds} parallel ${after.parallel_runs - before.parallel_runs} mismatches ${after.delta_mismatches} on path ${after.delta_queries}; family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries}`);
-for (const l of lives) await l.live.close().catch(() => {});
+for (const l of lives) await l.live.close();
+// The grammar orders by a key to avoid guessing how Postgres breaks ties.
+// For a tie, hold the scores against a run and check the merge decision
+// separately, with this the only subscription on the worker.
+let tie;
+if (shape === "ties") {
+  await db.query("create table tied (id int primary key, score int not null) with (autovacuum_enabled=false)");
+  await db.query("insert into tied select g, g from generate_series(1, 2000) g");
+  await db.query("analyze tied");
+  await replica?.replayed(db);
+  const text = "select id, score from tied order by score";
+  const live = await db.watch<{ id: number; score: number }>(text, []);
+  await live.sync();
+  const a = await server(replica?.worker ?? db);
+  await db.query("update tied set score = 20 where id = 21");
+  await live.sync();
+  const b = await server(replica?.worker ?? db);
+  tie = { probes: b.probes! - a.probes!, deltas: b.deltas! - a.deltas!, reruns: b.reruns! - a.reruns! };
+  console.log("tie", tie);
+  const fresh = await db.query<{ id: number; score: number }>(text);
+  const canonical = (rows: readonly { id: number; score: number }[]) => J([rows.map((r) => r.score), rows.map((r) => J(r)).sort()]);
+  if (canonical(live.data) !== canonical(fresh)) bad++;
+  repairs += live.repairCount;
+  await live.close();
+}
 await replica?.worker.end();
-await db.end().catch(() => {});
+await db.end();
 {
   const a = new Postgres(base, { max: 1 });
   await a.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_fuzz_${seed}'`);
@@ -251,4 +299,5 @@ await db.end().catch(() => {});
   await a.query(`drop database if exists kyber_fuzz_${seed} with (force)`);
   await a.end();
 }
-process.exit(bad > 0 ? 1 : 0);
+finish({ seed, rounds, shape, commits, compared, refused, failed, bad, repairs, ...(tie && { tie }),
+  deltas: after.deltas! - before.deltas!, probes: after.probes! - before.probes! });

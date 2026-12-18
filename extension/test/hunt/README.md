@@ -26,7 +26,7 @@ The script builds Postgres from its release tarball and runs every phase below o
 | `discard.sh` | Runs fuzzer (DDL/chaos) and `delta.ts` with assertions and server-wide `debug_discard_caches = 1`. Slow, so run separately. (Must be server-wide, not role-scoped, so subscriber settings don't mask it; see `RESULTS.md`.) | Crash or wrong result from reading evicted cache entries |
 | `soak.ts` | Runs 2,000 live queries under 8 concurrent writers while tracking worker memory and verifying every final result. | Leak, stall, or mismatched result |
 | `leak.ts` | Runs 24 isolated workloads plus a mixed phase in state-returning rounds on one worker (subscription churn, distinct queries/identities, reruns/delta/families, error paths, limits, DDL/reloads, dead clients, streamed/aborted/prepared txns, TOAST), fitting per-op slopes across memory contexts, malloc zones, FDs, and undelivered bytes. | Linear memory/FD leak or untested workload path |
-| `mutants.py` | Injects deliberate bugs (delta path, family rules, etc.) one at a time and runs `fuzz.ts` against each. | Fuzzer failed to catch the mutant |
+| `mutants.py` | Injects deliberate faults one at a time on a private Postgres copy and fresh preloaded clusters after an unmodified control passes. Counts a fault as caught only when exercised and a check fails (fresh result, edit replay, stream repair, or tie-fallback counters), never on setup errors or refusals. | Survivor or uncovered edit (exit 1), or harness error (exit 2) |
 | `linux.sh` | Runs `hunt.sh` inside a Linux container. `jit` mode tests release builds with forced LLVM JIT (ASan and LLVM cannot coexist in one process). | Crash/signal under Linux or LLVM JIT |
 
 How failures and triage work:
@@ -36,6 +36,27 @@ How failures and triage work:
 - **Isolated runs and timing:** Driver tests that spawn clusters use fixed ports, so run one `hunt.sh` at a time. Sanitized builds under load can trip timing assertions: inspect sanitizer/crash logs first and re-run timing failures on a quiet machine.
 - **Regression tests:** Every confirmed bug gets a failing-before-fix test in `test/sql/` (SQL layer), `kybersql/test/` (worker layer), or `hostile.ts`.
 
+## Mutation testing
+
+Verify every mutation target matches once without compiling, or run a full or filtered campaign on a free port (never `5432`):
+
+```sh
+python3 extension/test/hunt/mutants.py --check
+python3 extension/test/hunt/mutants.py "$(pg_config --bindir)" 55400
+python3 extension/test/hunt/mutants.py "$(pg_config --bindir)" 55400 'key_known'
+```
+
+The harness needs no running server: it compiles with the supplied `pg_config`, loads the built extension only into a private copy of that Postgres installation, and starts fresh preloaded clusters on the given port.
+
+- **Control baseline:** Every run (filtered runs included) verifies that an unmodified build passes all selected workloads first.
+- **Evidence required:** A fault counts as caught only when it is exercised and a matching check fails: fresh-result parity, edit replay, stream repair, or worker counters confirming that a changed row tying a retained row triggers a fresh run rather than merging the tie (without assuming a particular SQL tie order). Setup failures, refusals, and arbitrary nonzero exits do not count as catches.
+- **Exit codes and CI:** Survivors or uncovered edits exit `1`, and harness errors exit `2`. The integration matrix runs the server-free Python suite, including full-catalog preflight (`--check`) and verdict tests; full mutation campaigns run manually.
+
 ## In CI
 
-A full run takes ~90 minutes per Postgres version on a loaded laptop (mostly `corpus.ts`), and far less on a quiet host. In Linux CI (with built Postgres servers cached by version), run `canary`, `regress`, driver tests, `corpus`, `hostile`, and a few `fuzz` seeds nightly and on every `extension/src` PR; run `soak`, `leak`, and `mutants` before releases or grammar/oracle changes. See [RESULTS.md](./RESULTS.md) for platform coverage.
+A full run takes ~90 minutes per Postgres version on a loaded laptop (mostly `corpus.ts`), and far less on a quiet host. In Linux CI, with built Postgres servers cached by version, split the phases by cadence:
+
+- **Nightly and on `extension/src` PRs:** `canary`, `regress`, driver tests, `corpus`, `hostile`, and a few `fuzz` seeds.
+- **Before releases or grammar/oracle changes:** `soak`, `leak`, and full `mutants` campaigns (the integration matrix runs the server-free Python mutation suite, including full-catalog preflight).
+
+See [RESULTS.md](./RESULTS.md) for platform coverage.

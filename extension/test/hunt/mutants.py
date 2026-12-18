@@ -1,65 +1,431 @@
-import subprocess,sys,os,re,shutil,json
-# Breaks Kyber on purpose, one rule at a time, and runs the fuzzer on each: a mutant the fuzzer does not catch is a hole in the oracle or the grammar.
-#   python3 extension/test/hunt/mutants.py <bin directory> <port> [<regex of names>]
-# The server is a throwaway preloading kyber, and this restarts it; each mutant is installed over the last.
-W=os.path.abspath(os.path.join(os.path.dirname(__file__),'../../..')); M=sys.argv[1]; port=sys.argv[2]
-# Two breaks no result can show are left out. Dropping TRUNCATE's own report changes nothing, since a truncate's new file invalidates the relation, which reaches every query on it; and treating an unchanged TOASTed value as present still reads the right value while its pointer is live, the check being against one a vacuum has freed.
-mutants={
- 'none (control)':None,
- 'a change to a row a scan returned is missed (key_known false)':('decoder.c','	return rel->nkeys > 0 && bsearch(&st->key->data, rel->keys, rel->nkeys, sizeof(char *), compare_keys) != NULL;','	return false;'),
- 'a row moved into a range is missed (in_some_range false)':('decoder.c','	foreach(lc, rel->ranges)\n	{\n		DRange	   *range = lfirst(lc);\n		int			i;\n		bool		all = true;','	if (rel->ranges) return false;\n	foreach(lc, rel->ranges)\n	{\n		DRange	   *range = lfirst(lc);\n		int			i;\n		bool		all = true;'),
- 'every 20th commit reaches nobody':('decoder.c','	if (st->hits == NIL)\n		return;\n	list_sort','	{ static int nth = 0; if (++nth % 20 == 0) st->hits = NIL; }\n	if (st->hits == NIL)\n		return;\n	list_sort'),
- 'DDL reaches nobody (invalidations ignored)':('decoder.c','	if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))','	if (false && txn->ninvalidations > 0 && !wrote_only_statistics(txn))'),
- 'a moved row goes to the wrong index':('worker.c','			int			from = i + fenwick_prefix(tree, k) - fenwick_prefix(tree, head);','			int			from = i + fenwick_prefix(tree, k) - fenwick_prefix(tree, head) + (k % 5 == 4 ? 1 : 0);'),
- 'a repeated row is dropped from the diff':('worker.c','		if (g >= 0 && t.groups[g].unclaimed > 0)','		if (g >= 0)'),
- 'an array term compares only the first element':('decoder.c','		for (i = 0; i < t->nelems; i++)\n			if (!t->elemnulls[i]','		for (i = 0; i < Min(t->nelems, 1); i++)\n			if (!t->elemnulls[i]'),
- 'a NULL column counts as not null for IS NULL':('decoder.c',"	if (t->kind == 'n')\n		return nulls[t->att - 1];","	if (t->kind == 'n')\n		return false;"),
- 'delta: a full window left short is not refilled':('delta.c','	if (full && total < window)\n		return false;\n','	/* mutant */\n'),
- 'delta: a row goes one place too far':('delta.c','			add[nadd].at = lo;','			add[nadd].at = Min(lo + 1, h->nrows);'),
- 'delta: a probed key\'s old rows stay':('delta.c','		mark_key(h, keys[k].key, gone);\n','		/* mutant */\n'),
- 'delta: a tie with a row that stays is placed, not run':('delta.c','					if (!gone[mid])\n						return false;\n','					/* mutant */\n'),
- 'family: a member keeps the first parameters':('worker.c','						params->params[j].value = q->params[j] ? InputFunctionCall(&in[j], q->params[j], ioparams[j], -1) : (Datum) 0;\n					}\n					kyber_capture_next_run();','					}\n					kyber_capture_next_run();'),
- 'family: a member keeps the first identity':('worker.c','					for (j = 0; j < nidentity; j++)\n						(void) set_config_option(q->settings[identity[j]]','					for (j = 0; j < 0; j++)\n						(void) set_config_option(q->settings[identity[j]]'),
- 'family: nodes are not told to run again':('worker.c','					(void) force_rescan(qd->planstate, &no_param);\n',''),
- 'family: a member sees the first query\'s row limit':('worker.c','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0','				ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) (i > 0 ? 3 : q->max_rows + 1) : 0'),
- 'observer: a nested loop records only its first key':('observer.c','			if (ready && keys_changed(&h->sources[i]))','			if (ready && !h->sources[i].seen && keys_changed(&h->sources[i]))'),
- 'probe: a row that comes is placed before the rows that came before it':('delta.c','		add[i].at = stays[add[i].at] + i;','		add[i].at = stays[add[i].at];'),
- 'probe: a row that goes leaves the digest unchanged':('delta.c','			out->xor ^= h->hashes[i];','			/* mutant */'),
- 'probe: a row that comes leaves the digest unchanged':('delta.c','		out->xor ^= add[i].hash;','		/* mutant */'),
+"""Break one rule at a time in a private copy of Kyber. No running server is needed.
+
+python3 extension/test/hunt/mutants.py --check
+python3 extension/test/hunt/mutants.py <Postgres bin directory> <free port> [name regex]
+"""
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[3]
+EXT = ROOT / "extension"
+HUNT = EXT / "test/hunt"
+BENCH = ROOT / "kybersql/bench"
+RESULT = "the result is not a fresh run's"
+EVENTS = "a batch's events do not rebuild its value"
+REPAIR = "the stream needed a repair"
+TIE = "a tie was merged instead of rerun"
+GRAMMAR = "fuzz"
+MERGE = ("table", "partitioned", "view", "probe", GRAMMAR)
+HIT = "kyber mutant exercised: "
+
+
+class HarnessError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Mutant:
+    name: str
+    file: str
+    old: str
+    new: str
+    evidence: tuple = (RESULT,)
+    workloads: tuple = (GRAMMAR,)
+
+    def apply(self, source):
+        count = source.count(self.old)
+        if count != 1 or not self.old or self.old == self.new or "mutant()" not in self.new:
+            raise HarnessError(f"{self.name} ({self.file}): expected one distinct edit, found {count}")
+        # The coverage witness lives inside the edit, never in the checked-in extension.
+        return ("static int mutant(void);\n" + source.replace(self.old, self.new) + """
+static int
+mutant(void)
+{
+    static bool reported;
+
+    if (!reported)
+    {
+        elog(LOG, "%%s", %s);
+        reported = true;
+    }
+    return 1;
 }
-# The probe's merge is what the delta and probe fuzzers drive; the general fuzzer reaches it less surely.
-probe_fuzzers=['probe: ','delta: ']
-# What the delta path builds shows in what it delivers only with no change run on probation as well and no scrub to repair it first.
-subprocess.run(f'{M}/psql -h /tmp -p {port} -U postgres -d postgres -qc "alter system set kyber.delta_probation = 0" -c "alter system set kyber.delta_scrub_share = 0"',shell=True)
-res=[]
-import re as _r
-only=sys.argv[3] if len(sys.argv)>3 else None
-for name,m in mutants.items():
-    if only and not _r.search(only,name): continue
-    d=f'/tmp/kyber-mutant-{port}'; shutil.rmtree(d,ignore_errors=True); os.makedirs(d)
-    for f in ['Makefile','kyber.control','sql','src','test']:
-        s=f'{W}/extension/{f}'
-        (shutil.copytree if os.path.isdir(s) else shutil.copy)(s,f'{d}/{f}')
-    if m:
-        p=f'{d}/src/{m[0]}'; s=open(p).read()
-        if m[1] not in s: print('NO MATCH',name); continue
-        open(p,'w').write(s.replace(m[1],m[2],1))
-    # Objects a build for another server left in the checkout must not be linked into this one, as install.sh says; KYBER_HUNT_MAKE adds make's arguments, as there.
-    mk=os.environ.get('KYBER_HUNT_MAKE','')
-    subprocess.run(f'make -s -C {d} clean PG_CONFIG={M}/pg_config >/dev/null 2>&1; make -s -C {d} -j4 PG_CONFIG={M}/pg_config {mk} >/dev/null 2>&1 && make -s -C {d} install PG_CONFIG={M}/pg_config {mk} >/dev/null 2>&1',shell=True,check=True)
-    subprocess.run(f'LANG=en_US.UTF-8 {M}/pg_ctl -D /tmp/kyber-cluster-{port} -m fast -o "-p {port} -k /tmp" -l /tmp/kyber-cluster-{port}.log -w restart >/dev/null',shell=True)
-    shutil.rmtree(f'/tmp/kyber-mutant-{port}-out',ignore_errors=True)
-    r=subprocess.run(['env','-u','NODE_COMPAT','nub',f'{W}/extension/test/hunt/fuzz.ts','--url',f'postgres://postgres@127.0.0.1:{port}/postgres','--seed','200','--seeds','6','--rounds','8','--queries','60','--ddl','--max-failures','3','--out',f'/tmp/kyber-mutant-{port}-out'],capture_output=True,text=True,timeout=3000)
-    kinds={}
-    for f in os.listdir(f'/tmp/kyber-mutant-{port}-out') if os.path.isdir(f'/tmp/kyber-mutant-{port}-out') else []:
-        k=json.load(open(f'/tmp/kyber-mutant-{port}-out/{f}'))['kind']; kinds[k]=kinds.get(k,0)+1
-    tail=r.stdout.strip().split('\n')[-1][:100] if r.stdout else r.stderr[-200:]
-    # The merge lives in the probe's own path: for a delta or probe mutant the general fuzzer missed, the delta and probe fuzzers, which drive it on every change, say.
-    if not kinds and any(name.startswith(t) for t in probe_fuzzers):
-        for tool,env in [('delta-fuzz.ts',{'FUZZ_SHAPE':'table'}),('delta-fuzz.ts',{'FUZZ_SHAPE':'partitioned'}),('delta-fuzz.ts',{'FUZZ_SHAPE':'view'}),('probe-fuzz.ts',{})]:
-            fr=subprocess.run(['env','-u','NODE_COMPAT','nub',f'{W}/kybersql/bench/{tool}','7','25'],capture_output=True,text=True,timeout=3000,env={**os.environ,'FUZZ_PG':f'postgres://postgres@127.0.0.1:{port}/postgres',**env})
-            if fr.returncode:
-                kinds[f'{tool} {env.get("FUZZ_SHAPE","")}'.strip()]=1
-                tail=fr.stdout.strip().split('\n')[-1][:120]
+""" % json.dumps(HIT + self.name))
+
+
+# A lost TRUNCATE report still invalidates the relation via its new file. An unchanged
+# TOAST pointer still reads correctly until vacuum frees it. Neither tests this oracle.
+MUTANTS = (
+    Mutant("a change to a row a scan returned is missed (key_known false)", "decoder.c",
+           "return keyset_has(&rel->keys, &st->change_key);",
+           "return keyset_has(&rel->keys, &st->change_key) && !mutant();"),
+    Mutant("a row moved into a range is missed (in_some_range false)", "decoder.c",
+           "QueryCancelHoldoffCount = cancels;\n\t}\n\treturn found;",
+           "QueryCancelHoldoffCount = cancels;\n\t}\n\treturn found && !mutant();"),
+    Mutant("every 20th commit reaches nobody", "decoder.c",
+           "if (st->hits == NIL)\n\t{\n\t\tkyber_invalidations_seen();",
+           "{ static int nth; if (++nth % 20 == 0 && st->hits && mutant()) st->hits = NIL; }\n"
+           "\tif (st->hits == NIL)\n\t{\n\t\tkyber_invalidations_seen();"),
+    Mutant("DDL reaches nobody (invalidations ignored)", "decoder.c",
+           "if (txn->ninvalidations > 0 && !wrote_only_statistics(txn))",
+           "if (txn->ninvalidations > 0 && !wrote_only_statistics(txn) && !mutant())",
+           workloads=("view", GRAMMAR)),
+    Mutant("a moved row goes to the wrong index", "worker.c",
+           "from = i + fenwick_prefix(tree, k) - fenwick_prefix(tree, head);",
+           "from = i + fenwick_prefix(tree, k) - fenwick_prefix(tree, head) + (k % 5 == 4 && mutant());",
+           (REPAIR, EVENTS, RESULT)),
+    Mutant("a repeated row is dropped from the diff", "worker.c",
+           "if (g >= 0 && t.groups[g].unclaimed > 0)",
+           "if (g >= 0 && (t.groups[g].unclaimed > 0 || mutant()))", (REPAIR, EVENTS, RESULT)),
+    Mutant("an array term compares only the first element", "decoder.c",
+           "for (i = 0; i < t->nelems; i++)",
+           "for (i = 0; i < t->nelems && (!i || !mutant()); i++)"),
+    Mutant("a NULL column counts as not null for IS NULL", "decoder.c",
+           "if (t->kind == 'n')\n\t\treturn nulls[t->att - 1];",
+           "if (t->kind == 'n')\n\t\treturn nulls[t->att - 1] && !mutant();"),
+    Mutant("delta: a full window left short is not refilled", "delta.c",
+           "if (full && total < window)", "if (full && total < window && !mutant())",
+           workloads=MERGE),
+    Mutant("delta: a row goes one place too far", "delta.c",
+           "add[nadd].at = at;", "add[nadd].at = at + (at < h->nrows && mutant());",
+           workloads=MERGE),
+    # mark_key now handles only differently spelled keys. The ordinary ordered
+    # probe removes the held rows not matched by keep_identical here.
+    Mutant("delta: a probed key's old rows stay", "delta.c",
+           "if (held[i] >= 0)\n\t\t\t\t\t\tgone_add(&gone, held[i]);",
+           "if (held[i] >= 0 && !mutant())\n\t\t\t\t\t\tgone_add(&gone, held[i]);",
+           workloads=MERGE),
+    # Without ORDER BY, bag_replace removes the rows no replacement took.
+    Mutant("delta: a probed key's old rows stay in a multiset", "delta.c",
+           "if (held[i] >= 0 && !taken[i])\n\t\t\tgone_add(gone, held[i]);",
+           "if (held[i] >= 0 && !taken[i] && !mutant())\n\t\t\tgone_add(gone, held[i]);",
+           workloads=MERGE),
+    Mutant("delta: a tie with a row that stays is placed, not run", "delta.c",
+           "if (with >= 0 && !gone_has(&gone, with))",
+           "if (with >= 0 && !gone_has(&gone, with) && !mutant())", (TIE,), ("ties",)),
+    Mutant("family: a member keeps the first parameters", "worker.c",
+           "params->params[j].value = q->params[j] ? InputFunctionCall(&in[j], q->params[j], ioparams[j], -1) : (Datum) 0;",
+           "(void) mutant();"),
+    Mutant("family: a member keeps the first identity", "worker.c",
+           "for (j = 0; j < nidentity; j++)\n\t\t\t\t\t\t(void) set_config_option(q->settings[identity[j]]",
+           "for (j = 0; j < nidentity && !mutant(); j++)\n\t\t\t\t\t\t(void) set_config_option(q->settings[identity[j]]"),
+    Mutant("family: nodes are not told to run again", "worker.c",
+           "(void) force_rescan(qd->planstate, &no_param);", "(void) mutant();"),
+    Mutant("family: a member sees the first query's row limit", "worker.c",
+           "ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) q->max_rows + 1 : 0",
+           "ExecutorRun(qd, ForwardScanDirection, q->max_rows > 0 ? (uint64) (i > 0 && mutant() ? 3 : q->max_rows + 1) : 0"),
+    Mutant("observer: a nested loop records only its first key", "observer.c",
+           "if (!changed)\n\t\treturn false;\n\tfor (i = 0; i < src->nkeys; i++)",
+           "if (!changed || (src->seen && mutant()))\n\t\treturn false;\n\tfor (i = 0; i < src->nkeys; i++)"),
+    # Removing the +i outright can duplicate positions, violating delta_apply's
+    # precondition. Reverse the first pair instead, keeping the positions valid.
+    Mutant("probe: a row that comes is placed before the rows that came before it", "delta.c",
+           "total = h->nrows - ngone + nadd;",
+           """if (stride && nadd > 1 && mutant())
+    {
+        DeltaAdd tmp = add[0];
+        add[0] = add[1];
+        add[0].at = tmp.at;
+        tmp.at = add[1].at;
+        add[1] = tmp;
+    }
+    total = h->nrows - ngone + nadd;""",
+           workloads=MERGE),
+    Mutant("probe: a row that goes leaves the digest unchanged", "delta.c",
+           "out->xor ^= h->hashes[went[g].slot];", "(void) mutant();", (REPAIR,), MERGE),
+    Mutant("probe: a row that comes leaves the digest unchanged", "delta.c",
+           "out->xor ^= add[i].hash;", "(void) mutant();", (REPAIR,), MERGE),
+)
+
+
+def preflight(pattern=None):
+    names, targets, selected = set(), set(), []
+    for m in MUTANTS:
+        if m.name in names or (m.file, m.old) in targets:
+            raise HarnessError(f"duplicate mutant or target: {m.name}")
+        names.add(m.name)
+        targets.add((m.file, m.old))
+        m.apply((EXT / "src" / m.file).read_text())
+        if not pattern or re.search(pattern, m.name):
+            selected.append(m)
+    if not selected:
+        raise HarnessError(f"no mutants selected by {pattern!r}")
+    return selected
+
+
+def counts(record, *keys):
+    if not isinstance(record, dict) or any(type(record.get(k)) is not int or record[k] < 0 for k in keys):
+        raise HarnessError(f"invalid counters: {record}")
+
+
+def grammar(result, out):
+    # fuzz.ts stops at the first failure. Only these three records come from
+    # actual comparisons, after sync, not from a refused watch or a failed query.
+    files = list(out.iterdir())
+    if result.returncode == 1 and len(files) == 1 and result.stdout.rstrip().endswith("stopping after 1 failures"):
+        failure = json.loads(files[0].read_text())
+        if not isinstance(failure, dict):
+            raise HarnessError("malformed failure report")
+        seed = failure.get("seed")
+        kind = failure.get("kind")
+        if (type(seed) is int and seed in range(200, 206) and files[0].name == f"failure-{seed}-1.json"
+                and re.search(rf"^seed {seed}: [1-9]\d* live of \d+$", result.stdout, re.M)
+                and isinstance(failure.get("statement"), str) and failure["statement"]
+                and isinstance(failure.get("writes"), list) and failure["writes"] and failure.get("detail")
+                and kind in (RESULT, EVENTS, REPAIR)):
+            return {kind}
+        raise HarnessError(f"not a covered comparison: {kind} {failure.get('detail')}")
+    if (result.returncode or files or "6 seeds from 200: 0 failures" not in result.stdout.splitlines()
+            or "left behind: 0 undelivered bytes, 0 subscriptions, 0 queries" not in result.stdout.splitlines()):
+        raise HarnessError(f"incomplete grammar run (exit {result.returncode}, {len(files)} reports)")
+    for seed in range(200, 206):
+        match = re.search(rf"^seed {seed}: ({{.*}}); 0 failures$", result.stdout, re.M)
+        if not match:
+            raise HarnessError(f"no final counters for seed {seed}")
+        stats = json.loads(match[1])
+        counts(stats, "watched", "compared", "writes", "batches", "ddl")
+        if not all(stats[k] for k in ("watched", "compared", "writes", "batches", "ddl")):
+            raise HarnessError(f"no coverage for seed {seed}: {stats}")
+    return set()
+
+
+def bench(result, report, shape):
+    if not report.is_file():
+        raise HarnessError(f"{shape}: missing verdict (exit {result.returncode})")
+    stats = json.loads(report.read_text())
+    counts(stats, "compared", "commits", "deltas", "probes", "failed", "refused", "bad", "repairs")
+    if stats.get("shape") != shape or stats.get("seed") != 7 or stats.get("rounds") != 25:
+        raise HarnessError(f"wrong workload: {stats}")
+    if (stats["failed"] or stats["refused"] or stats["bad"] > stats["compared"]
+            or not all(stats[k] for k in ("compared", "commits", "deltas", "probes"))):
+        raise HarnessError(f"incomplete coverage: {stats}")
+    evidence = set()
+    if stats["bad"]:
+        evidence.add(RESULT)
+    if stats["repairs"]:
+        evidence.add(REPAIR)
+    if shape == "ties":
+        tie = stats.get("tie")
+        counts(tie, "probes", "deltas", "reruns")
+        if not tie["probes"] or tie["deltas"] + tie["reruns"] != 1:
+            raise HarnessError(f"tie did not reach exactly one probe decision: {tie}")
+        if tie["deltas"]:
+            evidence.add(TIE)
+    if result.returncode != int(bool(evidence)):
+        raise HarnessError(f"exit {result.returncode} disagrees with {stats}")
+    return evidence
+
+
+def exercise(workload, url, work):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("NODE_COMPAT", "KYBER_TEST_LIVE", "FUZZ_FANOUT", "FUZZ_SHAPE")}
+    with tempfile.TemporaryDirectory(dir=work) as path:
+        out = Path(path)
+        if workload == GRAMMAR:
+            args = [HUNT / "fuzz.ts", "--url", url, "--seed", "200", "--seeds", "6", "--rounds", "8",
+                    "--queries", "60", "--ddl", "--max-failures", "1", "--out", out]
+        else:
+            tool = "probe-fuzz.ts" if workload == "probe" else "delta-fuzz.ts"
+            args = [BENCH / tool, "7", "25"]
+            env.update(FUZZ_PG=url, FUZZ_SHAPE=workload, KYBER_MUTANT_REPORT=str(out / "report.json"))
+        r = subprocess.run(["nub", *args], env=env, text=True, capture_output=True, timeout=3000)
+        try:
+            evidence = grammar(r, out) if workload == GRAMMAR else bench(r, out / "report.json", workload)
+        except (HarnessError, ValueError):
+            print(r.stdout[-1200:], r.stderr[-1200:], file=sys.stderr)
+            raise
+        if workload != GRAMMAR:
+            print((out / "report.json").read_text(), flush=True)
+            if evidence:
+                print(r.stdout[:900], flush=True)
+        elif evidence:
+            failure = json.loads(next(out.iterdir()).read_text())
+            print(f"seed {failure['seed']}: {failure['statement']} {failure.get('settings', '')}")
+            print(str(failure["detail"])[:1200], flush=True)
+        else:
+            for line in r.stdout.splitlines():
+                if line.endswith("; 0 failures"):
+                    print(line)
+        return evidence
+
+
+def private_postgres(template, work):
+    # Mirror the bin suffix (including Cellar/version for Homebrew). Postgres
+    # relocates its data and libraries relative to the executable, as pg_config does.
+    bin = work / "pg" / template.resolve().relative_to("/")
+    bin.mkdir(parents=True)
+    for name in ("postgres", "initdb", "pg_ctl", "pg_config", "psql"):
+        shutil.copy2(template / name, bin)
+
+    def directory(base, option):
+        return Path(subprocess.check_output([base / "pg_config", option], text=True).strip()).resolve()
+
+    for option in ("--sharedir", "--pkglibdir"):
+        dest = directory(bin, option)
+        if work / "pg" not in dest.parents:
+            raise HarnessError(f"Postgres did not relocate {option}: {dest}")
+        shutil.copytree(directory(template, option), dest, ignore=shutil.ignore_patterns("kyber.*", "kyber--*"))
+    share = directory(bin, "--sharedir") / "extension"
+    shutil.copy2(EXT / "kyber.control", share)
+    for sql in (EXT / "sql").glob("kyber--*.sql"):
+        shutil.copy2(sql, share)
+    return bin, directory(bin, "--pkglibdir")
+
+
+def build(template, work, lib, mutant):
+    # Only compile with the supplied pg_config. Never run make install against it.
+    options = shlex.split(os.getenv("KYBER_HUNT_MAKE", ""))
+    if any(not re.fullmatch(r"\w+=.*", arg) for arg in options):
+        raise HarnessError("KYBER_HUNT_MAKE takes make variable assignments only")
+    # Reuse only the control's objects. Each mutant gets its own copy, with
+    # the edited unit and module rebuilt even on a coarse timestamp clock.
+    control = work / "control"
+    if not mutant:
+        src = control
+        shutil.copytree(EXT / "src", src / "src", ignore=shutil.ignore_patterns("*.o", "*.bc"))
+        shutil.copy2(EXT / "Makefile", src)
+        shutil.copy2(EXT / "kyber.control", src)
+    else:
+        src = work / "variant"
+        shutil.copytree(control, src, ignore=shutil.ignore_patterns("kyber.so", "kyber.dylib"))
+        target = src / "src" / mutant.file
+        target.write_text(mutant.apply(target.read_text()))
+        target.with_suffix(".o").unlink()
+        target.with_suffix(".bc").unlink(missing_ok=True)
+    subprocess.run(["make", "-s", "-C", src, "-j1", *options, f"PG_CONFIG={template}/pg_config", "all"], check=True)
+    libraries = [p for p in src.glob("kyber.*") if p.suffix in (".dylib", ".so")]
+    if len(libraries) != 1:
+        raise HarnessError(f"expected one built module: {libraries}")
+    shutil.copyfile(libraries[0], lib / libraries[0].name)
+    if mutant:
+        shutil.rmtree(src)
+
+
+def coverage(log, mutant):
+    crash = re.search(r"^.*(?:was terminated by (?:signal|exception)|PANIC:|TRAP:).*$", log, re.M)
+    if crash:
+        raise HarnessError(crash[0])
+    witnesses = {line.split(HIT, 1)[1] for line in log.splitlines() if HIT in line}
+    if witnesses and (not mutant or witnesses != {mutant.name}):
+        raise HarnessError(f"unexpected mutation coverage: {witnesses}")
+    return bool(witnesses)
+
+
+def server(bin, work, port, run):
+    data = work / "data"
+    log = work / "postgres.log"
+    log.write_text("")
+    subprocess.run([bin / "initdb", "-D", data, "-U", "postgres", "--auth=trust", "-E", "UTF8",
+                    "--locale=C"], check=True, stdout=subprocess.DEVNULL)
+    with (data / "postgresql.conf").open("a") as config:
+        config.write(f"""
+port = {port}
+listen_addresses = '127.0.0.1'
+unix_socket_directories = ''
+wal_level = logical
+max_replication_slots = 40
+max_connections = 200
+shared_preload_libraries = 'kyber'
+kyber.delta_check_seconds = 0
+kyber.delta_scrub_share = 0
+""")
+    ctl = [bin / "pg_ctl", "-D", data, "-w"]
+    url = f"postgres://postgres@127.0.0.1:{port}/postgres"
+    try:
+        subprocess.run([*ctl, "-l", log, "start"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([bin / "psql", "-Xq", url, "-v", "ON_ERROR_STOP=1", "-c", "create extension kyber"],
+                       env={k: v for k, v in os.environ.items() if not k.startswith("PG")}, check=True)
+        return run(url, log)
+    finally:
+        if (data / "postmaster.pid").exists():
+            subprocess.run([*ctl, "-m", "fast", "stop"], check=True, stdout=subprocess.DEVNULL)
+        if (data / "postmaster.pid").exists():
+            raise HarnessError(f"postmaster still present at {data}")
+        shutil.rmtree(data)
+
+
+def campaign(selected, run):
+    workloads = dict.fromkeys(w for m in selected for w in m.workloads)
+    for workload in workloads:
+        evidence, hit = run(None, workload)
+        if evidence or hit:
+            raise HarnessError(f"dirty control ({workload}): {evidence}")
+        print(f"control ({workload}): clean", flush=True)
+    caught = 0
+    for m in selected:
+        covered = False
+        for workload in m.workloads:
+            evidence, hit = run(m, workload)
+            covered |= hit
+            if evidence:
+                # A digest fault may also leave stale rows. A stale row alone
+                # is not evidence of a repair. Harness errors never reach here.
+                if not hit or evidence.isdisjoint(m.evidence):
+                    raise HarnessError(f"{m.name}: unexpected evidence {evidence}, exercised={hit}")
+                print(f"{m.name}: CAUGHT ({workload}: {', '.join(sorted(evidence))})", flush=True)
+                caught += 1
                 break
-    print(f'{name}: {"CAUGHT" if kinds else ("HARNESS FAILED" if r.returncode else "missed")} {kinds} | {tail}',flush=True)
+        else:
+            print(f"{m.name}: {'SURVIVED' if covered else 'NOT EXERCISED'}", flush=True)
+    print(f"{caught}/{len(selected)} caught")
+    return int(caught != len(selected))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--check", action="store_true", help="check every edit without a server")
+    p.add_argument("bin", nargs="?", type=Path)
+    p.add_argument("port", nargs="?", type=int)
+    p.add_argument("pattern", nargs="?")
+    args = p.parse_args()
+    selected = preflight(args.pattern)
+    if args.check:
+        print(f"{len(MUTANTS)} unique mutation targets")
+        return 0
+    if not args.bin or not args.port or not 1024 <= args.port <= 65535 or args.port == 5432:
+        p.error("supply a Postgres bin directory and a free, non-default port")
+    template = args.bin.resolve()
+    work = Path(tempfile.mkdtemp(prefix="kyber-mutants-")).resolve()
+    try:
+        bin, lib = private_postgres(template, work)
+
+        built = object()
+
+        def run(m, workload):
+            nonlocal built
+            print(f"running {m.name if m else 'control'} ({workload})", flush=True)
+            if built is not m:
+                build(template, work, lib, m)
+                built = m
+
+            def check(url, log):
+                evidence = exercise(workload, url, work)
+                return evidence, coverage(log.read_text(), m)
+
+            return server(bin, work, args.port, check)
+
+        return campaign(selected, run)
+    finally:
+        if (work / "data/postmaster.pid").exists():
+            print(f"postmaster may be running; retained {work}", file=sys.stderr)
+        else:
+            shutil.rmtree(work)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        sys.exit(main())
+    except (HarnessError, ValueError, re.error, OSError, subprocess.SubprocessError) as error:
+        print(f"HARNESS FAILED: {error}", file=sys.stderr)
+        sys.exit(2)

@@ -152,6 +152,10 @@ jobs:
         with:
           nub-version: "0.10.0"
           node-version: "24"
+      - name: Check mutation targets and verdicts without a server
+        run: |
+          python3 -B extension/test/hunt/mutants.py --check
+          python3 -B extension/test/hunt/test_mutants.py
       - run: nub install --frozen-lockfile && nub run typecheck
         working-directory: kybersql
 

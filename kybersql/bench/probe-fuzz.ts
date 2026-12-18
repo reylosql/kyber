@@ -6,7 +6,9 @@
 // FUZZ_FANOUT=k makes each statement's owner its parameter, $1 modulo 6, and watches it under k parameters, two thirds of them one owner's: queries of one statement apart only in their parameters, which a commit reaches together and the worker probes as a family where it can.
 // KYBER_TEST_LIVE names a physical standby for the subscriptions and worker counts.
 import { standbyFor } from "../test/standby.ts";
-import { ordered, unordered } from "../test/helpers.ts";
+import { LiveError } from "../src/index.ts";
+import { ordered, probationBuilt, unordered } from "../test/helpers.ts";
+import { finish } from "./fuzz-verdict.ts";
 import { Postgres } from "../test/reference/index.ts";
 
 const base = process.env.FUZZ_PG;
@@ -39,7 +41,7 @@ async function dropDatabase(admin: Postgres): Promise<void> {
   const admin = new Postgres(base, { max: 1 });
   await dropDatabase(admin);
   await admin.query(`create database ${name}`);
-  await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
+  if (await probationBuilt(admin)) await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
   await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
   await admin.end();
 }
@@ -142,6 +144,7 @@ await replica?.replayed(db);
 // A share drop their ORDER BY and LIMIT: their result is a multiset, compared with a fresh run's as one.
 const lives: { text: string; params: unknown[]; as?: any; live: any; bag: boolean }[] = [];
 const seen = new Set<string>();
+let refused = 0;
 for (let i = 0; i < 60; i++) {
   const st = pick(statements)();
   // A statement with no ORDER BY of its own is a multiset either way.
@@ -153,7 +156,13 @@ for (let i = 0; i < 60; i++) {
   const owner = o();
   for (let p = 0; p < Math.max(fanout, 1); p++) {
     const params = /\$1/.test(st.text) ? [p < (2 * fanout) / 3 ? owner + 6 * p : p] : [];
-    try { lives.push({ text: st.text, params, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, params) }); } catch (e) { console.log("refused", (e as Error).message.slice(0, 120), st.text); }
+    try {
+      lives.push({ text: st.text, params, as: st.as, bag, live: await (st.as ? db.as(st.as) : db).watch(st.text, params) });
+    } catch (e) {
+      if (!(e instanceof LiveError)) throw e;
+      refused++;
+      console.log("refused", e.message.slice(0, 120), st.text);
+    }
   }
 }
 let nextItem = 1000, nextMsg = 1000, nextNote = 1000;
@@ -201,7 +210,8 @@ const fresh = async (l: { text: string; params: unknown[]; as?: any }) => {
     return tx.query(l.text, l.params);
   });
 };
-let bad = 0;
+let bad = 0, compared = 0, commits = 0;
+const watched = [...lives];
 const before = await server();
 const hist: string[] = [];
 for (let r = 0; r < rounds; r++) {
@@ -217,12 +227,16 @@ for (let r = 0; r < rounds; r++) {
         for (const q of list) await tx.query(q);
         return (await tx.query("select pg_current_xact_id()::text as x"))[0].x;
       });
-    } catch { /* a violated key rolls it back */ }
+      commits++;
+    } catch (e) {
+      if ((e as { code?: string }).code !== "23505") throw e;
+    }
   }
-  await Promise.all(lives.map((l, i) => (last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 60000 }) : l.live.sync({ timeout: 60000 })).catch((e: Error) => { if (l.live.status !== "error") throw e; })));
+  await Promise.all(lives.map((l, i) => last && (i + r) % 2 ? l.live.awaitTxId(last, { timeout: 60000 }) : l.live.sync({ timeout: 60000 })));
   for (const l of [...lives]) {
     if (l.live.status === "error") continue;
     const want = await fresh(l);
+    compared++;
     const rows = (x: any[]) => (l.bag ? J(x.map((r) => J(r)).sort()) : J(x));
     if (rows(l.live.data) !== rows(want)) {
       bad++;
@@ -233,15 +247,17 @@ for (let r = 0; r < rounds; r++) {
   }
 }
 const after = await server();
+const repairs = watched.reduce((n, l) => n + l.live.repairCount, 0);
 const failed = lives.filter((l) => l.live.status === "error");
 console.log(`seed ${seed} queries ${lives.length} failed ${failed.length} bad ${bad}; deltas ${after.deltas - before.deltas} probes ${after.probes - before.probes} reruns ${after.reruns - before.reruns} parallel ${after.parallel_runs - before.parallel_runs} mismatches ${after.delta_mismatches} on path ${after.delta_queries} family probes ${after.family_probes - before.family_probes} answering ${after.family_probe_queries - before.family_probe_queries} repairs ${lives.reduce((n, l) => n + l.live.repairCount, 0)}`);
 for (const f of failed.slice(0, 3)) console.log("failed:", f.text, f.live.error?.message);
-for (const l of lives) await l.live.close().catch(() => {});
+for (const l of lives) await l.live.close();
 await replica?.worker.end();
-await db.end().catch(() => {});
+await db.end();
 {
   const a = new Postgres(base, { max: 1 });
   await dropDatabase(a);
   await a.end();
 }
-process.exit(bad > 0 ? 1 : 0);
+finish({ seed, rounds, shape: "probe", commits, compared, refused, failed: failed.length, bad, repairs,
+  deltas: after.deltas - before.deltas, probes: after.probes - before.probes });
