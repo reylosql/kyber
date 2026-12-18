@@ -24,17 +24,17 @@ Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribe
 
 ## Dedicated streaming engines
 
-Materialize (Timely and Differential Dataflow) and Feldera (DBSP) use different formalisms and are distinct engines. Both maintain a continuous dataflow graph outside Postgres, which covers shapes an in-database worker cannot keep purely incremental.
+Materialize (Timely and Differential Dataflow) and Feldera (DBSP) use different formalisms and are distinct engines. Both maintain a continuous dataflow graph outside Postgres, covering shapes Kyber leaves on probes or full runs alongside shared intermediate arrangements, disk spill, and independent compute scaling.
 
-When two joined tables `R` and `S` both mutate in the same worker turn, the exact inner-join delta includes a cross term:
+When two joined tables `R` and `S` both mutate in the same worker turn, maintaining the join incrementally requires evaluating the cross term `ΔR ⋈ ΔS` alongside each table's delta against the post-commit snapshot:
 
 ```text
 ΔJ = ΔR ⋈ S₁ + R₁ ⋈ ΔS − ΔR ⋈ ΔS
 ```
 
-Evaluating that cross term needs arranged versions rather than a single lookup against the latest snapshot. Kyber's warm join path handles one changed input per turn and falls back to probes or full reruns when multiple inputs change together; Materialize and Feldera keep multi-input joins incremental continuously.
+Kyber's warm join-aggregate path handles one changed table per turn and falls back to re-reading affected groups or running the query whole when multiple joined tables change together — an implementation boundary in Kyber rather than a limit of snapshot lookups. Materialize and Feldera maintain multi-input joins incrementally across all inputs out of the box.
 
-External streaming engines also handle shapes Kyber leaves on probes or full runs:
+Beyond multi-input joins, external streaming engines also provide:
 
 - Outer-join aggregates, decorrelated subqueries, and recursive views (`WITH MUTUALLY RECURSIVE` in Materialize, recursive views in Feldera).
 - Derived view DAGs that share indexed intermediate arrangements across downstream queries.
