@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 import { faultsTest, liveSkip } from "./helpers.ts";
-import { fast, makePlan, type Plan, planSql, settled, type Shape, shapeOf } from "./stateful/plan.ts";
+import { fast, makePlan, type Plan, planSql, type Shape, shapeOf, shapes } from "./stateful/plan.ts";
 import { Bench, type Counts, type Failure, noCounts, type ReplayOptions } from "./stateful/replay.ts";
 import { reduce, type Reduction } from "./stateful/shrink.ts";
 
@@ -47,12 +47,12 @@ describe("stateful histories", { skip }, () => {
     });
 
   test("every state delivered is Postgres's, for every other shape", { timeout: 300_000 }, async () => {
-    const total = await hold(await open(), settled.filter((s) => !fast.includes(s.name)), 2);
+    const total = await hold(await open(), shapes.filter((s) => !fast.includes(s.name)), 2);
     assert.ok(total.deltas > 0 && total.reruns > 0 && total.apart > 0, `by the delta path and by runs, one statement giving two identities two results: ${JSON.stringify(total)}`);
   });
 
   test("and for every shape answered by runs alone", { timeout: 300_000 }, async () => {
-    const total = await hold(await open({ "kyber.delta_path": "off" }), settled, 1);
+    const total = await hold(await open({ "kyber.delta_path": "off" }), shapes, 1);
     assert.equal(total.deltas, 0);
   });
 

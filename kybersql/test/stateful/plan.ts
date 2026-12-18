@@ -48,14 +48,11 @@ export type Shape = {
   matches?: number;
   /** Its queries differ in this alone: a role's own rows, or a setting the statement reads. */
   by?: "reader" | "setting";
-  /** A wrong result this shape is known to give, until its fix lands: the tests leave it out, and the hunt draws it. Deleting this puts it in the tests. */
-  pending?: string;
 };
 
 const match = "n.g = i.g and n.v > $2::int";
 const items = (select: string, where = "true", from = "items i") => `select i.id, ${select} from ${from} where i.owner = $1::int and ${where} order by i.id`;
 const one = "n.g = $1::int and n.v > $2::int";
-const early = "once a probe stops early, a write to the row it stopped at is missed";
 export const shapes: readonly Shape[] = [
   { name: "exists", args: "owner", text: items("i.title", `exists (select 1 from notes n where ${match})`), path: "probe" },
   { name: "not exists", args: "owner", text: items("i.title", `not exists (select 1 from notes n where ${match})`), path: "probe" },
@@ -82,12 +79,12 @@ export const shapes: readonly Shape[] = [
   { name: "some", args: "group", text: `select exists (select 1 from notes n where ${one}) as some`, path: "run" },
   // With no floor, as the planner sees it, a group is worth stopping early in. An aggregate alone is then probed, and stops; the two together, each a scan of its own, always run.
   { name: "extremes", args: "whole", text: "select min(n.v) as least, max(n.v) as greatest from notes n where n.g = $1::int", path: "run", shows: true, matches: 5 },
-  { name: "min of one", args: "whole", text: "select min(n.v) as least from notes n where n.g = $1::int", path: "group", pending: early },
-  { name: "max of one", args: "whole", text: "select max(n.v) as greatest from notes n where n.g = $1::int", path: "group", greatest: true, pending: early },
-  { name: "distinct of one", args: "whole", text: "select distinct n.g from notes n where n.g = $1::int", path: "group", pending: early },
-  { name: "distinct on one", args: "group", text: `select distinct on (n.g) n.g, n.id, n.v from notes n where ${one} order by n.g, n.v, n.id`, path: "probe", shows: true, pending: early },
-  { name: "distinct on one, exists", args: "group", text: `select distinct on (n.g) n.g, n.id, n.v from notes n where ${one} and exists (select 1 from items i where i.g = n.g) order by n.g, n.v, n.id`, path: "probe", shows: true, pending: early },
-  { name: "ranked in one", args: "group", text: `select s.id, s.g from (select n.id, n.g, row_number() over (partition by n.g order by n.v, n.id) as place from notes n where ${one}) s where s.place <= 2`, path: "probe", shows: true, matches: 5, pending: early },
+  { name: "min of one", args: "whole", text: "select min(n.v) as least from notes n where n.g = $1::int", path: "group" },
+  { name: "max of one", args: "whole", text: "select max(n.v) as greatest from notes n where n.g = $1::int", path: "group", greatest: true },
+  { name: "distinct of one", args: "whole", text: "select distinct n.g from notes n where n.g = $1::int", path: "group" },
+  { name: "distinct on one", args: "group", text: `select distinct on (n.g) n.g, n.id, n.v from notes n where ${one} order by n.g, n.v, n.id`, path: "probe", shows: true },
+  { name: "distinct on one, exists", args: "group", text: `select distinct on (n.g) n.g, n.id, n.v from notes n where ${one} and exists (select 1 from items i where i.g = n.g) order by n.g, n.v, n.id`, path: "probe", shows: true },
+  { name: "ranked in one", args: "group", text: `select s.id, s.g from (select n.id, n.g, row_number() over (partition by n.g order by n.v, n.id) as place from notes n where ${one}) s where s.place <= 2`, path: "probe", shows: true, matches: 5 },
   // Subscriptions alike but for where each starts, which one write reaches together.
   { name: "above", args: "floor", text: "select n.id, n.v, n.body from notes n where n.v > $1::int order by n.v desc, n.id desc limit 4", path: "window", shows: true, greatest: true, },
   { name: "groups", args: "floor", text: "select n.g, min(n.v) as least, max(n.v) as greatest from notes n where n.v > $1::int group by n.g order by n.g", path: "group" },
@@ -103,8 +100,6 @@ export const shapes: readonly Shape[] = [
 export const shapeOf = (name: string): Shape => shapes.find((s) => s.name === name)!;
 /** The shapes of a sub-select that stops at its first match, which the tests give the most seeds. */
 export const fast = ["exists", "not exists", "in", "min", "max", "limit"];
-/** The shapes with no wrong result known. */
-export const settled = shapes.filter((s) => !s.pending);
 
 const GROUPS = 6;
 const OWNERS = 3;
@@ -125,7 +120,7 @@ type Transaction = { id: number; undo: Change[] };
 type Focus = { owner?: number; g?: number; floor: number; of: Shape };
 
 /** The history a seed makes. Seeds take the shapes in turn, so that as many seeds as there are shapes cover every one. */
-export const makePlan = (seed: number, from: readonly Shape[] = settled): Plan => {
+export const makePlan = (seed: number, from: readonly Shape[] = shapes): Plan => {
   // Seeds one apart would draw alike at first.
   const rand = randomFrom(Math.imul(seed + 1, 0x9e3779b1));
   for (let i = 0; i < 4; i++) rand(2);
