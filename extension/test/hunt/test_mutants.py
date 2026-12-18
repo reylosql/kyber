@@ -59,6 +59,29 @@ class Evidence(unittest.TestCase):
             self.assertEqual(run.returncode, expected, run.stderr)
             self.assertEqual(json.loads(report.read_text()), stats)
 
+    def test_bench_errors_clean_up_without_publishing_a_verdict(self):
+        script = """
+          import { runFuzz } from "./fuzz-verdict.ts";
+          await runFuzz(async (cleanup) => {
+            cleanup.defer(() => console.log("database dropped"));
+            cleanup.defer(() => {
+              if (process.env.FAIL === "close") throw new Error("close failed");
+            });
+            const partial = { compared: 4, commits: 2, bad: 1 };
+            if (process.env.FAIL === "sync") throw new Error("sync failed");
+            return partial;
+          });
+        """
+        for failure in ("sync", "close"):
+            report = self.out / "verdict.json"
+            run = subprocess.run(["node", "--input-type=module", "-e", script], cwd=m.BENCH,
+                                 env={**os.environ, "KYBER_MUTANT_REPORT": str(report), "FAIL": failure},
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn(failure + " failed", run.stderr)
+            self.assertEqual(run.stdout.strip(), "database dropped")
+            self.assertFalse(report.exists())
+
     def test_grammar_control_requires_every_seed_and_comparisons(self):
         def run(compared=1, end=206):
             counters = json.dumps(dict(watched=1, compared=compared, batches=1, writes=1, ddl=1))
