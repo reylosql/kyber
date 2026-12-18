@@ -155,6 +155,10 @@ MUTANTS = (
     # takes which tables did, so here it is broken wherever a sub-select has a map.
     Mutant("notes: a probe does not note the rows a sub-select read", "noted.h",
            "if (corr[s] != NULL)", "if (corr[s] != NULL && !mutant())", workloads=(STATEFUL,)),
+    # Only a group whose run stopped early needs them: a min, max or DISTINCT ON of one.
+    Mutant("notes: a probe does not record the rows it read of its own table", "worker.c",
+           "if (d != NULL && !d->driving_to_end)", "if (d != NULL && !d->driving_to_end && !mutant())",
+           workloads=(STATEFUL,)),
 )
 
 
