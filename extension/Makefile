@@ -7,6 +7,7 @@ DATA = sql/kyber--0.1.0.sql sql/kyber--0.1.1.sql sql/kyber--0.1.2.sql sql/kyber-
 PG_CPPFLAGS = -Isrc
 REGRESS = install capture decode decode_error
 REGRESS_OPTS = --inputdir=test --outputdir=test --load-extension=kyber
+EXTRA_CLEAN = test/results/noted
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
@@ -14,6 +15,14 @@ include $(PGXS)
 
 src/decoder.o src/decoder.bc: src/keys.h src/packed.h src/dictionary.h src/stabbing.h
 src/observer.o src/observer.bc: src/packed.h src/keypile.h
+src/worker.o src/worker.bc: src/noted.h
+
+# The rule for what a probe notes (src/noted.h) against every set of maps a query can hold: a program of its own, which needs Postgres's headers and no server. Optimized whatever Postgres was built with, for gcc otherwise keeps functions of the headers that only a server links.
+check-noted:
+	@mkdir -p test/results
+	$(CC) $(CFLAGS) -O1 $(CPPFLAGS) test/noted.c -o test/results/noted
+	test/results/noted
+.PHONY: check-noted
 
 # The PGXN release, kyber-<version>.zip: META.json and the sources of the commit checked out, without the crash hunt, which needs a Postgres built for it.
 EXTVERSION = $(shell sed -n "s/^default_version = '\(.*\)'/\1/p" kyber.control)

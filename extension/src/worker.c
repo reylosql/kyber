@@ -174,6 +174,7 @@
 #include "utils/wait_event.h"
 
 #include "kyber.h"
+#include "noted.h"
 
 #if defined(__has_include)
 #if __has_include("access/kyber_ring.h") && __has_include("storage/kyber_watch.h")
@@ -7817,9 +7818,8 @@ kyber_row_hash(const char *text, size_t len)
 #define MAX_STORED_OVER_TEXT 8
 
 /*
- * The rows a run or a probe reads of the tables whose old rows the log does not say, noted for the maps that do (DeltaQuery.members, corr) as the scans return them (kyber_capture_note). A map's target is 0 for the driving table, whose rows' groups it says, and s + 1 for secondary s's; a set of them is a bit for each.
+ * The rows a run or a probe reads of the tables whose old rows the log does not say, noted for the maps that do (DeltaQuery.members, corr) as the scans return them (kyber_capture_note), each map by its target (noted.h).
  */
-#define NOTE_TARGETS (KYBER_DELTA_MAX_SEC + 1)
 #define SHAPE_SAME 1
 #define SHAPE_OTHER 2
 
@@ -8032,22 +8032,14 @@ notes_run(MapNotes *n, LiveQuery *q, MemoryContext cxt)
 	return to;
 }
 
-/*
- * A probe's turn of `q` starts: what it reads joins the maps it has, once the result takes what it found (delta_finish). A map says of a row it does not hold that the query never read it, so every row a probe reads goes to its table's map, whichever table's change the probe answers: a change brings in other rows of its own table too, where a scan that had stopped at the changed row (an EXISTS at its first match, a max through an index, a LIMIT) reads on to the row after it. Only a map that holds its tables whole has none to add.
- */
+/* A probe's turn of `q` starts: what it reads joins the maps it has (notes_due), once the result takes what it found (delta_finish). */
 static NotedMaps *
 notes_turn(MapNotes *n, LiveQuery *q, MemoryContext cxt)
 {
 	DeltaQuery *d = q->delta;
-	int			nsec = kyber_delta_nsec(n->plan);
-	uint8		asked = d->members != NULL ? 1 : 0;
-	int			s;
+	uint8		asked = notes_due(d->members, d->corr, kyber_delta_nsec(n->plan), d->maps_whole);
 
 	n->to = NULL;
-	for (s = 0; s < nsec; s++)
-		if (d->corr[s] != NULL)
-			asked |= 1 << (s + 1);
-	asked &= ~d->maps_whole;
 	return asked == 0 ? NULL : notes_ask(n, asked, 0xff, cxt);
 }
 

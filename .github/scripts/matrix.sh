@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What each push runs on one Postgres major: the extension built with warnings as errors, pg_regress, the driver's whole suite with the oracle, the slot and catalog tests with every transaction streamed, and the tests that need a build with faults planted.
+# What each push runs on one Postgres major: the extension built with warnings as errors, its rule for which maps a probe fills held to every set of them, pg_regress, the driver's whole suite with the oracle, the slot and catalog tests with every transaction streamed, and the tests that need a build with faults planted.
 #
 #   .github/scripts/matrix.sh <major> <part> [oracle rounds]
 #
@@ -181,6 +181,9 @@ fi
 
 begin "Build with warnings as errors"
 if build ""; then finish build ""; else finish build "the extension does not build cleanly"; give_up; fi
+
+begin "Which maps a probe fills, for every set a query can hold"
+if make -s -C extension check-noted PG_CONFIG="$bin/pg_config" with_llvm=no COPT="$warnings"; then finish check-noted ""; else finish check-noted "make check-noted failed"; fi
 
 if [ "$part" = build ] || { [ "$part" = shared ] && [ "$preload" = 1 ] && [ -z "${KYBER_CI_BIN:-}" ]; }; then
   begin "Compile with clang too"
