@@ -19,7 +19,7 @@ def result(code=0, stdout=""):
 
 class Targets(unittest.TestCase):
     def test_every_target_in_this_checkout(self):
-        self.assertEqual(len(m.preflight()), 21)
+        self.assertEqual(len(m.preflight()), 22)
         self.assertEqual(len(m.preflight("^(delta|probe):")), 8)
 
     def test_missing_duplicate_and_unchanged(self):
@@ -134,6 +134,36 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(m.HarnessError):
                 run(code, bad=bad)
 
+    def test_histories_need_their_pairs_and_a_result_held_to_postgres(self):
+        saved = self.out / "stateful-0-exists.json"
+
+        def run(code, failure=None, **changes):
+            stats = dict(seeds=m.HISTORIES, failures=0, states=200, compared=200, pairs=m.HISTORIES,
+                         deltas=150, probes=150)
+            if failure:
+                stats.update(failures=1, seeds=1, pairs=0)
+                saved.write_text(json.dumps(dict(seed=0, failure=failure)))
+            return m.stateful(result(code, "summary " + json.dumps({**stats, **changes}) + "\n"), self.out)
+
+        self.assertEqual(run(0), set())
+        for code, changes in ((1, {}), (0, dict(pairs=m.HISTORIES - 1)), (0, dict(seeds=1)), (0, dict(compared=0)),
+                              (0, dict(probes=0)), (1, dict(failures=1))):
+            with self.subTest(changes=changes), self.assertRaises(m.HarnessError):
+                run(code, **changes)
+        for r in (result(0), result(1), result(2, "summary {}\n")):
+            with self.assertRaises(m.HarnessError):
+                m.stateful(r, self.out)
+
+        stale = dict(kind="after sync() the result is not the latest state", actual="[1]", expected="[]")
+        self.assertEqual(run(1, stale), {m.RESULT})
+        self.assertEqual(run(1, {**stale, "kind": "a delivered state goes back in the history"}), {m.RESULT})
+        self.assertEqual(run(1, dict(kind=m.EVENTS)), {m.EVENTS})
+        self.assertEqual(run(1, dict(kind="the client mended its result")), {m.REPAIR})
+        for code, failure in ((0, stale), (1, {**stale, "actual": "[]"}), (1, dict(kind=stale["kind"])),
+                              (1, dict(kind="a live query ended", error="canceled")), (1, dict(kind="a write failed"))):
+            with self.subTest(failure=failure), self.assertRaises(m.HarnessError):
+                run(code, failure)
+
     def test_tie_requires_an_observed_decision_for_one_query(self):
         report = self.out / "report.json"
 
@@ -244,6 +274,38 @@ class Isolation(unittest.TestCase):
                 m.build(work, work, lib, case)
                 self.assertEqual((lib / "kyber.so").read_text(), case.file if case else "")
                 self.assertEqual((work / "control/kyber.so").read_text(), "")
+
+    def test_an_edited_header_rebuilds_every_unit_that_includes_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder)
+            for name, text in (("a.h", ""), ("b.h", '#include "a.h"\n'), ("one.c", '#include "a.h"\n'),
+                               ("two.c", '# include "b.h"\n'), ("three.c", '/* a.h */\n#include "c/a.h"\n')):
+                (src / name).write_text(text)
+            self.assertEqual(m.units(src, "a.h"), ["one.c", "two.c"])
+            self.assertEqual(m.units(src, "b.h"), ["two.c"])
+            self.assertEqual(m.units(src, "three.c"), ["three.c"])
+            (src / "alone.h").write_text("")
+            with self.assertRaises(m.HarnessError):
+                m.units(src, "alone.h")
+
+        notes, = m.preflight("^notes:")
+        removed = []
+
+        def make(args, **kwargs):
+            src = Path(args[args.index("-C") + 1])
+            for unit in (src / "src").glob("*.c"):
+                if not unit.with_suffix(".o").exists():
+                    removed.append(unit.name)
+                    unit.with_suffix(".o").touch()
+            (src / "kyber.so").touch()
+
+        with tempfile.TemporaryDirectory() as folder, patch("subprocess.run", side_effect=make):
+            work = Path(folder)
+            (work / "lib").mkdir()
+            m.build(work, work, work / "lib", None)
+            removed.clear()
+            m.build(work, work, work / "lib", notes)
+        self.assertEqual(removed, ["worker.c"])
 
     def test_unrelocated_install_is_refused_before_copying_libraries(self):
         with tempfile.TemporaryDirectory() as folder:

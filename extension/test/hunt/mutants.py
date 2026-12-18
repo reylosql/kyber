@@ -25,6 +25,8 @@ EVENTS = "a batch's events do not rebuild its value"
 REPAIR = "the stream needed a repair"
 TIE = "a tie was merged instead of rerun"
 GRAMMAR = "fuzz"
+STATEFUL = "stateful"
+HISTORIES = 100
 MERGE = ("table", "partitioned", "view", "probe", GRAMMAR)
 HIT = "kyber mutant exercised: "
 
@@ -47,7 +49,11 @@ class Mutant:
         if count != 1 or not self.old or self.old == self.new or "mutant()" not in self.new:
             raise HarnessError(f"{self.name} ({self.file}): expected one distinct edit, found {count}")
         # The coverage witness lives inside the edit, never in the checked-in extension.
-        return ("static int mutant(void);\n" + source.replace(self.old, self.new) + """
+        edited, guard = source.replace(self.old, self.new), ""
+        if self.file.endswith(".h"):
+            # Inside the guard: a unit that includes the header twice has it once.
+            edited, guard = edited[:edited.rindex("#endif")], edited[edited.rindex("#endif"):]
+        return ("static int mutant(void);\n" + edited + """
 static int
 mutant(void)
 {
@@ -60,7 +66,7 @@ mutant(void)
     }
     return 1;
 }
-""" % json.dumps(HIT + self.name))
+""" % json.dumps(HIT + self.name) + guard)
 
 
 # A lost TRUNCATE report still invalidates the relation via its new file. An unchanged
@@ -145,6 +151,10 @@ MUTANTS = (
            "out->xor ^= h->hashes[went[g].slot];", "(void) mutant();", (REPAIR,), MERGE),
     Mutant("probe: a row that comes leaves the digest unchanged", "delta.c",
            "out->xor ^= add[i].hash;", "(void) mutant();", (REPAIR,), MERGE),
+    # 8dbfb181 fixed this where the sub-select's own table had changed. The rule no longer
+    # takes which tables did, so here it is broken wherever a sub-select has a map.
+    Mutant("notes: a probe does not note the rows a sub-select read", "noted.h",
+           "if (corr[s] != NULL)", "if (corr[s] != NULL && !mutant())", workloads=(STATEFUL,)),
 )
 
 
@@ -199,6 +209,38 @@ def grammar(result, out):
     return set()
 
 
+def stateful(result, out):
+    # stateful.ts ends with one summary, whatever it found. It exits 1 for a history that
+    # proved nothing too, so only the failure it saved says that a result was wrong.
+    summaries = re.findall(r"^summary ({.*})$", result.stdout, re.M)
+    if result.returncode not in (0, 1) or len(summaries) != 1:
+        raise HarnessError(f"no summary (exit {result.returncode})")
+    stats = json.loads(summaries[0])
+    counts(stats, "seeds", "failures", "states", "compared", "pairs", "deltas", "probes")
+    if not all(stats[k] for k in ("seeds", "states", "compared", "deltas", "probes")):
+        raise HarnessError(f"no coverage: {stats}")
+    reports = list(out.glob("*.json"))
+    if len(reports) != stats["failures"] or stats["failures"] > 1:
+        raise HarnessError(f"{len(reports)} reports of {stats['failures']} failures")
+    if not reports:
+        if result.returncode or stats["seeds"] != HISTORIES or stats["pairs"] < HISTORIES:
+            raise HarnessError(f"incomplete histories (exit {result.returncode}): {stats}")
+        return set()
+    saved = json.loads(reports[0].read_text())
+    failure = saved.get("failure") if isinstance(saved, dict) else None
+    if not isinstance(failure, dict) or result.returncode != 1 or saved.get("seed") not in range(HISTORIES):
+        raise HarnessError(f"malformed failure report (exit {result.returncode})")
+    evidence = {"after sync() the result is not the latest state": RESULT,
+                "a delivered state is no state of the database": RESULT,
+                "a delivered state goes back in the history": RESULT,
+                "a batch's events do not rebuild its value": EVENTS,
+                "the client mended its result": REPAIR}.get(failure.get("kind"))
+    held, fresh = failure.get("actual"), failure.get("expected")
+    if not evidence or evidence == RESULT and (not held or not fresh or held == fresh):
+        raise HarnessError(f"not a covered comparison: {failure.get('kind')} {failure.get('error')}")
+    return {evidence}
+
+
 def bench(result, report, shape):
     if not report.is_file():
         raise HarnessError(f"{shape}: missing verdict (exit {result.returncode})")
@@ -234,17 +276,30 @@ def exercise(workload, url, work):
         if workload == GRAMMAR:
             args = [HUNT / "fuzz.ts", "--url", url, "--seed", "200", "--seeds", "6", "--rounds", "8",
                     "--queries", "60", "--ddl", "--max-failures", "1", "--out", out]
+        elif workload == STATEFUL:
+            args = [HUNT / "stateful.ts", "--url", url, "--settled", "--seeds", str(HISTORIES),
+                    "--max-failures", "1", "--out", out]
         else:
             tool = "probe-fuzz.ts" if workload == "probe" else "delta-fuzz.ts"
             args = [BENCH / tool, "7", "25"]
             env.update(FUZZ_PG=url, FUZZ_SHAPE=workload, KYBER_MUTANT_REPORT=str(out / "report.json"))
         r = subprocess.run(["nub", *args], env=env, text=True, capture_output=True, timeout=3000)
         try:
-            evidence = grammar(r, out) if workload == GRAMMAR else bench(r, out / "report.json", workload)
+            if workload == GRAMMAR:
+                evidence = grammar(r, out)
+            elif workload == STATEFUL:
+                evidence = stateful(r, out)
+            else:
+                evidence = bench(r, out / "report.json", workload)
         except (HarnessError, ValueError):
             print(r.stdout[-1200:], r.stderr[-1200:], file=sys.stderr)
             raise
-        if workload != GRAMMAR:
+        if workload == STATEFUL:
+            if evidence:
+                # The history as it was made small, as SQL.
+                print(next(out.glob("*.sql")).read_text()[:2400])
+            print(r.stdout.splitlines()[-1], flush=True)
+        elif workload != GRAMMAR:
             print((out / "report.json").read_text(), flush=True)
             if evidence:
                 print(r.stdout[:900], flush=True)
@@ -282,13 +337,27 @@ def private_postgres(template, work):
     return bin, directory(bin, "--pkglibdir")
 
 
+def units(src, name):
+    """The units an edit of `name` reaches: itself, or every one that includes it, through other headers too."""
+    reached, left = set(), {name}
+    while left:
+        header = left.pop()
+        reached.add(header)
+        include = re.compile(rf'^[ \t]*#[ \t]*include[ \t]+"{re.escape(header)}"', re.M)
+        left |= {p.name for p in src.glob("*.[ch]") if p.name not in reached and include.search(p.read_text())}
+    found = sorted(n for n in reached if n.endswith(".c"))
+    if not found:
+        raise HarnessError(f"no unit includes {name}")
+    return found
+
+
 def build(template, work, lib, mutant):
     # Only compile with the supplied pg_config. Never run make install against it.
     options = shlex.split(os.getenv("KYBER_HUNT_MAKE", ""))
     if any(not re.fullmatch(r"\w+=.*", arg) for arg in options):
         raise HarnessError("KYBER_HUNT_MAKE takes make variable assignments only")
     # Reuse only the control's objects. Each mutant gets its own copy, with
-    # the edited unit and module rebuilt even on a coarse timestamp clock.
+    # every unit the edit reaches and the module rebuilt even on a coarse timestamp clock.
     control = work / "control"
     if not mutant:
         src = control
@@ -300,8 +369,9 @@ def build(template, work, lib, mutant):
         shutil.copytree(control, src, ignore=shutil.ignore_patterns("kyber.so", "kyber.dylib"))
         target = src / "src" / mutant.file
         target.write_text(mutant.apply(target.read_text()))
-        target.with_suffix(".o").unlink()
-        target.with_suffix(".bc").unlink(missing_ok=True)
+        for unit in units(src / "src", mutant.file):
+            target.with_name(unit).with_suffix(".o").unlink()
+            target.with_name(unit).with_suffix(".bc").unlink(missing_ok=True)
     subprocess.run(["make", "-s", "-C", src, "-j1", *options, f"PG_CONFIG={template}/pg_config", "all"], check=True)
     libraries = [p for p in src.glob("kyber.*") if p.suffix in (".dylib", ".so")]
     if len(libraries) != 1:
