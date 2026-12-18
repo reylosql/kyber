@@ -17,10 +17,8 @@ const skip = await liveSkip(url);
 test("reduction keeps the unchanged probe, the failing comparison and its path", async () => {
   const history: History = JSON.parse(JSON.stringify(generate(0)));
   assert.deepEqual(history, generate(0));
-  // Pick a two-note group so the pair stands on its own, even without the
-  // earlier commits whose removal the synthetic comparison allows.
-  const first = history.turns.find((t) => t.next !== null && history.notes.filter((n) => n.g === t.writes[0]!.g).length === 2)!;
-  const last = history.turns.find((t) => !t.rollback && t.writes[0]!.id === first.next)!;
+  const first = history.turns[1]!;
+  const last = history.turns[2]!;
   const run = async (h: History) => {
     const result = await replay(h, async (turn) => {
       const stale = turn?.step === last.step;
@@ -58,6 +56,7 @@ async function write(sql: Sql, turn: Turn, floor: number) {
     await sql.begin(async (tx) => {
       for (const { op, id, g } of turn.writes) {
         switch (op) {
+          case "touch": await tx`update notes set v = v where id = ${id}`; break;
           case "delete": await tx`delete from notes where id = ${id}`; break;
           case "move": await tx`update notes set g = ${g + 100} where id = ${id}`; break;
           case "lower": await tx`update notes set v = ${floor - 1} where id = ${id}`; break;
@@ -133,11 +132,12 @@ async function verify(t: TestContext, sql: Sql, history: History) {
 }
 
 test("the next write reaches the row a probe read without changing the result", { skip }, async (t) => {
-  const name = `kyber_test_witness_${process.pid}`;
+  const name = "kyber_test_witness";
   const admin = new Postgres(url!, { max: 1 });
   const db = Object.assign(new URL(url!), { pathname: `/${name}` }).href;
   const sql = postgres(db, { max: 3 });
   try {
+    await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
     try {
       for (const setting of ["delta_check_seconds = 0", "delta_scrub_share = 0", "rerun_max_share = 100"]) {

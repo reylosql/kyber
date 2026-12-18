@@ -4,7 +4,7 @@ import { randomFrom, sameRows } from "./helpers.ts";
 export const shapes = ["exists", "not exists", "in", "min", "max", "limit"] as const;
 type Shape = (typeof shapes)[number];
 type Note = { id: number; g: number };
-type Write = Note & { op: "delete" | "move" | "lower" | "insert" };
+type Write = Note & { op: "touch" | "delete" | "move" | "lower" | "insert" };
 export type Turn = { step: number; rollback: boolean; writes: Write[]; next: number | null };
 export type History = {
   seed: number;
@@ -26,6 +26,15 @@ export function generate(seed: number): History {
   const turns: Turn[] = [];
   const turn = (writes: Write[], next: number | null, rollback = false) => turns.push({ step: turns.length + 1, rollback, writes, next });
   const take = (note: Note): Write => ({ ...note, op: (["delete", "move", "lower"] as const)[rand(3)]! });
+  // The worker can prefer runs after three measured probe turns. Give it a
+  // warm-up and a complete pair before that choice, whatever the seed.
+  const first = { id: shape === "max" ? 131 : 130, g: 13 };
+  const replacement = { id: shape === "max" ? 130 : 131, g: 13 };
+  notes.push(first, replacement);
+  turn([{ ...first, op: "touch" }], null);
+  turn([{ ...first, op: "move" }], replacement.id);
+  turn([{ ...replacement, op: "delete" }], null);
+
   const groups = Array.from({ length: 12 }, (_, i) => i + 1);
   for (let i = 0; i < 4; i++) {
     const g = groups.splice(rand(groups.length), 1)[0]!;
