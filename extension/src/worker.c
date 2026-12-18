@@ -1370,16 +1370,32 @@ expires_at_context(void *arg)
 }
 
 /*
- * A deadline as kyber.expires_at reads it: a timestamptz, read here, in the subscribing session, as any literal of one is read there, so that the worker holds an instant and no text its own TimeZone or DateStyle could read otherwise. DT_NOEND for none: empty, or 'infinity'.
+ * A deadline as kyber.expires_at reads it: epoch seconds, as a JWT's exp is, where it is nine digits or more, none of which Postgres reads as a timestamptz; otherwise a timestamptz, read here, in the subscribing session, as any literal of one is read there, so that the worker holds an instant and no text its own TimeZone or DateStyle could read otherwise. DT_NOEND for none: empty, or 'infinity'.
  */
 static TimestampTz
 parse_expires_at(const char *value)
 {
 	ErrorContextCallback context;
 	TimestampTz at;
+	size_t		digits;
+	const char *rest;
 
 	if (value == NULL || value[0] == '\0')
 		return DT_NOEND;
+	digits = strspn(value, "0123456789");
+	rest = value + digits;
+	if (*rest == '.')
+		rest += 1 + strspn(rest + 1, "0123456789");
+	if (digits >= 9 && *rest == '\0')
+	{
+		/* As many digits is milliseconds, whose seconds would be thousands of years away: refused, rather than never ending. */
+		if (digits > 11)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+					 errmsg("invalid value for kyber.expires_at: \"%s\"", value),
+					 errhint("A number is epoch seconds, as a JWT's exp is, not milliseconds.")));
+		return (TimestampTz) rint(strtod(value, NULL) * USECS_PER_SEC) - (TimestampTz) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * USECS_PER_DAY;
+	}
 	context.callback = expires_at_context;
 	context.arg = unconstify(char *, value);
 	context.previous = error_context_stack;

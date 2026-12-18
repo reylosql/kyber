@@ -1,6 +1,6 @@
 // Identities (`as()`), and putting a session back after one.
 import { type As, as as identityAs, control, type PgHandle, SESSION_RESET } from "./client.ts";
-import { expiresAtOf } from "./live.ts";
+import { type Deadline, expiresAtOf } from "./live.ts";
 
 /**
  * Whom statements run as: a role the client's own may `SET ROLE` to, and settings for it
@@ -14,7 +14,7 @@ export interface Identity {
    * earlier of this and its own `expiresAt` (`LiveQueryOptions.expiresAt`). Other queries are not
    * affected.
    */
-  expiresAt?: Date;
+  expiresAt?: Deadline;
 }
 
 /**

@@ -107,7 +107,7 @@ Pass the session's end as `expiresAt`, and Postgres stops delivering at that tim
 const user = sql.as({
   role: "authenticated",
   settings: { "request.jwt.claims": JSON.stringify(claims) },
-  expiresAt: new Date(claims.exp * 1000),
+  expiresAt: claims.exp,
 });
 ```
 
@@ -178,7 +178,7 @@ async function attachSession(socket: WebSocket, token: string) {
   const user = sql.as({
     role: "authenticated",
     settings: { "request.jwt.claims": JSON.stringify(claims) },
-    expiresAt: new Date(claims.exp * 1000), // Postgres stops delivering at exp, even if the timer above never fires
+    expiresAt: claims.exp, // Postgres stops delivering at exp, even if the timer above never fires
   });
 
   const live = await user<{ id: number; title: string }[]>`

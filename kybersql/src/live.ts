@@ -319,12 +319,18 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
    * When the live query ends, by the database server's clock: from then on the server delivers it
    * nothing, and it ends with a `LiveError` whose `code` is `KY001`, as `status` becomes `error`. A
    * deadline already past ends it at once, so `watch()` rejects with that error, and so does
-   * subscribing again after a lost connection or a restarted worker. Give it the end of the session
-   * that `as()` verified, such as a JWT's `exp`: `new Date(exp * 1000)`. Where `as()` gives one too,
-   * the earlier wins.
+   * subscribing again after a lost connection or a restarted worker. A number is epoch seconds, so a
+   * verified JWT's `exp` is one as it is: `expiresAt: claims.exp`. Where `as()` gives one too, the
+   * earlier wins.
    */
-  expiresAt?: Date;
+  expiresAt?: Deadline;
 }
+
+/**
+ * A time: epoch seconds, as a JWT's `exp` is, a `Date`, a `Temporal.Instant` or `ZonedDateTime`, or
+ * an ISO 8601 string with its offset (`2026-12-16T20:00:00Z`).
+ */
+export type Deadline = number | Date | string | { readonly epochMilliseconds: number };
 
 /** A live query's deadline, `expiresAt` or its identity's, whichever is earlier, in epoch milliseconds; undefined for none. */
 function deadlineOf(options: { expiresAt?: unknown; as?: { expiresAt?: unknown } | undefined }): number | undefined {
@@ -333,10 +339,27 @@ function deadlineOf(options: { expiresAt?: unknown; as?: { expiresAt?: unknown }
   return own === undefined ? identity : identity === undefined ? own : Math.min(own, identity);
 }
 
-/** A deadline as epoch milliseconds, refused where it is not a valid Date. */
+/** An ISO 8601 date and time with its offset: one without would be read in whatever zone this process runs in. */
+const ISO_INSTANT = /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/i;
+/** From here a number of seconds is past the year 5138, and one of milliseconds is any time since 1973: a number this large is milliseconds. */
+const EPOCH_MILLISECONDS = 1e11;
+
+/** A deadline as epoch milliseconds, refused where it names no one instant. */
 export function expiresAtOf(value: unknown): number {
-  const ms = value instanceof Date ? value.getTime() : Number.NaN;
-  if (!Number.isFinite(ms)) throw new TypeError(`expiresAt is a valid Date, not ${value instanceof Date ? "an invalid one" : String(value)}: for a JWT's exp, new Date(exp * 1000)`);
+  const refuse = (why: string) => new TypeError(`expiresAt ${why}: it takes epoch seconds, as a JWT's exp is, a Date, a Temporal.Instant, or an ISO 8601 string with its offset`);
+  let ms = Number.NaN;
+  if (typeof value === "number") {
+    // Read as seconds it would be thousands of years away, and never end the live query.
+    if (value >= EPOCH_MILLISECONDS) throw refuse(`${value} looks like milliseconds`);
+    ms = Math.floor(value * 1000);
+  } else if (typeof value === "string") {
+    if (!ISO_INSTANT.test(value)) throw refuse(`cannot be ${JSON.stringify(value)}`);
+    ms = Date.parse(value.replace(" ", "T"));
+  } else if (value instanceof Date) ms = value.getTime();
+  else if (typeof (value as { epochMilliseconds?: unknown } | null)?.epochMilliseconds === "number") ms = (value as { epochMilliseconds: number }).epochMilliseconds;
+  const year = new Date(ms).getUTCFullYear();
+  // Years toISOString() writes in four digits, which Postgres reads.
+  if (!(year >= 1 && year <= 9999)) throw refuse(`cannot be ${value instanceof Date && Number.isNaN(ms) ? "an invalid Date" : String(value)}`);
   return ms;
 }
 
@@ -366,7 +389,7 @@ export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T,
 export const closeOnOverflow = Symbol("closeOnOverflow");
 
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Date }; [closeOnOverflow]?: boolean };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */

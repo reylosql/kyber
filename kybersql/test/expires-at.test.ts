@@ -4,7 +4,7 @@
 // different deadlines share one query. A database of its own.
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
-import { faults, LiveError, type LiveBatch } from "../src/live.ts";
+import { expiresAtOf, faults, LiveError, type LiveBatch } from "../src/live.ts";
 import { postgres } from "../src/compat.ts";
 import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, restartWorker, sleep } from "./helpers.ts";
@@ -200,10 +200,27 @@ describe("kyber.expires_at", { skip }, () => {
     await assert.rejects(live.sync({ timeout: 5000 }), expired);
   });
 
-  test("expiresAt is a valid Date, refused otherwise", async () => {
-    for (const bad of [Date.now() + 1000, "2030-01-01T00:00:00Z", new Date(Number.NaN)]) {
-      await assert.rejects(sql.watch<Row>(text, [], { expiresAt: bad as unknown as Date }), TypeError);
-      assert.throws(() => sql.as({ expiresAt: bad as unknown as Date }), TypeError);
+  test("every way to write an instant is one deadline: a JWT's exp, a Date, a Temporal instant, an ISO string", () => {
+    const ms = 1797451200000;
+    for (const same of [1797451200, new Date(ms), { epochMilliseconds: ms }, "2026-12-16T20:00:00Z", "2026-12-16 21:00:00.000+01:00", "2026-12-16T12:00-08:00"]) assert.equal(expiresAtOf(same), ms, String(same));
+    assert.equal(expiresAtOf(1797451200.25), ms + 250);
+    const { Temporal } = globalThis as { Temporal?: { Instant: { from(s: string): { epochMilliseconds: number } } } };
+    if (Temporal) assert.equal(expiresAtOf(Temporal.Instant.from("2026-12-16T20:00:00Z")), ms);
+  });
+
+  test("a JWT's exp ends a live query at that second", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 2;
+    await using live = await sql.watch<Row>(text, [], { expiresAt: exp, share: false });
+    assert.ok(expired(await record(live).ended));
+    const late = Date.now() - exp * 1000;
+    assert.ok(late >= -50 && late < SLACK_MS, `ended ${late} ms after exp`);
+  });
+
+  test("an expiresAt that names no one instant is refused: epoch milliseconds, a time with no offset, an invalid Date", async () => {
+    assert.throws(() => sql.as({ expiresAt: Date.now() + 1000 }), /looks like milliseconds/);
+    for (const bad of [Date.now() + 1000, Number.NaN, Infinity, "2030-01-01T00:00:00", "2030-01-01", "1797451200", "tomorrow", new Date(Number.NaN), null, {}]) {
+      await assert.rejects(sql.watch<Row>(text, [], { expiresAt: bad as unknown as Date }), TypeError, String(bad));
+      assert.throws(() => sql.as({ expiresAt: bad as unknown as Date }), TypeError, String(bad));
     }
   });
 
@@ -239,6 +256,18 @@ describe("kyber.expires_at", { skip }, () => {
       const [ok] = (await subscribe(["kyber.expires_at", "infinity"])) as [{ id: string; epoch: string }];
       assert.ok(Array.isArray((await read(ok.epoch, ok.id))[0]?.rows));
       await sql.query("select kyber.unsubscribe($1)", [ok.id]);
+    });
+
+    test("a JWT's exp is a value as it is, and epoch milliseconds are refused", async () => {
+      const exp = Math.floor(Date.now() / 1000) + 2;
+      for (const [value, at] of [[String(exp), exp], [`${exp}.5`, exp + 0.5]] as const) {
+        const [{ id, epoch }] = (await subscribe(["kyber.expires_at", value])) as [{ id: string; epoch: string }];
+        await sleep(at * 1000 - Date.now() + SLACK_MS);
+        const last = (await read(epoch, id)).at(-1)!;
+        assert.equal(last.code, "KY001", value);
+        assert.equal(Date.parse(/expired at (\S+Z)/.exec(last.error as string)![1]!), at * 1000);
+      }
+      await assert.rejects(subscribe(["kyber.expires_at", String(Date.now())]), { code: "22008" });
     });
 
     test("a value that is no timestamptz fails kyber.subscribe, naming the setting", async () => {

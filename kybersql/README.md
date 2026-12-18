@@ -330,7 +330,7 @@ Each batch is the net change since the last, and `sync()` waits for the next one
 To end a live query when a session does, pass `expiresAt`. Postgres stops delivering at that time and ends the query with a `LiveError` whose `code` is `KY001`:
 
 ```ts
-const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) }, expiresAt: new Date(claims.exp * 1000) });
+const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) }, expiresAt: claims.exp });
 await using todos = await user`select id, title from todos order by id`.watch();
 ```
 

@@ -297,7 +297,7 @@ Commits that arrive between ticks are combined into one batch of net changes. Re
 
 ## Expiring subscriptions
 
-To end a live query at a set time, set `kyber.expires_at` to a `timestamptz`, or pass `expiresAt` in `kybersql`:
+To end a live query at a set time, set `kyber.expires_at` to epoch seconds (a JWT's `exp`) or a `timestamptz`, or pass `expiresAt` in `kybersql`:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -322,7 +322,7 @@ const claims = { exp: 1797451200 };
 await using todos = await sql.watch<{ id: number; title: string }[]>(
   "select id, title from todos order by id",
   [],
-  { expiresAt: new Date(claims.exp * 1000) },
+  { expiresAt: claims.exp },
 );
 ```
 
@@ -332,7 +332,7 @@ await using todos = await sql.watch<{ id: number; title: string }[]>(
 ```python
 sub_id, epoch = db.execute(
     "select id, epoch from kyber.subscribe(%s, %s, %s, %s)",
-    (channel, "select id, title from todos order by id", None, ["kyber.expires_at", expires.isoformat()]),
+    (channel, "select id, title from todos order by id", None, ["kyber.expires_at", str(claims["exp"])]),
 ).fetchone()
 ```
 
@@ -347,7 +347,7 @@ db.QueryRow(
 	channel,
 	"select id, title from todos order by id",
 	nil,
-	[]string{"kyber.expires_at", expires.UTC().Format(time.RFC3339Nano)},
+	[]string{"kyber.expires_at", strconv.FormatInt(claims.Exp, 10)},
 ).Scan(&subID, &epoch)
 ```
 
@@ -361,7 +361,7 @@ let sub = db.query_one(
         &channel,
         &"select id, title from todos order by id",
         &None::<Vec<String>>,
-        &&["kyber.expires_at", &expires.to_rfc3339()][..],
+        &&["kyber.expires_at", &claims.exp.to_string()][..],
     ],
 ).await?;
 ```

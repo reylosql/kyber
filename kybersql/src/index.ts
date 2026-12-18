@@ -5,7 +5,7 @@ export type { ConnectTrace, Error, Fragment, Helper, ISql, Notice, NoticeEvent, 
 export { liveChannel } from "./live.ts";
 export type { LiveTrace } from "./live.ts";
 export { ConnectionError, PostgresError } from "./errors.ts";
-export type { LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowAdded, RowChanged, RowEvent, RowRemoved, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
+export type { Deadline, LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveStatus, LiveWait, RowAdded, RowChanged, RowEvent, RowRemoved, SyncOptions, ValueEvent, WatchHandlers, WatchOptions } from "./live.ts";
 export { LiveError } from "./live.ts";
 export type { Identity } from "./identity.ts";
 export type { Connection } from "./connections.ts";

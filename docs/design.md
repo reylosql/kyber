@@ -571,10 +571,10 @@ Against a worker without `kyber.throttle`, the driver holds deliveries to the sa
 To end a live query at a deadline, pass `expiresAt`:
 
 ```ts
-const todos = await sql`select id, title from todos order by id`.watch({ expiresAt: new Date(claims.exp * 1000) });
+const todos = await sql`select id, title from todos order by id`.watch({ expiresAt: claims.exp });
 ```
 
-The driver sends this as `kyber.expires_at`, which the backend reads as a `timestamptz` in the subscribing session and hands the worker as an instant:
+The driver sends this as `kyber.expires_at`, which the backend reads as epoch seconds or a `timestamptz` in the subscribing session and hands the worker as an instant:
 
 - **Ending:** the worker keeps each deadline in a heap and wakes for the soonest, commit or no commit. Before each batch it ends every subscription whose deadline has come: one error body with SQLSTATE `KY001`, then nothing. A delivery already being written in that pass can land just after the deadline.
 - **Resubscribing:** a subscription asked for past its deadline ends on its first body. The driver sends the same deadline whenever it subscribes again, so a restarted worker or a lost lease cannot extend it.
