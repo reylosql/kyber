@@ -4,7 +4,7 @@ description: Compare Kyber with Postgres LISTEN/NOTIFY and polling, covering com
 ---
 
 
-Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them; this page covers the write-concurrency, routing, and replica limits where Kyber fits better:
+Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them; this page covers the query-awareness, write-concurrency, routing, and replica limits where Kyber fits better:
 
 <Compare
   columns={[
@@ -67,7 +67,39 @@ Every connected client reruns its query on each tick even when nothing changed. 
 
 ## LISTEN/NOTIFY
 
-Postgres `LISTEN`/`NOTIFY` pushes signals without polling, using triggers that call `pg_notify()`. Even with minimal payloads and no unnecessary refetches, three Postgres limits cap scale.
+Built into Postgres, `LISTEN`/`NOTIFY` is a named string pub/sub pipe capped at 8,000 bytes per payload. One session listens on a channel name, another sends a string (usually from a table trigger), and connected listeners receive it on commit — with no awareness inside Postgres of any `SELECT` query behind that name:
+
+```sql
+-- listener session
+listen room_42;
+
+-- writer session (or a trigger inside its transaction)
+notify room_42, 'updated';
+```
+
+That model works well when a signal maps straight to one job or key:
+
+- **Worker wakeups:** An `INSERT` trigger fires `NOTIFY jobs_ready` so an idle worker wakes up and polls a queue (`FOR UPDATE SKIP LOCKED`). Nobody needs to know which query changed, only to check for work.
+- **1-to-1 coarse key invalidation:** A trigger fires `NOTIFY room_42` on writes to room 42, and clients watching that room refetch. This holds whenever each subscription maps directly to one key.
+
+Real application queries — joins, `WHERE` ranges, `ORDER BY … LIMIT` windows, aggregates, and row-level security — break that 1-to-1 mapping:
+
+- **Triggers only see the modified table:** A row-level trigger (`FOR EACH ROW`) sees `OLD` and `NEW` for one modified row on one table; a statement-level trigger (`FOR EACH STATEMENT` with transition tables) sees only the batch of rows modified by that one statement on that table.
+- **Triggers have no view of open client queries:** Neither knows which `SELECT` queries 5,000 connected users currently hold open — whose top-10 room list changed, whether a room dropped off page 1, or whether deleting a `room_members` row hid a room under RLS.
+- **Apps end up over-broadcasting or rebuilding invalidation:** Without query awareness, you either broadcast table-wide and refetch every subscriber on every write (thundering herd), or hand-build a custom query-invalidation and routing engine in application code.
+
+### Why statement-level triggers don't bridge the gap
+
+Statement-level triggers (`FOR EACH STATEMENT` with transition tables) eliminate per-row trigger overhead on bulk updates and are how `pg_ivm` maintains static materialized views. They still fall short for live application queries:
+
+| Area | Statement-level triggers | Kyber |
+| --- | --- | --- |
+| Static DDL vs. dynamic queries | Pre-declared per table ahead of time, with no visibility into arbitrary parameterized `SELECT` queries open across clients. | Tracks arbitrary live `SELECT` queries as clients subscribe, including joins, filters, and parameters. |
+| Per-user RLS | Execute under the writer's role (or `SECURITY DEFINER`), not each subscriber's role and JWT claims. | Evaluates each subscription under its own role, session settings, and RLS policies. |
+| Push transport for diffs | Calling `pg_notify()` hits the 8,000-byte cap (a 5,000-row bulk `UPDATE` cannot fit its changed IDs), `PreCommit_Notify()` serialization, and dropped signals on disconnect; writing an outbox table puts the app back on polling and vacuum management. | Queues commit-ordered row diffs in shared memory and streams them over an existing connection, resyncing after disconnects. |
+| Write-path latency | Run synchronously inside the writing transaction before `COMMIT`, adding write latency and lock contention. | Decodes committed WAL asynchronously after `COMMIT` with no triggers on the write path. |
+| Read replicas | Never fire on physical standbys because standbys replay WAL read-only. | Decodes WAL and serves live queries on Postgres 16+ [physical standbys](/docs/replicas). |
+| SQL coverage | Algebraic trigger maintenance (such as `pg_ivm`) disallows `ORDER BY … LIMIT`, window functions, and aggregates over outer joins. | Uses Postgres's own planner and executor, supporting any deterministic `SELECT`. |
 
 ### Commit-lock serialization
 
@@ -99,10 +131,12 @@ Because Kyber decodes committed WAL asynchronously off the commit path, Postgres
 
 ### Routing, payload limits, and replicas
 
-Beyond commit serialization, `LISTEN`/`NOTIFY` leaves routing and recovery in application code:
+Beyond commit serialization, `LISTEN`/`NOTIFY` ties delivery to individual connections and leaves routing in application code:
 
-- Postgres caps `pg_notify()` payloads at 8,000 bytes, so apps emit row IDs from triggers and maintain custom invalidation routing (which gets brittle on multi-table joins, top-K demotions, and per-user RLS).
-- Postgres refuses `LISTEN` on a streaming standby during recovery, and drops signals emitted while a listener is disconnected unless you layer replay logic on top. Kyber runs on Postgres 16+ [physical standbys](/docs/replicas) and resyncs subscribers on reconnect.
+- **8,000-byte payload cap and routing:** Postgres caps `pg_notify()` payloads at 8,000 bytes, so apps emit row IDs from triggers and maintain custom invalidation routing — which gets brittle on multi-table joins, top-K demotions, and per-user RLS.
+- **Single-connection lifetime:** A `LISTEN` registration is bound to one connection, and signals sent while the listener is disconnected are dropped unless you layer replay logic on top. Kyber automatically resyncs subscribers to current state on reconnect.
+- **Transaction-boundary delivery and queue pinning:** Postgres delivers notifications only **between transactions** on the listening session. A listener sitting inside a long open transaction pins Postgres's shared notification queue (~8 GB default) until `NOTIFY` commits begin failing.
+- **Primary-only execution:** Postgres refuses `LISTEN` on a streaming standby during recovery. Kyber runs on Postgres 16+ [physical standbys](/docs/replicas) and keeps live reads off the primary.
 
 An unbounded append-only event stream is one case where `LISTEN`/`NOTIFY` or direct logical decoding fits better. Live queries hold a bounded result set (100,000 rows by default), so an event log needs a sliding window query instead.
 
