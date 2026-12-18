@@ -95,6 +95,12 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   const [isDark, setIsDark] = useState(true);
   // Nothing is asked of draw.kybersql.com until Play, so a visitor who only reads the page isn't one of its viewers.
   const [playing, setPlaying] = useState(false);
+  const colorsRef = useRef<HTMLDivElement | null>(null);
+
+  // Play goes once it's pressed: whoever pressed it from the keyboard carries on at the pens.
+  useEffect(() => {
+    if (playing) colorsRef.current?.querySelector('button')?.focus({ preventScroll: true });
+  }, [playing]);
 
   const demoApi =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DEMO_API?.replace(/\/$/, '') ??
@@ -179,7 +185,7 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
         <section className="kd-draw-pane" aria-label="Drawing canvas">
           <div className="kd-pane-bar">
             <div className="kd-pane-controls" data-idle={!playing || undefined}>
-              <div className="kd-bar-group" role="group" aria-label="Pen color">
+              <div ref={colorsRef} className="kd-bar-group" role="group" aria-label="Pen color">
                 {COLORS.map((c) => {
                   const [c0, c1] = isDark ? c.dark : c.light;
                   return (

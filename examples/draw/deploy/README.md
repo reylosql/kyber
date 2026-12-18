@@ -80,7 +80,7 @@ COPYFILE_DISABLE=1 tar -C examples/draw -cf - demo-bot.ts deploy/kyber-draw-bot.
   sudo systemctl daemon-reload && sudo systemctl enable kyber-draw-bot && sudo systemctl restart kyber-draw-bot'
 ```
 
-The viewer count includes it. `systemctl disable --now kyber-draw-bot` stops it.
+It connects to `ws://127.0.0.1:3415`, so a host whose `/etc/kyber-canvas.env` sets another `HOST` or `PORT` changes `DEMO_WS` in the unit too. `journalctl -u kyber-draw-bot` says `connected to` once it is drawing. The viewer count includes it. `systemctl disable --now kyber-draw-bot` stops it.
 
 ## Tests
 
