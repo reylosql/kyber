@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dropWithWorker, faultsTest, liveSkip, onRing, ownServer, ownServerSkip, Reader, sameAsRun, sleep } from "./helpers.ts";
+import { faultsTest, onRing, ownServer, ownServerSkip, Reader, sameAsRun, sleep } from "./helpers.ts";
 import { Postgres } from "./reference/index.ts";
 import { A, B, replay } from "./registration-model.ts";
 
 const url = process.env.KYBER_TEST_PG;
+const skip = await ownServerSkip(url);
 const timeout = 30_000;
 
 /** Poll a barrier; elapsed time never establishes the order of two events. */
@@ -27,7 +28,7 @@ const stats = async (db: Postgres) => JSON.parse((await db.query<{ s: string }>(
   probation_failures: number;
 };
 
-test("registration between flush and visibility: answering the second writer leaves the first pending", { skip: await ownServerSkip(url), timeout: 120_000 }, async (t) => {
+test("registration between flush and visibility: answering the second writer leaves the first pending", { skip, timeout: 120_000 }, async (t) => {
   // Only the two writers wait for a standby. No reload while the live query is open: that alone can rerun it.
   const server = await ownServer(url!);
   try {
@@ -110,22 +111,28 @@ test("registration between flush and visibility: answering the second writer lea
   }
 });
 
-faultsTest("a probe takes one new partner from its snapshot and owes the other across catch-up", { skip: await liveSkip(url), timeout: 180_000 }, async (t) => {
-  const name = "kyber_test_registration";
-  const admin = new Postgres(url!, { max: 1 });
-  const db = new Postgres(Object.assign(new URL(url!), { pathname: "/" + name }).href, { max: 4 });
+faultsTest("a probe takes one new partner from its snapshot and owes the other across catch-up", { skip, timeout: 180_000 }, async (t) => {
+  const server = await ownServer(url!);
+  t.after(() => server.stop());
+  // Even an ANALYZE of a shared catalog in another database can make logical decoding discard the batch
+  // between catch_up_pause and probe_pause. The writes must straddle the snapshot of the probe itself.
+  server.restart({
+    autovacuum: "off",
+    "kyber.snapshot_pause": "1000",
+    "kyber.catch_up_pause": "1000",
+    "kyber.probe_pause": "1000",
+    // Neither a probation run nor an idle check may supply the answer.
+    "kyber.delta_check_seconds": "0",
+    "kyber.delta_probation": "0",
+    "kyber.rerun_max_share": "100",
+  });
+  const db = new Postgres(server.url, { max: 4 });
   try {
-    await dropWithWorker(admin, name);
-    await admin.query(`create database ${name} template template0`);
-    // Neither a probation run nor an idle check may supply the answer. Observe each stop at both ends of the write.
-    for (const setting of ["snapshot_pause = 1000", "catch_up_pause = 1000", "probe_pause = 1000", "delta_check_seconds = 0", "delta_probation = 0", "rerun_max_share = 100"]) {
-      await admin.query(`alter database ${name} set kyber.${setting}`);
-    }
-    await db.query("create extension kyber");
+    assert.equal((await db.query("show autovacuum"))[0]!.autovacuum, "off");
     const ring = await onRing(db);
     // A nested loop visits only partner 1 at first. Leave room for HOT updates of two distant, unvisited keys.
-    await db.query("create table partners (id int primary key, v int not null) with (autovacuum_enabled = false, fillfactor = 50)");
-    await db.query("create table links (id int primary key, owner int not null, partner int not null) with (autovacuum_enabled = false)");
+    await db.query("create table partners (id int primary key, v int not null) with (fillfactor = 50)");
+    await db.query("create table links (id int primary key, owner int not null, partner int not null)");
     await db.query("create index on links (owner)");
     await db.query("insert into partners select g, 0 from generate_series(1, 4000) g");
     await db.query("insert into links select g, (g-1) / 100, 1 from generate_series(1, 500) g");
@@ -145,7 +152,7 @@ faultsTest("a probe takes one new partner from its snapshot and owes the other a
     assert.ok((await stats(db)).probes > before.probes, "no probe in warm-up");
 
     const stop = async () => {
-      const [row] = await admin.query<{ query: string; batch: string | null }>(
+      const [row] = await db.query<{ query: string; batch: string | null }>(
         "select query, xact_start::text as batch from pg_stat_activity where pid = $1 and backend_type = 'kyber worker' and wait_event = 'PgSleep'", [before.worker],
       );
       return row;
@@ -218,7 +225,5 @@ faultsTest("a probe takes one new partner from its snapshot and owes the other a
     await previous.close();
   } finally {
     await db.end();
-    await dropWithWorker(admin, name);
-    await admin.end();
   }
 });
