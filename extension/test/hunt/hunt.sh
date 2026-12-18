@@ -5,7 +5,7 @@
 #
 #   extension/test/hunt/hunt.sh <version> <work directory> <free port> [results directory]
 #
-# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20), HUNT_FUZZ_ROUNDS (10) and HUNT_HISTORY_SEEDS (as many as HUNT_FUZZ_SEEDS) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
+# HUNT_SOAK_SECONDS (300), HUNT_LEAK_ROUNDS (12), HUNT_FUZZ_SEEDS (20), HUNT_FUZZ_ROUNDS (10), HUNT_HISTORY_SEEDS (as many as HUNT_FUZZ_SEEDS) and HUNT_STATEFUL_MINUTES (2) set how long it runs. HUNT_NO_PRELOAD=1 runs it all on a
 # server that does not preload kyber. HUNT_FUZZ_SEED (1) is the first seed of the fuzz part, to run a stretch of seeds again. HUNT_SETTINGS adds server
 # settings, as name=value separated by ;, set with ALTER SYSTEM before the server's restart. HUNT_CORPUS_COMPARE=0 runs the corpus
 # without holding each live result against a fresh run. Exits nonzero on any finding.
@@ -88,6 +88,8 @@ check fuzz nub_ "$here/fuzz.ts" --url "$url" --seed "${HUNT_FUZZ_SEED:-1}" --see
 check fuzz-chaos nub_ "$here/fuzz.ts" --url "$url" --seed 1000 --seeds "${HUNT_FUZZ_SEEDS:-20}" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --chaos --log "$log" --out "$results/fuzz-chaos"
 check fuzz-loss-windows nub_ "$here/fuzz.ts" --url "$url" --seed 5000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --chaos --loss-windows --log "$log" --out "$results/fuzz-loss-windows"
 check fuzz-expiry nub_ "$here/fuzz.ts" --url "$url" --seed 6000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --chaos --expiry --log "$log" --out "$results/fuzz-expiry"
+# Short histories of one query shape each, whose matches go in the order a probe reads them. --settled leaves out the shapes whose wrong result reylosql/kyber#190 fixes: it goes when that lands.
+check stateful nub_ "$here/stateful.ts" --url "$url" --settled --minutes "${HUNT_STATEFUL_MINUTES:-2}" --log "$log" --out "$results/stateful"
 # Every delivered state against the history of commits, from one writer, and against what a state must hold alone, from four: in each
 # mode, crash last, since it restarts the server. Each mode sets what it needs and resets it.
 history() { # oracle

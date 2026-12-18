@@ -1,20 +1,20 @@
 // Short seeded histories of ordinary SQL, each held to Postgres at every state a live query delivers, and made small when one fails.
 //
-// What they look for is a write that changes which rows a query reads and leaves its answer as it was: the first of several matches goes, and a later write to the one after it is the first to show. `history.ts` writes long histories under many queries at once, in every mode of decoding and crash; these are a dozen transactions over two small tables, about one shape of query each (EXISTS, IN, min and max, LIMIT 1, a window, a policy and the rest: kybersql/test/stateful/plan.ts), so that a failure is short to begin with and a replay takes a fraction of a second. Among them are the shapes the tests leave out, whose wrong result is known and its fix not landed (`pending` in plan.ts): a failure of one says so.
+// What they look for is a write that changes which rows a query reads and leaves its answer as it was: the first of several matches goes, and a later write to the one after it is the first to show. `history.ts` writes long histories under many queries at once, in every mode of decoding and crash; these are a dozen transactions over two small tables, about one shape of query each (EXISTS, IN, min and max, LIMIT 1, a window, a policy and the rest: kybersql/test/stateful/plan.ts), so that a failure is short to begin with and a replay takes a fraction of a second. Among them are the shapes the tests leave out, whose wrong result is known and its fix not landed (`pending` in plan.ts): a failure of one says so, and `--settled` leaves them out here too.
 //
 // After each commit every query is run as its own role and settings, by a client of its own, and the result is the history's next state. A live query may skip states, never go back, never show one that is not there; and once sync() resolves, its result is a run's (kybersql/test/stateful/oracle.ts). Nothing repairs a wrong result first: the database has the delta path's checks, scrubs and probation off, and a replay in which the worker counted one fails.
 //
 //   env -u NODE_COMPAT nub extension/test/hunt/stateful.ts --url <url of a throwaway server> [--seed 0] [--seeds <as many as there are shapes> | --minutes <n>] \
-//     [--only <regex of shapes>] [--set <setting>=<value> …] [--db kyber_stateful] [--log <server log>] [--out <directory>] [--max-failures 3]
+//     [--settled] [--only <regex of shapes>] [--set <setting>=<value> …] [--db kyber_stateful] [--log <server log>] [--out <directory>] [--max-failures 3]
 //   env -u NODE_COMPAT nub extension/test/hunt/stateful.ts --url <url> --replay <a failure's .json> [--whole] [--times 5] [--set <setting>=<value> …]
 //
-// It makes and drops the database it names, so several run at once on one server under names of their own. `--set` gives that database a setting: `kyber.delta_path=off` holds the same histories to runs alone, whose read sets meet the same hazard.
+// It makes and drops the database it names, so several run at once on one server under names of their own, and creates the extension in the database of --url if it is not there. `--set` gives that database a setting: `kyber.delta_path=off` holds the same histories to runs alone, whose read sets meet the same hazard.
 //
-// A seed is a plan and nothing else is: the tables, their rows, the queries and every statement in order. A failure leaves out of its plan what it can while what is left fails the same way (the same wrong result where the same one is right, at the same commit, answered by the same path, after the same commit before it), and is written to --out three ways: `.json` to replay, `.sql` to read or run by hand, and the seed, which makes the whole plan again. It exits nonzero on a failure, and where it proved nothing: no state compared, or a history in which no match went and then the one after it, each answered by the path its shape is for.
+// A seed is a plan and nothing else is: the tables, their rows, the queries and every statement in order. A failure leaves out of its plan what it can while what is left fails the same way (the same wrong result where the same one is right, at the same commit, answered by the same path, after the same commit before it), and is written to --out three ways: `.json` to replay, `.sql` to read or run by hand, and the seed, which makes the whole plan again. It exits nonzero on a failure, and where it proved nothing: no state compared, a history in which no match went and then the one after it, each answered by the path its shape is for, or a shape that --minutes left no time for.
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { makePlan, type Plan, planSql, shapeOf, shapes } from "../../../kybersql/test/stateful/plan.ts";
+import { makePlan, type Plan, planSql, settled, shapeOf, shapes } from "../../../kybersql/test/stateful/plan.ts";
 import { answeredBy, Bench, type Counts, type Failure, noCounts } from "../../../kybersql/test/stateful/replay.ts";
 import { reduce } from "../../../kybersql/test/stateful/shrink.ts";
 import { scanServer } from "./report.ts";
@@ -26,6 +26,7 @@ const { values: args } = parseArgs({
     seed: { type: "string", default: "0" },
     seeds: { type: "string" },
     minutes: { type: "string" },
+    settled: { type: "boolean", default: false },
     only: { type: "string" },
     set: { type: "string", multiple: true, default: [] },
     log: { type: "string" },
@@ -67,7 +68,7 @@ if (args.replay) {
   process.exit(failed ? 1 : 0);
 }
 
-const only = shapes.filter((s) => !args.only || new RegExp(args.only).test(s.name));
+const only = (args.settled ? settled : shapes).filter((s) => !args.only || new RegExp(args.only).test(s.name));
 if (!only.length) throw new Error(`no shape matches --only ${args.only}`);
 mkdirSync(args.out, { recursive: true });
 const report = async (plan: Plan, failure: Failure): Promise<void> => {
@@ -115,9 +116,12 @@ console.table(Object.fromEntries([...by].sort(([a], [b]) => (a < b ? -1 : 1)).ma
 // What the run proved nothing about fails it too.
 const idle: string[] = [];
 if (!total.compared || !total.states) idle.push("no result was compared");
+// Seeds take the shapes in turn.
+const reached = seed - Number(args.seed);
+if (args.minutes && !failures.length && reached < only.length) idle.push(`${args.minutes} minutes were enough for ${reached} of ${only.length} shapes`);
 idle.push(...unseen.map((s) => `${s}: no match taken away and then the one after it, each answered by the path the shape is for`));
 const server = args.log ? scanServer(args.log, logStart, began) : undefined;
 const said = server ? [...server.traps, ...server.signals, ...server.sanitizer, ...server.probation, ...server.mismatches] : [];
 for (const line of [...idle.map((s) => `PROVED NOTHING: ${s}`), ...said.map((s) => `SERVER: ${s}`)]) console.log(line);
-console.log(`summary ${JSON.stringify({ seeds: seed - Number(args.seed), from: Number(args.seed), settings, failures: failures.length, seconds: Math.round((Date.now() - began) / 1000), ...total })}`);
+console.log(`summary ${JSON.stringify({ seeds: reached, from: Number(args.seed), settings, failures: failures.length, seconds: Math.round((Date.now() - began) / 1000), ...total })}`);
 process.exit(failures.length || idle.length || said.length ? 1 : 0);

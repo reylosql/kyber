@@ -9,7 +9,7 @@ on:
         default: all
       parts:
         description: "hunt.sh's parts, as a regular expression over their names"
-        default: "canaries|regress|driver|corpus|hostile|delta|fuzz|history|standby"
+        default: "canaries|regress|driver|corpus|hostile|delta|fuzz|stateful|history|standby"
       fuzz_seeds:
         description: "Seeds of each fuzzer"
         default: "8"
@@ -69,7 +69,7 @@ jobs:
           parts=()
           [[ corpus =~ $PARTS ]] && parts+=('"corpus"')
           [[ corpus-untemp =~ $PARTS ]] && parts+=('"corpus-untemp"')
-          for part in canaries regress driver hostile delta soak leak fuzz fuzz-chaos history-serial history-invariants fuzz-streaming delta-fuzz delta-fuzz-streaming fuzz-crash fuzz-limits standby; do
+          for part in canaries regress driver hostile delta soak leak fuzz fuzz-chaos stateful history-serial history-invariants fuzz-streaming delta-fuzz delta-fuzz-streaming fuzz-crash fuzz-limits standby; do
             if [[ $part =~ $PARTS ]]; then parts+=('"rest"'); break; fi
           done
           [ "${#parts[@]}" -gt 0 ] || { echo "::error::no part of the hunt matches '$PARTS'"; exit 1; }
