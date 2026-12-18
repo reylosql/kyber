@@ -1007,10 +1007,26 @@ describe("the delta path", { skip }, () => {
     await step(`insert into ${t} values (${href(2002, true)}, 2, 6)`, "a row of a key of about 1,000 bytes comes");
     await step(`update ${t} set id = ${href(3001)} where id = ${href(82)}`, "a row's key changes");
     await step(`update ${t} set k = k + 1 where id = ${href(1999)}`, "a row the query never read", { reruns: 0, deltas: 0 });
-    await step(`update ${t} set owner = 30 where id = ${href(81)}`, "a row leaves the filter");
     // A read set holds such a key as its digest, which another key the result still holds could share: the digest stays, so a change to the row the result let go still reaches the query, whose probe finds nothing.
     // On the commit ring its key, which the last change named, still reaches the query until a run, but the WHERE passes neither whole version: nothing is probed.
-    await step(`update ${t} set k = k + 1 where id = ${href(81)}`, "the row it let go changes", ring ? nothing : delta);
+    // A run between the two changes, which an invalidation from anywhere can cost, reads a read set with no digest of the row: both are made again, on another row, until none comes.
+    for (let i = 0; ; i++) {
+      const row = href(122 + 40 * i);
+      await live.sync();
+      const a = await server();
+      for (const [change, what] of [["owner = 30", "a row leaves the filter"], ["k = k + 1", "the row it let go changes"]] as const) {
+        await sql.query(`update ${t} set ${change} where id = ${row}`);
+        await live.sync();
+        await sameAsRun(live.data, sql, text, [], `${what}: the result is a fresh run's`);
+      }
+      const b = await server();
+      if (b.reruns === a.reruns) {
+        assert.equal(b.deltas - a.deltas, ring ? 1 : 2, "a row leaves the filter, and changes once it is let go: what they cost");
+        break;
+      }
+      assert.ok(i < 4, "a run came between a row's leaving the filter and its next change, five times");
+    }
+    assert.equal(live.repairCount, 0, "no repair");
     await step(`delete from ${t} where id in (${href(2001)}, ${href(2002, true)})`, "two rows go");
     await step(`delete from ${t} where owner = 1 and k between 100 and 1000`, "rows go at once");
     await step(`insert into ${t} select ${href("g")}, 1, g from generate_series(100, 1000) g where g % 40 = 1`, "and come back under the same keys");
