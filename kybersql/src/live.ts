@@ -317,7 +317,7 @@ export interface LiveQueryOptions<T, L extends boolean = ListOf<T>> {
   throttle?: number;
   /**
    * When the live query ends, by the database server's clock: from then on the server delivers it
-   * nothing, and it ends with a `LiveError` whose `code` is `KY001`, as `status` becomes `error`. A
+   * nothing, and it ends with a `LiveError` whose `code` is `28000`, as `status` becomes `error`. A
    * deadline already past ends it at once, so `watch()` rejects with that error, and so does
    * subscribing again after a lost connection or a restarted worker. A number is epoch seconds, so a
    * verified JWT's `exp` is one as it is: `expiresAt: claims.exp`. Where `as()` gives one too, the

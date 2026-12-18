@@ -321,12 +321,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     })();
     writing = false;
     await writer;
-    assert.equal(ended?.code, "KY001");
+    assert.equal(ended?.code, "28000");
     assert.ok(Date.now() - deadline.getTime() < 500, `ended ${Date.now() - deadline.getTime()} ms after its deadline`);
     await sql.query("update items set title = 'after' where id = 4");
     await plain.sync();
     assert.equal(plain.data[0]!.title, "after");
-    await assert.rejects(sql.watch(text, [], { expiresAt: new Date(Date.now() - 1) }), (e: { code?: string }) => e.code === "KY001");
+    await assert.rejects(sql.watch(text, [], { expiresAt: new Date(Date.now() - 1) }), (e: { code?: string }) => e.code === "28000");
     await plain.close();
     await sql.end();
   });

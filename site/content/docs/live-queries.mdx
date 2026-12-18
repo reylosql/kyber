@@ -213,7 +213,7 @@ Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row 
 <Details summary="Failures, reconnects, and slow readers">
 
 - **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume reading `kyber.next()` with the same channel, `after`, and `epoch`; `kybersql` reconnects automatically, sets `status` to `connecting`, and delivers a full snapshot with `resynced: true` on `live.batches()` after slot loss or worker restarts. Reconnects and resubscriptions replay the original role and settings rather than reauthenticating expired JWTs; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
-- **Terminal errors.** A runtime SQL error, revoked role grant, dropped extension, or passed `expiresAt` (code `KY001`) emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
+- **Terminal errors.** A runtime SQL error, revoked role grant, dropped extension, or passed `expiresAt` (code `28000`) emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
 - **Slow readers.** On the server, an unacknowledged channel expires after 60 seconds and emits `{"expired":true}` on sub `0`. In `kybersql`, unread async iterators buffer up to ~256 MB before throwing `LiveError` while `live.data` keeps running.
 - **Warnings.** Slow reruns and share-throttled queries emit `{"warning": ...}` bodies (surfaced as `KyberWarning` at most once per minute in `kybersql`).
 
@@ -372,7 +372,7 @@ let sub = db.query_one(
 How deadlines behave:
 
 - **Accepted formats:** In `kybersql`, `expiresAt` accepts epoch seconds (such as a JWT's `exp`), a `Date`, a `Temporal.Instant`, or an ISO 8601 string with an offset; epoch milliseconds are refused. Setting `expiresAt` on `sql.as()` covers every watch on that identity, and the earlier deadline wins.
-- **Server-side cutoff:** At the deadline (by Postgres's clock, with or without new commits), the worker ends the subscription with an error (code `KY001`). A delivery already being written in that pass can land just after the deadline.
+- **Server-side cutoff:** At the deadline (by Postgres's clock, with or without new commits), the worker ends the subscription with an error (code `28000`). A delivery already being written in that pass can land just after the deadline.
 - **No revival on reconnect:** Subscribing again past the deadline (after a reconnect or worker restart) ends immediately with the same error.
 - **Client handling and sharing:** In `kybersql`, `status` becomes `error` and readers throw `LiveError`. Subscriptions with different deadlines share one query and one rerun; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle) for pairing deadlines with verified sessions.
 

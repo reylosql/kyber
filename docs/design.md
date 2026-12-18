@@ -576,7 +576,7 @@ const todos = await sql`select id, title from todos order by id`.watch({ expires
 
 The driver sends this as `kyber.expires_at`, which the backend reads as epoch seconds or a `timestamptz` in the subscribing session and hands the worker as an instant:
 
-- **Ending:** the worker keeps each deadline in a heap and wakes for the soonest, commit or no commit. Before each batch it ends every subscription whose deadline has come: one error body with SQLSTATE `KY001`, then nothing. A delivery already being written in that pass can land just after the deadline.
+- **Ending:** the worker keeps each deadline in a heap and wakes for the soonest, commit or no commit. Before each batch it ends every subscription whose deadline has come: one error body with SQLSTATE `28000`, then nothing. A delivery already being written in that pass can land just after the deadline.
 - **Resubscribing:** a subscription asked for past its deadline ends on its first body. The driver sends the same deadline whenever it subscribes again, so a restarted worker or a lost lease cannot extend it.
 - **Sharing:** the deadline belongs to the subscription, not the query. Subscriptions with different deadlines share one query, one plan, and one rerun, and each ends at its own. In the driver, handles with different deadlines get subscriptions of their own.
 

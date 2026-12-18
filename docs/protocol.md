@@ -218,7 +218,7 @@ select current_setting('kyber.throttle', true) is not null from v;
 Pass `'kyber.expires_at', '2026-12-16T20:00:00Z'` in `settings` to end a subscription at that deadline by the server's clock:
 
 - **Accepted values:** Epoch seconds (such as a JWT's `exp`), any `timestamptz` the subscribing session parses (include an offset), or `'infinity'` for no deadline. Epoch milliseconds are refused, and invalid values fail `kyber.subscribe` with SQLSTATE class `22`.
-- **Expiration and reconnects:** At the deadline (commits or not), the worker sends a final error body with code `KY001` (a delivery already being written in that pass can land just after). Subscribing past the deadline returns that error as the first body, so resubscribing after a restart or lost lease cannot extend it.
+- **Expiration and reconnects:** At the deadline (commits or not), the worker sends a final error body with code `28000` (a delivery already being written in that pass can land just after). Subscribing past the deadline returns that error as the first body, so resubscribing after a restart or lost lease cannot extend it.
 - **Sharing:** Subscriptions with different deadlines share one query and one rerun.
 
 Older workers ignore `kyber.expires_at`. To detect support, load the library and check for the setting (`false` means the server cannot enforce a deadline):
@@ -318,7 +318,7 @@ Server edits match rows by full content, so updates arrive as a remove plus an a
 
 | Body | Meaning |
 | --- | --- |
-| `{"error":<message>,"code":<SQLSTATE>,"n":…}` | Subscription terminated; `KY001` when its `kyber.expires_at` passed |
+| `{"error":<message>,"code":<SQLSTATE>,"n":…}` | Subscription terminated; `28000` when its `kyber.expires_at` passed |
 | `{"warning":{"kind":"slow"\|"delayed","ms":…,"message":…}}` | Non-fatal warning (no `n`); log it and ignore unknown kinds |
 
 **Channel notices** (sub `0`):

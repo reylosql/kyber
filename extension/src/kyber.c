@@ -191,7 +191,7 @@ _PG_init(void)
 							&kyber_throttle, 0, 0, KYBER_THROTTLE_MAX_MS, PGC_USERSET, GUC_UNIT_MS, NULL, NULL, NULL);
 	DefineCustomStringVariable("kyber.expires_at",
 							   "When a live query subscribed under it ends: a timestamptz or epoch seconds, after which the worker delivers it nothing more and ends it with an error; empty for never.",
-							   "Read as kyber.subscribe runs, from its session or from its settings, as a timestamptz literal is read in that session. Once the server's clock reaches it, the subscription gets a last body, an error with SQLSTATE KY001, and is gone. A subscription asked for past it gets that error as its first body. It does not split the query: subscriptions with different deadlines share its runs.",
+							   "Read as kyber.subscribe runs, from its session or from its settings, as a timestamptz literal is read in that session. Once the server's clock reaches it, the subscription gets a last body, an error with SQLSTATE 28000, and is gone. A subscription asked for past it gets that error as its first body. It does not split the query: subscriptions with different deadlines share its runs.",
 							   &kyber_expires_at, "", PGC_USERSET, 0, NULL, NULL, NULL);
 	DefineCustomBoolVariable("kyber.read_ahead",
 							 "Whether a client may send reads of its live queries' results ahead of the last read's reply, on one connection, so that one always waits while results come faster than a round trip.",

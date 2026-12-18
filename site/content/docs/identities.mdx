@@ -109,7 +109,7 @@ const user = sql.as({
 });
 ```
 
-Every watch opened on that identity ends at the deadline with a `LiveError` (code `KY001`), even across reconnects or worker restarts, though a delivery already being written in that pass can land just after. A watch's own `expiresAt` can end it earlier, never later, and ordinary queries on that identity are unaffected. Because a deadline is a backstop, your server still handles the rest:
+Every watch opened on that identity ends at the deadline with a `LiveError` (code `28000`), even across reconnects or worker restarts, though a delivery already being written in that pass can land just after. A watch's own `expiresAt` can end it earlier, never later, and ordinary queries on that identity are unaffected. Because a deadline is a backstop, your server still handles the rest:
 
 | Responsibility | Where it runs |
 | --- | --- |
@@ -195,7 +195,7 @@ async function attachSession(socket: WebSocket, token: string) {
       socket.send(JSON.stringify({ type: "batch", events: batch.events }));
     }
   } catch (err) {
-    if (!(err instanceof LiveError && err.code === "KY001")) throw err;
+    if (!(err instanceof LiveError && err.code === "28000")) throw err;
     teardown(socket); // the deadline passed before the timer fired
     socket.close(4401, "Token expired");
   }

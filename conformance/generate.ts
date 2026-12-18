@@ -134,8 +134,8 @@ try {
     const of = (id: string) => read.filter(([, s]) => s === id).map(([, , body]) => body);
     const bodies = of(sub!.id);
     assert.equal(bodies.length, 2, "a whole result, then the expiry");
-    assert.equal((JSON.parse(bodies[1]!) as { code: string }).code, "KY001");
-    assert.equal((JSON.parse(of(late!.id)[0]!) as { code: string }).code, "KY001");
+    assert.equal((JSON.parse(bodies[1]!) as { code: string }).code, "28000");
+    assert.equal((JSON.parse(of(late!.id)[0]!) as { code: string }).code, "28000");
     write("expires.json", [
       { case: "ends at its deadline", query, settings: ending, bodies },
       { case: "asked for past its deadline", query, settings: past, bodies: of(late!.id) },

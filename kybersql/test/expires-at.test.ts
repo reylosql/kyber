@@ -1,5 +1,5 @@
 // kyber.expires_at: a live query's deadline, by the server's clock. Once it comes the worker delivers the subscription
-// nothing more and ends it with an error body, SQLSTATE KY001 (expire_due in extension/src/worker.c), and a subscription
+// nothing more and ends it with an error body, SQLSTATE 28000 (expire_due in extension/src/worker.c), and a subscription
 // asked for past it ends on its first body. The deadline is the subscription's, not the query's: subscriptions with
 // different deadlines share one query. A database of its own.
 import assert from "node:assert/strict";
@@ -17,7 +17,7 @@ type Row = { id: number; v: number };
 /** How late after its deadline a subscription may still hear of it: the worker's pass in progress, and the read that brings the body. */
 const SLACK_MS = 400;
 
-const expired = (e: unknown): boolean => e instanceof LiveError && e.code === "KY001";
+const expired = (e: unknown): boolean => e instanceof LiveError && e.code === "28000";
 
 describe("kyber.expires_at", { skip }, () => {
   const name = "kyber_test_expires";
@@ -60,7 +60,7 @@ describe("kyber.expires_at", { skip }, () => {
     return { seen, ended };
   };
 
-  test("an idle live query ends at its deadline with KY001, though no commit comes", async () => {
+  test("an idle live query ends at its deadline with 28000, though no commit comes", async () => {
     const deadline = soon(1200);
     const errors: unknown[] = [];
     await using live = await sql.watch<Row>(text, [], { expiresAt: deadline, share: false, onError: (e) => errors.push(e) });
@@ -252,7 +252,7 @@ describe("kyber.expires_at", { skip }, () => {
 
     test("kyber.expires_at in the settings takes any timestamptz the session reads; past it, an error body", async () => {
       const [{ id, epoch }] = (await subscribe(["kyber.expires_at", "2000-01-01 00:00:00+00"])) as [{ id: string; epoch: string }];
-      assert.deepEqual((await read(epoch, id)).map((b) => b.code), ["KY001"]);
+      assert.deepEqual((await read(epoch, id)).map((b) => b.code), ["28000"]);
       const [ok] = (await subscribe(["kyber.expires_at", "infinity"])) as [{ id: string; epoch: string }];
       assert.ok(Array.isArray((await read(ok.epoch, ok.id))[0]?.rows));
       await sql.query("select kyber.unsubscribe($1)", [ok.id]);
@@ -264,7 +264,7 @@ describe("kyber.expires_at", { skip }, () => {
         const [{ id, epoch }] = (await subscribe(["kyber.expires_at", value])) as [{ id: string; epoch: string }];
         await sleep(at * 1000 - Date.now() + SLACK_MS);
         const last = (await read(epoch, id)).at(-1)!;
-        assert.equal(last.code, "KY001", value);
+        assert.equal(last.code, "28000", value);
         assert.equal(Date.parse(/expired at (\S+Z)/.exec(last.error as string)![1]!), at * 1000);
       }
       await assert.rejects(subscribe(["kyber.expires_at", String(Date.now())]), { code: "22008" });
@@ -286,7 +286,7 @@ describe("kyber.expires_at", { skip }, () => {
         return [past[0]!, own[0]!];
       });
       const [past, own] = rows as [{ id: string; epoch: string }, { id: string; epoch: string }];
-      assert.deepEqual((await read(past.epoch, past.id)).map((b) => b.code), ["KY001"]);
+      assert.deepEqual((await read(past.epoch, past.id)).map((b) => b.code), ["28000"]);
       assert.ok(Array.isArray((await read(own.epoch, own.id))[0]?.rows));
       await sql.query("select kyber.unsubscribe($1)", [own.id]);
     });

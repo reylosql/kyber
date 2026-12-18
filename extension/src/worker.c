@@ -5435,7 +5435,7 @@ expiry_of(int *nsettings, char **settings)
 }
 
 /*
- * Ends every subscription whose deadline has come: a last body, the error its client ends it with, then nothing. Before each batch, so that no run starts for one past its deadline.
+ * Ends every subscription whose deadline has come: a last body, the error its client ends it with, then nothing. Its SQLSTATE is the one Postgres refuses an expired bearer token with, and no run of a live query fails with it. Before each batch, so that no run starts for one past its deadline.
  */
 static void
 expire_due(TimestampTz now)
@@ -5461,7 +5461,7 @@ expire_due(TimestampTz now)
 			char	   *message = expiry_message(at);
 
 			s->expires = false;
-			deliver_error(to, message, ERRCODE_KYBER_EXPIRED);
+			deliver_error(to, message, ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION);
 			list_free(to);
 			pfree(message);
 		}
@@ -7761,7 +7761,7 @@ read_requests(void)
 				s->channel = r->channel;
 				s->owner = r->owner;
 				s->lease = kyber_channel_lease(r->channel, r->owner);
-				deliver_error(list_make1(s), expiry_message(expires), ERRCODE_KYBER_EXPIRED);
+				deliver_error(list_make1(s), expiry_message(expires), ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION);
 				wake_clients();
 				free_request(my_db, r);
 				continue;

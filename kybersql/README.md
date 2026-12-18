@@ -327,7 +327,7 @@ await using cells = await sql`select id, value from cells where board = ${board}
 
 Each batch is the net change since the last, and `sync()` waits for the next one ([design.md](../docs/design.md#throttled-queries)).
 
-To end a live query when a session ends, pass `expiresAt`. At that deadline (by Postgres's clock), the worker stops delivering and ends the watch with a `LiveError` (code `KY001`):
+To end a live query when a session ends, pass `expiresAt`. At that deadline (by Postgres's clock), the worker stops delivering and ends the watch with a `LiveError` (code `28000`):
 
 ```ts
 const user = sql.as({ role: "authenticated", settings: { "request.jwt.claims": JSON.stringify(claims) }, expiresAt: claims.exp });
@@ -345,7 +345,7 @@ Pass `expiresAt` as epoch seconds (a JWT's `exp`), a `Date`, a `Temporal.Instant
 | `closed` | After `close()`. |
 | `error` | The live query terminated due to an error. |
 
-- **Terminal errors:** Runtime SQL failures, refusals, schema/column mismatches on typed queries, revoked permissions, dropped extension, or an uncaught error/rejection in a callback set `status` to `"error"`, call `onError`, and fail active readers, `sync()`, and `awaitTxId()` with `LiveError`. Its `code` is the server's SQLSTATE when the server ended the query (`42501` for a revoked grant, `0A000` for a refusal, `KY001` for a passed `expiresAt`). Without `onError` or an active reader, Node emits a process warning.
+- **Terminal errors:** Runtime SQL failures, refusals, schema/column mismatches on typed queries, revoked permissions, dropped extension, or an uncaught error/rejection in a callback set `status` to `"error"`, call `onError`, and fail active readers, `sync()`, and `awaitTxId()` with `LiveError`. Its `code` is the server's SQLSTATE when the server ended the query (`42501` for a revoked grant, `0A000` for a refusal, `28000` for a passed `expiresAt`). Without `onError` or an active reader, Node emits a process warning.
 - **Reconnects and worker restarts:** Dropped connections and worker restarts are not errors — `status` becomes `"connecting"`, `live.data` keeps the last known state, and the client resyncs automatically once the new worker's slot catches up past any open transactions.
 - **Backpressure:** A stalled `for await` iterator buffers up to ~256 MB before dropping updates and throwing `LiveError` on its next read (the handle and `live.data` stay alive, and a new loop resumes cleanly). Callbacks run synchronously as batches arrive and never buffer.
 - **Warnings:** Slow-rerun and worker-share warnings emit `KyberWarning` process warnings at most once per minute while the query keeps running. On first startup, `onWaiting` receives slot-wait blockers (or emits a process warning if unset).
