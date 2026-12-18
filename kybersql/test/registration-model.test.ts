@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { A, B, blocked, explore, type Backend, type OmitRule } from "./registration-model.ts";
 
 // Pin graph sizes as well as safety: disabling a transition could otherwise make this greener.
-for (const [backend, states, transitions, terminals] of [["logical", 1011, 2339, 9], ["ring", 535, 906, 16]] as const) {
+for (const [backend, states, transitions, terminals] of [["logical", 1011, 2339, 9], ["ring", 704, 1283, 16]] as const) {
   test(`${backend}: one registration and two writers, all ${states} states / ${transitions} transitions`, () => {
     assert.deepEqual(explore(backend), { states, transitions, terminals });
   });
@@ -13,10 +13,11 @@ const omissions: [Backend, OmitRule, number][] = [
   ["logical", "recent", 9],
   ["logical", "keep invisible", 13],
   ["logical", "wait for answer", 9],
-  ["ring", "seen", 8],
-  ["ring", "settle", 9],
-  ["ring", "wait for answer", 8],
-  ["ring", "wait for frame", 8],
+  ["ring", "seen", 9],
+  ["ring", "settle", 10],
+  ["ring", "wait for answer", 9],
+  ["ring", "wait for frame", 9],
+  ["ring", "progress first", 10],
 ];
 
 for (const [backend, rule, length] of omissions) {
