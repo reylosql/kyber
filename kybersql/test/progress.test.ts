@@ -554,3 +554,105 @@ const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => a
 faultsTest("a commit a batch's snapshot does not show, which writes a joined table's row that a probe in that batch reads for the first time, reaches its query", { skip, timeout: 180_000 }, probedFirst("catch_up_pause", "kyber_test_probed"));
 
 faultsTest("a commit made while a probe waits to read, which inserts the joined row the probe then finds missing, reaches its query", { skip, timeout: 180_000 }, probedFirst("probe_pause", "kyber_test_probed_late"));
+
+/**
+ * On the commit ring, what a snapshot does not show and WatchLocks came too late for is the settle step's to find: it asks
+ * of each such transaction whether it is in progress, and whether it committed. One that commits between the two is
+ * neither, asked of the commit log first. `kyber.settle_pause` stops the worker there, and names the transaction.
+ */
+faultsTest("a commit that lands while the settle step asks about it reaches its query", { skip, timeout: 180_000 }, async () => {
+  const admin = new Postgres(url!, { max: 1 });
+  const name = "kyber_test_settled";
+  const at = Object.assign(new URL(url!), { pathname: `/${name}` }).href;
+  try {
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // No check and no change on probation, whose run would give the answer in place of the commit.
+    for (const setting of ["settle_pause = 2000", "probe_pause = 1000", "delta_check_seconds = 0", "delta_probation = 0"]) await admin.query(`alter database ${name} set kyber.${setting}`);
+    const db = new Postgres(at, { max: 4 });
+    const writer = new Postgres(at, { max: 1 });
+    let end = () => {};
+    try {
+      await db.query("create extension kyber");
+      const ring = await onRing(db);
+      const doing = async () => (await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`))[0]?.query;
+      const until = async (what: string, met: () => Promise<boolean>) => {
+        let was = false;
+        for (let i = 0; i < 2000 && !(was = await met()); i++) await sleep(10);
+        assert.ok(was, `the worker never stopped in ${what}`);
+      };
+      /** A transaction that has written and not ended, and the function that commits it: on the ring, between the worker's two questions about it. */
+      const open = async (write: string) => {
+        let wrote!: (xid: string) => void;
+        const xid = new Promise<string>((r) => (wrote = r));
+        const go = new Promise<void>((r) => (end = r));
+        const ended = writer.transaction(async (tx) => {
+          await tx.query(write);
+          wrote((await tx.query<{ x: string }>("select pg_current_xact_id()::xid::text as x"))[0]!.x);
+          await go;
+        });
+        const asked = `kyber.settle_pause ${await Promise.race([xid, ended.then(() => assert.fail("the transaction ended"))])}`;
+        return async () => {
+          if (ring) await until(asked, async () => (await doing()) === asked);
+          end();
+          await ended;
+          if (ring) assert.equal(await doing(), asked, "the commit landed after the worker had asked both");
+        };
+      };
+      // No autovacuum, on any table here: its message makes a classification stale, which costs a run.
+      await db.query("create table settled (id int primary key, v int not null) with (autovacuum_enabled = false)");
+      await db.query("insert into settled select g, g from generate_series(1, 3) g");
+      // The worker is up before any transaction is open: on logical decoding, its slot waits for those that are.
+      await db.query("create table quiet (id int primary key) with (autovacuum_enabled = false)");
+      const up = await db.watch("select id from quiet order by id", []);
+
+      // A first run whose snapshot shows the transaction in progress.
+      for (const text of ["select count(*)::int as n, sum(v)::int as s from settled", "select id, v from settled order by id"]) {
+        const before = await db.query(text);
+        const commit = await open("insert into settled select max(id) + 1, 10 from settled");
+        const watching = db.watch(text, []);
+        if (!ring) await watching;
+        await commit();
+        const live = await watching;
+        assert.deepEqual(live.initialData, before, "the first run shows none of the open transaction");
+        await live.sync({ timeout: 30_000 });
+        await sameAsRun(live.data, db, text, [], `${text}: the row committed while the worker asked reached the query`);
+        await live.close();
+      }
+
+      // A probe, whose transaction began after its batch's snapshot: the joined row it inserts is one the probe finds missing. A nested loop, so that the probe reads that row alone, by its key.
+      await db.query("create table org (id int primary key, name text not null) with (autovacuum_enabled = false)");
+      await db.query("create table item (id int primary key, owner int not null, org int not null) with (autovacuum_enabled = false)");
+      await db.query("create index on item (owner)");
+      await db.query("insert into org select g, 'org ' || g from generate_series(1, 2000) g");
+      await db.query("insert into item select g, g % 5, 1 from generate_series(1, 500) g");
+      await db.query("analyze org, item");
+      const scan = db.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
+      const text = "select i.id, o.name from item i join org o on o.id = i.org where i.owner = $1 order by i.id";
+      const probes = async () => (JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { probes: number }).probes;
+      const live = await scan.watch<{ id: number; name: string }>(text, [1], { key: (r) => r.id });
+      await live.sync({ timeout: 30_000 });
+      let n = 0;
+      for (let was = await probes(); n < 20 && (await probes()) === was; ) {
+        await db.query("update item set org = $1 where id = 6", [++n % 2 === 0 ? 1 : 2]);
+        await live.sync({ timeout: 30_000 });
+      }
+      assert.ok(n < 20, "the query's changes were never probed");
+      await db.query("update item set org = 3000 where id = 1");
+      await until("kyber.probe_pause", async () => (await doing())?.startsWith("kyber.probe_pause ") === true);
+      await (await open("insert into org values (3000, 'late')"))();
+      await live.sync({ timeout: 30_000 });
+      await sameAsRun(live.data, scan, text, [1], "the joined row committed while the worker asked reached the query");
+      assert.deepEqual(live.data.find((r) => r.id === 1), { id: 1, name: "late" });
+      await live.close();
+      await up.close();
+    } finally {
+      end();
+      await writer.end();
+      await db.end();
+    }
+    await dropWithWorker(admin, name);
+  } finally {
+    await admin.end();
+  }
+});

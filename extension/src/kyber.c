@@ -110,6 +110,8 @@ int			kyber_sec_probe_faults = 0;
 int			kyber_extend_faults = 0;
 /* How long, in ms, a check waits after it counts the invalidations it has taken in, before its run: an invalidation that meets the check, made certain. */
 int			kyber_check_pause = 0;
+/* How long, in ms, the commit ring's settle step waits between asking whether a transaction is in progress and whether it committed: a commit that lands in between, made certain. */
+int			kyber_settle_pause = 0;
 /* How long, in ms, a family probe's pass waits once it has read its rows: a pass as long as a slow server's, made certain. */
 int			kyber_family_pause = 0;
 /* How long, in ms, the worker stops at the end of each run alone, counted as time the machine kept it from the CPU: a machine short of cores, made certain. */
@@ -316,6 +318,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a check of a result the delta path built waits before its run.",
 							"Lets a test commit something the check's run then takes in, as a busy server can. Never in a release build.",
 							&kyber_check_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.settle_pause",
+							"A build for tests only: how long, in ms, the commit ring's settle step waits between asking whether a transaction is in progress and whether it committed.",
+							"Lets a test commit the transaction between the two. Never in a release build.",
+							&kyber_settle_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.family_pause",
 							"A build for tests only: how long, in ms, a family probe's pass waits once it has read its rows.",
 							"Makes a pass take as long as a slow server's, so that a test sees its queries' turns take what it found. Never in a release build.",
