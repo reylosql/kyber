@@ -7,6 +7,7 @@ import { Compare, CompareCell, CompareEntry, CompareList, CompareRow } from './c
 import { CodeBlock, CodeBlockTab, CodeBlockTabsList, CodeBlockTabsTrigger } from './codeblock';
 import { CodeTabs } from './code-tabs';
 import { Details } from './details';
+import { LinkCard, LinkCards } from './link-cards';
 import { Tab, Tabs } from './tabs';
 import * as Twoslash from './twoslash';
 declare module 'mdx/types.js' {
@@ -225,6 +226,8 @@ export declare function docsMdxComponents(components?: MDXComponents): {
     CompareList: typeof CompareList;
     CompareEntry: typeof CompareEntry;
     Details: typeof Details;
+    LinkCard: typeof LinkCard;
+    LinkCards: typeof LinkCards;
     Tab: (props: ComponentProps<typeof Tab>) => React.JSX.Element;
     Tabs: typeof Tabs;
     CodeBlockTabs: typeof CodeTabs;

@@ -7,6 +7,7 @@ import { CodeCopyButton } from './code-copy';
 import { CodeTabs } from './code-tabs';
 import { Details } from './details';
 import { Heading } from './heading';
+import { LinkCard, LinkCards } from './link-cards';
 import { defaultMdxComponents } from './mdx-defaults';
 import { Tab, Tabs } from './tabs';
 import * as Twoslash from './twoslash';
@@ -39,6 +40,8 @@ export function docsMdxComponents(components) {
         CompareList,
         CompareEntry,
         Details,
+        LinkCard,
+        LinkCards,
         Tab: (props) => _jsx(Tab, { forceMount: true, ...props }),
         Tabs,
         CodeBlockTabs: CodeTabs,

@@ -21,11 +21,11 @@ type Tree = Root;
 export type { PageList } from './page-list';
 /** The page tree `DocsShell` takes (`tree`), as `source.getPageTree()` gives it. */
 export type { Root as PageTree } from '../page-tree';
-export declare function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, fold, centered, pages, pageTitle, brand, github, topbar, nav, editUrl, variadic, stars, star, before, titleAside, footer, children, }: {
+export declare function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, hideToc, fold, centered, pages, pageTitle, brand, github, topbar, nav, editUrl, variadic, stars, star, before, titleAside, footer, children, }: {
     /** The page tree (`source.getPageTree()`). */
     tree: Tree;
-    /** Optional parent-section breadcrumb or eyebrow rendered above the title. */
-    eyebrow?: ReactNode;
+    /** Optional parent-section breadcrumb or eyebrow rendered above the title. Pass an array of segments for automatic `/` separators. */
+    eyebrow?: ReactNode | readonly string[];
     title: ReactNode;
     /** Optional muted lead paragraph rendered directly beneath the title. */
     description?: ReactNode;
@@ -33,6 +33,8 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     headerAfter?: ReactNode;
     /** The page's table of contents (`page.data.toc`). */
     toc: TOCItemType[];
+    /** Omit the right-hand table of contents on this page while keeping the standard reading measure. */
+    hideToc?: boolean;
     /** The h2 anchors whose h3s stay out of the table of contents. */
     fold?: readonly string[];
     /**
@@ -53,7 +55,7 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     brand: ReactNode;
     /** The repository's URL. */
     github: string;
-    /** Whether a multi-page site renders the sticky Blueprint Rails desktop topbar (default `true`). */
+    /** Whether the site renders the sticky Blueprint Rails desktop topbar (default `true`; omitted on single-page `centered` layouts). */
     topbar?: boolean;
     /** Right-aligned cross-site links in the desktop topbar (`DocsTopbar`). */
     nav?: readonly TopbarLink[];
@@ -69,7 +71,7 @@ export declare function DocsShell({ tree, eyebrow, title, description, headerAft
     before?: ReactNode;
     /** Rendered at the right end of the title's row, above its rule: `<CopyAgentPrompt />`, say. */
     titleAside?: ReactNode;
-    /** Rendered at the foot of the column, under a hairline. A string on a `topbar` multi-page site renders as `MinimalFooter`; a React element renders verbatim. */
+    /** Rendered at the foot of the column, under a hairline. A string with `topbar` enabled renders as `MinimalFooter`; a React element renders verbatim. */
     footer?: ReactNode;
     /** The page's MDX, rendered. */
     children: ReactNode;
