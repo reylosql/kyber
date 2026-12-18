@@ -38,7 +38,6 @@
 // mode sets what it needs with ALTER SYSTEM and resets it at the end.
 // A failure is written to --out with its seed, mode, statement and every transaction before it; the same --seed
 // replays the same writes (timing aside, in the concurrent oracle and the modes that kill).
-import { createHash } from "node:crypto";
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -46,6 +45,7 @@ import postgresjs from "../../../kybersql/node_modules/postgres/src/index.js";
 import { LiveError, type LiveQuery } from "../../../kybersql/src/index.ts";
 import { Postgres } from "../../../kybersql/test/reference/index.ts";
 import { apply, Reader, replacer, sleep } from "../../../kybersql/test/helpers.ts";
+import { Commits, Timeline } from "../../../kybersql/test/stateful/oracle.ts";
 import { scanServer } from "./report.ts";
 
 const { values: args } = parseArgs({
@@ -99,7 +99,6 @@ type Identity = { role?: string; settings?: Record<string, string> };
 type Scope = { query: (text: string, params?: readonly unknown[]) => Promise<Row[]>; watch: (text: string, params?: readonly unknown[]) => Promise<LiveQuery<Row[]>> };
 
 const canon = (rows: unknown): string => JSON.stringify(rows, replacer);
-const digest = (s: string) => createHash("sha1").update(s).digest("hex");
 // Writes that fail as writes do under load or by design (a unique key two writers both took, a deadlock): the transaction rolls back, which is a state too.
 const expected = (e: Error) => /duplicate key|deadlock|could not serialize|violates|canceling statement due to user request/i.test(e.message);
 /** What a cancel of the worker does to the rerun it lands on: that live query ends, as the extension's README says. */
@@ -122,13 +121,8 @@ type Tracked = Spec & {
   live: LiveQuery<Row[]>;
   reader: Reader<Row[]>;
   state: Row[];
-  /** The history's states, by index: each a hash of its text. */
-  hist: string[];
-  byHash: Map<string, number[]>;
-  texts: Map<string, string>;
-  /** The index of the history state the last delivered state was, the earliest it can have been. */
-  pos: number;
-  named: Set<string>;
+  /** The serial history's states of it, and how far into them it has come. */
+  line: Timeline;
   ended?: string;
 };
 
@@ -287,6 +281,9 @@ const runSeed = async (seed: number): Promise<number> => {
   // The schema, its rows, and a role that row-level security filters by a placeholder setting.
   for (const s of withTables(oracle === "serial" ? serialSchema(p) : invariantSchema(p), p, seed)) await admin.query(s);
 
+  // The history: after each commit, every live query's fresh result.
+  const commits = new Commits();
+  const { index: commitIndex, aborted, reissuable } = commits;
   const specs = (oracle === "serial" ? serialSpecs(p) : invariantSpecs(p)).filter((s) => !only || only.test(s.name));
   const lives: Tracked[] = [];
   const scopeOf = (identity?: Identity): Scope => (identity ? (client.as(identity) as unknown as Scope) : (client as unknown as Scope));
@@ -295,7 +292,7 @@ const runSeed = async (seed: number): Promise<number> => {
       const scope = scopeOf(s.identity);
       try {
         const live = await scope.watch(s.text, s.params ?? []);
-        lives.push({ ...s, scope, live, reader: new Reader(live), state: live.initialData as Row[], hist: [], byHash: new Map(), texts: new Map(), pos: 0, named: new Set() });
+        lives.push({ ...s, scope, live, reader: new Reader(live), state: live.initialData as Row[], line: new Timeline(commits) });
       } catch (e) {
         fail(e instanceof LiveError ? "refused" : "watch threw", { ...s } as Tracked, (e as Error).message);
       }
@@ -304,15 +301,11 @@ const runSeed = async (seed: number): Promise<number> => {
   lives.sort((a, b) => (a.name < b.name ? -1 : 1));
   console.log(`seed ${seed} (${oracle}, ${mode}, ${tables}, ${version}): ${lives.length} live of ${specs.length}`);
 
-  // The history: after each commit, every live query's fresh result.
-  const commitIndex = new Map<string, number>();
-  const aborted = new Set<string>();
+  const nextXid = async () => BigInt(((await admin.query<{ x: string }>("select pg_snapshot_xmax(pg_current_snapshot())::text as x")) as [{ x: string }])[0].x);
   /**
    * Xids a crash may hand out again: those of transactions that rolled back, or were lost, past the last the WAL kept, which recovery
    * does not know were ever used. A batch may name one for the commit that got it next, so they are checked as neither.
    */
-  const reissuable = new Set<string>();
-  const nextXid = async () => BigInt(((await admin.query<{ x: string }>("select pg_snapshot_xmax(pg_current_snapshot())::text as x")) as [{ x: string }])[0].x);
   const forgetReissued = async () => {
     const next = await nextXid();
     for (const x of aborted)
@@ -321,7 +314,6 @@ const runSeed = async (seed: number): Promise<number> => {
         reissuable.add(x);
       }
   };
-  let k = 0;
   const fresh = async (t: Tracked): Promise<Row[]> => {
     for (let i = 0; ; i++) {
       try {
@@ -334,17 +326,10 @@ const runSeed = async (seed: number): Promise<number> => {
   };
   const record = async (index: number) => {
     const states = await Promise.all(lives.map((t) => fresh(t)));
-    lives.forEach((t, i) => {
-      const text = canon(states[i]);
-      const h = digest(text);
-      t.hist[index] = h;
-      if (!t.byHash.has(h)) t.byHash.set(h, []);
-      t.byHash.get(h)!.push(index);
-      t.texts.set(h, text);
-    });
+    lives.forEach((t, i) => t.line.record(index, canon(states[i])));
   };
   const committed = async (txid: string | undefined, entry: (typeof log)[number]) => {
-    k++;
+    const k = ++commits.latest;
     stats.commits++;
     entry.k = k;
     entry.txid = txid;
@@ -385,14 +370,14 @@ const runSeed = async (seed: number): Promise<number> => {
       reissuable.add(u.txid);
       u.entry.outcome = "lost in a crash";
       stats.undone++;
-      for (const t of lives) if (t.named.has(u.txid)) fail("a batch named a commit a crash took back", t, { txid: u.txid, commit: u.entry.k });
+      for (const t of lives) if (t.line.named(u.txid)) fail("a batch named a commit a crash took back", t, { txid: u.txid, commit: u.entry.k });
     }
-    k++;
-    if (oracle === "serial") await record(k);
+    commits.latest++;
+    if (oracle === "serial") await record(commits.latest);
   };
   if (oracle === "serial") {
     await record(0);
-    for (const t of lives) if (t.hist[0] !== digest(canon(t.live.initialData))) fail("the first result is not the database's", t, { first: t.live.initialData, fresh: t.texts.get(t.hist[0]!) });
+    for (const t of lives) if (t.line.latest !== canon(t.live.initialData)) fail("the first result is not the database's", t, { first: t.live.initialData, fresh: t.line.latest });
   }
 
   /** Every batch delivered since the last look, each against the history or the invariants. */
@@ -403,8 +388,8 @@ const runSeed = async (seed: number): Promise<number> => {
       const value = b.value as Row[];
       if (!b.resynced && canon(apply(t.state, b.events as never)) !== canon(value)) fail("a batch's events do not rebuild its value", t, { before: t.state, events: b.events, value });
       t.state = value;
-      for (const x of b.txids) if (aborted.has(x)) fail("a batch names a transaction that rolled back", t, { txid: x, txids: b.txids, value });
       if (oracle === "invariants") {
+        for (const x of b.txids) if (aborted.has(x)) fail("a batch names a transaction that rolled back", t, { txid: x, txids: b.txids, value });
         const why = t.check?.(value);
         if (why) {
           fail("a delivered state breaks an invariant", t, { why, value, txids: b.txids, resynced: b.resynced });
@@ -417,37 +402,7 @@ const runSeed = async (seed: number): Promise<number> => {
         }
         continue;
       }
-      // At or after the last state, and at or after every commit the batch is the first to show.
-      let lo = t.pos;
-      for (const x of b.txids) {
-        const c = commitIndex.get(x);
-        if (c === undefined) {
-          if (!aborted.has(x) && !reissuable.has(x)) fail("a batch names a transaction that is not a commit", t, { txid: x, txids: b.txids });
-          continue;
-        }
-        if (t.named.has(x)) fail("a batch names a commit an earlier batch named", t, { txid: x, commit: c, txids: b.txids });
-        else if (c <= t.pos && t.pos > 0) fail("a batch names a commit an earlier state already showed", t, { txid: x, commit: c, previous: t.pos, txids: b.txids });
-        t.named.add(x);
-        lo = Math.max(lo, c);
-      }
-      const h = digest(canon(value));
-      const at = t.byHash.get(h) ?? [];
-      const j = at.find((i) => i >= lo);
-      if (j === undefined) {
-        const earlier = at.filter((i) => i < lo);
-        fail(earlier.length ? "a delivered state goes back in the history" : "a delivered state is no state of the database", t, {
-          value,
-          txids: b.txids,
-          resynced: b.resynced,
-          atLeast: lo,
-          matches: earlier,
-          last: t.texts.get(t.hist[t.pos]!),
-          next: t.texts.get(t.hist[Math.min(t.pos + 1, k)]!),
-          latest: t.texts.get(t.hist[k]!),
-        });
-        continue;
-      }
-      t.pos = j;
+      for (const { kind, detail } of t.line.deliver(canon(value), b.txids)) fail(kind, t, { value, txids: b.txids, resynced: b.resynced, ...detail });
     }
   };
   /** Whether a live query has ended: the first time it is seen to, that end is checked against the mode. */
@@ -488,7 +443,7 @@ const runSeed = async (seed: number): Promise<number> => {
       if (mode === "crash") await serverUp();
       look(t);
       if (!compare) continue;
-      const want = async () => (oracle === "serial" ? t.texts.get(t.hist[k]!)! : canon(await fresh(t)));
+      const want = async () => (oracle === "serial" ? t.line.latest! : canon(await fresh(t)));
       let target = await want();
       stats.compared++;
       if (canon(t.live.data) === target) continue;
@@ -505,7 +460,7 @@ const runSeed = async (seed: number): Promise<number> => {
         // A fresh run now says which is wrong: the live result, or the history's latest state.
         const now = canon(await fresh(t));
         const agrees = now === canon(t.live.data) ? "the live result" : now === target ? "the history" : "neither";
-        fail("after sync() the result is not the latest state", t, { when, live: t.live.data, latest: target, commit: k, fresh: now, agrees });
+        fail("after sync() the result is not the latest state", t, { when, live: t.live.data, latest: target, commit: commits.latest, fresh: now, agrees });
       }
     }
   };
@@ -525,7 +480,7 @@ const runSeed = async (seed: number): Promise<number> => {
     rewatching.add(t);
     look(t);
     await t.live.close().catch(() => {});
-    const from = k;
+    const from = commits.latest;
     try {
       const live = await t.scope.watch(t.text, t.params ?? []);
       return { t, live, reader: new Reader(live), from };
@@ -541,7 +496,8 @@ const runSeed = async (seed: number): Promise<number> => {
     if (!w) return;
     rewatching.delete(w.t);
     stats.rewatched++;
-    Object.assign(w.t, { live: w.live, reader: w.reader, state: w.live.initialData as Row[], pos: w.from, named: new Set<string>() });
+    Object.assign(w.t, { live: w.live, reader: w.reader, state: w.live.initialData as Row[] });
+    w.t.line.restart(w.from);
     look(w.t);
   };
 
@@ -712,14 +668,14 @@ const runSeed = async (seed: number): Promise<number> => {
         if (!pending.length && r.chance(0.1)) await settle(`round ${round} step ${step}`, true);
         else if (!pending.length && r.chance(0.15) && log.at(-1)?.outcome === "committed") {
           const t = r.pick(lives);
-          const txid = log.at(-1)!.txid ?? [...commitIndex.entries()].find(([, c]) => c === k)?.[0];
+          const txid = log.at(-1)!.txid ?? [...commitIndex.entries()].find(([, c]) => c === commits.latest)?.[0];
           if (t && !t.ended && txid) {
             try {
               await t.live.awaitTxId(txid, { timeout: Number(args["sync-timeout"]) });
               look(t);
-              if (canon(t.live.data) !== t.texts.get(t.hist[k]!)) {
+              if (canon(t.live.data) !== t.line.latest) {
                 await sleep(500);
-                if (canon(t.live.data) !== t.texts.get(t.hist[k]!)) fail("after awaitTxId() the result is not that commit's", t, { txid, commit: k, live: t.live.data, latest: t.texts.get(t.hist[k]!) });
+                if (canon(t.live.data) !== t.line.latest) fail("after awaitTxId() the result is not that commit's", t, { txid, commit: commits.latest, live: t.live.data, latest: t.line.latest });
               }
             } catch (e) {
               if (!ended(t) && !lost(e as Error)) {
@@ -897,7 +853,7 @@ const runSeed = async (seed: number): Promise<number> => {
   }
   const counted = { deltas: tally.total.deltas ?? 0, families: tally.total.families ?? 0, reruns: tally.total.reruns ?? 0 };
   // Commits that changed a result and that no batch of it named: a run names only what it decoded, so this counts, and fails nothing.
-  if (oracle === "serial") for (const t of lives) for (const [x, c] of commitIndex) if (t.hist[c] !== t.hist[c - 1] && !t.named.has(x)) stats.unnamed++;
+  if (oracle === "serial") for (const t of lives) for (const [x, c] of commitIndex) if (t.line.changed(c) && !t.line.named(x)) stats.unnamed++;
   console.log(`seed ${seed}: ${JSON.stringify({ ...stats, ...counted })}; ${failures.length} failures`);
   totals.seeds++;
   for (const key of Object.keys(stats) as (keyof typeof stats)[]) if (key in totals) (totals as Record<string, number>)[key] += stats[key];
