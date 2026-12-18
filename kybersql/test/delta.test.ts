@@ -3733,6 +3733,68 @@ describe("the delta path", { skip }, () => {
     await Promise.all(lives.map((live) => live.close()));
   });
 
+  test("a group of which a run reads only the first rows: as they go, each read of it comes to rows no run has, which are remembered as a run's are", async () => {
+    await sql.query("create table delta_fr_tags (g int primary key) with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_fr_tags select x from generate_series(0, 9) x");
+    await sql.query("analyze delta_fr_tags");
+    const byIndex = sql.as({ settings: { enable_seqscan: "off", enable_bitmapscan: "off", enable_hashjoin: "off", enable_mergejoin: "off", enable_hashagg: "off", enable_sort: "off" } });
+    // Whole old rows are matched by the range a run read, which a LIMIT ends at its last row, and the default identity's by the keys of the rows it read.
+    for (const identity of ["default", "full"]) {
+      const t = `delta_fr_${identity}`;
+      await sql.query(`create table ${t} (id int primary key, g int not null, v int not null, n int not null default 0) with (autovacuum_enabled = false)`);
+      await sql.query(`create unique index on ${t} (g, v, id)`);
+      await sql.query(`alter table ${t} replica identity ${identity}`);
+      await sql.query(`insert into ${t} select x, x % 10, x from generate_series(1, 140) x`);
+      await sql.query(`analyze ${t}`);
+      // All but the last stop at a group's first rows: a DISTINCT or DISTINCT ON of one group from Postgres 16, a window under a condition on its value from 15.
+      const statements: [string, string][] = [
+        ["a min", `select min(v) as m from ${t} where g = $1`],
+        ["a max", `select max(v) as m from ${t} where g = $1`],
+        ["a distinct", `select distinct g from ${t} where g = $1`],
+        ["a distinct on", `select distinct on (g) g, id, v from ${t} where g = $1 order by g, v, id`],
+        ["a distinct on from the other end", `select distinct on (g) g, id, v from ${t} where g = $1 order by g, v desc, id desc`],
+        ["a distinct on of whole rows", `select distinct on (g) * from ${t} where g = $1 order by g, v, id`],
+        ["a distinct on with an exists", `select distinct on (i.g) i.g, i.id, i.v from ${t} i where i.g = $1 and exists (select 1 from delta_fr_tags n where n.g = i.g) order by i.g, i.v, i.id`],
+        ["a row_number", `select id, rn::int4 from (select id, g, row_number() over (partition by g order by v, id) as rn from ${t} where g = $1) s where rn <= 2 order by id`],
+        ["a rank", `select id, r::int4 from (select id, g, rank() over (partition by g order by v) as r from ${t} where g = $1) s where r <= 2 order by id`],
+        ["a count", `select g, count(*)::int4 as n from ${t} where g = $1 group by g`],
+      ];
+      const lives: LiveQuery<Record<string, unknown>[]>[] = [];
+      for (const [, text] of statements) lives.push(await byIndex.watch<Record<string, unknown>>(text, [1]));
+      const step = async (write: string, said: string) => {
+        await sql.query(write);
+        for (const [k, [what, text]] of statements.entries()) {
+          await lives[k]!.sync();
+          await sameAsRun(lives[k]!.data, sql, text, [1], `${what}, replica identity ${identity}: ${said}`);
+        }
+      };
+      const start = await server();
+      await step(`update ${t} set v = v where id = 71`, "a row changes");
+      assert.equal((await server()).delta_queries, statements.length, "each is on the path");
+      // The group's fourteen rows, 1, 11, … 131, go from both ends until none is left, and come back.
+      for (let k = 0; k < 7; k++) {
+        await step(`delete from ${t} where id = ${1 + 10 * k}`, `the least of its rows goes, ${k + 1} of 7`);
+        await step(`delete from ${t} where id = ${131 - 10 * k}`, `the greatest of its rows goes, ${k + 1} of 7`);
+      }
+      for (let k = 0; k < 6; k++) await step(`insert into ${t} values (${201 + k}, 1, ${50 + ((k * 7) % 6)})`, `row ${k + 1} of 6 comes`);
+      // Then writes of no order, to this group and the one beside it.
+      const rand = randomFrom(83);
+      let next = 300;
+      for (let round = 0; round < 60; round++) {
+        const kind = rand(8);
+        const [{ id }] = (await sql.query<{ id: number | null }>(`select (select id from ${t} where g in (1, 2) order by g, v ${rand(2) ? "desc" : ""}, id offset ${rand(3)} limit 1) as id`)) as [{ id: number | null }];
+        if (kind < 2 || id === null) await step(`insert into ${t} values (${next++}, ${1 + rand(2)}, ${rand(100)})`, `round ${round}, a row comes`);
+        else if (kind < 4) await step(`delete from ${t} where id = ${id}`, `round ${round}, row ${id} goes`);
+        else if (kind < 6) await step(`update ${t} set v = ${rand(100)} where id = ${id}`, `round ${round}, row ${id} takes another place`);
+        else await step(`update ${t} set g = ${1 + rand(2)} where id = ${id}`, `round ${round}, row ${id} moves`);
+      }
+      const end = await server();
+      assert.ok(end.deltas > start.deltas, "the path answered them");
+      assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
+      await Promise.all(lives.map((live) => live.close()));
+    }
+  });
+
   test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, from the first run on and after each event that classifies the statement again", async () => {
     await sql.query("create table delta_uf_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_uf_b (id int primary key, a_id int, w int) with (autovacuum_enabled = false)");
