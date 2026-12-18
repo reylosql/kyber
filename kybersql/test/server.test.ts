@@ -392,6 +392,40 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
+  test("a plan made dear by a node type turned off is not compiled, and one dear by what it reads is", async () => {
+    // A JIT provider that is none: whatever asks for JIT fails, in every build of Postgres, with no LLVM to find.
+    server.restart({ jit_provider: "kyber", jit: "on", jit_above_cost: "100000" });
+    const db = new Postgres(server.url, { max: 2 });
+    const did = async () => JSON.parse((await db.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as { probes: number; reruns: number };
+    try {
+      await db.query("drop table if exists items, notes");
+      await db.query("create table items (id int primary key, owner int not null, g int not null)");
+      await db.query("create table notes (id int primary key, g int not null, v int not null)");
+      await db.query("insert into items select i, 0, i % 7 from generate_series(1, 30) i");
+      await db.query("insert into notes select i, i % 7, 0 from generate_series(1, 30) i");
+      await db.query("create index on items (owner)");
+      await db.query("create index on notes (g, v)");
+      await db.query("analyze items, notes");
+      const text = "select i.id from items i where i.owner = $1::int and exists (select 1 from notes n where n.g = i.g and n.v > $2::int) order by i.id";
+      const off = { enable_seqscan: "off", enable_bitmapscan: "off", enable_hashjoin: "off", enable_mergejoin: "off", enable_hashagg: "off", enable_material: "off", plan_cache_mode: "force_generic_plan" };
+      // A run finds its rows by its indexes. The probe for a note finds the items of its g, which have none.
+      const live = await db.as({ settings: off }).watch<{ id: number }>(text, [0, 0]);
+      const before = await did();
+      await db.query("update notes set v = 1 where id = 7");
+      await live.sync();
+      const after = await did();
+      assert.deepEqual(live.data, [7, 14, 21, 28].map((id) => ({ id })));
+      assert.deepEqual([after.probes > before.probes, after.reruns - before.reruns], [true, 0], "the probe answers it, and gives way to no run");
+      await live.close();
+      // With every plan past the threshold, the first run asks for JIT, and says what it found.
+      await assert.rejects(db.as({ settings: { jit_above_cost: "0" } }).watch(text, [0, 0]), /_PG_jit_provider_init/);
+    } finally {
+      await db.query("drop table if exists items, notes");
+      await db.end();
+      server.restart();
+    }
+  });
+
   test("wal_level too low: a live query refuses to start, saying what to set", async () => {
     // From Postgres 19 a slot switches logical WAL on at replica, so only minimal is too low there.
     const probe = new Postgres(server.url, { max: 1 });

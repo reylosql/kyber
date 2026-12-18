@@ -100,9 +100,11 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
 #include "nodes/plannodes.h"
+#include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "jit/jit.h"
 #include "lib/ilist.h"
 #include "lib/pairingheap.h"
 #include "lib/stringinfo.h"
@@ -10390,6 +10392,13 @@ rerun_planner(Query *parse, const char *query_string, int cursor_options, ParamL
 	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params, es) : standard_planner(parse, query_string, cursor_options, bound_params, es);
 #else
 	stmt = prev_planner_hook ? prev_planner_hook(parse, query_string, cursor_options, bound_params) : standard_planner(parse, query_string, cursor_options, bound_params);
+#endif
+#if PG_VERSION_NUM < 180000
+	/*
+	 * Before Postgres 18 a kind of node turned off (enable_seqscan) that a plan uses all the same, having no other way, adds disable_cost to it, 1e10, which is past every one of JIT's thresholds. So a plan that reads ten rows is compiled with every optimization each time it starts, for 100 to 200 ms, and the first in a worker loads the JIT library too, which from a slow disk took 6 s: all under the table locks a migration waits for, where no timeout reaches. That cost says nothing of the plan's time, so it asks for no JIT. A plan that is expensive by what it reads keeps it.
+	 */
+	if (rerunning() && stmt->planTree->total_cost >= disable_cost)
+		stmt->jitFlags = PGJIT_NONE;
 #endif
 	/* A built-in function never reaches a call-time hook, and a PL/pgSQL simple expression never reaches the executor, but every plan comes through here. */
 	if (rerunning())
