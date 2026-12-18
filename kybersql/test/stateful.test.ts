@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
 import { faultsTest, liveSkip } from "./helpers.ts";
-import { makePlan, type Plan, planSql, settled, type Shape, shapeOf } from "./stateful/plan.ts";
+import { fast, makePlan, type Plan, planSql, settled, type Shape, shapeOf } from "./stateful/plan.ts";
 import { Bench, type Counts, type Failure, noCounts, type ReplayOptions } from "./stateful/replay.ts";
 import { reduce, type Reduction } from "./stateful/shrink.ts";
 
@@ -41,14 +41,13 @@ describe("stateful histories", { skip }, () => {
     return total;
   };
 
-  const early = ["exists", "not exists", "in", "min", "max", "limit"];
-  for (const name of early)
+  for (const name of fast)
     test(`a probe reads on past a match that went, and the next write to what it read is not missed: ${name}`, { timeout: 300_000 }, async () => {
       await hold(await open(), [shapeOf(name)], 4);
     });
 
   test("every state delivered is Postgres's, for every other shape", { timeout: 300_000 }, async () => {
-    const total = await hold(await open(), settled.filter((s) => !early.includes(s.name)), 2);
+    const total = await hold(await open(), settled.filter((s) => !fast.includes(s.name)), 2);
     assert.ok(total.deltas > 0 && total.reruns > 0 && total.apart > 0, `by the delta path and by runs, one statement giving two identities two results: ${JSON.stringify(total)}`);
   });
 

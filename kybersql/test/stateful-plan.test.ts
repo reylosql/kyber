@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { randomFrom } from "./helpers.ts";
 import { Commits, Timeline } from "./stateful/oracle.ts";
-import { makePlan, type Plan, planSql, settled, type Shape, shapeOf, shapes, type Step } from "./stateful/plan.ts";
+import { fast, makePlan, type Plan, planSql, settled, type Shape, shapeOf, shapes, type Step } from "./stateful/plan.ts";
 import { type Failure, isPair, type Taken } from "./stateful/replay.ts";
 import { minimize, reduce } from "./stateful/shrink.ts";
 
@@ -32,6 +32,19 @@ describe("stateful histories, with no server", () => {
       assert.equal(warm, undefined);
       assert.ok(first && next, plan.shape);
       assert.deepEqual([first.query, next.query, first.next], [0, 0, next.note], plan.shape);
+    }
+  });
+
+  test("at least two of the four histories a fast case runs need the worker to have noted the row a probe went on to", () => {
+    for (const name of fast) {
+      const need = [0, 1, 2, 3].map((seed) => makePlan(seed, [shapeOf(name)])).filter((p) => {
+        // A deletion's log gives the id alone, unless the table's identity is the whole row.
+        const deleted = ends(p).slice(1, 3).every((e) => p.steps.some((s) => "sql" in s && s.tx === e.tx && s.sql === `delete from notes where id = ${e.takes!.note}`));
+        const whole = p.extras.some((s) => /replica identity full/.test(s)) || p.schema.some((s) => /partition by/.test(s));
+        // Without the id in the index, equal values are read together and sorted, so the next match was read before the first went.
+        return deleted && !whole && p.extras.includes("create index on notes (g, v, id)");
+      });
+      assert.ok(need.length >= 2, `${name}: ${need.length} of 4`);
     }
   });
 

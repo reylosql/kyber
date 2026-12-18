@@ -98,6 +98,8 @@ export class Bench {
   /** Makes the database, dropping one of that name. `settings` are the database's, kyber's among them, which its worker starts with. */
   static async open(serverUrl: string, name: string, settings: Record<string, string> = {}): Promise<Bench> {
     const admin = new Postgres(serverUrl, { max: 1 });
+    // Dropping a database its worker is in asks kyber's own functions, in the database connected to.
+    await admin.query("create extension if not exists kyber");
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
     const bench = new Bench(admin, name, Object.assign(new URL(serverUrl), { pathname: `/${name}` }).href, settings["kyber.delta_path"] === "off");

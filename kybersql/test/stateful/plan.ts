@@ -101,6 +101,8 @@ export const shapes: readonly Shape[] = [
   { name: "setting", args: "owner", text: items("i.title", "exists (select 1 from notes n where n.g = i.g and n.v > greatest($2::int, current_setting('app.floor')::int))"), path: "probe", by: "setting" },
 ];
 export const shapeOf = (name: string): Shape => shapes.find((s) => s.name === name)!;
+/** The shapes of a sub-select that stops at its first match, which the tests give the most seeds. */
+export const fast = ["exists", "not exists", "in", "min", "max", "limit"];
 /** The shapes with no wrong result known. */
 export const settled = shapes.filter((s) => !s.pending);
 
@@ -288,13 +290,13 @@ export const makePlan = (seed: number, from: readonly Shape[] = settled): Plan =
     end(t, "commit", { query, note, next });
   };
 
-  // While one query is live, so that what the worker counts is its own, and before three measured probes let what they cost send changes to runs: a write for the worker to learn the rows from, then the chain, one match at a time until none is left. And once more, since a stray invalidation can send one of those to a run.
+  // While one query is live, so that what the worker counts is its own, and before three measured probes let what they cost send changes to runs: a write for the worker to learn the rows from, then the chain, one match at a time until none is left. And once more, since a stray invalidation can send one of those to a run. The first time, each is deleted: the log then gives its id alone, and only what the worker noted as a probe read the row says which group it was in, where an update's log gives the new row, its group among the rest.
   for (const again of [false, true]) {
     const t = begin();
     const first = matches(CHAIN, focuses[0]!)[0];
     run(t, again ? insert(...chain()) : { sql: `update notes set v = v where id = ${first}`, changes: [] });
     end(t);
-    while (matches(CHAIN, focuses[0]!).length) succeed(0, CHAIN, drop);
+    while (matches(CHAIN, focuses[0]!).length) succeed(0, CHAIN, again ? drop : (id) => remove(id));
   }
   for (let watch = 1; watch < queries.length; watch++) steps.push({ watch });
   pace = pick(["each", "each", "some", "end"]);
