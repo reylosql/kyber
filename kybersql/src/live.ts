@@ -1553,7 +1553,8 @@ export class LiveManager {
         let channel = newChannel();
         const nudge = () => this.#query("select kyber.log_standby_snapshot()");
         let stream: Stream | undefined;
-        if (sub && this.#endpoint && this.#routed && !faults.listen) {
+        // One with a deadline is made over SQL, after the check that its worker can end it (Server.#subscribe): the endpoint would subscribe it first.
+        if (sub && this.#endpoint && this.#routed && !faults.listen && sub.expiresAt === undefined) {
           this.#request = new AbortController();
           sub.sent = true;
           void nudgePrimary(this.#routed, nudge, () => !this.#request || sub.closed);
