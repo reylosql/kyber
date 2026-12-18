@@ -35,7 +35,7 @@ const MOVED: Record<string, string> = {
   'delivery-bodies-and-digests': '/docs/protocol#delivery-bodies-and-digests',
   'conformance-vectors': '/docs/protocol#conformance-vectors',
   'how-it-works': '/docs/how-it-works',
-  'the-delta-path-and-verification': '/docs/how-it-works#the-delta-path-and-verification',
+  'the-delta-path-and-verification': '/docs/how-it-works#incremental-maintenance',
   'refused-constructs': '/docs/how-it-works#refused-constructs',
   production: '/docs/deploy/production',
   'access-control-and-per-role-bounds': '/docs/deploy/production#access-control-and-per-role-bounds',

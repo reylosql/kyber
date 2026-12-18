@@ -158,7 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 </Tab>
 </Tabs>
 
-Live queries run inside Postgres and stream row diffs over your existing database connection. See [Clients](/docs/clients) for language guides and [Recipes](/docs/recipes) for schemas and fan-out patterns.
+Live queries run inside Postgres, streaming row diffs over your existing connection and updating eligible queries incrementally through row probes and maintained aggregates (including inner joins). See [How it works](/docs/how-it-works#incremental-maintenance) for how the delta path works, [Clients](/docs/clients) for language guides, and [Recipes](/docs/recipes) for schemas and fan-out patterns.
 
 <Callout title="Preview" type="warn">
 

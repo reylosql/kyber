@@ -917,7 +917,7 @@ export function HomeLanding() {
       heading: 'No polling. No LISTEN/NOTIFY. Not a sync engine.',
       note: (
         <>
-          The <code>kyber</code> extension runs inside Postgres — no sidecar, no local-first client store. It records every B-tree scan range a query reads and matches committed WAL tuples in-process, rerunning only queries a commit can actually change.
+          The <code>kyber</code> extension runs inside Postgres — no sidecar, no local-first client store. It matches committed WAL tuples against recorded scan ranges in-process, updating eligible queries incrementally with single-row probes and maintained aggregates through inner joins instead of rerunning them whole.
         </>
       ),
       width: 'medium',

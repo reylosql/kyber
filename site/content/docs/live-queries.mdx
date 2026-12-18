@@ -4,7 +4,7 @@ description: Subscribe to any Postgres SELECT over your existing connection, str
 ---
 
 
-A live query runs inside Postgres and delivers an initial snapshot followed by commit-ordered row edits over your existing database connection. Subscribe on a client-chosen channel with `kyber.subscribe()` and stream updates with `kyber.next()`, or call `sql.watch` in `kybersql`:
+A live query runs inside Postgres, [updating eligible queries incrementally](/docs/how-it-works#incremental-maintenance) without full reruns, and delivers an initial snapshot followed by commit-ordered row edits over your existing connection. Subscribe on a client-chosen channel with `kyber.subscribe()` and stream updates with `kyber.next()`, or call `sql.watch` in `kybersql`:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
