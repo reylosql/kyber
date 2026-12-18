@@ -7,11 +7,13 @@
  * A write includes taking an xid and testing the existing WatchLocks. Append and local flush are one
  * step. The worker drains entire available prefixes, never between catch-up and registration. We model
  * successful catch-up (wait for a visible writer's frame rather than abandon the probe), not timeouts,
- * history eviction, overflow, DDL, crashes, or the progress mask's size. A subsequent run is atomic at
- * a caught-up snapshot. These are bounds on the model, not a proof about the C implementation.
+ * history eviction, overflow, DDL, crashes, or the progress mask's size. A subsequent turn, a run or a
+ * probe for the changes held, is atomic at a caught-up snapshot. These are bounds on the model, not a
+ * proof about the C implementation.
  */
 export type Backend = "logical" | "ring";
-export type OmitRule = "recent" | "seen" | "settle" | "keep invisible" | "wait for answer" | "wait for frame" | "progress first";
+export type OmitRule = "recent" | "seen" | "settle" | "keep invisible" | "wait for answer" | "wait for frame" | "progress first"
+  | "take back" | "run for reported" | "catch up";
 export const A = 1;
 export const B = 2;
 const keys = [A, B] as const;
@@ -32,6 +34,10 @@ type State = {
   asked: number;
   settle: number;
   pending: number;
+  // Of those pending, what a registration reported: the worker holds no change of them.
+  reported: number;
+  // What the published position is past, for sync().
+  said: number;
   named: number;
   answer: number;
   acknowledged: number;
@@ -39,7 +45,7 @@ type State = {
 
 const start: State = {
   phase: "before", written: 0, flushed: 0, visible: 0, finished: 0, read: 0,
-  snapshot: 0, cut: 0, watches: 0, asked: 0, settle: 0, pending: 0, named: 0, answer: 0, acknowledged: 0,
+  snapshot: 0, cut: 0, watches: 0, asked: 0, settle: 0, pending: 0, reported: 0, said: 0, named: 0, answer: 0, acknowledged: 0,
 };
 
 type Edge = [string, State];
@@ -77,36 +83,42 @@ function moves(backend: Backend, s: State, omit?: OmitRule): Edge[] {
       // registration met no WatchLock: ring_probe_settle / kyber_settle_unshown must cover it.
       // A commit is in the log before it leaves the proc array. Asked the other way round, one between the two is in neither.
       const lost = omit === "progress first" ? s.visible & ~s.asked : 0;
+      const pending = omit === "seen" ? 0 : missed;
       step("register", {
-        phase: "live", answer: s.snapshot, asked: 0,
-        pending: omit === "seen" ? 0 : missed,
+        phase: "live", answer: s.snapshot, asked: 0, pending, reported: pending,
         settle: omit === "settle" ? 0 : s.written & ~s.read & ~s.watches & ~lost,
       });
     } else {
       // report_recent in kyber_decoder_set / kyber_decoder_extend. Future decoding matches directly.
-      step("register", { phase: "live", answer: s.snapshot, pending: omit === "recent" ? 0 : missed });
+      const pending = omit === "recent" ? 0 : missed;
+      // on_hit takes back a position published past a commit reported only now.
+      step("register", { phase: "live", answer: s.snapshot, pending, reported: pending, said: omit === "take back" ? s.said : s.said & ~pending });
     }
   }
 
   if (s.phase === "before" && available !== s.read) step("drain", { read: available });
+  // publish_progress, unless a query still owes a commit.
+  if ((s.phase === "before" || s.phase === "live" && !s.pending) && s.said !== s.read) step("say", { said: s.read });
   if (s.phase === "live") {
     if (available !== s.read) {
       const hits = (available & ~s.read) & (ring ? s.watches | s.settle : both);
       step("drain", { read: available, pending: s.pending | hits });
     }
     const shown = s.pending & s.visible;
-    if (shown && !(s.visible & ~s.read)) {
-      step("rerun", {
-        answer: s.visible,
-        named: s.named | shown,
-        pending: omit === "keep invisible" ? 0 : s.pending & ~shown,
-      });
+    const caught = !(s.visible & ~s.read);
+    const pending = omit === "keep invisible" ? 0 : s.pending & ~shown;
+    if (shown && caught) step("rerun", { answer: s.visible, named: s.named | shown, pending, reported: pending });
+    // A probe puts the rows of the changes held into the answer held.
+    const held = s.pending & ~s.reported;
+    if (held & s.visible && (caught || omit === "catch up") && (!s.reported || omit === "run for reported")) {
+      step("probe", { answer: s.answer | held & s.visible, named: s.named | shown, pending, reported: s.reported & pending });
     }
     // A delivery can name a commit while another is still owed. A progress proof cannot.
     const proven = ring && omit === "wait for frame" ? s.finished : s.read & s.finished;
     const proof = !s.pending || omit === "wait for answer" ? proven : 0;
     for (const k of keys) {
-      if ((s.named | proof) & k & ~s.acknowledged) {
+      // sync(), called once the commit shows, goes by the position.
+      if ((s.named | proof | s.said & s.visible) & k & ~s.acknowledged) {
         step(k === A ? "ack A" : "ack B", { acknowledged: s.acknowledged | k });
       }
     }
@@ -117,6 +129,11 @@ function moves(backend: Backend, s: State, omit?: OmitRule): Edge[] {
 // Deliberately independent of pending, watches, frame positions and visibility tests.
 function stale(acknowledged: number, answer: number): boolean {
   return (acknowledged & ~answer) !== 0;
+}
+
+// No snapshot gives a probe's answer unless it holds every writer that showed at it.
+function torn(action: string, to: State): boolean {
+  return action === "probe" && to.answer !== to.visible;
 }
 
 /** Breadth first, remembering all the state that can affect a continuation. The first failure is shortest. */
@@ -133,7 +150,7 @@ export function explore(backend: Backend, omit?: OmitRule) {
     }
     for (const [action, to] of next) {
       transitions++;
-      if (stale(to.acknowledged, to.answer)) return { failure: [...trace, action], state: to };
+      if (stale(to.acknowledged, to.answer) || torn(action, to)) return { failure: [...trace, action], state: to };
       const key = JSON.stringify(to);
       if (seen.has(key)) continue;
       seen.add(key);
