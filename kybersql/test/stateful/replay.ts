@@ -76,6 +76,15 @@ class Found extends Error {
   }
 }
 
+/** The lock a statement waits for, and each process in its way: what it is, what it runs and since when, and what it waits for itself. */
+const HOLDERS = `select l.locktype, l.mode, coalesce(l.relation::regclass::text, l.classid::regclass::text || ' ' || l.objid) as wanted,
+    h.pid, h.backend_type, h.application_name, h.state, h.wait_event_type, h.wait_event, h.query,
+    round(extract(epoch from clock_timestamp() - h.xact_start) * 1000)::int as xact_ms,
+    (select json_agg(distinct k.mode) from pg_locks k where k.pid = h.pid and k.granted and (k.relation, k.classid, k.objid) is not distinct from (l.relation, l.classid, l.objid)) as holds
+  from pg_stat_activity w join pg_locks l on l.pid = w.pid and not l.granted
+    cross join lateral unnest(pg_blocking_pids(w.pid)) b(pid) join pg_stat_activity h on h.pid = b.pid
+  where w.datname = current_database() and w.query = $1`;
+
 /** A database of its own for replays, in which nothing repairs what the delta path builds. */
 export class Bench {
   readonly #admin: Postgres;
@@ -314,7 +323,21 @@ export class Bench {
     const repaired = REPAIRS.filter((k) => since(began, ended, k) !== 0);
     if (repaired.length) throw new Error(`the worker checked or repaired results, which this counts on it not doing: ${repaired.join(", ")}`);
     if (ended.worker !== began.worker) failure ??= { kind: "the worker ended, and another took its place", shape: plan.shape, tx: null, path: "skip", handoff: null, step: at, detail: {} };
-    await this.#sql.unsafe(`drop schema ${schema} cascade`);
+    await this.#drop(schema);
     return { ...(failure && { failure }), counts };
+  }
+
+  /** Drops a history's schema. Its live queries have closed and its transactions have ended, so nothing should hold a lock on it: where something does for as long as lock_timeout, the error says what, as it was each second. */
+  async #drop(schema: string): Promise<void> {
+    const text = `drop schema ${schema} cascade`;
+    const held: unknown[] = [];
+    const look = setInterval(() => void this.#live.query(HOLDERS, [text]).then((rows) => held.push(rows), (e) => held.push(String(e))), 1000);
+    try {
+      await this.#sql.unsafe(text);
+    } catch (e) {
+      throw new Error(`${text}: ${(e as Error).message}, behind ${JSON.stringify(held, null, 1)}`, { cause: e });
+    } finally {
+      clearInterval(look);
+    }
   }
 }
