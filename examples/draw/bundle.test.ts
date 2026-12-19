@@ -3,7 +3,7 @@
 //
 // With KYBER_TEST_BIN, a Postgres install's bin directory with kyber installed, and KYBER_TEST_PORT, the first of three
 // free ports, it also starts that bundle on a primary, a streaming standby and a proxy in front that routes live queries
-// to the standby, as Draw's host does (`proxy` in kybersql's test helpers), where `cursors`, an unlogged table, has to
+// to the standby, as Draw's host does (`proxy` in kybersql's test helpers), where `draw_frames`, an unlogged table, has to
 // run on main.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
@@ -82,7 +82,17 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     start(standby, base + 1);
     // The server takes a database with the extension, and watches on the standby, which must have replayed its creation by then.
     const psql = (port: number, text: string) => run('psql', '-XAtq', '-h', '127.0.0.1', '-p', String(port), '-U', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', text).trim();
-    psql(base, 'create extension kyber');
+    // An upgrade starts with the previous release's tables, which must still work while both releases run.
+    psql(base, `
+      create extension kyber;
+      create table strokes (
+        id bigint generated always as identity primary key,
+        client text not null, no bigint not null, color text not null, width int not null, points jsonb not null,
+        at timestamptz not null default clock_timestamp()
+      );
+      create unlogged table cursors (client text primary key, stroke jsonb);
+      insert into cursors values ('old-server', '[[1,2]]')
+    `);
     for (const until = Date.now() + 30_000; psql(base + 1, "select count(*) from pg_extension where extname = 'kyber'") !== '1'; ) {
       assert.ok(Date.now() < until, 'the standby never replayed the extension');
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -189,7 +199,7 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     }
 
     // Requests that each stopped the server once: a body of `null`, a path `URL` can't read, as a request and as a
-    // socket's upgrade, a socket's message of `null`, and times `cursors.t` can't hold, which the next flush wrote.
+    // socket's upgrade, a socket's message of `null`, and times a bigint can't hold.
     const raw = (text: string) =>
       new Promise<string>((resolve) => {
         let reply = '';
@@ -216,9 +226,98 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     await new Promise((r) => setTimeout(r, 300));
     await draw('survivor', '203.0.113.21');
     await shows('survivor');
+
+    // Finished strokes from another release arrive through the standby, even if it knows nothing of frames.
+    psql(base, `insert into strokes (client, no, color, width, points) values ('other', 1, 'red', 8, '[[1,2],[3,4]]')`);
+    await until('the other server did not finish its stroke', () => streamed.split('\n\n').some((s) => s.includes('"other"') && s.includes('"drag_ended"')));
+
+    // Rewrite a name inside Postgres. Both the cursor and the ink must come from the live query, never the write.
+    psql(base, `
+      create function rename_pen() returns trigger language plpgsql as $$
+      begin new.body = replace(new.body, '"before-db"', '"after-db"'); return new; end;
+      $$;
+      create trigger rename_pen before update on draw_frames for each row execute function rename_pen()
+    `);
+    const line = (clientId: string, types: string[], start = 0) => post(JSON.stringify({
+      clientId,
+      events: types.flatMap((type, i) => {
+        const data = { x: start + i, y: 10, t: 1000 + (start + i) * 50, color: 'blue', width: 8 };
+        const stroke = { type, data }, cursor = { type: 'cursor_moved', data };
+        return i % 2 ? [cursor, stroke] : [stroke, cursor];
+      }),
+    }));
+    const types = ['drag_started', 'drag_moved', 'drag_ended', 'drag_started', 'drag_moved', 'drag_ended'];
+    streamed = '';
+    assert.equal(await line('before-db', types), 204);
+    await shows('after-db');
+    const updates = () => streamed.split('\n\n').filter((s) => s.startsWith('data: ')).map((s) => JSON.parse(s.slice(6)));
+    const pens = updates().flatMap((f) => f.cursors ?? []);
+    assert.deepEqual(pens.find((p) => p[0] === 'after-db')[8], types.map((_, i) => [i, 10, (i - 5) * 50]));
+    assert.equal(psql(base, "select count(*) from strokes where client = 'before-db'"), '2');
+    // A second flush cannot replay the first or lose a quick stroke to it.
+    assert.equal(await line('before-db', ['drag_started'], 6), 204);
+    await until('the next stroke never began', () => updates().flatMap((f) => f.events ?? []).some((e) => e.client === 'after-db' && e.data.x === 6));
+    assert.ok(!streamed.includes('"before-db"'));
+    assert.deepEqual(updates().flatMap((f) => f.events ?? []).filter((e) => e.client === 'after-db').map((e) => e.type), [...types, 'drag_started']);
+
+    // Clearing also drops the pen that's down now: lifting it afterwards cannot bring the drawing back.
+    execFileSync(process.execPath, ['--import', './source.ts', 'clear.ts'], {
+      cwd: import.meta.dirname, env: { ...process.env, DATABASE_URL: `postgres://postgres@127.0.0.1:${base}/postgres` },
+    });
+    await until('the clear did not reach the page', () => streamed.includes('"canvas_cleared"'));
+    assert.equal(await line('before-db', ['drag_moved', 'drag_ended'], 7), 204);
+    await draw('fresh', '203.0.113.22');
+    await shows('fresh');
+    assert.equal(psql(base, 'select client from strokes'), 'fresh');
+    assert.equal(psql(base, 'select count(*) from cursors where stroke is not null'), '0');
+    const replay = await (await fetch(`${url}/api/demo/replay`)).json() as { events: Array<{ type: string }> };
+    assert.deepEqual(replay.events.map((e) => e.type), ['canvas_cleared', 'clicked']);
+
+    // The queries on main and the standby can deliver in either order. Show the stroke after a clear first,
+    // then the earlier clear: the older ink must go but the new stroke must stay, once.
+    psql(base, `
+      delete from strokes;
+      insert into strokes (client, no, color, width, points) values ('raced', 1, 'red', 8, '[[5,6]]')
+    `);
+    await until('the standby did not deliver the new stroke', () => streamed.includes('"raced"'));
+    psql(base, `
+      update draw_frames set generation = generation + 1, body = '[]',
+        at = (select at from strokes where client = 'raced') - interval '1 microsecond'
+    `);
+    await until('the earlier clear did not arrive', () => updates().flatMap((f) => f.events ?? []).filter((e) => e.type === 'canvas_cleared').length === 2);
+    const after = await (await fetch(`${url}/api/demo/replay`)).json() as { events: Array<{ client: string }> };
+    assert.deepEqual(after.events.map((e) => e.client), ['admin', 'raced']);
+
+    // Cross the replay cap and the point at which it compacts. A fresh page and one resuming from a recent id
+    // must both get exactly the events left to read, in the same order.
+    psql(base, `
+      insert into strokes (client, no, color, width, points)
+      select 'line-' || n, n, 'blue', 8, (select jsonb_agg(jsonb_build_array(x, 1) order by x) from generate_series(1,600) x)
+      from generate_series(1,38) n order by n
+    `);
+    const newest = async () => (await (await fetch(`${url}/api/demo/replay`)).json() as {
+      events: Array<{ id: number; client: string; data: { x: number } }>;
+    }).events;
+    await until('finished strokes did not reach the replay', async () => (await newest()).at(-1)?.client === 'line-38');
+    const kept = await newest();
+    assert.equal(kept.length, 20_000);
+    assert.equal(kept[0]!.client, 'line-5');
+    assert.equal(kept[0]!.data.x, 401);
+    assert.equal(kept.at(-1)!.data.x, 600);
+    const resumed = await fetch(`${url}/api/demo/stream?since=${kept.at(-4)!.id}`, { signal: AbortSignal.timeout(5000) });
+    const lines = resumed.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    while (!text.includes('\n\n')) {
+      const { value, done } = await lines.read();
+      assert.ok(!done);
+      text += decoder.decode(value, { stream: true });
+    }
+    await lines.cancel();
+    assert.deepEqual(JSON.parse(text.split('\n\n')[0]!.slice(6)).events, kept.slice(-3));
     assert.equal(server.exitCode, null);
     await reader.cancel();
-    // The standby was asked for each live query, and main for the one on `cursors`.
+    // The standby was asked for each live query, and main for the one on `draw_frames`.
     const asked = host.seen.map((s) => s['kyber.live']).filter(Boolean);
     assert.ok(asked.includes('on') && asked.includes('main'), `kyber.live asked for: ${asked.join(', ')}`);
   } finally {
