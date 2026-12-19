@@ -3,24 +3,18 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { randomFrom } from "./helpers.ts";
 import { Commits, Timeline } from "./stateful/oracle.ts";
-import { fast, makePlan, type Plan, planSql, settled, type Shape, shapeOf, shapes, type Step } from "./stateful/plan.ts";
+import { fast, makePlan, type Plan, planSql, type Shape, shapeOf, shapes, type Step } from "./stateful/plan.ts";
 import { type Failure, isPair, type Taken } from "./stateful/replay.ts";
 import { minimize, reduce } from "./stateful/shrink.ts";
 
 describe("stateful histories, with no server", () => {
-  const plans = Array.from({ length: shapes.length * 10 }, (_, seed) => makePlan(seed, shapes));
+  const plans = Array.from({ length: shapes.length * 10 }, (_, seed) => makePlan(seed));
   const ends = (p: Plan) => p.steps.flatMap((s) => ("end" in s ? [s] : []));
 
   test("a seed makes one plan, which is data", () => {
-    for (const plan of plans) assert.deepEqual(makePlan(plan.seed, shapes), plan);
+    for (const plan of plans) assert.deepEqual(makePlan(plan.seed), plan);
     assert.deepEqual(JSON.parse(JSON.stringify(plans)), plans);
     assert.equal(new Set(plans.map((p) => JSON.stringify(p.steps))).size, plans.length, "and no two make the same");
-  });
-
-  test("a seed's shapes are those with no wrong result known, unless it is given others", () => {
-    assert.ok(settled.length > 0 && settled.every((s) => !s.pending));
-    const drawn = new Set(Array.from({ length: settled.length * 3 }, (_, seed) => makePlan(seed)).flatMap((p) => p.queries.map((q) => q.shape)));
-    assert.deepEqual([...drawn].sort(), settled.map((s) => s.name).sort());
   });
 
   test("every history opens with one query alone: a write to learn from, and its matches taken in the order it reads them, each held to a run", () => {

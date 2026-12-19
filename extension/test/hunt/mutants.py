@@ -155,6 +155,10 @@ MUTANTS = (
     # takes which tables did, so here it is broken wherever a sub-select has a map.
     Mutant("notes: a probe does not note the rows a sub-select read", "noted.h",
            "if (corr[s] != NULL)", "if (corr[s] != NULL && !mutant())", workloads=(STATEFUL,)),
+    # Only a group whose run stopped early needs them: a min, max or DISTINCT ON of one.
+    Mutant("notes: a probe does not record the rows it read of its own table", "worker.c",
+           "if (d != NULL && !d->driving_to_end)", "if (d != NULL && !d->driving_to_end && !mutant())",
+           workloads=(STATEFUL,)),
 )
 
 
@@ -277,7 +281,7 @@ def exercise(workload, url, work):
             args = [HUNT / "fuzz.ts", "--url", url, "--seed", "200", "--seeds", "6", "--rounds", "8",
                     "--queries", "60", "--ddl", "--max-failures", "1", "--out", out]
         elif workload == STATEFUL:
-            args = [HUNT / "stateful.ts", "--url", url, "--settled", "--seeds", str(HISTORIES),
+            args = [HUNT / "stateful.ts", "--url", url, "--seeds", str(HISTORIES),
                     "--max-failures", "1", "--out", out]
         else:
             tool = "probe-fuzz.ts" if workload == "probe" else "delta-fuzz.ts"

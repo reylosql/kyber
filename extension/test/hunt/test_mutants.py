@@ -19,7 +19,7 @@ def result(code=0, stdout=""):
 
 class Targets(unittest.TestCase):
     def test_every_target_in_this_checkout(self):
-        self.assertEqual(len(m.preflight()), 22)
+        self.assertEqual(len(m.preflight()), 23)
         self.assertEqual(len(m.preflight("^(delta|probe):")), 8)
 
     def test_missing_duplicate_and_unchanged(self):
@@ -288,7 +288,7 @@ class Isolation(unittest.TestCase):
             with self.assertRaises(m.HarnessError):
                 m.units(src, "alone.h")
 
-        notes, = m.preflight("^notes:")
+        notes, = m.preflight("^notes: .* a sub-select read")
         removed = []
 
         def make(args, **kwargs):

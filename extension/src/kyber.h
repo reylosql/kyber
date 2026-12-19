@@ -153,6 +153,7 @@ extern void kyber_capture_snapshot(StringInfo readset);
 extern void kyber_capture_others(StringInfo readset, const Oid *driving, int ndriving);
 extern List *kyber_capture_relids(const Oid *except, int nexcept);
 extern int kyber_capture_scans(const Oid *relids, int nrelids);
+extern bool kyber_capture_read_to_end(const Oid *relids, int nrelids);
 extern void kyber_capture_count_starts(bool on);
 extern int	kyber_capture_hold_starts(void);
 extern void kyber_capture_release_starts(int held);
@@ -248,7 +249,7 @@ typedef struct KyberHybridFilter
 	const void *cands;
 } KyberHybridFilter;
 
-extern KyberHybridFilter *kyber_capture_hybrid_filter(MemoryContext cxt);
+extern KyberHybridFilter *kyber_capture_hybrid_filter(MemoryContext cxt, bool limited);
 
 /* What a filter says of a row: its terms refuse it, it passes them, or (a guarded filter's alone) its policy's terms cannot be weighed for it and it passes whole, for a run to answer, as decoding's presumed match does. */
 typedef enum KyberFilterVerdict

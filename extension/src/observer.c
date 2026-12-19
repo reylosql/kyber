@@ -132,6 +132,7 @@ typedef struct CapRel
 	bool		coarse_by_plan;	/* coarse by what the plan is, whichever run of it this is */
 	bool		seq;			/* read by a scan that takes no WatchLock past its start (a sequential scan) or none at all (a TID or custom scan): on the commit ring, a WatchLock on the whole table, every run */
 	bool		begun;			/* read through an index whose access method locks it whole as its scan starts, and never again as a family's later run scans it: on the commit ring, those later runs take the table whole */
+	bool		stoppable;		/* a scan of it is below what may stop it before its end (reads_to_end), every run */
 	char		mode;			/* F: old rows are whole; K: by the keys of the rows read */
 	int			nkeyatts;
 	AttrNumber	keyatts[INDEX_MAX_KEYS];
@@ -306,6 +307,7 @@ static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
 /* Below a Gather a parallel worker may run any scan, and what it reads is not observed here: each such table is read whole. */
 static int	cap_gathers = 0;		/* how deep instrument() is below a Gather */
+static int	cap_stoppable = 0;		/* and at or below a node that may stop before the end of what it reads (reads_to_end) */
 static List *cap_wide_scans = NIL;	/* the scans below one that a serial run would have kept keys of */
 static List *cap_wide_gathers = NIL;	/* the Gather and Gather Merge nodes, for the workers they launched */
 static bool cap_wide_lost = false;	/* one of those scans returned few enough rows that a serial run would have kept their keys */
@@ -668,6 +670,7 @@ note_rel(Relation relation, bool coarse)
 		if (rel->relid == relid)
 		{
 			rel->nscans++;
+			rel->stoppable |= cap_stoppable > 0;
 			if (coarse && !rel->coarse)
 				coarsen(rel);
 			if (coarse)
@@ -697,6 +700,7 @@ note_rel(Relation relation, bool coarse)
 	rel = palloc0(sizeof(CapRel));
 	rel->relid = relid;
 	rel->nscans = 1;
+	rel->stoppable = cap_stoppable > 0;
 	rel->name = name;
 	rel->coarse = coarse;
 	/* A tracked table's trigger copies the whole old row, whatever its replica identity. */
@@ -3101,14 +3105,56 @@ read_whole_below_gather(PlanState *ps, const EstateHooks *eh)
 	return true;
 }
 
+/*
+ * Whether a node reads a table, or what is under it, to the end once it runs at all. These do, and any other may stop short, as a Limit does, a window whose rows fail a condition on its own value (a run condition), or a node yet to be invented.
+ * A join does as far as a result goes: a row it leaves unread has no partner, and is in no result until a change of the other table gives it one.
+ */
 static bool
-instrument(PlanState *ps, void *context)
+reads_to_end(PlanState *ps)
 {
-	EstateHooks *eh = context;
+	switch (nodeTag(ps))
+	{
+		case T_ResultState:
+			return ((Result *) ps->plan)->resconstantqual == NULL;
+		case T_WindowAggState:
+#if PG_VERSION_NUM >= 150000
+			return ((WindowAgg *) ps->plan)->runCondition == NIL;
+#endif
+		case T_SeqScanState:
+		case T_IndexScanState:
+		case T_IndexOnlyScanState:
+		case T_BitmapHeapScanState:
+		case T_TidScanState:
+		case T_TidRangeScanState:
+		case T_AggState:
+		case T_GroupState:
+		case T_UniqueState:
+		case T_SortState:
+		case T_IncrementalSortState:
+		case T_AppendState:
+		case T_MergeAppendState:
+		case T_SubqueryScanState:
+		case T_GatherState:
+		case T_GatherMergeState:
+		case T_NestLoopState:
+		case T_MergeJoinState:
+		case T_HashJoinState:
+		case T_HashState:
+		case T_MaterialState:
+		case T_MemoizeState:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool instrument(PlanState *ps, void *context);
+
+static bool
+instrument_node(PlanState *ps, EstateHooks *eh)
+{
 	ListCell   *lc;
 
-	if (ps == NULL)
-		return false;
 	/* An InitPlan runs once, at its value's first use, unless it takes another's: before a scan below it reads the value. */
 	foreach(lc, ps->initPlan)
 	{
@@ -3125,7 +3171,7 @@ instrument(PlanState *ps, void *context)
 			}
 	}
 	if (cap_gathers > 0 && !cap_core_mode && read_whole_below_gather(ps, eh))
-		return planstate_tree_walker(ps, instrument, context);
+		return planstate_tree_walker(ps, instrument, eh);
 	switch (nodeTag(ps))
 	{
 		case T_SeqScanState:
@@ -3364,7 +3410,7 @@ instrument(PlanState *ps, void *context)
 
 				cap_wide_gathers = lappend(cap_wide_gathers, ps);
 				cap_gathers++;
-				done = planstate_tree_walker(ps, instrument, context);
+				done = planstate_tree_walker(ps, instrument, eh);
 				cap_gathers--;
 				return done;
 			}
@@ -3378,7 +3424,7 @@ instrument(PlanState *ps, void *context)
 				gate->result = (ResultState *) ps;
 				gate->above = eh->gate;
 				eh->gate = gate;
-				done = planstate_tree_walker(ps, instrument, context);
+				done = planstate_tree_walker(ps, instrument, eh);
 				eh->gate = gate->above;
 				return done;
 			}
@@ -3386,7 +3432,23 @@ instrument(PlanState *ps, void *context)
 		default:
 			break;
 	}
-	return planstate_tree_walker(ps, instrument, context);
+	return planstate_tree_walker(ps, instrument, eh);
+}
+
+static bool
+instrument(PlanState *ps, void *context)
+{
+	bool		stoppable;
+	bool		done;
+
+	if (ps == NULL)
+		return false;
+	/* An InitPlan, a CTE or a sub-select is read as far as what takes its value asks. */
+	stoppable = !reads_to_end(ps) || list_member_ptr(ps->state->es_subplanstates, ps);
+	cap_stoppable += stoppable;
+	done = instrument_node(ps, context);
+	cap_stoppable -= stoppable;
+	return done;
 }
 
 /* The functions whose value changes with no write, by name, in pg_catalog. */
@@ -5916,6 +5978,7 @@ kyber_capture_push(void)
 	cap_cxt = NULL;
 	cap_run_cxt = NULL;
 	cap_gathers = 0;
+	cap_stoppable = 0;
 	cap_wide_scans = NIL;
 	cap_wide_gathers = NIL;
 	cap_wide_lost = false;
@@ -6035,6 +6098,7 @@ kyber_capture_reset(void)
 	cap_sources = NIL;
 	key_buf = NULL;
 	cap_gathers = 0;
+	cap_stoppable = 0;
 	cap_wide_scans = NIL;
 	cap_wide_gathers = NIL;
 	cap_wide_lost = false;
@@ -6350,6 +6414,25 @@ kyber_capture_scans(const Oid *relids, int nrelids)
 	return most;
 }
 
+/* Whether every scan of these relations that this capture's plans started runs to its end (reads_to_end), and one did. */
+bool
+kyber_capture_read_to_end(const Oid *relids, int nrelids)
+{
+	ListCell   *lc;
+	bool		any = false;
+	int			i;
+
+	foreach(lc, cap_rels)
+		for (i = 0; i < nrelids; i++)
+			if (((CapRel *) lfirst(lc))->relid == relids[i])
+			{
+				if (((CapRel *) lfirst(lc))->stoppable)
+					return false;
+				any = true;
+			}
+	return any;
+}
+
 static void
 capture_rels(StringInfo readset, const Oid *except, int nexcept)
 {
@@ -6584,10 +6667,11 @@ hybrid_watermark(const CapHybridScan *h)
 /*
  * The filters of the tables the run read, one for each table one scan read with terms it can weigh a row by, linked
  * by `next`, in `cxt`; NULL for none. A plan that called a function with a body of its own has none: the body reads
- * what no plan shows.
+ * what no plan shows. With `limited`, a Limit's last row bounds its scan's filter (hybrid_watermark), which holds where
+ * nothing but a run reads past that row.
  */
 KyberHybridFilter *
-kyber_capture_hybrid_filter(MemoryContext cxt)
+kyber_capture_hybrid_filter(MemoryContext cxt, bool limited)
 {
 	KyberHybridFilter *head = NULL;
 	KyberHybridFilter **tail = &head;
@@ -6615,7 +6699,7 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 		if (h->lossy)
 			for (int i = 0; i < h->nterms; i++)
 				h->terms[i].indexed = false;
-		wm = hybrid_watermark(h);
+		wm = limited ? hybrid_watermark(h) : NULL;
 		if (h->tupdesc == NULL || (h->nterms == 0 && !h->empty && wm == NULL))
 			continue;
 		old = MemoryContextSwitchTo(cxt);

@@ -2712,6 +2712,7 @@ typedef struct LiveResult
 	uint64		delta_gen;		/* the classification they serve, once the run is done; keys is NULL when none */
 	RowHash		others;			/* a keyed hash of what it read beside its driving table */
 	int			driving_scans;	/* the scans of its driving table */
+	bool		driving_to_end; /* none of them may have stopped short (kyber_capture_read_to_end) */
 	List	   *depends;		/* the relations its plans depended on (kyber_capture_depends), for run_invalidated */
 	bool		depends_complete;	/* those are all of them: false for a result no capture made */
 	int			workers;		/* the parallel workers its plans launched, whose time it took too */
@@ -2933,6 +2934,7 @@ typedef struct DeltaQuery
 	uint8		maps_whole;		/* those that hold every row of their tables, each read whole, so that every change there reaches the query: a probe has none to add */
 	bool		corr_on[KYBER_DELTA_MAX_SEC];	/* the last run registered that table as this secondary's, so the decoder hands its changes over */
 	bool		lost;			/* a commit reached it since its last run with no change held for it, which a run is to answer */
+	bool		driving_to_end; /* its last run read its driving table to the end (probe_records_driving) */
 } DeltaQuery;
 
 /*
@@ -11333,6 +11335,7 @@ note_probe_run(LiveResult *r, DeltaPlan *seed)
 		r->others = kyber_row_hash(others.data, others.len);
 	pfree(others.data);
 	r->driving_scans = kyber_capture_scans(driving, ndriving);
+	r->driving_to_end = kyber_capture_read_to_end(driving, ndriving);
 	/* If an inlined SQL function or subquery also scanned a classified secondary table, disqualify secondary probing for it. */
 	{
 		int			nsec = kyber_delta_nsec(seed);
@@ -11520,16 +11523,20 @@ ring_complete_from(void)
 	return complete ? from : 0;
 }
 
-/* The filters q's run read its tables by (kyber_capture_hybrid_filter), in place of its last run's, whose watch ends. */
+/*
+ * The filters q's run read its tables by (kyber_capture_hybrid_filter), in place of its last run's, whose watch ends.
+ * A row past a Limit's last is in no result until a run reads on, but where a probe of its group reads on (a DISTINCT ON
+ * of one group, whose run stops at its first row): a grouped statement's filters leave the Limit out.
+ */
 static void
-ring_capture_filters(LiveQuery *q)
+ring_capture_filters(LiveQuery *q, DeltaPlan *seed)
 {
 	ring_filter_unlist(q);
 	if (q->hybrid_cxt == NULL)
 		q->hybrid_cxt = AllocSetContextCreate(q->cxt, "kyber hybrid filter", ALLOCSET_SMALL_SIZES);
 	else
 		MemoryContextReset(q->hybrid_cxt);
-	q->hybrid_filter = kyber_capture_hybrid_filter(q->hybrid_cxt);
+	q->hybrid_filter = kyber_capture_hybrid_filter(q->hybrid_cxt, !kyber_delta_grouped(seed));
 	for (KyberHybridFilter *f = q->hybrid_filter; f != NULL; f = f->next)
 		f->whole = kyber_capture_whole(f->relid);
 }
@@ -12100,7 +12107,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			note_probe_run(dest.result, dest.seed);
 #if HAVE_KYBER_CORE
 			if (using_core_ring && !in_delta_check)
-				ring_capture_filters(q);
+				ring_capture_filters(q, dest.seed);
 			coarse = kyber_capture_coarse(batch, using_core_ring ? q->hybrid_filter : NULL);
 #else
 			coarse = kyber_capture_coarse(batch, NULL);
@@ -15725,6 +15732,7 @@ delta_register(LiveQuery *q, LiveResult *result, Snapshot snap)
 	}
 	q->delta->moved_at = 0;
 	memcpy(q->delta->corr_on, sec_on, sizeof(sec_on));
+	q->delta->driving_to_end = result->driving_to_end;
 	maps_from_run(q, result);
 	q->delta->lost = false;
 	/* What this run's registration reported (report_recent): commits it does not show, decoded before its read set was there, so the worker holds no change of them and only a run answers them. on_hit says so of a query on the path, and a query's first run registers before it has a place here: left unsaid, its next turn applied a later commit's change alone and named these as applied with it. */
@@ -16758,7 +16766,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 					elog(ERROR, "kyber: a family's query was refused");
 #if HAVE_KYBER_CORE
 				if (using_core_ring && !in_delta_check)
-					ring_capture_filters(q);
+					ring_capture_filters(q, dest.seed);
 #endif
 				{
 					MemoryContext here = MemoryContextSwitchTo(results);
@@ -17403,6 +17411,30 @@ static uint64 family_probes = 0;
 static uint64 family_probe_queries = 0; /* the turns that took a family probe's rows */
 
 /*
+ * Whether the driving rows a probe of these queries reads, or a fold in a probe's place, join their read sets and their maps of that table, as a run's do. A later change to a row a result came of has to reach its query and say which of the result's keys it is under, and it does both with nothing recorded by the probe:
+ * - on the commit ring, where a change holds its old row whole, and so says the key, which the ring's index has (ring_delta_note_key), and no filter of a group's query refuses a row for where its run stopped (ring_capture_filters);
+ * - where the key is the row's own, which the change says whatever the log leaves out of it;
+ * - where the key is a group's, which the log may leave out, but the last run read the driving table to its end: it recorded every row of every group, and one that comes to a group since comes by a change of its own, recorded as it is decoded (learn_key), or by another table's, whose probe records all it reads.
+ * What is left is a group of which the run read only the first rows, as for a max through an index or a DISTINCT ON of one group: a probe there comes to rows nothing has recorded.
+ */
+static bool
+probe_records_driving(DeltaPlan *plan, List *members)
+{
+	ListCell   *lc;
+
+	if (using_core_ring || !kyber_delta_grouped(plan))
+		return false;
+	foreach(lc, members)
+	{
+		DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+
+		if (d != NULL && !d->driving_to_end)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Whether a probe's plan reads no stored relation but the driving table's own (its partitions, the table under a view), each once: a view's and a partitioned table's own entries hold nothing. A capture of such a probe records only what an uncaptured probe counts, the executors a function starts, so a family probe needs none. Nor does it read anything beside its driving tables for a later change there to reach its queries by (kyber_capture_others, ring_delta_note_captured): what it reads, the rows under its keys, its merge holds as a lone probe's does, and a function's executor sends its queries to runs.
  */
 static bool
@@ -17825,6 +17857,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		int			nturns = 0;
 		KyberMaintEval *kept = NULL;
 		bool		joins = false;	/* its groups are kept over its joins: they are moved by join rows, and read under a capture */
+		bool		keeps;			/* its groups' aggregates are kept */
+		bool		records;		/* the driving rows its probes read are recorded (probe_records_driving) */
 		PlannedStmt *input = NULL;
 		TupleDesc	probed_desc = NULL;
 		FoldDest	fold;
@@ -17928,6 +17962,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		 * function of the database's own (alone) captures from its first probe.
 		 */
 		capture = kyber_delta_captures(k->delta) || (q->hidden && alone) || kyber_delta_nsec(k->delta) > 0 || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
+		joins = capture && !using_core_ring && kyber_delta_keeps_joins(k->delta);
+		/*
+		 * An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. Over joins they are kept under a capture all the same: what moves and makes them are statements of their own, each run under a capture of its own, whose reads join the read set (note_read). On the commit ring nothing a probe reads is registered that way, and such a statement's groups are probed.
+		 */
+		keeps = (!capture || joins) && kyber_delta_maintain(k->delta) != NULL;
+		/* What it reads of its driving table, where that has to be recorded too: by the probe's own executor, or for kept aggregates by the folds that make them, which read it in the probe's place. */
+		records = probe_records_driving(k->delta, members);
+		capture |= records && !keeps;
 		if (!capture)
 			kyber_capture_reset();
 		nkeys = kyber_delta_key(k->delta, &keyatts, &keytypes);
@@ -17972,11 +18014,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		dest.fault = true;
 #endif
 		ev = kyber_delta_eval_begin(k->delta, q->nptypes, q->ptypes);
-		/*
-		 * An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. Over joins they are kept under a capture all the same: what moves and makes them are statements of their own, each run under a capture of its own, whose reads join the read set (note_read). On the commit ring nothing a probe reads is registered that way, and such a statement's groups are probed.
-		 */
-		joins = capture && !using_core_ring && kyber_delta_keeps_joins(k->delta);
-		if ((!capture || joins) && kyber_delta_maintain(k->delta) != NULL)
+		if (keeps)
 		{
 			input = kyber_maintain_stmt(k->delta, k->plan, q->nptypes, 0);
 			probed_desc = ExecCleanTypeFromTL(stmt->planTree->targetlist);
@@ -17989,8 +18027,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			fold.pub.mydest = DestTuplestore;
 			fold.ev = kept;
 		}
-		/* What the probes read of the tables whose old rows the log does not say joins the maps of those that have them (notes_turn). Only a statement of several tables needs it, and its probes are captured. */
-		if (capture && !using_core_ring && kyber_delta_nsec(k->delta) > 0)
+		/* What the probes read of the tables whose old rows the log does not say joins the maps of those that have them (notes_turn). Only a statement of several tables needs it, whose probes are captured, and one whose driving rows are recorded. */
+		if ((kyber_delta_nsec(k->delta) > 0 || records) && !using_core_ring)
 			foreach(lc, members)
 			{
 				DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
@@ -18015,7 +18053,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		initStringInfo(&others);
 		/* The queries a family probe answers, in one pass for each set of changes: what sets them apart is only their parameters. */
 		if (can_share && (!capture || (!kyber_delta_captures(k->delta) && reads_only_driving(stmt, driving, ndriving))) && kept == NULL &&
-			nidentity == 0 && q->nptypes > 0 && !kyber_delta_grouped(k->delta) && kyber_delta_nsec(k->delta) == 0 && kyber_delta_family_usable(k->delta) &&
+			nidentity == 0 && q->nptypes > 0 && !records && !kyber_delta_grouped(k->delta) && kyber_delta_nsec(k->delta) == 0 && kyber_delta_family_usable(k->delta) &&
 			list_length(members) >= FAMILY_PROBE_MIN)
 		{
 			answers = palloc(sizeof(FamilyAnswer) * list_length(members));
@@ -18617,8 +18655,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				instr_time	whole_started;
 				instr_time	whole_ended;
 
-				/* Over joins it reads every table, under a capture of its own: what it reads joins the read set, where the last run's does not hold it already. */
-				if (joins)
+				/* It reads every table, under a capture of its own where that is recorded: what it reads joins the read set, where the last run's does not hold it already. */
+				if (joins || records)
 				{
 					kyber_capture_push();
 					if (noting)
@@ -18651,7 +18689,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				ExecutorEnd(fqd);
 				FreeQueryDesc(fqd);
 				MemoryContextSwitchTo(cxt);
-				if (joins)
+				if (joins || records)
 				{
 					if (kyber_capture_refused())
 					{
@@ -18662,7 +18700,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					room = kyber_capture_starts() <= 1;
 					resetStringInfo(&others);
 					kyber_capture_others(&others, NULL, 0);
-					room = room && note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len);
+					room = room && note_read(m, &others, joins ? &read_whole : NULL, &pending_others, &npending, &pending_bytes, &extend, &extend_len);
 					kyber_capture_pop();
 				}
 				else
@@ -18778,9 +18816,9 @@ probe_reserve:
 						moved = whole_us > 0 || kyber_maintain_apply(kept, m->delta->groups, keys[i].key, visible, kyber_delta_change_keys(ev, visible));
 					if (moved)
 						maintained += whole_us > 0 ? 0 : 1;
-					else if (joins)
+					else if (joins || records)
 					{
-						/* The group's join rows, read under a capture of their own: what the joins read for them joins the read set, as what a probe of the group would have read does. */
+						/* The group's rows, read under a capture of their own: what is read for them joins the read set, as what a probe of the group would have read does. */
 						QueryDesc  *fqd;
 						bool		room;
 
@@ -18808,7 +18846,7 @@ probe_reserve:
 						room = kyber_capture_starts() <= 1;
 						resetStringInfo(&others);
 						kyber_capture_others(&others, NULL, 0);
-						room = room && note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len);
+						room = room && note_read(m, &others, joins ? &read_whole : NULL, &pending_others, &npending, &pending_bytes, &extend, &extend_len);
 						kyber_capture_pop();
 						folds++;
 						if (!room)
@@ -18957,7 +18995,7 @@ probe_reserve:
 				if (capture && !using_core_ring)
 				{
 					resetStringInfo(&others);
-					kyber_capture_others(&others, driving, ndriving);
+					kyber_capture_others(&others, driving, records ? 0 : ndriving);
 					if (others.len > 0)
 					{
 						RowHash		h = kyber_row_hash(others.data, others.len);
