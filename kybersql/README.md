@@ -156,7 +156,7 @@ sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims, ...con
 Connection lease lifecycle and privileges (requires Kyber preloaded; see [extension rules](../extension/README.md#connections)):
 
 - **Proxy lease:** The client opens one proxy for its connections, renews it every third of `proxyLapse` (30 s default), and closes it on `sql.end()`. If the process dies, the proxy lapses and Postgres deletes its connections and cascading rows. Each connection's `ended` promise resolves to `"closed"` or `"lapsed"`.
-- **Foreign keys:** Creating a foreign key to `kyber.connections` requires `REFERENCES (id)` from the database owner. Grant it only to trusted roles, as referencing foreign keys and triggers run in the session that closes the connection.
+- **Foreign keys:** Creating a foreign key to `kyber.connections` (or `kyber.proxies`) requires `REFERENCES (id)` from the database owner and a `uuid` column (or a domain over `uuid`). Any other column type is refused with SQLSTATE `42804` on `CREATE TABLE`, `ALTER TABLE ADD`, or `ALTER COLUMN TYPE`. Grant `REFERENCES (id)` only to trusted roles, as referencing foreign keys and triggers run in the session that closes the connection.
 
 ### Prepared statements
 

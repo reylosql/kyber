@@ -179,7 +179,7 @@ SELECT kyber.close_connection(token);             -- deletes it, and the rows th
 SELECT kyber.close_proxy(proxy_token);            -- deletes it, its connections, and their rows
 ```
 
-- **Foreign keys:** Referencing `kyber.connections` or `kyber.proxies` requires `REFERENCES (id)`, which the database owner holds with grant option. Because a referencing table's foreign keys and triggers run in the session that closes the connection, grant it only to trusted roles.
+- **Foreign keys:** Referencing `kyber.connections` or `kyber.proxies` requires `REFERENCES (id)`, which the database owner holds with grant option; grant it only to trusted roles, because a referencing table's foreign keys and triggers run in the session that closes the connection. The referencing column must be `uuid` (or a domain over `uuid`): `CREATE TABLE`, `ALTER TABLE ADD`, and `ALTER COLUMN TYPE` refuse any other type with SQLSTATE `42804`, regardless of caller, because `kyber`'s tables check each row as their owner.
 - **Tokens:** 64 random hex characters; only SHA-256 hashes are stored. Holding the token authorizes writes or proxy renewals.
 - **RLS protection:** Use `WITH CHECK (connection_id = kyber.connection_id())` to prevent sessions from spoofing another connection's rows.
 - **`kyber.connection_id()`:** Returns the active connection's UUID, `NULL` if `kyber.connection` is unset, or an error if the token is invalid/closed. Disallowed inside live queries.
@@ -213,7 +213,7 @@ Commits fall back to waking every live query on the affected unlogged tables whe
 
 Because the worker's logical slot is temporary, nothing outlives a stopped server or survives past recovery after a crash.
 
-- **Update Kyber:** install the new extension files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database. Updating from v0.2.x warns for any existing foreign key on `kyber.connections` or `kyber.proxies` whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
+- **Update Kyber:** install the new extension files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
 - **Upgrade Postgres (`pg_upgrade`):** install Kyber for the target Postgres major version, preserve `shared_preload_libraries = 'kyber'` if used, and run `pg_upgrade` normally.
 - **Uninstall:** run `DROP EXTENSION kyber` in every database, remove `kyber` from `shared_preload_libraries`, restart, and lower `wal_level` if unused.
 
