@@ -216,7 +216,9 @@ async fn connect_and_probe(pg_url: &str) -> Result<(Client, CoreInfo), String> {
     Ok((client, info))
 }
 
-async fn enable_ring_on_client(client: &Client) -> Result<(i64, CoreInfo), String> {
+async fn enable_ring_on_client(client: &Client, instance: &str) -> Result<(i64, CoreInfo), String> {
+    // Its hits are those of this proxy's queries alone, whose sessions register under one name.
+    crate::pool::register(client, instance).await?;
     let enable_row = client
         .query_one("SELECT kyber.core_enable(true)", &[])
         .await
@@ -249,12 +251,12 @@ async fn run_ring_loop(
 
     loop {
         let setup = if let Some((client, _)) = initial.take() {
-            enable_ring_on_client(&client)
+            enable_ring_on_client(&client, state.instance())
                 .await
                 .map(|(cursor, info)| (client, cursor, info))
         } else {
             match connect_and_probe(&pg_url).await {
-                Ok((client, _)) => enable_ring_on_client(&client)
+                Ok((client, _)) => enable_ring_on_client(&client, state.instance())
                     .await
                     .map(|(cursor, info)| (client, cursor, info)),
                 Err(e) => Err(e),

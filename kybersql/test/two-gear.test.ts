@@ -176,6 +176,8 @@ describe("Gear 1 upgrades + Unified kyber-proxy LogicalFeed (Stock PG compatible
       "4",
       "--recycle-after",
       "10",
+      // The test cluster lets its superuser in with no password.
+      "--allow-passwordless",
     ], { stdio: ["ignore", "pipe", "pipe"] });
     await waitForProxy(pPort);
 
@@ -267,6 +269,8 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
   const db = coreUrl ? Object.assign(new URL(coreUrl), { pathname: "/kyber_test_gear2" }).href : "";
   const admin = new Postgres(coreUrl!, { max: 2 });
   const sql = new Postgres(db, { max: 8 });
+  // A session registered as a kyber-proxy instance, as kyber-proxy's are, for the ring's watches: their WatchLocks are its instance's alone.
+  const ring = new Postgres(db, { max: 1 });
   let proxyProc: ChildProcess | null = null;
   let proxyPort = 0;
 
@@ -286,8 +290,8 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
     await dropWithWorker(admin, "kyber_test_gear2");
     await admin.query("create database kyber_test_gear2 template template0");
     await sql.query("create extension kyber");
-    await sql.query("select kyber.core_enable(true)");
-    await sql.query("select kyber.watch_clear()");
+    await ring.query("select kyber.watch_register('two-gear')");
+    await ring.query("select kyber.core_enable(true)");
 
     await sql.query(`create table g2_items (id int primary key, grp text not null, val int not null, tags jsonb not null default '[]', span int4range not null default '[0,10)')`);
     await sql.query(`create index g2_items_grp_hash on g2_items using hash (grp)`);
@@ -315,6 +319,7 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
       proxyProc.kill("SIGTERM");
       proxyProc = null;
     }
+    await ring.end();
     await sql.end();
     await dropWithWorker(admin, "kyber_test_gear2");
     await admin.end();
@@ -333,12 +338,12 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
   });
 
   test("SSI WatchLocks work across Hash, GIN, GiST, UNLOGGED, MATVIEW, and abort cleanly", async () => {
-    await sql.query("select kyber.watch_clear()");
-    await sql.query(`select kyber.watch_exec(1001, 'select id from g2_items where grp = ''g3''')`);
-    await sql.query(`select kyber.watch_exec(1002, 'select id from g2_items where tags @> ''["tag7"]''::jsonb')`);
-    await sql.query(`select kyber.watch_exec(1003, 'select id from g2_items where span && int4range(500, 502)')`);
-    await sql.query(`select kyber.watch_exec(1004, 'select id, msg from g2_unlogged where id = 1')`);
-    await sql.query(`select kyber.watch_exec(1005, 'select id, v from g2_mv order by id')`);
+    await ring.query("select kyber.watch_clear()");
+    await ring.query(`select kyber.watch_exec(1001, 'select id from g2_items where grp = ''g3''')`);
+    await ring.query(`select kyber.watch_exec(1002, 'select id from g2_items where tags @> ''["tag7"]''::jsonb')`);
+    await ring.query(`select kyber.watch_exec(1003, 'select id from g2_items where span && int4range(500, 502)')`);
+    await ring.query(`select kyber.watch_exec(1004, 'select id, msg from g2_unlogged where id = 1')`);
+    await ring.query(`select kyber.watch_exec(1005, 'select id, v from g2_mv order by id')`);
 
     let pos = (await coreInfo()).write_pos;
 
@@ -352,7 +357,7 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
         throw new Error("subrollback");
       }).catch(() => {});
     });
-    let poll = await sql.query<{ next_pos: string; hit_ids: string[] }>(
+    let poll = await ring.query<{ next_pos: string; hit_ids: string[] }>(
       `select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`,
       [pos],
     );
@@ -361,28 +366,28 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
     if (poll.length > 0) pos = Number(poll[poll.length - 1]!.next_pos);
 
     await sql.query(`insert into g2_items values (2001, 'g3', 2001, '["tag99"]', '[90000,90005)')`);
-    poll = await sql.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
+    poll = await ring.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
     assert.ok(poll.flatMap((r) => r.hit_ids ?? []).includes("1001"), "Hash WatchLock missed match");
     pos = Number(poll[poll.length - 1]!.next_pos);
 
     await sql.query(`insert into g2_items values (2002, 'g99', 2002, '["tag7"]', '[90010,90015)')`);
-    poll = await sql.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
+    poll = await ring.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
     assert.ok(poll.flatMap((r) => r.hit_ids ?? []).includes("1002"), "GIN WatchLock missed match");
     pos = Number(poll[poll.length - 1]!.next_pos);
 
     await sql.query(`insert into g2_items values (2003, 'g99', 2003, '["tag99"]', '[501,503)')`);
-    poll = await sql.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
+    poll = await ring.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
     assert.ok(poll.flatMap((r) => r.hit_ids ?? []).includes("1003"), "GiST WatchLock missed match");
     pos = Number(poll[poll.length - 1]!.next_pos);
 
     await sql.query(`update g2_unlogged set msg = 'live-unlogged' where id = 1`);
-    poll = await sql.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
+    poll = await ring.query(`select next_pos::text, hit_ids::text[] from kyber.ring_poll($1, 0)`, [pos]);
     assert.ok(poll.flatMap((r) => r.hit_ids ?? []).includes("1004"), "UNLOGGED WatchLock missed match");
     pos = Number(poll[poll.length - 1]!.next_pos);
 
     await sql.query(`insert into g2_base values (3, 30)`);
     await sql.query(`refresh materialized view g2_mv`);
-    const mvPoll = await sql.query<{ next_pos: string; flags: number; hit_ids: string[] }>(
+    const mvPoll = await ring.query<{ next_pos: string; flags: number; hit_ids: string[] }>(
       `select next_pos::text, flags, hit_ids::text[] from kyber.ring_poll($1, 0)`,
       [pos],
     );
@@ -391,7 +396,7 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
       `MATVIEW refresh missed both WatchLock and DDL flag: ${JSON.stringify(mvPoll)}`,
     );
 
-    await sql.query("select kyber.watch_clear()");
+    await ring.query("select kyber.watch_clear()");
   });
 
   test("Gear 2 keeps IndexOnlyScan enabled natively", async () => {
@@ -486,6 +491,7 @@ describe("Gear 2 Native Core + Unified kyber-proxy CoreRingFeed (Patched PG 18.7
       "2",
       "--recycle-after",
       "4",
+      "--allow-passwordless",
     ], { stdio: ["ignore", "pipe", "pipe"] });
     await waitForProxy(proxyPort);
 
@@ -641,7 +647,7 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
     );
     pg("pg_ctl", ["-D", stbDir, "-l", path.join(workDir, "standby.log"), "-w", "start"]);
 
-    const stb = new Postgres(`postgres://postgres@127.0.0.1:${stbPort}/postgres`, { max: 2 });
+    const stb = new Postgres(`postgres://postgres@127.0.0.1:${stbPort}/postgres`, { max: 1 });
     const [inRec] = await stb.query<{ r: boolean }>(`select pg_is_in_recovery() as r`);
     assert.equal(inRec!.r, true);
 
@@ -651,6 +657,7 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
     const [slots] = await pri.query<{ n: string }>(`select count(*)::text as n from pg_replication_slots`);
     assert.equal(Number(slots!.n), 0);
 
+    await stb.query(`select kyber.watch_register('two-gear')`);
     await stb.query(`select kyber.core_enable(true)`);
     await stb.query(`select kyber.watch_exec(9901, 'select id, v from st_items order by id')`);
     const [infoRow] = await stb.query<{ s: string }>(`select kyber.core_info() as s`);
@@ -678,6 +685,55 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
 
     await stb.end();
     await pri.end();
+  });
+
+  // The primary stages at most 1 MB of a transaction's rows, and a COARSE marker per table past it. The standby's startup
+  // process stages what it replays, so it must hold to the same bound, however many rows one transaction writes.
+  test("a large transaction on the primary leaves the standby's redo staging bounded", async () => {
+    const pri = new Postgres(`postgres://postgres@127.0.0.1:${priPort}/postgres`, { max: 2 });
+    const stb = new Postgres(`postgres://postgres@127.0.0.1:${stbPort}/postgres`, { max: 1 });
+    const writer = new Postgres(`postgres://postgres@127.0.0.1:${priPort}/postgres`, { max: 1 });
+    const log = path.join(workDir, "standby.log");
+    const caughtUp = async () => {
+      const [{ lsn }] = (await pri.query<{ lsn: string }>("select pg_current_wal_insert_lsn()::text as lsn")) as [{ lsn: string }];
+      for (let i = 0; i < 400; i++) {
+        const [{ ok }] = (await stb.query<{ ok: boolean }>("select pg_last_wal_replay_lsn() >= $1::pg_lsn as ok", [lsn])) as [{ ok: boolean }];
+        if (ok) return;
+        await sleep(50);
+      }
+      throw new Error(`the standby did not replay to ${lsn}`);
+    };
+    try {
+      await pri.query("create table st_bulk (id int, v int)");
+      await caughtUp();
+      await stb.query("select kyber.watch_register('two-gear')");
+      await stb.query("select kyber.core_enable(true)");
+      await stb.query("select kyber.watch_exec(9902, 'select id, v from st_bulk where id = 1')");
+      await writer.transaction(async (tx) => {
+        await tx.query("insert into st_bulk select g, g from generate_series(1, 300000) g");
+        // Its rows reach the standby before it commits: the WAL writer flushes them.
+        await caughtUp();
+        const before = fs.readFileSync(log, "utf8").length;
+        const [{ pid }] = (await stb.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'startup'")) as [{ pid: number }];
+        await stb.query("select pg_log_backend_memory_contexts($1)", [pid]);
+        let bytes = -1;
+        // A startup process waiting for WAL logs its memory once WAL comes: a message, flushed, brings it.
+        for (let i = 0; i < 100 && bytes < 0; i++) {
+          const m = /KyberRingRedo: (\d+) total/.exec(fs.readFileSync(log, "utf8").slice(before));
+          if (m) bytes = Number(m[1]);
+          else {
+            await pri.query("select pg_logical_emit_message(false, 'kyber-test', 'wake', true)");
+            await sleep(50);
+          }
+        }
+        assert.ok(bytes >= 0, "the startup process logged its KyberRingRedo context");
+        assert.ok(bytes < 8 * 1024 * 1024, `the startup process stages ${bytes} bytes for one transaction of 300,000 rows`);
+      });
+    } finally {
+      await writer.end();
+      await stb.end();
+      await pri.end();
+    }
   });
 
   test("kyber-proxy recovers cleanly from Postgres kill -9 + restart with zero spin-loop and linearizable sync", async (t) => {
@@ -708,7 +764,7 @@ describe("Gear 2 Physical Standby Redo Capture at wal_level=replica", { skip: sk
 
       crashProxy = spawn(
         proxyBin,
-        ["--pg", crashUrl, "--listen", `127.0.0.1:${crashProxyPort}`, "--mode", "ring", "--executors", "2"],
+        ["--pg", crashUrl, "--listen", `127.0.0.1:${crashProxyPort}`, "--mode", "ring", "--executors", "2", "--allow-passwordless"],
         { stdio: ["ignore", "ignore", "pipe"] },
       );
       await waitForProxy(crashProxyPort);

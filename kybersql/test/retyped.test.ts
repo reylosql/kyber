@@ -16,7 +16,7 @@ describe("changes read across a column's change to its own type", { skip }, () =
   const worker = async () => (JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { worker: number }).worker;
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, name);
   };
   before(async () => {

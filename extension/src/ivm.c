@@ -7,16 +7,6 @@
 
 #include <math.h>
 
-#if defined(__has_include)
-#if __has_include("access/kyber_ring.h")
-#define HAVE_KYBER_CORE 1
-#include "access/kyber_ring.h"
-#endif
-#endif
-#ifndef HAVE_KYBER_CORE
-#define HAVE_KYBER_CORE 0
-#endif
-
 #include "access/htup_details.h"
 #include "access/relation.h"
 #include "access/subtrans.h"
@@ -177,6 +167,7 @@ kyber_ivm_delta_join(PG_FUNCTION_ARGS)
 	EphemeralNamedRelation delta_enr;
 	int			rc;
 
+	kyber_refuse_in_worker();
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 						errmsg("kyber.ivm_delta_join requires non-null arguments")));

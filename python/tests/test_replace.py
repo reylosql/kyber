@@ -462,7 +462,8 @@ def test_a_backlog_of_replacements_keeps_every_list_and_a_bounded_cache():
             assert q.rows == current and q._queue.empty()
             assert len(q._by_sig) == count and len(q._sigs) == count and len(q._current) == count
             assert first == [make([i, 0, "x"]) for i in range(count)]
-            assert q._named == {str(n) for n in range(2, 3002)}
+            # The transactions named are the latest thousand: an older one is asked of the server.
+            assert set(q._named) == {str(n) for n in range(2002, 3002)}
 
     asyncio.run(go())
 

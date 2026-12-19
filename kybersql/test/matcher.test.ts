@@ -17,7 +17,7 @@ describe("the index by value", { skip }, () => {
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; checks: number };
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, name);
   };
   before(async () => {
@@ -649,11 +649,13 @@ describe("the index by value", { skip }, () => {
         // Team 2's rows are in room 1: user 2 reads those, and user 3 the rows of 70 teams.
         assert.ok(lives[3]!.data.length > 0 && lives[5]!.data.length > lives[3]!.data.length);
         // A row of team 2 is read by users 2 and 3. User 1's sub-select returned a NULL alone, which no row equals: the write asks nothing of its queries.
+        // User 3's returned more teams than a list holds, so its policy gives no term a row it cannot see would fail, and its queries read the table whole
+        // whatever room they name: the row reaches its query of room 1 too.
         const before = await server();
         await row(0, 2);
         await compare("a row for team 2");
         const now = await server();
-        if (!(await onRing(sql))) assert.ok(now.reruns + now.deltas - before.reruns - before.deltas <= 2, `${now.reruns + now.deltas - before.reruns - before.deltas} queries answered a row two of them can read`);
+        if (!(await onRing(sql))) assert.ok(now.reruns + now.deltas - before.reruns - before.deltas <= 3, `${now.reruns + now.deltas - before.reruns - before.deltas} queries answered a row two of them can read, with user 3's other room`);
         await row(0, null);
         await compare("a row of no team");
         await sql.query(`insert into m_lcrew values (1, ${lit(2)})`);

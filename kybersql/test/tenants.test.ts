@@ -59,6 +59,8 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
     const admin = new Postgres(server.url, { max: 1 });
     await admin.query("create role vic login");
     await admin.query("create role bad login");
+    // kyber.server()'s counts go only to roles that read all statistics: they move with other roles' commits.
+    await admin.query("grant pg_read_all_stats to vic, bad");
     for (const d of ["victim", "hostile"]) {
       await admin.query(`create database ${d}`);
       const there = new Postgres(Object.assign(new URL(server.url), { pathname: `/${d}` }).href, { max: 1 });

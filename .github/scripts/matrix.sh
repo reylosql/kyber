@@ -3,7 +3,7 @@
 #
 #   .github/scripts/matrix.sh <major> <part> [oracle rounds]
 #
-# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh), and KYBER_CI_RING=1 says it is built from the core patch, so the worker reads the commit ring. KYBER_CI_PRELOAD=0 starts the shared server without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is.
+# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh), and KYBER_CI_RING=1 says it is built from the core patch, so the worker reads the commit ring. KYBER_CI_PRELOAD=0 starts the shared server without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is. KYBER_CI_BESIDE=1 preloads pgaudit, pg_stat_statements and auto_explain beside kyber on the shared server (scripts/beside.sh).
 #
 # <part> is `shared`, the tests that use the one server, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each takes about six minutes, and run on one machine they slow each other down: a delta test's choice of a probe or a run follows what each costs, so they run on two machines.
 #
@@ -24,7 +24,7 @@ logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
 mkdir -p "$logs"
 failures=()
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
-echo "| Postgres $major, $part$([ "$preload" = 1 ] || echo ", not preloaded")$([ -n "${KYBER_CI_BIN:-}" ] && echo ", assertions")$([ "${KYBER_CI_RING:-0}" = 1 ] && echo ", commit ring") | Result | Seconds |" >> "$summary"
+echo "| Postgres $major, $part$([ "$preload" = 1 ] || echo ", not preloaded")$([ -n "${KYBER_CI_BIN:-}" ] && echo ", assertions")$([ "${KYBER_CI_RING:-0}" = 1 ] && echo ", commit ring")$([ "${KYBER_CI_BESIDE:-0}" = 1 ] && echo ", beside other extensions") | Result | Seconds |" >> "$summary"
 echo "| --- | --- | --- |" >> "$summary"
 
 stage_began=0
@@ -106,10 +106,12 @@ psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
 # Why a test may skip: a build without planted faults, for a test written with faultsTest (kybersql/test/helpers.ts), whose name says so, a Postgres older than the feature, an openssl command older than ML-DSA (3.5) for a certificate of it, a server without the preload for what only the preload does, or, before Postgres 16, for a timing a commit must wake the worker for, or Gear 2 / Rust proxy tests when their patched server or binary is absent. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
 allowed_skip='\(KYBER_FAULTS\) \([0-9.]+m?s\) # kyber was built without -DKYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built|the openssl command makes no ML-DSA keys before 3.5'
 [ "$major" -lt 17 ] && allowed_skip="$allowed_skip|test module xid_wraparound is not installed"
-[ "$preload" = 1 ] || allowed_skip="$allowed_skip|only through the preload's shared memory"
+[ "$major" = 16 ] && allowed_skip="$allowed_skip|on Postgres 16 the worker holds its slot throughout"
+[ "$preload" = 1 ] || allowed_skip="$allowed_skip|needs kyber preloaded: "
 [ "$preload" = 1 ] || [ "$major" -ge 16 ] || allowed_skip="$allowed_skip|not preloaded, the worker finds a commit by looking every 10 ms"
 # A bound on the keys logical decoding's read sets learn from inserts, which the commit ring learns none of, and the groups an aggregate over joins keeps on logical decoding alone, whose moves and reads only there are counted.
 [ "${KYBER_CI_RING:-0}" = 1 ] && allowed_skip="$allowed_skip|the commit ring matches no read set by key|counted on logical decoding"
+[ "${KYBER_CI_RING:-0}" = 1 ] || allowed_skip="$allowed_skip|the server has no commit ring"
 # The build with faults planted runs every test written with faultsTest, which names it and skips it on a release build. A test that asked for the build itself ran nowhere unless its name happened to say so, as a test of a planted decoding error ran nowhere, broken, until 2026-12-13: a release build's skip of any other kind fails the run.
 
 # Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
@@ -200,6 +202,11 @@ fi
 begin "Start a cluster"
 if restart; then finish start ""; else tail -20 "$server_log"; finish start "the server did not start"; give_up; fi
 psql_ -c "drop extension if exists kyber cascade" -c "create extension kyber" 2>&1 | grep -v NOTICE
+
+if [ "${KYBER_CI_BESIDE:-0}" = 1 ]; then
+  begin "pgaudit, pg_stat_statements and auto_explain beside it"
+  if scripts/beside.sh "$bin" "$port" && restart && scripts/beside.sh check "$bin" "$port"; then finish beside ""; else tail -20 "$server_log"; finish beside "the server does not run them beside kyber"; give_up; fi
+fi
 
 if [ "$part" = shared ]; then
   begin "pg_regress"

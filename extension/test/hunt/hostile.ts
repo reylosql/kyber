@@ -86,6 +86,8 @@ const must = (cond: boolean, what: string) => {
 };
 /** Whether kyber is preloaded here: loss windows, expiry, connections and coalesced writes need it, and without it a tracked table's rows never wait in shared memory. */
 const preloaded = (): boolean => (JSON.parse(q(`select kyber.server()`).out || "{}") as { preloaded?: boolean }).preloaded === true;
+/** Whether this is a server with the commit ring (patches/postgres-18-kyber-core.patch) and the worker reads it: it needs no replication slot, and reads an unlogged table's rows as it reads any other's. */
+const onRing = (): boolean => (JSON.parse(q(`select kyber.core_info()`).out || "{}") as { core_hooks?: boolean }).core_hooks === true && q(`select current_setting('kyber.core_mode', true)`).out !== "logical";
 /** A statement refused for want of the preload, with the reason. */
 const needsPreload = (sql: string, what: string) => {
   const r = q(sql);
@@ -534,14 +536,18 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
   }
   q(`insert into h_co_ddl select g, 'd' from generate_series(1, 200) g; drop table h_co_ddl`);
   must(await drained(), "held writes after DDL under them");
-  // A full queue: more transactions waiting than kyber has room for are refused at their commit, and the rest land.
-  q(`create table h_co_q (id int primary key)`);
+  // A full queue: one database and role holds three quarters of kyber's units at most, and half while another's wait too. Past
+  // its share a role's transaction is refused at its commit; another role's then take what is left until none is, and are
+  // refused too. The rest land.
+  q(`create table h_co_q (id int primary key); grant select, insert, update on h_co_q to h_m`);
   // Long enough that none is written before the queue is full, on a sanitized build too.
   q(`select kyber.loss_window('h_co_q', '30 seconds', true)`);
-  const full = q(`do $$ begin for i in 1..9000 loop insert into h_co_q values (i); commit; end loop; end $$`, { timeout: 120_000 });
-  must(!full.ok && /no room for another transaction of coalesced writes/.test(full.err), `a full queue: ${full.err.slice(0, 200)}`);
+  const share = q(`do $$ begin for i in 1..9000 loop insert into h_co_q values (i); commit; end loop; end $$`, { timeout: 120_000 });
+  must(!share.ok && /no room for another transaction of this role's coalesced writes in this database/.test(share.err), `a role's share of the queue: ${share.err.slice(0, 200)}`);
+  const full = q(`do $$ begin for i in 10001..19000 loop insert into h_co_q values (i); commit; end loop; end $$`, { user: "h_m", timeout: 120_000 });
+  must(!full.ok && /no room for another transaction of (this role's )?coalesced writes/.test(full.err), `a full queue: ${full.err.slice(0, 200)}`);
   must(await drained(90_000), "a full queue drains");
-  must(Number(q(`select count(*) from h_co_q`).out) > 8000, "the full queue's writes landed");
+  must(Number(q(`select count(*) from h_co_q`).out) >= 8000, "the full queue's writes landed");
   // Memory: a limit lowered under held writes, and a transaction past it.
   q(`alter system set kyber.coalesce_memory = 1; select pg_reload_conf()`);
   await sleep(300);
@@ -565,6 +571,8 @@ test("tracked unlogged tables: every relation, every statement's shape, DDL and 
   const stat = (): Tracked => (JSON.parse(q(`select kyber.server()`).out || "{}") as { tracked: Tracked }).tracked;
   // Without the preload no rows wait: each commit reaches every live query on its tables, and kyber.server() has no count of them.
   const pre = preloaded();
+  // On the commit ring none wait either, and nothing is sent whole: the ring carries every row itself.
+  const held = pre && !onRing();
   const drained = async (ms = 20_000) => {
     if (!pre) return true;
     for (const deadline = Date.now() + ms; Date.now() < deadline; await sleep(100)) if (stat()?.waiting === 0) return true;
@@ -661,7 +669,7 @@ test("tracked unlogged tables: every relation, every statement's shape, DDL and 
     q(`select pg_logical_emit_message(true, 'kyber.track', '\\x${f}'::bytea); insert into h_un (id, v) values (${40000 + f.length}, 'f')`);
   await follows("h_un", "a live query on a tracked table after forged messages");
   // A transaction past the memory limit reaches every query on its tables instead.
-  const before = pre ? stat() : null;
+  const before = held ? stat() : null;
   q(`alter system set kyber.tracked_memory = 1; select pg_reload_conf()`);
   await sleep(300);
   // Random hex, which does not compress: 2,000 rows of 1,280 bytes.
@@ -678,7 +686,7 @@ test("tracked unlogged tables: every relation, every statement's shape, DDL and 
     spawn("sh", ["-c", `sleep 20; kill -CONT ${w}`], { detached: true, stdio: "ignore" }).unref();
     q(`do $$ begin for i in 1..5000 loop insert into h_un (id, v) values (60000 + i, 'q'); commit; end loop; end $$`, { timeout: 120_000 });
     spawnSync("kill", ["-CONT", String(w)]);
-    must(stat().whole > whole, "a full table of waiting transactions");
+    must(!held || stat().whole > whole, "a full table of waiting transactions");
     must(await drained(60_000), "a full table drains");
     await follows("h_un", "a live query after a full table");
   }
@@ -839,7 +847,7 @@ test("relations a query may not read, and access methods", () => {
      create index if not exists h_am_bloom on h_am using bloom (id); create index if not exists h_am_trgm on h_am using gin (t gin_trgm_ops); create index if not exists h_am_gist on h_am using gist (t gist_trgm_ops); create index if not exists h_am_bg on h_am using gin (id); create index if not exists h_am_bgi on h_am using gist (id); analyze h_am;
      drop access method if exists h_heap cascade; create access method h_heap type table handler heap_tableam_handler; create table if not exists h_tam (id int primary key, v text) using h_heap; insert into h_tam values (1,'a') on conflict do nothing;
      create temp table h_tmp (a int);`);
-  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", false], ["select last_value from h_seq", true], ["select * from h_rel_un", true], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
+  for (const [s, refused] of [["select * from h_ft", true], ["select * from h_pt", true], ["select * from h_pt p join canary c on c.id = p.id", true], ["select * from h_mv", false], ["select last_value from h_seq", true], ["select * from h_rel_un", !onRing()], ["select * from pg_class limit 1", true], ["select * from pg_stat_activity", true], ["select * from pg_toast.pg_toast_1255 limit 1", true], ["select nextval('h_seq')", true], ["select * from h_am tablesample system_rows(1)", true], ["select * from h_tam", false]] as const) {
     const b = first(s);
     if (refused) must(b.includes('"error"'), `not refused: ${s}: ${b.slice(0, 100)}`);
     else must(b.includes('"rows"'), `refused: ${s}: ${b.slice(0, 100)}`);
@@ -1319,8 +1327,13 @@ const restartServer = (change: Record<string, string | null>) => {
   if (r.status !== 0) throw new Error(`could not restart: ${r.stdout} ${r.stderr}`);
 };
 test("no replication slot to be had: a refusal with the reason, and it works once there is", () => {
+  const ring = onRing();
   restartServer({ max_replication_slots: "0" });
   try {
+    if (ring) {
+      must(first("select 1 as without_a_slot").includes('"rows"'), "the commit ring needs no slot");
+      return;
+    }
     const channel = nextChannel++;
     const r = q(`select * from kyber.subscribe(${channel}, 'select 1')`, { timeout: 60_000 });
     must(!/server closed/.test(r.err), r.err.slice(0, 200));

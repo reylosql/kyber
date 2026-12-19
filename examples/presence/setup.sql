@@ -1,4 +1,6 @@
 CREATE EXTENSION IF NOT EXISTS kyber;
+-- Non-owner roles need REFERENCES (id) from the database owner (grant only to trusted roles):
+-- GRANT REFERENCES (id) ON kyber.connections TO <role>;
 
 CREATE UNLOGGED TABLE IF NOT EXISTS presence (
   connection_id uuid PRIMARY KEY DEFAULT kyber.connection_id()

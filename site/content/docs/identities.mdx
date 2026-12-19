@@ -93,7 +93,8 @@ The calling role must be allowed to `SET ROLE` to `as_role` (use `quote_ident(na
 
 In `kybersql`, `sql.as()` also isolates ordinary queries and transactions sent over a shared connection pool. Each statement runs inside one implicit transaction with `set_config(..., true)` for every setting, followed immediately on the same connection by `RESET SESSION AUTHORIZATION`, `RESET ALL`, and cleanup of cursors, `LISTEN`s, advisory locks, temporary tables, and SQL-level prepared statements. Statements run on pipelined lanes (up to half of `max` connections) guarded by a per-reset verification token so a cancelled reset closes the connection instead of leaking state to the next caller.
 
-- **Restrictions.** Raw `BEGIN`/`COMMIT`/`ROLLBACK` and `COPY` are refused on an identity client (use `user.begin()`). Settings that alter wire encoding (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`) are refused.
+- **Restrictions.** Raw `BEGIN`/`COMMIT`/`ROLLBACK` and `COPY` are refused on an identity client (use `user.begin()`), and `largeObject`, `listen`, and `subscribe` are omitted. Settings that alter wire encoding (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`) and `standard_conforming_strings` are refused.
+- **Matching query and identity.** A live query runs as the identity of the `sql` that built it; passing a query built on another `sql` to `user.watch(query)` fails with an error showing how to build or watch it on the matching client.
 
 </Details>
 
@@ -237,6 +238,41 @@ create policy room_members_only on messages
 Clock passage is not a Postgres commit, so no WAL event fires when a timestamp crosses `now()`. Kyber refuses `now()`, `current_timestamp`, and clock-reading PL/pgSQL helpers inside live RLS policies at subscribe time (`LiveError`, SQLSTATE `0A000`).
 
 Deleting expired session rows with [`kyber.expiry()`](/docs/ephemeral-state#expiry-and-connections) produces an ordinary commit that updates live queries reading that table. Because the sweeper runs on an interval (`100ms` by default) and yields to table locks, bound subscriptions with `expiresAt` alongside your app server's session checks.
+
+## Fast RLS policies
+
+When Kyber can read every condition in a policy, a write reaches only the live queries whose rows could change; otherwise every write wakes every live query on the table, costing the worker a check or rerun per subscriber. Compare a table column against a subscriber value or a readable sub-select wrapped in `(select ...)` (without `(select ...)`, a query also calling a PL/pgSQL function can lose the fast path):
+
+```sql
+-- fast: column compared with the subscriber's value
+create policy own_rows on todos
+  using (user_id = (select auth.uid()));
+
+create policy org_rows on projects
+  using (org_id = (select auth.jwt() -> 'app_metadata' ->> 'org'));
+
+-- fast: sub-select on a table the role can read (up to 64 values per subscriber)
+create policy team_rows on messages
+  using (
+    team_id in (
+      select team_id from members where user_id = (select auth.uid())
+    )
+  );
+```
+
+Past 64 values from a membership sub-select, every write to the table reaches that query. Every write also reaches a query when its policy or query uses:
+
+- **Functions on row columns:** Calling a function with a column from the row, such as `private.is_member(team_id)`.
+- **Column-free checks:** Predicates that name no column of the table, such as `(select private.has_good_role())`.
+- **Admin-or-owner branches:** A claim check joined to an owner check with `or`, or split across two permissive policies.
+- **Security-barrier views and `SECURITY DEFINER` functions:** A `security_barrier` view owned by another role or a `SECURITY DEFINER` function, unless the subscriber can read every row of the tables they read. Plain views owned by another role stay fast and report `txids` because Postgres does not hide filtered rows there; set `security_barrier` on the view or put the condition in an RLS policy to keep them private.
+
+Measured with 1,000 users each watching a channel's latest 20 messages at 10 writes/s:
+
+| Policy | Median delivery | p99 delivery | Worker CPU per write |
+| --- | --- | --- | --- |
+| Sub-select (`channel_id in (select ...)`) | **1.3 ms** | **2.8 ms** | **2.5 ms** |
+| Function (`is_member(channel_id)`) | 11.6 ms | 37 ms | 13 ms |
 
 ## Reconnects, lease expiry, and slot loss
 

@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, probationBuilt, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
 const name = "kyber_test_terms";
+const READER = "kyberterm_reader";
 
 describe("a read set's terms in the worker's session", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
@@ -16,13 +17,17 @@ describe("a read set's terms in the worker's session", { skip }, () => {
   const worker = async () => ((await admin.query<{ pid: number }>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`)) as { pid: number }[]).map((r) => r.pid);
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, name);
+    await admin.query(`drop role if exists ${READER}`);
   };
   before(async () => {
     await drop();
     await admin.query(`create database ${name} template template0`);
     await sql.query("create extension kyber");
+    // What these tests count is the path's own, as in delta.test.ts: no change is run on probation, which an assertion build and the hunt turn on, nor checked in spare time.
+    if (await probationBuilt(admin)) await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
+    await admin.query(`alter database ${name} set kyber.delta_scrub_share = 0`);
     await sql.query("create table by (id int primary key, n int not null default 0)");
     await sql.query("insert into by values (1)");
   });
@@ -103,6 +108,45 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       assert.deepEqual(live.data, [{ id: 9200 }]);
     } finally {
       await live.close();
+    }
+  });
+
+  test("a row written before a column was added is weighed by the value it was added with, under a statement's condition and a policy's", async () => {
+    // Such a row says nothing of the column. On the commit ring the worker reads it itself, by a descriptor it keeps, and read as null it meets neither condition.
+    await sql.query("create table aged (id int primary key, v int not null)");
+    await sql.query("insert into aged select g, g from generate_series(1, 40) g");
+    await sql.query("alter table aged add column org text not null default 'acme', add column kind int not null default 7");
+    await sql.query("insert into aged select g, g, 'other', 8 from generate_series(41, 5000) g");
+    await sql.query("create index on aged (org)");
+    await sql.query("analyze aged");
+    await sql.query("alter table aged enable row level security");
+    await sql.query("create policy theirs on aged using (org = 'acme')");
+    await sql.query(`create role ${READER}`);
+    await sql.query(`grant select on aged to ${READER}`);
+    const reader = sql.as({ role: READER });
+    const reads = [
+      [sql, "select id, v from aged where org = 'acme' order by id"],
+      [sql, "select id, v from aged where kind = 7 order by id"],
+      [reader, "select id, v from aged order by id"],
+      [reader, "select id, v from aged where kind = 7 order by id"],
+    ] as const;
+    const lives = await Promise.all(reads.map(([on, text]) => on.watch<{ id: number; v: number }>(text)));
+    try {
+      for (const [write, ids] of [
+        ["update aged set v = 1000 where id = 3", 40],
+        ["delete from aged where id = 5", 39],
+        ["update aged set id = 10007 where id = 7", 39],
+        ["delete from aged where id between 11 and 30", 19],
+      ] as const) {
+        await sql.query(write);
+        for (const [i, live] of lives.entries()) {
+          await live.sync();
+          assert.equal(live.data.length, ids, `${reads[i]![1]}, after ${write}`);
+          await sameAsRun(live.data, reads[i]![0], reads[i]![1], `${reads[i]![1]}, after ${write}`);
+        }
+      }
+    } finally {
+      for (const live of lives) await live.close();
     }
   });
 
@@ -281,6 +325,38 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       await by.alive();
     } finally {
       await live.close();
+      await by.close();
+    }
+  });
+
+  test("text compared under a collation of its column's, in a range, a LIMIT's order, an equality and an array: its rows are weighed right, and the worker goes on", async (t) => {
+    if ((await sql.query("select 1 from pg_collation where collname = 'en-x-icu'")).length === 0) return t.skip("this Postgres was built without ICU");
+    await sql.query('create table named (id int primary key, b text collate "en-x-icu" not null, tags text[] collate "en-x-icu" not null)');
+    await sql.query("insert into named select g, 'a' || g, array['a' || g] from generate_series(1, 2000) g");
+    await sql.query("create index on named (b)");
+    await sql.query("analyze named");
+    const by = await bystander();
+    // On the commit ring the worker weighs a row with no transaction open, where no collation can be looked up.
+    const reads = [
+      "select id, b from named where b >= 'bbc' order by id",
+      "select id, b from named order by b, id limit 3",
+      "select id, b from named where b = 'bbd' order by id",
+      "select id, b from named where b like 'B%' order by id",
+      "select id, b from named where tags @> array['bbd'] order by id",
+    ];
+    const lives = await Promise.all(reads.map((text) => sql.watch<{ id: number; b: string }>(text)));
+    try {
+      // In English order "Bzz" is past "bbc" and "A" is first, and by their bytes neither is.
+      for (const [i, b] of ["zz", "Bzz", "aaa", "bbd", "A"].entries()) {
+        await sql.query(`insert into named values (${9001 + i}, '${b}', array['${b}'])`);
+        for (const [j, live] of lives.entries()) {
+          await live.sync();
+          await sameAsRun(live.data, sql, reads[j]!, `${reads[j]}, after ${b}`);
+        }
+      }
+      await by.alive();
+    } finally {
+      for (const live of lives) await live.close();
       await by.close();
     }
   });

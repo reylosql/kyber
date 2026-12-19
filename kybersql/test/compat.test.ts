@@ -233,6 +233,48 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       assert.deepEqual(live.data.map((r) => r.id), [1, 3, 6]);
     });
 
+    test("a live query runs as the identity of the sql that made its query, and never as one its options name", { skip: noLive }, async () => {
+      const own = sql`select id from compat_todos order by id`;
+      // Made on the client's own sql, it would run as the client's own role, whose rows no policy filters here.
+      await assert.rejects(sql.as(ada).watch(own), /identity of the sql that made it/);
+      const expected = [...(await sql.as(ada)`select id from compat_todos order by id`)];
+      await using same = await sql.as(ada).watch(sql.as({ ...ada })`select id from compat_todos order by id`);
+      assert.deepEqual(same.initialData, expected, "another sql of the same identity watches it as that identity");
+      await using smuggled = await sql.watch("select current_user as u, current_setting('app.who', true) as who", [], { as: ada } as never);
+      assert.deepEqual(smuggled.initialData, [{ u: "postgres", who: "" }], "an as among a watch's options is no identity");
+    });
+
+    test("a describe reads the catalog as the identity, and postgres.js's methods that would run as the client's role are not an identity's", async () => {
+      await sql`create schema if not exists compat_tenant`;
+      await sql`create table if not exists compat_tenant.compat_only_here (here int)`;
+      await sql`grant usage on schema compat_tenant to kyber_compat_user`;
+      const tenant = one.as({ ...ada, settings: { ...ada.settings, search_path: "compat_tenant" } });
+      const described = await tenant`select * from compat_only_here`.describe();
+      assert.deepEqual(described.columns.map((c) => c.name), ["here"], "found on the identity's search_path, not the client's");
+      for (const key of ["largeObject", "listen", "subscribe"]) assert.equal(key in tenant, false, key);
+      assert.equal(typeof one.listen, "function");
+    });
+
+    test("an identity cannot set what changes where a string ends in a statement's text", () => {
+      // Off, a backslash escapes a quote, so a COMMIT this client reads as inside a string would run.
+      for (const name of ["standard_conforming_strings", "Standard_Conforming_Strings"]) assert.throws(() => one.as({ ...ada, settings: { [name]: "off" } }), /where a string ends/);
+    });
+
+    test("an identity whose settings fail carries none of their values on the error, a batch's either", async () => {
+      const debugged = postgres(db, { max: 1, debug: true, onnotice: () => {} });
+      try {
+        const bad = debugged.as({ ...ada, settings: { ...ada.settings, "app.secret": "not-in-the-error", statement_timeout: "bogus" } });
+        for (const sent of [() => bad`select 1`, () => bad.batch([bad`select 1`, bad`select 2`])]) {
+          const e = await sent().then(() => assert.fail("the identity's settings should fail"), (e: unknown) => e as Record<string, unknown>);
+          assert.match(String(e.message), /statement_timeout/);
+          for (const key of ["query", "parameters", "args", "types"]) assert.equal(e[key], undefined, key);
+          assert.doesNotMatch(JSON.stringify(e), /not-in-the-error/);
+        }
+      } finally {
+        await debugged.end();
+      }
+    });
+
     test("sql.watch works as a tagged template literal and with a plain SQL string", { skip: noLive }, async () => {
       await using tagged = await sql.watch<{ id: number; title: string }[]>`select id, title from compat_todos where owner = ${"ada"} order by id`;
       await using plain = await sql.watch<{ id: number; title: string }[]>("select id, title from compat_todos where owner = $1 order by id", ["ada"]);

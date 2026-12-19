@@ -16,7 +16,7 @@ import { promisify } from "node:util";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { KyberProxyClient } from "../src/proxy.ts";
-import { dropWithWorker, liveSkip } from "./helpers.ts";
+import { dropWithWorker, liveSkip, restartWorker } from "./helpers.ts";
 
 const serverUrl = process.env.KYBER_CORE_PG ?? process.env.KYBER_TEST_PG;
 const skip = await liveSkip(serverUrl);
@@ -64,16 +64,26 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
   const proxies: ChildProcess[] = [];
   const clients: KyberProxyClient[] = [];
 
-  async function watchExec(conn: Postgres, sql: string, role: string | null = null): Promise<any> {
-    const roleSql = role === null ? "null" : `'${role}'::regrole`;
-    const [{ j }] = (await conn.query<{ j: string }>(
-      `select kyber.watch_exec(${Math.floor(Math.random() * 1e9) + 1}, $$${sql}$$, null, null, ${roleSql})::text as j`,
-    )) as [{ j: string }];
-    return JSON.parse(j);
+  /** A session's watch on the ring is its kyber-proxy instance's, so it registers as one first, as kyber-proxy's do. */
+  async function register(conn: Postgres): Promise<void> {
+    if (ring) await conn.query("select kyber.watch_register('guard-test')");
   }
 
-  async function startProxy(...flags: string[]): Promise<number> {
+  async function watchExec(conn: Postgres, sql: string, role: string | null = null): Promise<any> {
+    const roleSql = role === null ? "null" : `'${role}'::regrole`;
+    return conn.transaction(async (tx) => {
+      if (ring) await tx.query("select kyber.watch_register('guard-test')");
+      const [{ j }] = (await tx.query<{ j: string }>(
+        `select kyber.watch_exec(${Math.floor(Math.random() * 1e9) + 1}, $$${sql}$$, null, null, ${roleSql})::text as j`,
+      )) as [{ j: string }];
+      return JSON.parse(j);
+    });
+  }
+
+  /** A proxy for this database. The test cluster lets its superuser in with no password (trust), which a proxy counts only with --allow-passwordless. */
+  async function startProxy({ passwordless = true }: { passwordless?: boolean } = {}): Promise<number> {
     const port = await freePort();
+    const flags = passwordless ? ["--allow-passwordless"] : [];
     const p = spawn(proxyBin, ["--pg", dbUrl, "--listen", `127.0.0.1:${port}`, "--executors", "2", ...flags], { stdio: ["ignore", "ignore", "pipe"] });
     p.stderr!.on("data", () => {});
     proxies.push(p);
@@ -95,16 +105,20 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
     for (const c of clients) c.close();
     await Promise.all(proxies.map((p) => (p.exitCode !== null || p.signalCode !== null ? null : new Promise((r) => (p.once("exit", r), p.kill("SIGTERM"))))));
     await db?.end();
-    // Without the ring, a proxy's feed holds a temporary slot in the database, which keeps DROP DATABASE out until its session has ended.
-    for (let t = 0; t < 200; t++) {
-      const held = await admin.query(
-        `select 1 from pg_replication_slots s join pg_stat_activity a on a.pid = s.active_pid where s.database = '${name}' and a.backend_type = 'client backend'`,
-      );
-      if (held.length === 0) break;
-      await sleep(50);
+    // Without the ring, a proxy's feed holds a temporary slot in the database, which keeps DROP DATABASE out until its session has ended. On Postgres 14 an ending session leaves pg_stat_activity before its slot goes, so a slot counts whoever holds it, but for the worker, whose slot the drop ends.
+    try {
+      for (let t = 0; t < 200; t++) {
+        const held = await admin.query(
+          `select 1 from pg_replication_slots s left join pg_stat_activity a on a.pid = s.active_pid where s.database = '${name}' and s.active_pid is not null and a.backend_type is distinct from 'kyber worker'`,
+        );
+        if (held.length === 0) break;
+        await sleep(50);
+      }
+      await dropWithWorker(admin, name);
+    } finally {
+      // Left open, it keeps this file from ending, and every file after it from its turn.
+      await admin.end();
     }
-    await dropWithWorker(admin, name);
-    await admin.end();
   });
 
   test("a failed rerun releases the binary client's subscriptions, not the connection", { skip: skipProxy, timeout: 15000 }, async () => {
@@ -172,6 +186,7 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
     const watcher = new Postgres(dbUrl, { max: 1 });
     const writer = new Postgres(dbUrl, { max: 1 });
     try {
+      await register(watcher);
       // The calling statement's snapshot is taken before the sleep; the insert commits during it.
       const pending = watcher.query<{ j: string }>(
         "with s as materialized (select pg_sleep(0.4)) select kyber.watch_exec(7, 'select id from guard_pos order by id', null, null, null)::text as j from s",
@@ -250,13 +265,19 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
   });
 
   test("the proxy runs nothing for a client Postgres has not authenticated", { skip: skipProxy }, async () => {
-    const port = await startProxy();
+    const port = await startProxy({ passwordless: false });
     const psql = path.join(execPath(), "psql");
-    const as = (user: string, password: string, sql: string) =>
-      run(psql, ["-h", "127.0.0.1", "-p", String(port), "-U", user, "-d", name, "-XAtc", sql], { env: { ...process.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "5" } });
+    const as = (user: string, password: string, sql: string, at = port) =>
+      run(psql, ["-h", "127.0.0.1", "-p", String(at), "-U", user, "-d", name, "-XAtc", sql], { env: { ...process.env, PGPASSWORD: password, PGCONNECT_TIMEOUT: "5" } });
     await assert.rejects(as("kyber_scram", "wrong", "select current_user"), "a wrong password is refused");
     const { stdout } = await as("kyber_scram", "secret", "select current_user");
     assert.equal(stdout.trim(), "kyber_scram", "a statement runs as the client, not as the proxy's own user");
+
+    // Postgres sees the proxy's OS user and address, not the client's: a sign-in it let in on those alone (trust here,
+    // as peer or ident would) proves nothing about the client, and is refused unless the proxy allows it.
+    await assert.rejects(as("postgres", "", "select current_user"), /checked its password/, "a sign-in Postgres asked no password of is refused");
+    await assert.rejects(KyberProxyClient.connect("127.0.0.1", port, { user: "postgres" }), /checked its password/);
+    await assert.rejects(KyberProxyClient.connect("127.0.0.1", port, { user: "postgres", password: "anything" }), /checked its password/, "a password Postgres never asked for proves nothing");
 
     // The binary protocol: nothing before a sign-in, and a sign-in Postgres refuses ends the connection.
     assert.match(await unsignedReply(port), /HELLO/, "a frame before the HELLO is answered with an error alone");
@@ -273,8 +294,9 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
     await admin.query(`drop role if exists guardcase`);
     await admin.query(`create role "GuardCase" login`);
     await admin.query(`create role guardcase login`);
+    const trusting = await startProxy();
     try {
-      const mixed = await KyberProxyClient.connect("127.0.0.1", port, { user: "GuardCase" });
+      const mixed = await KyberProxyClient.connect("127.0.0.1", trusting, { user: "GuardCase" });
       clients.push(mixed);
       const m = await mixed.watch("select current_user::text");
       assert.deepEqual(m.rows, [["GuardCase"]]);
@@ -285,6 +307,165 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
       await admin.query(`drop role if exists "GuardCase"`).catch(() => {});
       await admin.query(`drop role if exists guardcase`).catch(() => {});
     }
+  });
+
+  test("a Postgres-wire client cannot forge its role by shadowing a name the watch-context query reads in its search_path", { skip: skipProxy }, async () => {
+    // The proxy reads the session's role and settings on the client's own connection, under its search_path, to run its
+    // watch as. Every name there is qualified with pg_catalog, so a role cannot answer for Postgres: here a pg_temp.text
+    // domain over varchar(4) that would cut current_user to a role that is not this one. Unqualified, the watch would
+    // run as the cut role or fail; qualified, it runs as the whole one and returns its row.
+    const port = await startProxy();
+    const psql = path.join(execPath(), "psql");
+    await admin.query(`drop role if exists guard_v11`);
+    await admin.query(`create role guard_v11 login`);
+    await db.query("create table guard_v11_tbl (v text primary key)");
+    await db.query("insert into guard_v11_tbl values ('seen')");
+    await db.query("grant select on guard_v11_tbl to guard_v11");
+    try {
+      const args = ["-h", "127.0.0.1", "-p", String(port), "-U", "guard_v11", "-d", name, "-XAt",
+        "-c", "CREATE DOMAIN pg_temp.text AS varchar(4)",
+        "-c", "WATCH SELECT v FROM guard_v11_tbl"];
+      const out = await new Promise<string>((resolve) => execFile(psql, args, { env: { ...process.env, PGCONNECT_TIMEOUT: "5" } }, (_, stdout, stderr) => resolve(`${stdout}${stderr}`)));
+      assert.match(out, /^seen$/m, out);
+      assert.doesNotMatch(out, /ERROR|FATAL|does not exist/, out);
+    } finally {
+      await db.query("drop table if exists guard_v11_tbl");
+      await admin.query(`drop role if exists guard_v11`).catch(() => {});
+    }
+  });
+
+  test("a live query with a deadline is refused, as kyber-proxy ends none at one, whether its settings or its session name it", { skip: skipProxy }, async () => {
+    const one = new Postgres(dbUrl, { max: 1 });
+    const run = (at: string) => one.query("select kyber.watch_exec(8804, 'select 1 as x', null, array['kyber.expires_at', $1], null)", [at]);
+    try {
+      await register(one);
+      await assert.rejects(run("2099-01-01T00:00:00Z"), /cannot have a deadline \(kyber\.expires_at\)/);
+      await run("");
+    } finally {
+      await one.end();
+    }
+    const port = await startProxy();
+    const args = ["-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", name, "-XAt", "-c", "set kyber.expires_at = '2099-01-01T00:00:00Z'", "-c", "WATCH SELECT 1 AS x"];
+    const out = await new Promise<string>((resolve) => execFile(path.join(execPath(), "psql"), args, { env: { ...process.env, PGCONNECT_TIMEOUT: "5" } }, (_, stdout, stderr) => resolve(`${stdout}${stderr}`)));
+    assert.match(out, /cannot have a deadline/, out);
+  });
+
+  test("a client starts a live query through the proxy only where it may execute kyber.subscribe", { skip: skipProxy }, async () => {
+    const port = await startProxy();
+    const psql = path.join(execPath(), "psql");
+    const subscribe = "kyber.subscribe(bigint, text, text[], text[], regrole)";
+    await admin.query(`drop role if exists guard_nolive`);
+    await admin.query(`create role guard_nolive login`);
+    // As the extension's install script says to let only some roles start live queries.
+    await db.query(`revoke execute on function ${subscribe} from public`);
+    try {
+      const one = new Postgres(dbUrl, { max: 1 });
+      try {
+        await one.query("set role guard_nolive");
+        await assert.rejects(one.query("select * from kyber.subscribe(1, 'select 1')"), /permission denied/, "kyber.subscribe refuses it");
+      } finally {
+        await one.end();
+      }
+      const c = await KyberProxyClient.connect("127.0.0.1", port, { user: "guard_nolive" });
+      clients.push(c);
+      await assert.rejects(c.watch("select 1"), /may not execute kyber\.subscribe/, "so does a binary watch");
+      await assert.rejects(
+        run(psql, ["-h", "127.0.0.1", "-p", String(port), "-U", "guard_nolive", "-d", name, "-XAtc", "WATCH SELECT 1"], { env: { ...process.env, PGCONNECT_TIMEOUT: "5" } }),
+        /may not execute kyber\.subscribe/,
+        "and a WATCH over the Postgres wire",
+      );
+      await db.query(`grant execute on function ${subscribe} to guard_nolive`);
+      const h = await c.watch("select current_user::text");
+      assert.deepEqual(h.rows, [["guard_nolive"]], "granted it, the role watches");
+      await h.close();
+      c.close();
+    } finally {
+      await db.query(`grant execute on function ${subscribe} to public`);
+      await sleep(100);
+      await db.query(`revoke all on function ${subscribe} from guard_nolive`).catch(() => {});
+      await admin.query(`drop role if exists guard_nolive`).catch(() => {});
+    }
+  });
+
+  test("a client loses what it holds through the proxy once it loses the right to it: a role, EXECUTE on kyber.subscribe, its login", { skip: skipProxy, timeout: 60000 }, async () => {
+    // It checks its clients' rights each second.
+    const port = await startProxy();
+    const psql = path.join(execPath(), "psql");
+    const subscribe = "kyber.subscribe(bigint, text, text[], text[], regrole)";
+    const roles = ["guard_alice", "guard_bob", "guard_reader"];
+    const until = async (what: string, ok: () => boolean) => {
+      for (const deadline = Date.now() + 10000; !ok(); await sleep(20)) if (Date.now() > deadline) throw new Error(`no ${what} within 10 s`);
+    };
+    for (const r of roles) await admin.query(`drop role if exists ${r}`);
+    for (const q of [
+      "create role guard_reader",
+      "create role guard_alice login",
+      "create role guard_bob login",
+      "grant guard_reader to guard_alice",
+    ])
+      await admin.query(q);
+    await db.query("create table guard_team (v text primary key)");
+    await db.query("create table guard_mine (v text primary key)");
+    await db.query("grant select on guard_team to guard_reader");
+    await db.query("grant select on guard_mine to guard_alice, guard_bob");
+    try {
+      // A role it watches as: that watch ends with the reason, and its own goes on.
+      const alice = await KyberProxyClient.connect("127.0.0.1", port, { user: "guard_alice" });
+      clients.push(alice);
+      const errors: string[] = [];
+      const asReader = await alice.watch("select v from guard_team order by v", [], { asRole: "guard_reader", onError: (e) => errors.push(`reader: ${e.message}`) });
+      const own = await alice.watch("select v from guard_mine order by v", [], { onError: (e) => errors.push(`own: ${e.message}`) });
+      await admin.query("revoke guard_reader from guard_alice");
+      await until("refusal of the watch as guard_reader", () => errors.length > 0);
+      assert.deepEqual(errors, ['reader: permission denied to watch as role "guard_reader": "guard_alice" cannot SET ROLE to it']);
+      await db.query("insert into guard_team values ('after the revoke')");
+      await db.query("insert into guard_mine values ('after the revoke')");
+      await alice.sync();
+      assert.deepEqual(own.rows, [["after the revoke"]], "its own watch goes on");
+      assert.deepEqual(asReader.rows, [], "the other takes nothing after the revoke");
+      // EXECUTE on kyber.subscribe, which a lock-down grants to the roles that may start live queries.
+      await db.query(`revoke execute on function ${subscribe} from public`);
+      try {
+        await until("refusal of the client's own watch", () => errors.length > 1);
+        assert.match(errors[1]!, /^own: permission denied to start a live query: "guard_alice" may not execute kyber\.subscribe/);
+      } finally {
+        await db.query(`grant execute on function ${subscribe} to public`);
+      }
+      // Its login: every watch ends, then the client.
+      const again = await alice.watch("select v from guard_mine order by v", [], { onError: (e) => errors.push(`again: ${e.message}`) });
+      assert.deepEqual(again.rows, [["after the revoke"]]);
+      await admin.query("alter role guard_alice nologin");
+      await until("the end of the client", () => errors.length > 2);
+      assert.deepEqual(errors.slice(2), ['again: role "guard_alice" is not permitted to log in']);
+      // The request can be written before this client has read the close: the socket then says so itself.
+      await assert.rejects(alice.stats(), /connection closed|EPIPE|ECONNRESET/, "and the connection closes");
+      // A Postgres-wire client's watch is its session role's, and its login ends its session, as Postgres says no more.
+      const out = new Promise<string>((resolve) =>
+        execFile(psql, ["-h", "127.0.0.1", "-p", String(port), "-U", "guard_bob", "-d", name, "-X", "-c", "WATCH SELECT v FROM guard_mine", "-c", "select pg_sleep(4)", "-c", "select 'went on'"], { env: { ...process.env, PGCONNECT_TIMEOUT: "5" } }, (_, stdout, stderr) =>
+          resolve(`${stdout}${stderr}`),
+        ),
+      );
+      await sleep(700);
+      await admin.query("alter role guard_bob nologin");
+      const said = await out;
+      assert.match(said, /FATAL: {2}role "guard_bob" is not permitted to log in/, said);
+      assert.doesNotMatch(said, /went on/, said);
+    } finally {
+      await sleep(200);
+      await db.query("drop table if exists guard_team, guard_mine");
+      for (const r of roles) await admin.query(`drop role if exists ${r}`).catch(() => {});
+    }
+  });
+
+  test("a Postgres-wire client whose session Postgres ends is told so and disconnected, never moved to a new session", { skip: skipProxy }, async () => {
+    const port = await startProxy();
+    const psql = path.join(execPath(), "psql");
+    // A new session would not hold the role, the settings or the open transaction the client set on the lost one.
+    const args = ["-h", "127.0.0.1", "-p", String(port), "-U", "postgres", "-d", name, "-XAt"];
+    for (const sql of ["set app.mark = 'kept'", "begin", "select pg_terminate_backend(pg_backend_pid())", "select 'after: ' || coalesce(current_setting('app.mark', true), '')"]) args.push("-c", sql);
+    const out = await new Promise<string>((resolve) => execFile(psql, args, { env: { ...process.env, PGCONNECT_TIMEOUT: "5" } }, (_, stdout, stderr) => resolve(`${stdout}${stderr}`)));
+    assert.doesNotMatch(out, /after: /, "no statement runs in another session");
+    assert.match(out, /lost this client's connection to Postgres/);
   });
 
   test("states through the proxy are each a state Postgres could return, and end at a fresh run's", { skip: skipProxy }, async () => {
@@ -331,6 +512,7 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
   test("exit_on_error is blocked in kyber.watch_exec and cannot kill executor backends", async () => {
     const one = new Postgres(dbUrl, { max: 1 });
     try {
+      await register(one);
       const [{ pid: pid0 }] = (await one.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
       const [{ j }] = (await one.query<{ j: string }>(
         "select kyber.watch_exec(8801, $$select current_setting('exit_on_error')$$, null, array['exit_on_error', 'on'], null)::text as j",
@@ -343,8 +525,242 @@ describe("kyber.watch_exec and kyber-proxy hold to the worker's rules", { skip }
       );
       const [{ pid: pid1 }] = (await one.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
       assert.equal(pid1, pid0, "watch_exec with exit_on_error=on must NOT kill the Postgres backend");
+      // Nor can a function the run calls set it. The session itself may again once the run has ended.
+      await one.query("create or replace function guard_ends() returns int language plpgsql as $$ begin perform set_config('exit_on_error', 'on', false); raise exception 'gone'; end $$");
+      await assert.rejects(one.query("select kyber.watch_exec(8803, 'select guard_ends() as x', null, null, null)"), /parameter "exit_on_error" cannot be changed/);
+      await one.query("set exit_on_error = on");
+      await one.query("reset exit_on_error");
+      const [{ pid: pid2 }] = (await one.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      assert.equal(pid2, pid0);
     } finally {
       await one.end();
+    }
+  });
+
+  test("a run in kyber.watch_exec calls none of kyber's own functions, as the worker's runs call none", async () => {
+    // kyber.next would hold the session the proxy shares among its clients for its whole wait, and a run inside the run would end the hooks' refusals for the rest of it.
+    for (const sql of ["select count(*) as n from kyber.next(1, 0, 3000, 0)", "select kyber.position() as p", "select kyber.watch_exec(2, 'select 1') as j"]) {
+      await assert.rejects(watchExec(db, sql), /a live query cannot call kyber's own functions/, sql);
+    }
+  });
+
+  test("kyber.core_info shows the commit ring's counters to a role that reads all statistics or uses kyber-proxy's functions", async (t) => {
+    if (!ring) return t.skip(noRing);
+    const suffix = Math.floor(Math.random() * 1e9);
+    const [plain, proxy] = [`guard_info_${suffix}`, `guard_info_proxy_${suffix}`];
+    await admin.query(`create role ${plain}`);
+    // kyber-proxy's role: REPLICATION, which its functions need, and no pg_read_all_stats.
+    await admin.query(`create role ${proxy} replication`);
+    try {
+      const info = (as: string) =>
+        db.transaction(async (tx) => {
+          await tx.query(`set local role ${as}`);
+          const [{ i }] = (await tx.query<{ i: string }>("select kyber.core_info() as i")) as [{ i: string }];
+          return JSON.parse(i) as Record<string, unknown>;
+        });
+      // Every database's commits move them: an ordinary role learns of others' writes from them.
+      assert.deepEqual(Object.keys(await info(plain)).sort(), ["core_hooks", "ring_enabled"]);
+      // A proxy reads its cursor and sync target from them, and would read 0 without them.
+      const seen = await info(proxy);
+      assert.equal(typeof seen.latest_csn, "number");
+      assert.equal(typeof seen.write_pos, "number");
+    } finally {
+      await admin.query(`drop role ${plain}`);
+      await admin.query(`drop role ${proxy}`);
+    }
+  });
+
+  // The commit ring's WatchLocks are each owner's: a database's worker's, or a kyber-proxy instance's, whose sessions
+  // register under one name (kyber.watch_register). An instance numbers its queries itself, and its sessions name its
+  // queries alone by those numbers: they can't run, drop or clear another owner's, nor hear of their hits. Every query's
+  // WatchLocks take their id from the one counter the worker numbers its own from.
+  describe("WatchLocks are each owner's own", () => {
+    const sessions: Postgres[] = [];
+    after(async () => {
+      for (const c of sessions) await c.end();
+    });
+
+    async function subscribe(sql: string): Promise<{ channel: number; id: string; epoch: string; seq: string }> {
+      const channel = Math.floor(Math.random() * 1e9) + 1;
+      const [{ id, epoch }] = (await db.query<{ id: string; epoch: string }>(
+        `select id::text, epoch::text from kyber.subscribe(${channel}, $1)`,
+        [sql],
+      )) as [{ id: string; epoch: string }];
+      const first = await next({ channel, id, epoch, seq: "0" }, 5000);
+      assert.ok(first.length > 0, "the live query's first result");
+      return { channel, id, epoch, seq: first.at(-1)!.seq };
+    }
+
+    async function next(s: { channel: number; id: string; epoch: string; seq: string }, waitMs: number) {
+      const rows = await db.query<{ seq: string; sub: string; body: string }>(
+        "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4)",
+        [s.channel, s.seq, waitMs, s.epoch],
+      );
+      return rows.filter((r) => r.sub === s.id);
+    }
+
+    /** A session of its own, registered as kyber-proxy instance `name`, and the ring's position as its want of it begins. */
+    async function instance(name: string, url = dbUrl): Promise<[Postgres, string]> {
+      const c = new Postgres(url, { max: 1 });
+      sessions.push(c);
+      await c.query("select kyber.watch_register($1)", [name]);
+      const [{ pos }] = (await c.query<{ pos: string }>("select kyber.core_enable(true)::text as pos")) as [{ pos: string }];
+      return [c, pos];
+    }
+
+    /** A live query of the session's instance, which numbers it `n`: the number its hits come back as. */
+    async function watch(c: Postgres, n: number, sql: string): Promise<string> {
+      await c.query("select kyber.watch_exec($1, $2)", [n, sql]);
+      return String(n);
+    }
+
+    /** How many queries hold WatchLocks on the server. */
+    async function watched(): Promise<number> {
+      const [{ n }] = (await admin.query<{ n: number }>("select (kyber.core_info()::json->>'watch_active_queries')::int as n")) as [{ n: number }];
+      return n;
+    }
+
+    async function hits(c: Postgres, pos: string): Promise<string[]> {
+      const rows = await c.query<{ hit_ids: string[] | null }>("select hit_ids::text[] from kyber.ring_poll($1, 2000)", [pos]);
+      return rows.flatMap((r) => r.hit_ids ?? []);
+    }
+
+    before(async () => {
+      if (!ring) return;
+      await db.query("create table guard_ids (id int primary key, v int)");
+      await db.query("insert into guard_ids values (1, 1), (2, 2)");
+    });
+
+    test("a session registered as no instance acts on no WatchLocks", async (t) => {
+      if (!ring) return t.skip(noRing);
+      const c = new Postgres(dbUrl, { max: 1 });
+      sessions.push(c);
+      // What a kyber-proxy older than the extension does: refused, with what to do, rather than taking another's.
+      for (const call of ["kyber.watch_exec(1, 'select 1')", "kyber.watch_unregister(1)", "kyber.watch_clear()"])
+        await assert.rejects(c.query(`select ${call}`), /registered with kyber\.watch_register\(\) first/, call);
+    });
+
+    test("another instance's sessions neither run, drop, clear nor hear an instance's queries", async (t) => {
+      if (!ring) return t.skip(noRing);
+      const [a, pos] = await instance("guard-a");
+      const [b] = await instance("guard-b");
+      const id = await watch(a, 1, "select id, v from guard_ids where id = 1");
+      // A second proxy on the database numbers its queries from 1 too: its query 1 is its own, not the first's.
+      await watch(b, 1, "select id, v from guard_ids where id = 2");
+      await b.query("select kyber.watch_unregister(1)");
+      await b.query("select kyber.watch_clear()");
+      await db.query("update guard_ids set v = 10 where id = 1");
+      assert.ok((await hits(a, pos)).includes(id), "the instance's query must still hear a write to what it read");
+      assert.deepEqual(await hits(b, pos), [], "another instance hears none of its hits");
+      await a.query("select kyber.watch_clear()");
+    });
+
+    test("an instance's sessions share its queries, which go with its last session", async (t) => {
+      if (!ring) return t.skip(noRing);
+      const before = await watched();
+      const [a1] = await instance("guard-shared");
+      const [a2, pos] = await instance("guard-shared");
+      const id = await watch(a1, 5, "select id, v from guard_ids where id = 2");
+      await watch(a2, 5, "select id, v from guard_ids where id = 2");
+      assert.equal(await watched(), before + 1, "another session of the instance runs the same query again");
+      await a1.end();
+      await db.query("update guard_ids set v = 11 where id = 2");
+      assert.ok((await hits(a2, pos)).includes(id), "its WatchLocks outlast a session while another holds the instance");
+      await a2.end();
+      let after = await watched();
+      for (let i = 0; i < 40 && after !== before; i++) {
+        await sleep(50);
+        after = await watched();
+      }
+      assert.equal(after, before, "with the instance's last session gone, its query's WatchLocks went too");
+    });
+
+    test("a worker's query is its own: no instance runs, drops or clears it", async (t) => {
+      if (!ring) return t.skip(noRing);
+      const s = await subscribe("select id, v from guard_ids where id = 1");
+      const [a] = await instance("guard-a");
+      // The worker numbers its query from the counter, just after the subscription's id: an instance's numbers name its own.
+      for (let id = Math.max(1, Number(s.id) - 20); id <= Number(s.id) + 20; id++) {
+        await a.query(`select kyber.watch_exec(${id}, 'select id from guard_ids where id = 2')`);
+        await a.query(`select kyber.watch_unregister(${id})`);
+      }
+      await a.query("select kyber.watch_clear()");
+      await db.query("update guard_ids set v = 12 where id = 1");
+      const got = await next(s, 5000);
+      assert.ok(got.some((r) => r.body.includes('"12"')), `the live query must hear the update, got ${JSON.stringify(got)}`);
+      await db.query(`select kyber.unsubscribe(${s.id})`);
+    });
+
+    test("a worker that ends leaves an instance's WatchLocks, and the ring on", async (t) => {
+      if (!ring) return t.skip(noRing);
+      const [a, pos] = await instance("guard-a");
+      const id = await watch(a, 7, "select id, v from guard_ids where id = 2");
+      // A worker for the database, which any role may start with a live query of its own, then its end.
+      const s = await subscribe("select id from guard_ids where id = 1");
+      await db.query(`select kyber.unsubscribe(${s.id})`);
+      await restartWorker(admin, name);
+      await db.query("update guard_ids set v = 20 where id = 2");
+      assert.ok((await hits(a, pos)).includes(id), "kyber-proxy's query must still hear a write to what it read");
+      await a.query("select kyber.watch_clear()");
+    });
+
+    test("an instance of the same name in another database leaves this one's WatchLocks alone", async (t) => {
+      if (!ring) return t.skip(noRing);
+      const [a, pos] = await instance("guard-a");
+      const id = await watch(a, 8, "select id, v from guard_ids where id = 2");
+      const [other] = await instance("guard-a", serverUrl!);
+      await other.query(`select kyber.watch_unregister(${id})`);
+      await other.query("select kyber.watch_clear()");
+      await db.query("update guard_ids set v = 30 where id = 2");
+      assert.ok((await hits(a, pos)).includes(id), "a query of this database must not be another database's to drop");
+      await a.query("select kyber.watch_clear()");
+    });
+
+    test("one session's kyber.core_enable(false) leaves the ring on for another's", async (t) => {
+      if (!ring) return t.skip(noRing);
+      // The admin database, where no worker keeps the ring on: its frames are kept while any session wants them.
+      const enabled = async () =>
+        Number(((await admin.query<{ n: string }>("select (kyber.core_info()::json->>'enabled_dbs') as n")) as [{ n: string }])[0].n);
+      const [a] = await instance("guard-want-a", serverUrl!);
+      const [b] = await instance("guard-want-b", serverUrl!);
+      const on = await enabled();
+      await b.query("select kyber.core_enable(false)");
+      assert.equal(await enabled(), on, "the database stays on while another session still wants its frames");
+      await a.query("select kyber.core_enable(false)");
+    });
+  });
+
+  // kyber.ring_poll reads from whatever position its caller hands it, and a row's own bytes can look like a frame's header.
+  test("kyber.ring_poll hands over whole frames alone: a position inside a row's bytes finds none", async (t) => {
+    if (!ring) return t.skip(noRing);
+    const c = new Postgres(dbUrl, { max: 1 });
+    try {
+      await register(c);
+      await c.query("select kyber.core_enable(true)");
+      await db.query("create table guard_frames (id int, b bytea)");
+      await c.query("select kyber.watch_exec(10, 'select id, b from guard_frames')");
+      const [{ dboid }] = (await db.query<{ dboid: number }>("select oid::int as dboid from pg_database where datname = current_database()")) as [{ dboid: number }];
+      // A frame's header as the ring writes one (KyberRingTxnHeader, little-endian): magic, DDL, csn 1, total_len 64,
+      // xid, its database, lsn, 4 hits and no changes; then the ring's wrap mark, so that a read stops after it.
+      const fake = Buffer.alloc(68);
+      fake.writeUInt32LE(0x4b594252, 0);
+      fake.writeUInt32LE(0x4, 4);
+      fake.writeBigUInt64LE(1n, 8);
+      fake.writeBigUInt64LE(64n, 16);
+      fake.writeUInt32LE(dboid, 28);
+      fake.writeUInt32LE(4, 40);
+      fake.writeUInt32LE(0x57524150, 64);
+      const [{ start }] = (await c.query<{ start: string }>("select (kyber.core_info()::json->>'write_pos') as start")) as [{ start: string }];
+      await db.query("insert into guard_frames values (1, $1)", [`\\x${fake.toString("hex")}`]);
+      const [{ end }] = (await c.query<{ end: string }>("select (kyber.core_info()::json->>'write_pos') as end")) as [{ end: string }];
+      const found = await c.query<{ k: string }>(
+        "select k::text from generate_series($1::bigint, $2::bigint - 1) k, lateral kyber.ring_poll(k, 0) p where not p.overrun",
+        [start, end],
+      );
+      assert.deepEqual(found.map((r) => r.k), [start], "only the position a frame starts at reads one");
+      await c.query("select kyber.watch_unregister(10)");
+    } finally {
+      await c.end();
     }
   });
 

@@ -287,7 +287,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
   const named = (e: unknown) => e instanceof LiveError && /kyber\.max_worker_memory/.test(e.message);
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget' and active")).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget'")).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, "kyber_test_budget");
   };
   /** Until the worker holds at most `bytes` by its next walk, once a second. */
@@ -327,7 +327,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
     const full = Object.assign(new URL(url!), { pathname: "/kyber_test_budget_full" }).href;
     const end = async () => {
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget_full' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget_full' and active")).length > 0; i++) await sleep(50);
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget_full'")).length > 0; i++) await sleep(50);
       await dropWithWorker(admin, "kyber_test_budget_full");
     };
     await end();
@@ -362,7 +362,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
     const there = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 2 });
     const end = async () => {
       await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-      for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+      for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
       await dropWithWorker(admin, name);
     };
     await end();
@@ -424,12 +424,54 @@ describe("kyber.max_worker_memory", { skip }, () => {
     await sql.query("update big set pad = repeat('x', 100) where id = 7");
   });
 
+  test("a role that holds the whole limit cannot have another role's live queries refused: the other takes room from the role that holds the most", async () => {
+    await admin.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_budget_a') then create role kyber_budget_a; end if; if not exists (select from pg_roles where rolname = 'kyber_budget_b') then create role kyber_budget_b; end if; end $$");
+    await sql.query("grant select on big to kyber_budget_a, kyber_budget_b");
+    const a = sql.as({ role: "kyber_budget_a" });
+    const b = sql.as({ role: "kyber_budget_b" });
+    const ended: unknown[] = [];
+    const open = (who: typeof a, i: number) =>
+      who.watch<{ id: number; pad: string }>("select id, pad from big where id > $1 order by id", [-1 - i], { key: (r) => r.id, onError: (e) => ended.push(e) });
+    const theirs: Awaited<ReturnType<typeof open>>[] = [];
+    try {
+      // Any role may subscribe: this one subscribes until the worker refuses it.
+      let refused: unknown;
+      for (let i = 0; i < 200 && !refused; i++) {
+        try {
+          theirs.push(await open(a, i));
+        } catch (e) {
+          refused = e;
+        }
+      }
+      assert.ok(named(refused), `refused with: ${refused}`);
+      // Another role's: it holds nothing, and takes what it needs from the role that holds it all.
+      const mine = await open(b, 0);
+      assert.equal(mine.data.length, 4000);
+      const second = await open(b, 1);
+      assert.equal(second.data.length, 4000);
+      for (let i = 0; i < 50 && ended.length === 0; i++) await sleep(100);
+      assert.ok(ended.length > 0 && ended.every((e) => named(e) && /make room for another role/.test((e as Error).message)), `the first role's queries ended with: ${ended.map(String).join("; ")}`);
+      // The role that holds the most takes nothing from the other: it is refused, as it was.
+      await assert.rejects(open(a, 1000), named);
+      await sql.query("update big set pad = 'changed' where id = 7");
+      await mine.sync();
+      assert.equal(mine.data.find((r) => r.id === 7)!.pad, "changed");
+      await Promise.all([mine.close(), second.close()]);
+    } finally {
+      await Promise.all(theirs.map((l) => l.close().catch(() => {})));
+      await sql.query("update big set pad = repeat('x', 100) where id = 7");
+      await heldBelow(atRest);
+    }
+  });
+
   test("a query that grows past the limit is told, and the others are unaffected", async () => {
     // Its rows' limits lifted, so that the worker's is the one it meets.
     const free = new Postgres(db, { max: 2, connection: { "kyber.max_result_rows": "0", "kyber.max_result_bytes": "0" } });
+    const open: { close(): Promise<void> }[] = [];
     try {
       const growing = await free.watch<{ id: number }>("select id from grow order by id", []);
       const other = await sql.watch<{ id: number; pad: string }>("select id, pad from big where id <= 3 order by id", [], { key: (r) => r.id });
+      open.push(other);
       await sql.query("insert into grow select generate_series(2, 300000)");
       await assert.rejects(growing.sync({ timeout: 30_000 }), named);
       await sql.query("update big set pad = 'still here' where id = 1");
@@ -437,8 +479,8 @@ describe("kyber.max_worker_memory", { skip }, () => {
       assert.equal(other.data[0]!.pad, "still here");
       assert.equal(other.repairCount, 0);
       await heldBelow(limit);
-      await other.close();
     } finally {
+      await Promise.all(open.map((l) => l.close().catch(() => {})));
       await free.end();
       await sql.query("delete from grow where id > 1");
     }
@@ -519,7 +561,7 @@ describe("kyber.max_worker_memory", { skip }, () => {
       await admin.query("alter system reset kyber.max_worker_memory");
       await admin.query("select pg_reload_conf()");
       await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_budget_reload' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget_reload' and active")).length > 0; i++) await sleep(50);
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_budget_reload'")).length > 0; i++) await sleep(50);
       await dropWithWorker(admin, "kyber_test_budget_reload");
     };
     await end();
@@ -644,6 +686,46 @@ describe("what Postgres keeps in the worker for good", { skip }, () => {
     }
   });
 
+  test("a TimeZone the query's role sets for itself (ALTER ROLE … SET) is held to the same", async () => {
+    await admin.query("drop role if exists kyber_test_zoned");
+    await admin.query("create role kyber_test_zoned");
+    // Through kyber.subscribe with no settings of the subscriber's, which the driver's always name a TimeZone, so that the role's is the one a run takes.
+    const first = async (settings: string[] | null) => {
+      const channel = String(6_000_000 + Math.floor(Math.random() * 1_000_000));
+      const [{ id, epoch }] = (await sql.query<{ id: string; epoch: string }>(
+        "select id::text, epoch::text from kyber.subscribe($1, 'select at::text as at from zoned where id = 1', null, $2, 'kyber_test_zoned')",
+        [channel, settings],
+      )) as [{ id: string; epoch: string }];
+      try {
+        let after = "0";
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const rows = await sql.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 500, $3)", [channel, after, epoch]);
+          for (const r of rows) {
+            after = r.seq;
+            if (r.sub === id) return r.body;
+          }
+        }
+        throw new Error("No first result within 10 s");
+      } finally {
+        await sql.query("select kyber.unsubscribe($1)", [id]);
+      }
+    };
+    try {
+      await sql.query("grant select on zoned to kyber_test_zoned");
+      // Any role may give itself one, and each new one the worker loads it keeps for its life.
+      await admin.query("alter role kyber_test_zoned set timezone = 'ABCDEF+3'");
+      assert.match(await first(null), /TimeZone \\"ABCDEF\+3\\" is not a time zone Postgres knows/);
+      // One the subscriber's settings replace is never loaded, so it is not refused either.
+      assert.match(await first(["TimeZone", "UTC"]), /2026-01-01 12:00:00\+00/);
+      await admin.query("alter role kyber_test_zoned set timezone = 'Asia/Kathmandu'");
+      assert.match(await first(null), /2026-01-01 17:45:00\+05:45/);
+    } finally {
+      await sql.query("revoke select on zoned from kyber_test_zoned");
+      await admin.query("drop role kyber_test_zoned");
+    }
+  });
+
   test("a zone found once is known again in any case, and a name it does not match is still refused", async () => {
     // The worker keeps the zones it has found by name upper-cased: the same verdicts, without listing the zone directory again.
     const at = (zone: string) => sql.as({ settings: { TimeZone: zone } }).watch<{ at: string }>("select at::text as at from zoned where id = 1", []);
@@ -765,7 +847,7 @@ describe("what a relation leaves behind in the worker", { skip }, () => {
   const memory = async () => (JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { memory: number }).memory;
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_relations' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_relations' and active")).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_relations'")).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, "kyber_test_relations");
   };
   before(async () => {
@@ -865,7 +947,7 @@ describe("a worker that holds memory outside any context", { skip }, () => {
   // No SQL leaks outside a memory context on purpose, so a build for tests (-DKYBER_FAULTS) does. The kernel reports it only on Linux.
   faultsTest("memory outside any context counts too, where the kernel reports it", { timeout: 300_000 }, async (t) => {
     if (process.platform !== "linux") return t.skip("reads /proc");
-    const sql = await database("kyber_test_recycle_anon", ["kyber.memory_faults = 32"]);
+    const sql = await database("kyber_test_recycle_anon", ["kyber.memory_faults = 128"]);
     const live = await sql.watch<{ n: number }>("select n from recycled where id = 1", []);
     await live.sync();
     await until("the worker ends", async () => (await stateOf(sql)).recycles === 1, 120_000);

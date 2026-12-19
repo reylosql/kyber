@@ -29,7 +29,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_family' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_family' and active")).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_family'")).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, "kyber_test_family");
   };
   const restart = () => restartWorker(admin, "kyber_test_family");
@@ -85,9 +85,10 @@ describe("queries that differ by parameters or identity", { skip }, () => {
 
   // One hashed sub-select the plan holds in several places: each copy keeps a hash table of its own over one plan, so a query's turn on the executor another's just left has to make every copy again.
   describe("copies of one hashed sub-select in a plan: each query reads by its own", () => {
-    type Copied = { role?: string; user: number; text: string; room: number };
-    const as = (w: { role?: string; user: number }) => sql.as({ ...(w.role ? { role: w.role } : {}), settings: { "app.user": String(w.user) } });
-    const identities = (role: string | undefined, text: string): Copied[] => [1, 2, 3].flatMap((user) => [0, 1].map((room) => ({ ...(role ? { role } : {}), user, text, room })));
+    type Copied = { role?: string; user: number; text: string; room: number; settings?: Record<string, string> };
+    const as = (w: { role?: string; user: number; settings?: Record<string, string> }) => sql.as({ ...(w.role ? { role: w.role } : {}), settings: { "app.user": String(w.user), ...w.settings } });
+    const identities = (role: string | undefined, text: string, settings?: Record<string, string>): Copied[] =>
+      [1, 2, 3].flatMap((user) => [0, 1].map((room) => ({ ...(role ? { role } : {}), user, text, room, ...(settings ? { settings } : {}) })));
     /** A write every query of a room answers, so that those of one statement run one after another. */
     const rooms = (table: string) => [0, 1, 0, 1, 0, 1].map((room) => `update ${table} set n = n + 1 where room = ${room}`);
     /** The plan of `text` has `least` hashed copies: a planner that stopped making them would leave a test here testing nothing. */
@@ -210,6 +211,32 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await each([...identities(undefined, joined), ...identities(undefined, alone)], rooms("c_a"));
       } finally {
         await sql.query("drop table c_a, c_b");
+      }
+    });
+
+    // Copies the executor makes of one expression of the plan, which no walk of the plan finds: an Agg compiles its aggregates' arguments and FILTERs once for each phase of its grouping sets, and again when its hash table spills. Where Postgres lacks 5b730e81fb, the copy asked first rebuilt its table, and the next query's other copies kept the last one's.
+    test("a sub-select in an aggregate's FILTER, which the executor copies for each phase of grouping sets and again when a hash table spills", async () => {
+      await sql.query("create table c_posts (id int primary key, room int not null, g int not null, b int not null, team int not null, n int not null default 0) with (autovacuum_enabled = false)");
+      await sql.query("insert into c_posts select i, i % 2, i % 3000, i % 3, 1 + (i / 7) % 2 from generate_series(1, 6000) i");
+      await sql.query("grant select on c_posts to family_user");
+      await sql.query("analyze c_posts");
+      try {
+        const mine = "count(*) filter (where team in (select team from c_crew where uid = current_setting('app.user')::int))";
+        const phases = `select g % 4 as a, b, ${mine} as mine from c_posts where room = $1 group by grouping sets ((g % 4), (b)) order by 1 nulls first, 2 nulls first`;
+        const spilled = `select sum(mine)::int as mine, count(*)::int as groups from (select g, ${mine} as mine from c_posts where room = $1 group by g) s`;
+        const sorted = { enable_hashagg: "off" };
+        const small = { enable_sort: "off", work_mem: "64kB", hash_mem_multiplier: "1" };
+        /** The plan of `text` under `settings` is the shape this test is for: a planner that stopped making it would leave the test testing nothing. */
+        const shaped = async (text: string, settings: Record<string, string>, shape: RegExp) => {
+          const plan = (await as({ role: "family_user", user: 1, settings }).query<{ "QUERY PLAN": string }>(`explain (analyze, verbose, costs off, timing off) ${text.replace("$1", "0")}`, [])).map((r) => r["QUERY PLAN"]).join("\n");
+          assert.match(plan, /hashed SubPlan/, plan);
+          assert.match(plan, shape, plan);
+        };
+        await shaped(phases, sorted, /GroupAggregate[\s\S]*Sort Key: c_posts\.b/);
+        await shaped(spilled, small, /HashAggregate[\s\S]*Batches: ([2-9]|\d\d)/);
+        await each([...identities("family_user", phases, sorted), ...identities("family_user", spilled, small)], rooms("c_posts"));
+      } finally {
+        await sql.query("drop table c_posts");
       }
     });
 
@@ -503,6 +530,24 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       await asFamily(lives, "update notes set body = body || '.' where id <= 10");
       lives.forEach((l, u) => assert.deepEqual(owners(l.data), [u]));
       await Promise.all(lives.map((l) => l.close()));
+    });
+
+    // A plan's key leaves kyber.throttle out, so queries of one plan can hold their identity at different places among their settings, or have fewer settings than the first.
+    test("identities whose settings put a throttle in different places each run with their own, and the worker stays up", async (t) => {
+      const worker = async () => ((await server()) as unknown as { worker: number }).worker;
+      // A tick shorter than the time between two writes: with a longer one, queries whose first results a tick fell between would never run together, each write running one at once and holding the others for the next tick.
+      const settings = [{ "app.user": "1", "kyber.throttle": "1" }, { "kyber.throttle": "1", "app.user": "2" }, { "kyber.throttle": "1", "app.user": "3" }];
+      const lives = closing(t, await Promise.all(settings.map((s) => sql.as({ role: "family_user", settings: s }).watch<Note>("select id, owner, body from notes order by id", [], { key: (r) => r.id }))));
+      const write = "update notes set body = body || '.' where owner in (1, 2, 3)";
+      await warm(lives, write);
+      const started = await worker();
+      await asFamily(lives, write);
+      for (let round = 0; round < 3; round++) {
+        await sql.query(write);
+        await Promise.all(lives.map((l) => l.sync()));
+        lives.forEach((l, i) => assert.deepEqual(owners(l.data), [i + 1], `the identity of ${JSON.stringify(settings[i])}`));
+      }
+      assert.equal(await worker(), started, "the worker ended");
     });
 
     // The shape of Supabase's auth.uid(): a STABLE SQL function over a setting, called in a policy directly or through a subquery.

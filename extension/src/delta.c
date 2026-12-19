@@ -66,6 +66,7 @@
 #include "utils/typcache.h"
 
 #include "kyber.h"
+#include "core.h"
 #include "held.h"
 #include "packed.h"
 
@@ -83,6 +84,7 @@ typedef struct DeltaSecondary
 	Oid			relid;
 	int			nrels;			/* relid, or each partition of a partitioned table */
 	Oid		   *rels;
+	Oid		   *files;			/* the file of each whose rows desc describes (note_files) */
 	Oid			keyindex;
 	TupleDesc	desc;
 	int			nkeys;
@@ -185,6 +187,7 @@ struct DeltaPlan
 	Oid			relid;
 	int			ndriving;		/* the relations whose changes are its changes: the table, or each partition of a partitioned table */
 	Oid		   *driving;
+	Oid		   *files;			/* the file of each whose rows desc describes (note_files) */
 	Oid			keyindex;		/* its replica identity's index */
 	bool		keyless;		/* a table with no such index whose every change is logged whole (REPLICA IDENTITY FULL): its key is every column, keyeq their equalities, and the rows under one key are copies of one row */
 	TupleDesc	desc;			/* the table's, when classified */
@@ -361,7 +364,7 @@ flat_copy(HeapTuple tuple, TupleDesc desc)
 }
 
 KyberChange *
-kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, TransactionId xid, XLogRecPtr lsn)
+kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, bool stored, TransactionId xid, XLogRecPtr lsn)
 {
 	MemoryContext old;
 	KyberChange *c;
@@ -375,12 +378,34 @@ kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, b
 	c->lsn = lsn;
 	c->insert = insert;
 	c->whole_old = whole_old && oldt != NULL;
+	c->stored = stored;
 	c->newt = newt ? flat_copy(newt, desc) : NULL;
 	c->oldt = oldt ? flat_copy(oldt, desc) : NULL;
 	c->size = sizeof(KyberChange) + (c->newt ? HEAPTUPLESIZE + c->newt->t_len : 0) + (c->oldt ? HEAPTUPLESIZE + c->oldt->t_len : 0);
 	change_bytes += c->size;
 	MemoryContextSwitchTo(old);
 	return c;
+}
+
+/*
+ * The value of a column for which a change's new row holds a pointer into TOAST, from its old row, where that says it. In
+ * a logged change such a pointer is left only for a value that did not change, and the old row, where it was logged whole,
+ * holds that value itself. A row of the commit ring is as the heap stores it: a value the change moved out of line is a
+ * pointer there as one it left alone is, and the old row's, in line, is another value.
+ */
+bool
+kyber_change_kept(const KyberChange *c, TupleDesc desc, AttrNumber att, Datum *value)
+{
+	bool		isnull;
+	Datum		d;
+
+	if (c->stored || !c->whole_old)
+		return false;
+	d = heap_getattr(c->oldt, att, desc, &isnull);
+	if (isnull || VARATT_IS_EXTERNAL(DatumGetPointer(d)))
+		return false;
+	*value = d;
+	return true;
 }
 
 void
@@ -1383,6 +1408,11 @@ classify_sublinks(DeltaPlan *p, Query *q)
 
 	if (p->outer != 0 || p->outer_cte != 0 || !q->hasSubLinks || q->hasAggs || q->groupClause != NIL || q->groupingSets != NIL || q->hasDistinctOn)
 		return;
+	/*
+	 * A sublink's probe reads the driving table without its policies (kyber_sec_probe_stmt): a row a changed membership takes away no longer passes them, and is held all the same. The keys it finds are each probed under the policies, but how many there are is work any role can count, and the values are the changed row's, which the subscriber chooses where the sublink's table is its own: with no policy in the way, a row the policies hide from it would answer whether it holds a value. So a driving table under row security for the query's role probes no sublink, and its sublinks' changes run.
+	 */
+	if (rt_fetch(p->rtindex, q->rtable)->securityQuals != NIL)
+		return;
 	positive_sublinks((Node *) q->jointree, &positive);
 	positive_sublinks((Node *) rt_fetch(p->rtindex, q->rtable)->securityQuals, &positive);
 	(void) collect_sublinks((Node *) q->jointree, &links);
@@ -1417,7 +1447,8 @@ classify_sublinks(DeltaPlan *p, Query *q)
 			continue;
 		trt = linitial_node(RangeTblRef, sub->jointree->fromlist)->rtindex;
 		rte = rt_fetch(trt, sub->rtable);
-		if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+		/* Nor one whose own table is under row security: its changed row's values stand in for the table in the probe, so its policies never see that row. */
+		if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL || rte->securityQuals != NIL)
 			continue;
 		count.relid = rte->relid;
 		count.n = 0;
@@ -1624,7 +1655,10 @@ classify_images(DeltaPlan *p, Query *q)
 
 			if (rt == p->rtindex || p->nsec >= KYBER_DELTA_MAX_SEC)
 				continue;
-			if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+			/*
+			 * A table under row security for the query's role is followed by its runs alone, as maintain.c keeps no group over it: its image (image_rte) is the changed row's values with no policy on them, so the statement's joins and WHERE would be evaluated on a row the policies hide from the subscriber, and which groups that reached, and whether an expression of the subscriber's raised an error on it, are work any role can count.
+			 */
+			if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL || rte->securityQuals != NIL)
 				continue;
 			(void) analyze_sec_join((Node *) q->jointree, rt, &nulling, &seen_null_join, &outer_ref);
 			bms_free(nulling);
@@ -3580,6 +3614,61 @@ inlined_same(DeltaPlan *p, Query *source)
 	return same;
 }
 
+#if HAVE_KYBER_CORE
+/*
+ * Notes the file each table the plan reads changes of is in, where the table has the shape the plan's descriptor of it
+ * says: once the classification is made, and each time it is found to hold (driving_unchanged).
+ */
+static void
+note_files(DeltaPlan *p)
+{
+	for (int s = -1; s < p->nsec; s++)
+	{
+		TupleDesc	desc = s < 0 ? p->desc : p->sec[s].desc;
+		int			n = s < 0 ? p->ndriving : p->sec[s].nrels;
+		const Oid  *rels = s < 0 ? p->driving : p->sec[s].rels;
+		Oid		  **files = s < 0 ? &p->files : &p->sec[s].files;
+
+		if (*files == NULL)
+			*files = MemoryContextAlloc(p->cxt, sizeof(Oid) * Max(n, 1));
+		for (int i = 0; i < n; i++)
+		{
+			Relation	rel = RelationIdGetRelation(rels[i]);
+
+			(*files)[i] = RelationIsValid(rel) && same_shape(desc, RelationGetDescr(rel)) ? rel->rd_locator.relNumber : InvalidOid;
+			if (RelationIsValid(rel))
+				RelationClose(rel);
+		}
+	}
+}
+
+/*
+ * Whether the plan's descriptor of a table, the driving one (sec_idx -1) or a secondary's, describes a row of the commit
+ * ring. A decoded row comes with its table's own descriptor, which the plan's is held to (kyber_delta_desc_ok); a row of
+ * the ring comes with the file it was written to, and whatever lays a table's rows out otherwise, as ALTER COLUMN ...
+ * TYPE does, writes them to another. No frame need have said so first: a writer that waited for the ALTER commits as soon
+ * as it lets go of the table, which is before its own frame is in the ring.
+ */
+bool
+kyber_delta_fits(DeltaPlan *p, int sec_idx, Oid relid, Oid file)
+{
+	int			n;
+	const Oid  *rels;
+	const Oid  *files;
+
+	/* One the plan does not have, as kyber_delta_tuple_key has it. */
+	if (sec_idx >= p->nsec)
+		return false;
+	n = sec_idx < 0 ? p->ndriving : p->sec[sec_idx].nrels;
+	rels = sec_idx < 0 ? p->driving : p->sec[sec_idx].rels;
+	files = sec_idx < 0 ? p->files : p->sec[sec_idx].files;
+	for (int i = 0; i < n; i++)
+		if (rels[i] == relid)
+			return OidIsValid(file) && files[i] == file;
+	return false;
+}
+#endif
+
 /*
  * What a statement's plan says of the path: its classification, or NULL when it stays on reruns.
  * Called in the run's subtransaction, on the plan that is running, as the query's role.
@@ -3624,6 +3713,10 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	/* The analysis as the plan cache has it, which a later one is held to: the classified form itself, where nothing was rewritten. */
 	if (ok)
 		p->source = equal(p->query, q) ? p->query : copyObject(q);
+#if HAVE_KYBER_CORE
+	if (ok)
+		note_files(p);
+#endif
 	MemoryContextSwitchTo(old);
 	if (!ok)
 	{
@@ -3716,6 +3809,10 @@ driving_unchanged(DeltaPlan *p)
 			index_close(sidx, AccessShareLock);
 		}
 	}
+#if HAVE_KYBER_CORE
+	if (same)
+		note_files(p);
+#endif
 	return same;
 }
 
@@ -8096,16 +8193,13 @@ kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out)
 				bool		isnull;
 
 				values[i] = heap_getattr(tuples[t], sec->corratts[i], sec->desc, &isnull);
-				/* A new row's value that did not change and lives in TOAST is a pointer there: the old row's, where the log holds it whole. */
-				if (!isnull && a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(values[i])) && t == 1 && c->oldt != NULL && c->whole_old)
-					values[i] = heap_getattr(c->oldt, sec->corratts[i], sec->desc, &isnull);
 				if (isnull)
 				{
 					values[i] = (Datum) 0;
 					nulls |= (uint32) 1 << i;
 					continue;
 				}
-				if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(values[i])))
+				if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(values[i])) && !(t == 1 && kyber_change_kept(c, sec->desc, sec->corratts[i], &values[i])))
 					return -1;
 				h = hash_combine(h, datum_image_hash(values[i], a->attbyval, a->attlen));
 			}

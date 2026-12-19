@@ -182,7 +182,7 @@ describe("the live oracle, the delta path", { skip }, () => {
     const shadow = new Postgres(db, { max: 1 });
     const drop = async () => {
       await control.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta_oracle' and backend_type = 'kyber worker'");
-      for (let i = 0; i < 100 && (await control.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle' and active")).length > 0; i++) await sleep(50);
+      for (let i = 0; i < 100 && (await control.query("select 1 from pg_replication_slots where database = 'kyber_test_delta_oracle'")).length > 0; i++) await sleep(50);
       await dropWithWorker(admin, "kyber_test_delta_oracle");
     };
     // No key: a table logged whole is keyed by its whole row, its copies a multiset.

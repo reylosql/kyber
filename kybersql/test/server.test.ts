@@ -1,5 +1,6 @@
 // What takes a server of its own: settings that would stop or hold up every other test's commits.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
@@ -214,6 +215,168 @@ describe("on a server of its own", { skip }, () => {
       server.restart();
     }
   });
+
+  /**
+   * A session whose transaction can be held between its commit's being visible to every other and its frame's being in the
+   * commit ring, where a transaction deletes the files it dropped, two thousand here: `held` commits `statements`, stops
+   * the backend there, and returns what lets it go on, or undefined where it was through before the signal. It is stopped
+   * once the first of those files is gone. Until then it sends every session its invalidations, and one stopped as it
+   * sends them holds a lock that all the others, and so the test, wait for. Logical decoding, which reads the commit in
+   * the WAL, has no such moment, and the backend only finishes late.
+   */
+  const dropper = async (url: string) => {
+    const own = new Postgres(url, { max: 1 });
+    const [{ pid }] = (await own.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+    await own.query("create temp table dropped (n int)");
+    const drop = (files: number) => `do $$ begin for i in 1..${files} loop begin insert into dropped values (1); truncate dropped; exception when division_by_zero then null; end; end loop; end $$`;
+    const held = async (sql: Postgres, statements: string[]): Promise<(() => Promise<void>) | undefined> => {
+      const ring = async () => (JSON.parse((await sql.query<{ core: string }>("select kyber.core_info() as core"))[0]!.core) as { latest_csn?: number }).latest_csn;
+      let before: number | undefined;
+      // The file dropped last, which a commit deletes first.
+      let first = "";
+      let done = false;
+      const committed = own
+        .transaction(async (tx) => {
+          for (const s of statements) await tx.query(s);
+          await tx.query(drop(2000));
+          const [{ file }] = (await tx.query<{ file: string }>("select current_setting('data_directory') || '/' || pg_relation_filepath('dropped') as file")) as [{ file: string }];
+          await tx.query(drop(1));
+          before = await ring();
+          first = file;
+        })
+        .finally(() => (done = true));
+      while (first === "" && !done) await sleep(1);
+      while (!done && existsSync(first)) await new Promise((r) => setImmediate(r));
+      if (!done) process.kill(pid, "SIGSTOP");
+      await sleep(20);
+      const caught = !done && (await ring()) === before;
+      const go = async () => {
+        process.kill(pid, "SIGCONT");
+        await committed;
+      };
+      if (caught) return go;
+      await go();
+      return undefined;
+    };
+    return { held, end: () => own.end() };
+  };
+  const workerOf = async (sql: Postgres) => (await sql.query<{ pid: number }>("select pid from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'"))[0]!.pid;
+  /** Stops the worker where it waits for work, and so holds no lock another session could wait for. */
+  const stopWorker = async (sql: Postgres, worker: number) => {
+    const waits = async () => (await sql.query<{ type: string | null }>("select wait_event_type as type from pg_stat_activity where pid = $1", [worker]))[0]!.type === "Extension";
+    for (;;) {
+      while (!(await waits())) await sleep(5);
+      process.kill(worker, "SIGSTOP");
+      if (await waits()) return;
+      process.kill(worker, "SIGCONT");
+    }
+  };
+
+  for (const where of ["its own", "another"]) {
+    test(`a view replaced reaches its query, though the worker reads after it a commit of ${where} database that the last run showed`, { timeout: 120_000 }, async () => {
+      const db = new Postgres(server.url, { max: 4 });
+      const url = where === "another" ? Object.assign(new URL(server.url), { pathname: "/ddl_far" }).href : server.url;
+      const far = new Postgres(url, { max: 2 });
+      try {
+        if (where === "another") {
+          await db.query("create database ddl_far");
+          await far.query("create extension kyber");
+        }
+        // A live query there, without which the ring keeps nothing of its database's DDL.
+        await far.query("create table ddl_far_t (id int primary key)");
+        const other = await far.watch("select id from ddl_far_t");
+        await db.query("create table ddl_t (id int primary key)");
+        await db.query("create view ddl_v as select id, 0 as n from ddl_t");
+        const text = "select id, n from ddl_v order by id";
+        const live = await db.watch<{ id: number; n: number }>(text, []);
+        await live.sync();
+        const worker = await workerOf(db);
+        const late = await dropper(url);
+        let caught = false;
+        for (let i = 1; i <= 20 && !caught; i++) {
+          const go = await late.held(db, []);
+          if (!go) continue;
+          caught = true;
+          try {
+            // A run whose snapshot shows that commit; then the worker reads nothing until both are in the ring, the view's first.
+            await db.query("insert into ddl_t values ($1)", [i]);
+            for (let t = 0; t < 500 && !live.data.some((r) => r.id === i); t++) await sleep(10);
+            await sleep(100);
+            await stopWorker(db, worker);
+            await db.query("create or replace view ddl_v as select id, 1 as n from ddl_t");
+          } finally {
+            await go();
+            process.kill(worker, "SIGCONT");
+          }
+        }
+        assert.ok(caught, "a backend was stopped before its frame was in the ring");
+        await live.sync({ timeout: 8000 });
+        const fresh = await db.query<{ id: number; n: number }>(text);
+        assert.equal(fresh[0]!.n, 1);
+        assert.deepEqual(live.data, fresh);
+        await Promise.all([live.close(), other.close(), late.end()]);
+      } finally {
+        await far.end();
+        await db.query("drop view if exists ddl_v");
+        await db.query("drop table if exists ddl_t, ddl_far_t");
+        if (where === "another") await db.query("drop database if exists ddl_far with (force)");
+        await db.end();
+      }
+    });
+  }
+
+  // Read as the column was, text, each int below is a length of a gigabyte, past which the key was looked for: the worker died of it, and the server with it.
+  const retype = "alter table laid alter column v type int using -4";
+  const rows = "insert into laid (v, id) select -4, g from generate_series(11, 20) g";
+  for (const [how, write] of [
+    ["in the transaction that retypes a column", (db: Postgres) => db.transaction(async (tx) => void (await tx.query(retype), await tx.query(rows))).then(() => true)],
+    [
+      "once a column's retype lets go of the table, and read before it,",
+      async (db: Postgres, late: Awaited<ReturnType<typeof dropper>>, worker: number) => {
+        // The worker takes in nothing of the retype until the rows are there to read.
+        await stopWorker(db, worker);
+        let go: (() => Promise<void>) | undefined;
+        try {
+          go = await late.held(db, [retype]);
+          if (go) await db.query(rows);
+        } finally {
+          process.kill(worker, "SIGCONT");
+          if (go) await sleep(500);
+          await go?.();
+        }
+        return go !== undefined;
+      },
+    ],
+  ] as const) {
+    test(`rows written ${how} reach its query`, { timeout: 120_000 }, async () => {
+      const db = new Postgres(server.url, { max: 4 });
+      try {
+        const late = await dropper(server.url);
+        let done = false;
+        for (let i = 1; i <= 20 && !done; i++) {
+          await db.query("create table laid (v text not null, id int primary key, w text not null default 'w')");
+          await db.query("insert into laid (v, id) select g::text, g from generate_series(1, 10) g");
+          const live = await db.watch<{ id: number }>("select id from laid order by id", []);
+          // On the delta path, whose plan reads each row's key.
+          await db.query("update laid set w = 'x' where id = 1");
+          await live.sync();
+          const worker = await workerOf(db);
+          done = await write(db, late, worker);
+          if (done) {
+            await live.sync({ timeout: 8000 });
+            assert.deepEqual(live.data, Array.from({ length: 20 }, (_, n) => ({ id: n + 1 })));
+            assert.equal(await workerOf(db), worker, "the worker is the one that was there");
+          }
+          await live.close();
+          await db.query("drop table laid");
+        }
+        assert.ok(done, "a backend was stopped before its frame was in the ring");
+        await late.end();
+      } finally {
+        await db.end();
+      }
+    });
+  }
 
   test("not preloaded: a live query runs", async () => {
     server.restart({ shared_preload_libraries: "" });

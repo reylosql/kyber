@@ -1,5 +1,5 @@
 diff --git a/src/backend/access/heap/Makefile b/src/backend/access/heap/Makefile
-index 394534172f..d937e68a8d 100644
+index 3945341..d937e68 100644
 --- a/src/backend/access/heap/Makefile
 +++ b/src/backend/access/heap/Makefile
 @@ -19,6 +19,7 @@ OBJS = \
@@ -11,7 +11,7 @@ index 394534172f..d937e68a8d 100644
  	rewriteheap.o \
  	vacuumlazy.o \
 diff --git a/src/backend/access/heap/heapam.c b/src/backend/access/heap/heapam.c
-index 336c844e6f..ad10452278 100644
+index 336c844..ad10452 100644
 --- a/src/backend/access/heap/heapam.c
 +++ b/src/backend/access/heap/heapam.c
 @@ -46,6 +46,8 @@
@@ -89,7 +89,7 @@ index 336c844e6f..ad10452278 100644
  	 * No need to check for serializable conflicts here.  There is never a
  	 * need for a combo CID, either.  No need to extract replica identity, or
 diff --git a/src/backend/access/heap/heapam_xlog.c b/src/backend/access/heap/heapam_xlog.c
-index 0ce23dedfe..f00f8295a6 100644
+index 0ce23de..f00f829 100644
 --- a/src/backend/access/heap/heapam_xlog.c
 +++ b/src/backend/access/heap/heapam_xlog.c
 @@ -16,6 +16,7 @@
@@ -278,10 +278,10 @@ index 0ce23dedfe..f00f8295a6 100644
  		UnlockReleaseBuffer(nbuffer);
 diff --git a/src/backend/access/heap/kyber_ring.c b/src/backend/access/heap/kyber_ring.c
 new file mode 100644
-index 0000000000..1efee4f9b9
+index 0000000..0665bad
 --- /dev/null
 +++ b/src/backend/access/heap/kyber_ring.c
-@@ -0,0 +1,1417 @@
+@@ -0,0 +1,1543 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.c
@@ -317,6 +317,7 @@ index 0000000000..1efee4f9b9
 +#include "miscadmin.h"
 +#include "port/atomics.h"
 +#include "storage/condition_variable.h"
++#include "storage/ipc.h"
 +#include "storage/kyber_watch.h"
 +#include "storage/lwlock.h"
 +#include "storage/proc.h"
@@ -334,6 +335,7 @@ index 0000000000..1efee4f9b9
 +#define KYBER_RING_MAX_TUP_INLINE	16384	/* inline up to 16 KB tuples */
 +#define KYBER_RING_MAX_DBS			64
 +#define KYBER_RING_MAX_INVAL		1024	/* relations a frame names, past which it names every one */
++#define KYBER_RING_REDO_MAX_BYTES	KYBER_RING_SIZE	/* rows the startup process stages, all transactions together */
 +
 +/* The TOAST tables of the catalogs ANALYZE writes, whose OIDs are fixed and have no name in the headers. */
 +#define PG_STATISTIC_TOAST			2840
@@ -356,6 +358,8 @@ index 0000000000..1efee4f9b9
 +	pg_atomic_uint64 total_overflows;
 +
 +	Oid			db_list[KYBER_RING_MAX_DBS];
++	uint32		db_owners[KYBER_RING_MAX_DBS];	/* who wants each database's frames: KYBER_RING_OWNER_* */
++	int32		db_sessions[KYBER_RING_MAX_DBS];	/* how many sessions want them (KyberRingSessionWant) */
 +
 +	/* Lock-free bloom filters: by (dbOid, relOid) and (dbOid, relNumber) */
 +	pg_atomic_uint64 rel_bloom[KYBER_RING_BLOOM_WORDS];
@@ -434,6 +438,8 @@ index 0000000000..1efee4f9b9
 +
 +static MemoryContext redo_cxt = NULL;
 +static HTAB *redo_xacts = NULL;
++/* The row bytes staged in redo_xacts, every transaction's: past KYBER_RING_REDO_MAX_BYTES a change is staged as COARSE. */
++static Size redo_bytes = 0;
 +
 +/* -------------------------------------------------------------------------
 + * Bloom filter helpers
@@ -538,32 +544,101 @@ index 0000000000..1efee4f9b9
 +void
 +KyberRingSetEnabled(Oid dboid, bool enabled)
 +{
++	KyberRingSetEnabledBy(dboid, enabled ? KYBER_RING_OWNER_ANY : ~(uint32) 0, enabled);
++}
++
++/*
++ * Has the ring keep a database's frames for `owners` (KYBER_RING_OWNER_*), or no longer for them: a database is on while
++ * anyone still wants it, so that the database's worker ending leaves kyber-proxy's feed of it on, and the other way round.
++ * KYBER_RING_OWNER_SESSION counts the sessions that want it, each once (KyberRingSessionWant), so that one session's no
++ * longer wanting it leaves it on for the others.
++ */
++void
++KyberRingSetEnabledBy(Oid dboid, uint32 owners, bool enabled)
++{
 +	int			i;
++	int			slot = -1;
 +	int			free_slot = -1;
 +	int			count = 0;
 +
-+	if (KyberRing == NULL)
++	if (KyberRing == NULL || !OidIsValid(dboid))
 +		return;
 +	LWLockAcquire(&KyberRing->ring_lock, LW_EXCLUSIVE);
 +	for (i = 0; i < KYBER_RING_MAX_DBS; i++)
 +	{
 +		if (KyberRing->db_list[i] == dboid)
-+		{
-+			if (!enabled)
-+				KyberRing->db_list[i] = InvalidOid;
-+			else
-+				free_slot = i;	/* already present */
-+		}
++			slot = i;
 +		else if (KyberRing->db_list[i] == InvalidOid && free_slot < 0)
 +			free_slot = i;
 +	}
-+	if (enabled && free_slot >= 0)
-+		KyberRing->db_list[free_slot] = dboid;
++	if (enabled && slot < 0 && free_slot >= 0)
++	{
++		slot = free_slot;
++		KyberRing->db_list[slot] = dboid;
++		KyberRing->db_owners[slot] = 0;
++		KyberRing->db_sessions[slot] = 0;
++	}
++	if (slot >= 0)
++	{
++		if (owners == ~(uint32) 0 && !enabled)
++			KyberRing->db_sessions[slot] = 0;
++		else if (owners & KYBER_RING_OWNER_SESSION)
++			KyberRing->db_sessions[slot] = Max(KyberRing->db_sessions[slot] + (enabled ? 1 : -1), 0);
++		owners &= ~(uint32) KYBER_RING_OWNER_SESSION;
++		if (enabled)
++			KyberRing->db_owners[slot] |= owners;
++		else
++			KyberRing->db_owners[slot] &= ~owners;
++		if (KyberRing->db_owners[slot] == 0 && KyberRing->db_sessions[slot] == 0)
++			KyberRing->db_list[slot] = InvalidOid;
++	}
 +	for (i = 0; i < KYBER_RING_MAX_DBS; i++)
 +		if (KyberRing->db_list[i] != InvalidOid)
 +			count++;
 +	pg_atomic_write_u64(&KyberRing->enabled_dbs, (uint64) count);
 +	LWLockRelease(&KyberRing->ring_lock);
++}
++
++/* The database whose frames this session wants (KyberRingSessionWant), until it no longer does or it ends */
++static Oid	ring_session_db = InvalidOid;
++
++static void
++ring_session_exit(int code, Datum arg)
++{
++	if (!OidIsValid(ring_session_db))
++		return;
++	/* As ProcKill does: a FATAL error may have left a lock held. */
++	LWLockReleaseAll();
++	KyberRingSetEnabledBy(ring_session_db, KYBER_RING_OWNER_SESSION, false);
++	ring_session_db = InvalidOid;
++}
++
++/*
++ * Has the ring keep this session's database's frames while the session wants them and lasts, or no longer: each
++ * session's want is its own, so that none ends another's.
++ */
++void
++KyberRingSessionWant(bool want)
++{
++	static bool hooked = false;
++
++	if (want == OidIsValid(ring_session_db))
++		return;
++	if (want)
++	{
++		if (!hooked)
++		{
++			on_shmem_exit(ring_session_exit, (Datum) 0);
++			hooked = true;
++		}
++		ring_session_db = MyDatabaseId;
++		KyberRingSetEnabledBy(MyDatabaseId, KYBER_RING_OWNER_SESSION, true);
++	}
++	else
++	{
++		KyberRingSetEnabledBy(ring_session_db, KYBER_RING_OWNER_SESSION, false);
++		ring_session_db = InvalidOid;
++	}
 +}
 +
 +void
@@ -1422,21 +1497,39 @@ index 0000000000..1efee4f9b9
 +	else if (!OidIsValid(entry->dboid))
 +		entry->dboid = rlocator.dbOid;
 +
++	/*
++	 * Past a transaction's cap, or every transaction's (each subtransaction stages apart here, under its own xid), a
++	 * change is a COARSE marker, one per relation and transaction, as on the primary (stage_append): what the startup
++	 * process holds stays bounded however many rows a transaction writes.
++	 */
 +	if (entry->bytes + old_len + new_len > KYBER_RING_MAX_XACT_BYTES ||
++		redo_bytes + old_len + new_len > KYBER_RING_REDO_MAX_BYTES ||
 +		old_len > KYBER_RING_MAX_TUP_INLINE ||
 +		new_len > KYBER_RING_MAX_TUP_INLINE)
 +	{
++		int			i;
++
 +		op = KYBER_OP_COARSE;
 +		old_hdr = NULL;
 +		old_len = 0;
 +		new_hdr = NULL;
 +		new_len = 0;
 +		entry->overflow = true;
++		for (i = entry->len - 1; i >= 0; i--)
++		{
++			if (entry->changes[i].op == KYBER_OP_COARSE &&
++				entry->changes[i].relnumber == rlocator.relNumber &&
++				entry->changes[i].spcoid == rlocator.spcOid)
++			{
++				MemoryContextSwitchTo(oldcxt);
++				return;
++			}
++		}
 +	}
 +
 +	if (entry->len >= entry->cap)
 +	{
-+		int			newcap = entry->cap == 0 ? 16 : entry->cap * 2;
++		int			newcap = entry->cap == 0 ? 4 : entry->cap * 2;
 +
 +		if (entry->changes == NULL)
 +			entry->changes = (StagedChange *) palloc(sizeof(StagedChange) * newcap);
@@ -1460,12 +1553,14 @@ index 0000000000..1efee4f9b9
 +		sc->old_data = (char *) palloc(old_len);
 +		memcpy(sc->old_data, old_hdr, old_len);
 +		entry->bytes += old_len;
++		redo_bytes += old_len;
 +	}
 +	if (new_len > 0 && new_hdr != NULL)
 +	{
 +		sc->new_data = (char *) palloc(new_len);
 +		memcpy(sc->new_data, new_hdr, new_len);
 +		entry->bytes += new_len;
++		redo_bytes += new_len;
 +	}
 +	MemoryContextSwitchTo(oldcxt);
 +}
@@ -1503,6 +1598,7 @@ index 0000000000..1efee4f9b9
 +{
 +	int			i;
 +
++	redo_bytes -= Min(redo_bytes, entry->bytes);
 +	for (i = 0; i < entry->len; i++)
 +	{
 +		if (entry->changes[i].old_data)
@@ -1605,6 +1701,35 @@ index 0000000000..1efee4f9b9
 +	return KyberRing ? &KyberRing->ring_cv : NULL;
 +}
 +
++/*
++ * Whether the `len` bytes at `frame` are a frame as publish_frame writes one: its header's counts, and each change's
++ * lengths, add up to exactly its total_len. A reader's position is its caller's (kyber.ring_poll's), so what is found
++ * there may be the middle of a frame, a row's own bytes among them, and every reader parses a frame by these counts.
++ */
++static bool
++frame_valid(const char *frame, uint64 len)
++{
++	KyberRingTxnHeader hdr;
++	uint64		used;
++	uint64		i;
++
++	if (len < MAXALIGN(sizeof(KyberRingTxnHeader)) || len != MAXALIGN(len))
++		return false;
++	memcpy(&hdr, frame, sizeof(hdr));
++	used = MAXALIGN(sizeof(KyberRingTxnHeader)) + MAXALIGN((uint64) hdr.nhits * sizeof(uint64));
++	for (i = 0; used <= len && i < (uint64) hdr.nchanges + hdr.ncatalog; i++)
++	{
++		KyberRingChangeHeader ch;
++
++		if (used + MAXALIGN(sizeof(KyberRingChangeHeader)) > len)
++			return false;
++		memcpy(&ch, frame + used, sizeof(ch));
++		used += MAXALIGN(sizeof(KyberRingChangeHeader)) + MAXALIGN((uint64) ch.old_len) + MAXALIGN((uint64) ch.new_len);
++	}
++	used += MAXALIGN((uint64) hdr.ninval * sizeof(Oid));
++	return used == len;
++}
++
 +Size
 +KyberRingRead(uint64 *pos_inout, char *buf, Size buf_len, bool *overrun)
 +{
@@ -1648,14 +1773,15 @@ index 0000000000..1efee4f9b9
 +		if (magic != KYBER_RING_MAGIC ||
 +			KYBER_RING_SIZE - off < sizeof(KyberRingTxnHeader))
 +		{
-+			/* Should never happen; advance safely */
++			/* No frame starts here, which a position its caller chose (kyber.ring_poll's) may do: as after an overrun */
 +			*overrun = true;
 +			*pos_inout = wpos;
 +			LWLockRelease(&KyberRing->ring_lock);
 +			return copied;
 +		}
 +		memcpy(&hdr, KyberRing->data + off, sizeof(hdr));
-+		if (hdr.total_len == 0 || off + hdr.total_len > KYBER_RING_SIZE)
++		if (hdr.total_len == 0 || hdr.total_len > KYBER_RING_SIZE - off ||
++			!frame_valid(KyberRing->data + off, hdr.total_len))
 +		{
 +			*overrun = true;
 +			*pos_inout = wpos;
@@ -1700,7 +1826,7 @@ index 0000000000..1efee4f9b9
 +	stats->enabled_dbs = pg_atomic_read_u64(&KyberRing->enabled_dbs);
 +}
 diff --git a/src/backend/access/nbtree/nbtsearch.c b/src/backend/access/nbtree/nbtsearch.c
-index 4b294ce6ba..16a75b28e6 100644
+index 4b294ce..16a75b2 100644
 --- a/src/backend/access/nbtree/nbtsearch.c
 +++ b/src/backend/access/nbtree/nbtsearch.c
 @@ -20,6 +20,7 @@
@@ -1730,7 +1856,7 @@ index 4b294ce6ba..16a75b28e6 100644
  			PredicateLockRelation(rel, scan->xs_snapshot);
  			so->currPos.buf = _bt_get_endpoint(rel, 0,
 diff --git a/src/backend/access/transam/parallel.c b/src/backend/access/transam/parallel.c
-index 5e6d21969e..27ffe4b79f 100644
+index 5e6d219..f26a730 100644
 --- a/src/backend/access/transam/parallel.c
 +++ b/src/backend/access/transam/parallel.c
 @@ -35,6 +35,7 @@
@@ -1741,33 +1867,38 @@ index 5e6d21969e..27ffe4b79f 100644
  #include "storage/predicate.h"
  #include "storage/spin.h"
  #include "tcop/tcopprot.h"
-@@ -98,6 +99,7 @@ typedef struct FixedParallelState
+@@ -98,6 +99,9 @@ typedef struct FixedParallelState
  	TimestampTz xact_ts;
  	TimestampTz stmt_ts;
  	SerializableXactHandle serializable_xact_handle;
 +	uint64		kyber_watch_recording_id;
++	uint64		kyber_watch_recording_owner;
++	uint64		kyber_watch_recording_tag;
  
  	/* Mutex protects remaining fields. */
  	slock_t		mutex;
-@@ -355,6 +357,7 @@ InitializeParallelDSM(ParallelContext *pcxt)
+@@ -355,6 +359,9 @@ InitializeParallelDSM(ParallelContext *pcxt)
  	fps->xact_ts = GetCurrentTransactionStartTimestamp();
  	fps->stmt_ts = GetCurrentStatementStartTimestamp();
  	fps->serializable_xact_handle = ShareSerializableXact();
 +	fps->kyber_watch_recording_id = kyber_watch_recording_id;
++	fps->kyber_watch_recording_owner = kyber_watch_recording_owner;
++	fps->kyber_watch_recording_tag = kyber_watch_recording_tag;
  	SpinLockInit(&fps->mutex);
  	fps->last_xlog_end = 0;
  	shm_toc_insert(pcxt->toc, PARALLEL_KEY_FIXED, fps);
-@@ -1556,6 +1559,8 @@ ParallelWorkerMain(Datum main_arg)
+@@ -1556,6 +1563,9 @@ ParallelWorkerMain(Datum main_arg)
  
  	/* Attach to the leader's serializable transaction, if SERIALIZABLE. */
  	AttachSerializableXact(fps->serializable_xact_handle);
 +	if (fps->kyber_watch_recording_id != 0)
-+		KyberWatchSetParallelRecording(fps->kyber_watch_recording_id, fps->database_id);
++		KyberWatchSetParallelRecording(fps->kyber_watch_recording_id, fps->kyber_watch_recording_tag,
++									   fps->database_id, fps->kyber_watch_recording_owner);
  
  	/*
  	 * We've initialized all of our state now; nothing should change
 diff --git a/src/backend/access/transam/twophase.c b/src/backend/access/transam/twophase.c
-index 0531f89a8f..cb7607eec2 100644
+index 0531f89..cb7607e 100644
 --- a/src/backend/access/transam/twophase.c
 +++ b/src/backend/access/transam/twophase.c
 @@ -78,6 +78,7 @@
@@ -1806,7 +1937,7 @@ index 0531f89a8f..cb7607eec2 100644
  	AtEOXact_PgStat(isCommit, false);
  
 diff --git a/src/backend/access/transam/xact.c b/src/backend/access/transam/xact.c
-index 56f4320abf..5fc32d4d3d 100644
+index 56f4320..5fc32d4 100644
 --- a/src/backend/access/transam/xact.c
 +++ b/src/backend/access/transam/xact.c
 @@ -35,6 +35,7 @@
@@ -1886,7 +2017,7 @@ index 56f4320abf..5fc32d4d3d 100644
  	{
  		/* recover apply progress */
 diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
-index fe5982e160..f291df6b63 100644
+index fe5982e..f291df6 100644
 --- a/src/backend/commands/tablecmds.c
 +++ b/src/backend/commands/tablecmds.c
 @@ -94,6 +94,7 @@
@@ -1906,7 +2037,7 @@ index fe5982e160..f291df6b63 100644
  			/*
  			 * Need the full transaction-safe pushups.
 diff --git a/src/backend/storage/ipc/ipci.c b/src/backend/storage/ipc/ipci.c
-index 8d2b0f1193..3b8f886464 100644
+index 8d2b0f1..3b8f886 100644
 --- a/src/backend/storage/ipc/ipci.c
 +++ b/src/backend/storage/ipc/ipci.c
 @@ -44,6 +44,8 @@
@@ -1937,7 +2068,7 @@ index 8d2b0f1193..3b8f886464 100644
  	/*
  	 * Set up process table
 diff --git a/src/backend/storage/lmgr/Makefile b/src/backend/storage/lmgr/Makefile
-index 6cbaf23b85..65b4be4836 100644
+index 6cbaf23..65b4be4 100644
 --- a/src/backend/storage/lmgr/Makefile
 +++ b/src/backend/storage/lmgr/Makefile
 @@ -15,6 +15,7 @@ include $(top_builddir)/src/Makefile.global
@@ -1950,10 +2081,10 @@ index 6cbaf23b85..65b4be4836 100644
  	lwlock.o \
 diff --git a/src/backend/storage/lmgr/kyber_watch.c b/src/backend/storage/lmgr/kyber_watch.c
 new file mode 100644
-index 0000000000..54511beb4c
+index 0000000..c2170c6
 --- /dev/null
 +++ b/src/backend/storage/lmgr/kyber_watch.c
-@@ -0,0 +1,1540 @@
+@@ -0,0 +1,2016 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_watch.c
@@ -1980,6 +2111,7 @@ index 0000000000..54511beb4c
 +#include "common/hashfn.h"
 +#include "miscadmin.h"
 +#include "port/atomics.h"
++#include "storage/ipc.h"
 +#include "storage/kyber_watch.h"
 +#include "storage/lwlock.h"
 +#include "storage/shmem.h"
@@ -1991,7 +2123,7 @@ index 0000000000..54511beb4c
 +#define KYBER_WATCH_BUCKETS			65536	/* power of 2 */
 +#define KYBER_WATCH_BUCKET_MASK		(KYBER_WATCH_BUCKETS - 1)
 +#define KYBER_WATCH_MAX_ENTRIES		262144
-+#define KYBER_WATCH_MAX_QUERIES		32768
++#define KYBER_WATCH_MAX_QUERIES		65536
 +#define KYBER_WATCH_BLOOM_WORDS		64	/* 4096-bit bloom filter */
 +
 +/* Escalation thresholds per query to keep memory strictly O(1)-bounded */
@@ -2001,6 +2133,24 @@ index 0000000000..54511beb4c
 +
 +/* What KyberWatchAppendRecord may add to one query's WatchLocks between two of its KyberWatchCommitRecord */
 +#define KYBER_WATCH_MAX_APPENDED		4096
++
++/*
++ * One query's share of the shared table, which every database's queries share: past this many targets, a recording
++ * takes its tables with the most targets whole; and once the table is half full, it takes every table it read whole,
++ * as KyberWatchAppendRecord stops at half, so that no role's queries can fill the table for every other's.
++ */
++#define KYBER_WATCH_MAX_PER_QUERY		4096
++
++/*
++ * One role's share of the shared table: the queries that run as it hold half its slots and half its entries at most,
++ * at row level or table level, so that no role's queries leave none for every other's. A recording past its role's
++ * share takes its tables whole until it fits, and is refused where even that does not.
++ */
++#define KYBER_WATCH_ROLE_QUERIES		(KYBER_WATCH_MAX_QUERIES / 2)
++#define KYBER_WATCH_ROLE_ENTRIES		(KYBER_WATCH_MAX_ENTRIES / 2)
++
++/* Instances whose sessions may hold queries' WatchLocks (KyberWatchJoin), every database's together */
++#define KYBER_WATCH_MAX_INSTANCES		1024
 +
 +typedef struct KyberWatchEntry
 +{
@@ -2020,14 +2170,41 @@ index 0000000000..54511beb4c
 +{
 +	uint64		query_id;		/* 0 = free */
 +	Oid			dbOid;
++	Oid			roleid;			/* the role its last recording ran as, whose share it is in */
++	uint64		owner;			/* the instance (KyberWatchJoin) whose session made it */
++	uint64		tag;			/* the owner's own number for it, by which its sessions name it */
 +	int32		head_entry;		/* -1 = none */
 +	int32		nentries;
 +	int32		nappended;		/* of them, what KyberWatchAppendRecord added since the last KyberWatchCommitRecord */
 +	int32		next_in_qbucket;
++	int32		next_in_tbucket;	/* in tbuckets, by owner and tag */
 +} KyberWatchQuerySlot;
 +
-+#define KYBER_WATCH_QBUCKETS		32768
++#define KYBER_WATCH_QBUCKETS		65536
 +#define KYBER_WATCH_QBUCKET_MASK	(KYBER_WATCH_QBUCKETS - 1)
++
++/*
++ * An instance: a name its sessions give (KyberWatchJoin), in one database, as one role, whose queries' WatchLocks they
++ * share. Its number comes from its first session's caller, which hands out every query's id too, so that no two owners'
++ * ids meet. Its sessions name its queries by numbers of their own (tags), which name nothing of another owner's. It
++ * lasts while any of its sessions does.
++ */
++typedef struct KyberWatchInstance
++{
++	uint64		owner;			/* 0 = free */
++	Oid			dbOid;
++	Oid			roleid;
++	int			nsessions;
++	char		name[NAMEDATALEN];
++} KyberWatchInstance;
++
++/* What one role's queries hold, in the roles table */
++typedef struct KyberWatchRoleCount
++{
++	Oid			roleid;			/* hash key */
++	int32		nqueries;
++	int32		nentries;
++} KyberWatchRoleCount;
 +
 +typedef struct KyberWatchShmemData
 +{
@@ -2049,17 +2226,29 @@ index 0000000000..54511beb4c
 +	int32		free_entry_head;
 +	int32		free_query_head;
 +
-+	int32		buckets[KYBER_WATCH_BUCKETS];
-+	int32		qbuckets[KYBER_WATCH_QBUCKETS];
++	/* Keys tag_bucket, so that no owner can choose tags that all fall in one of tbuckets */
++	uint64		tag_seed;
 +
++	int32		buckets[KYBER_WATCH_BUCKETS];
++	int32		qbuckets[KYBER_WATCH_QBUCKETS];	/* slots by query id */
++	int32		tbuckets[KYBER_WATCH_QBUCKETS];	/* slots by owner and tag */
++
++	KyberWatchInstance instances[KYBER_WATCH_MAX_INSTANCES];	/* guarded by query_lock */
 +	KyberWatchQuerySlot queries[KYBER_WATCH_MAX_QUERIES];
 +	KyberWatchEntry entries[KYBER_WATCH_MAX_ENTRIES];
 +} KyberWatchShmemData;
 +
 +static KyberWatchShmemData *KyberWatch = NULL;
++static HTAB *KyberWatchRoles = NULL;	/* KyberWatchRoleCount by role, guarded by query_lock */
++
++/* The owner this backend acts for: its instance's number (KyberWatchJoin), or 0, which owns nothing, until it joins one */
++static uint64 watch_owner = 0;
++static int	watch_instance = -1;
 +
 +/* Backend-local recording state */
 +PGDLLIMPORT uint64 kyber_watch_recording_id = 0;
++PGDLLIMPORT uint64 kyber_watch_recording_owner = 0;
++PGDLLIMPORT uint64 kyber_watch_recording_tag = 0;
 +static Oid	kyber_watch_recording_db = InvalidOid;
 +static bool kyber_watch_is_parallel = false;
 +
@@ -2102,6 +2291,19 @@ index 0000000000..54511beb4c
 +static int	xact_hits_len = 0;
 +static int	xact_hits_cap = 0;
 +static uint64 *xact_hits_flat = NULL;
++
++/*
++ * Where each query's hit is in xact_hits, by its id: a write that reaches many queries notes each in O(1), not by a
++ * walk of every hit before it, which made each row of a table many queries watched cost their number squared. Made
++ * again from xact_hits when a subtransaction's abort moves them (NULL until then).
++ */
++typedef struct XactHitIndex
++{
++	uint64		query_id;
++	int			idx;
++} XactHitIndex;
++
++static HTAB *xact_hit_index = NULL;
 +static int	xact_hits_flat_cap = 0;
 +
 +/* -------------------------------------------------------------------------
@@ -2165,13 +2367,23 @@ index 0000000000..54511beb4c
 +Size
 +KyberWatchShmemSize(void)
 +{
-+	return MAXALIGN(sizeof(KyberWatchShmemData));
++	return add_size(MAXALIGN(sizeof(KyberWatchShmemData)),
++					hash_estimate_size(KYBER_WATCH_MAX_QUERIES, sizeof(KyberWatchRoleCount)));
 +}
 +
 +void
 +KyberWatchShmemInit(void)
 +{
 +	bool		found;
++	HASHCTL		ctl;
++
++	/* Every slot names one role, so the table never holds more roles than slots. */
++	memset(&ctl, 0, sizeof(ctl));
++	ctl.keysize = sizeof(Oid);
++	ctl.entrysize = sizeof(KyberWatchRoleCount);
++	KyberWatchRoles = ShmemInitHash("Kyber Watch Roles",
++									KYBER_WATCH_MAX_QUERIES, KYBER_WATCH_MAX_QUERIES,
++									&ctl, HASH_ELEM | HASH_BLOBS);
 +
 +	KyberWatch = (KyberWatchShmemData *)
 +		ShmemInitStruct("Kyber Watch Locks",
@@ -2203,7 +2415,12 @@ index 0000000000..54511beb4c
 +		for (i = 0; i < KYBER_WATCH_BUCKETS; i++)
 +			KyberWatch->buckets[i] = -1;
 +		for (i = 0; i < KYBER_WATCH_QBUCKETS; i++)
++		{
 +			KyberWatch->qbuckets[i] = -1;
++			KyberWatch->tbuckets[i] = -1;
++		}
++		if (!pg_strong_random(&KyberWatch->tag_seed, sizeof(KyberWatch->tag_seed)))
++			elog(FATAL, "could not generate a random seed for kyber's WatchLocks");
 +
 +		for (i = 0; i < KYBER_WATCH_MAX_ENTRIES; i++)
 +		{
@@ -2234,8 +2451,12 @@ index 0000000000..54511beb4c
 + * -------------------------------------------------------------------------
 + */
 +
++/*
++ * A query's slot, by its id, which one counter hands out to every owner on the server. Every caller acts for one
++ * database (a backend's own, or the database a written relation is in), and finds that database's queries alone.
++ */
 +static int32
-+find_query_slot(uint64 query_id, int32 *prev_out)
++find_query_slot(uint64 query_id, Oid dbOid, int32 *prev_out)
 +{
 +	uint32		qb = (uint32) (murmurhash64(query_id) & KYBER_WATCH_QBUCKET_MASK);
 +	int32		prev = -1;
@@ -2243,7 +2464,7 @@ index 0000000000..54511beb4c
 +
 +	while (idx >= 0)
 +	{
-+		if (KyberWatch->queries[idx].query_id == query_id)
++		if (KyberWatch->queries[idx].query_id == query_id && KyberWatch->queries[idx].dbOid == dbOid)
 +		{
 +			if (prev_out)
 +				*prev_out = prev;
@@ -2257,32 +2478,106 @@ index 0000000000..54511beb4c
 +	return -1;
 +}
 +
++static inline uint32
++tag_bucket(uint64 owner, uint64 tag)
++{
++	return (uint32) (murmurhash64(hash_combine64(murmurhash64(owner) ^ KyberWatch->tag_seed, tag)) &
++					 KYBER_WATCH_QBUCKET_MASK);
++}
++
++/* The slot of `owner`'s query its sessions number `tag`, in the database: -1 for none. */
 +static int32
-+alloc_query_slot(uint64 query_id, Oid dbOid)
++find_tagged_slot(uint64 owner, uint64 tag, Oid dbOid)
++{
++	int32		idx;
++
++	for (idx = KyberWatch->tbuckets[tag_bucket(owner, tag)]; idx >= 0;
++		 idx = KyberWatch->queries[idx].next_in_tbucket)
++	{
++		KyberWatchQuerySlot *slot = &KyberWatch->queries[idx];
++
++		if (slot->owner == owner && slot->tag == tag && slot->dbOid == dbOid)
++			return idx;
++	}
++	return -1;
++}
++
++/* What a role's queries hold, NULL for a role that holds none; `create` makes it. */
++static KyberWatchRoleCount *
++role_count(Oid roleid, bool create)
++{
++	KyberWatchRoleCount *rc;
++	bool		found;
++
++	rc = (KyberWatchRoleCount *) hash_search(KyberWatchRoles, &roleid, create ? HASH_ENTER_NULL : HASH_FIND, &found);
++	if (rc != NULL && !found)
++	{
++		rc->nqueries = 0;
++		rc->nentries = 0;
++	}
++	return rc;
++}
++
++/* Moves `nqueries` slots and `nentries` entries into (or, negative, out of) the role's count, which goes at none. */
++static void
++role_adjust(Oid roleid, int32 nqueries, int32 nentries)
++{
++	KyberWatchRoleCount *rc = role_count(roleid, nqueries > 0 || nentries > 0);
++
++	if (rc == NULL)
++		return;
++	rc->nqueries += nqueries;
++	rc->nentries += nentries;
++	Assert(rc->nqueries >= 0 && rc->nentries >= 0);
++	if (rc->nqueries <= 0 && rc->nentries <= 0)
++		(void) hash_search(KyberWatchRoles, &roleid, HASH_REMOVE, NULL);
++}
++
++/*
++ * A new slot for the query, owned by `owner`, which numbers it `tag`, and in `roleid`'s share: -1 where there is none,
++ * -2 where the role holds its share.
++ */
++static int32
++alloc_query_slot(uint64 query_id, Oid dbOid, uint64 owner, uint64 tag, Oid roleid)
 +{
 +	int32		idx = KyberWatch->free_query_head;
 +	uint32		qb;
++	uint32		tb;
++	KyberWatchRoleCount *rc = role_count(roleid, false);
 +
 +	if (idx < 0)
 +		return -1;
++	if (rc != NULL && rc->nqueries >= KYBER_WATCH_ROLE_QUERIES)
++		return -2;
 +	KyberWatch->free_query_head = KyberWatch->queries[idx].next_in_qbucket;
 +	qb = (uint32) (murmurhash64(query_id) & KYBER_WATCH_QBUCKET_MASK);
 +
 +	KyberWatch->queries[idx].query_id = query_id;
 +	KyberWatch->queries[idx].dbOid = dbOid;
++	KyberWatch->queries[idx].roleid = roleid;
++	KyberWatch->queries[idx].owner = owner;
++	KyberWatch->queries[idx].tag = tag;
++	role_adjust(roleid, 1, 0);
 +	KyberWatch->queries[idx].head_entry = -1;
 +	KyberWatch->queries[idx].nentries = 0;
 +	KyberWatch->queries[idx].nappended = 0;
 +	KyberWatch->queries[idx].next_in_qbucket = KyberWatch->qbuckets[qb];
 +	KyberWatch->qbuckets[qb] = idx;
++	tb = tag_bucket(owner, tag);
++	KyberWatch->queries[idx].next_in_tbucket = KyberWatch->tbuckets[tb];
++	KyberWatch->tbuckets[tb] = idx;
 +	pg_atomic_fetch_add_u64(&KyberWatch->active_queries, 1);
 +	return idx;
 +}
 +
++/*
++ * A WatchLock for the query in slot `qslot_idx`: the entry's index, -1 where the table has no room, or, `capped`, -2 where
++ * the query's role holds its share. Only a page split's copy is not capped, since dropping it would lose what the query read.
++ */
 +static int32
 +insert_entry_locked(int32 qslot_idx, Oid dbOid, Oid relOid,
 +					BlockNumber blkno, OffsetNumber offnum,
-+					uint64 query_id, uint64 version)
++					uint64 query_id, uint64 version, bool capped)
 +{
 +	int32		eidx;
 +	uint32		bucket;
@@ -2317,6 +2612,16 @@ index 0000000000..54511beb4c
 +		LWLockRelease(&KyberWatch->part_locks[part]);
 +		return -1;
 +	}
++	if (capped)
++	{
++		KyberWatchRoleCount *rc = role_count(KyberWatch->queries[qslot_idx].roleid, false);
++
++		if (rc != NULL && rc->nentries >= KYBER_WATCH_ROLE_ENTRIES)
++		{
++			LWLockRelease(&KyberWatch->part_locks[part]);
++			return -2;
++		}
++	}
 +	e = &KyberWatch->entries[eidx];
 +	KyberWatch->free_entry_head = e->next_in_bucket;
 +
@@ -2337,6 +2642,7 @@ index 0000000000..54511beb4c
 +	e->next_in_query = KyberWatch->queries[qslot_idx].head_entry;
 +	KyberWatch->queries[qslot_idx].head_entry = eidx;
 +	KyberWatch->queries[qslot_idx].nentries++;
++	role_adjust(KyberWatch->queries[qslot_idx].roleid, 0, 1);
 +
 +	pg_atomic_fetch_add_u64(&KyberWatch->active_entries, 1);
 +	watch_bloom_set(dbOid, relOid);
@@ -2420,6 +2726,64 @@ index 0000000000..54511beb4c
 +	}
 +}
 +
++/* Frees slot `qslot`, whose predecessor in its bucket is `prev` (-1: the head), and every WatchLock it holds. */
++static void
++free_query_slot_locked(int32 qslot, int32 prev)
++{
++	KyberWatchQuerySlot *slot = &KyberWatch->queries[qslot];
++	uint32		qb = (uint32) (murmurhash64(slot->query_id) & KYBER_WATCH_QBUCKET_MASK);
++	int32		head = slot->head_entry;
++	int32	   *link = &KyberWatch->tbuckets[tag_bucket(slot->owner, slot->tag)];
++
++	if (prev >= 0)
++		KyberWatch->queries[prev].next_in_qbucket = slot->next_in_qbucket;
++	else
++		KyberWatch->qbuckets[qb] = slot->next_in_qbucket;
++	while (*link >= 0 && *link != qslot)
++		link = &KyberWatch->queries[*link].next_in_tbucket;
++	Assert(*link == qslot);
++	if (*link == qslot)
++		*link = slot->next_in_tbucket;
++	slot->next_in_tbucket = -1;
++	role_adjust(slot->roleid, -1, -slot->nentries);
++	slot->query_id = 0;
++	slot->owner = 0;
++	slot->tag = 0;
++	slot->roleid = InvalidOid;
++	slot->head_entry = -1;
++	slot->nentries = 0;
++	slot->nappended = 0;
++	slot->next_in_qbucket = KyberWatch->free_query_head;
++	KyberWatch->free_query_head = qslot;
++	pg_atomic_fetch_sub_u64(&KyberWatch->active_queries, 1);
++	unlink_entry_list_locked(head);
++}
++
++/* Frees every slot of `owner` in the database. */
++static void
++clear_owner_locked(Oid dbOid, uint64 owner)
++{
++	int			qb;
++
++	for (qb = 0; qb < KYBER_WATCH_QBUCKETS; qb++)
++	{
++		int32		prev = -1;
++		int32		idx = KyberWatch->qbuckets[qb];
++
++		while (idx >= 0)
++		{
++			int32		next = KyberWatch->queries[idx].next_in_qbucket;
++
++			if (KyberWatch->queries[idx].dbOid == dbOid && KyberWatch->queries[idx].owner == owner)
++				free_query_slot_locked(idx, prev);
++			else
++				prev = idx;
++			idx = next;
++		}
++	}
++	pg_atomic_fetch_add_u64(&KyberWatch->generation, 1);
++}
++
 +/* -------------------------------------------------------------------------
 + * Recording API (executor side)
 + * -------------------------------------------------------------------------
@@ -2457,13 +2821,20 @@ index 0000000000..54511beb4c
 +							HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 +}
 +
++/*
++ * Records what a run reads, for the query `query_id` of this backend's owner (KyberWatchJoin), until its commit. The
++ * owner numbers the query `tag` (KyberWatchResolve), and a new query's id comes from the counter that numbers every
++ * owner's.
++ */
 +void
-+KyberWatchBeginRecord(uint64 query_id, Oid dbOid)
++KyberWatchBeginQuery(uint64 query_id, uint64 tag, Oid dbOid)
 +{
 +	ensure_rec_tables();
 +	kyber_watch_recording_db = dbOid;
 +	kyber_watch_is_parallel = false;
 +	kyber_watch_recording_id = query_id;
++	kyber_watch_recording_owner = watch_owner;
++	kyber_watch_recording_tag = tag;
 +}
 +
 +/* Drops what the recording took of one relation, whose changes its caller hears some other way. */
@@ -2488,17 +2859,21 @@ index 0000000000..54511beb4c
 +}
 +
 +void
-+KyberWatchSetParallelRecording(uint64 query_id, Oid dbOid)
++KyberWatchSetParallelRecording(uint64 query_id, uint64 tag, Oid dbOid, uint64 owner)
 +{
 +	kyber_watch_recording_db = dbOid;
 +	kyber_watch_is_parallel = (query_id != 0);
 +	kyber_watch_recording_id = query_id;
++	kyber_watch_recording_owner = owner;
++	kyber_watch_recording_tag = tag;
 +}
 +
 +void
 +KyberWatchAbortRecord(void)
 +{
 +	kyber_watch_recording_id = 0;
++	kyber_watch_recording_owner = 0;
++	kyber_watch_recording_tag = 0;
 +	kyber_watch_recording_db = InvalidOid;
 +	kyber_watch_is_parallel = false;
 +	if (rec_cxt != NULL)
@@ -2527,16 +2902,18 @@ index 0000000000..54511beb4c
 +{
 +	int32		qslot;
 +
-+	if (KyberWatch == NULL || kyber_watch_recording_id == 0)
++	if (KyberWatch == NULL || kyber_watch_recording_id == 0 || kyber_watch_recording_owner == 0)
 +		return;
 +	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
-+	qslot = find_query_slot(kyber_watch_recording_id, NULL);
++	qslot = find_query_slot(kyber_watch_recording_id, dbOid, NULL);
 +	if (qslot < 0)
-+		qslot = alloc_query_slot(kyber_watch_recording_id, dbOid);
-+	if (qslot >= 0)
++		qslot = Max(alloc_query_slot(kyber_watch_recording_id, dbOid, kyber_watch_recording_owner,
++									 kyber_watch_recording_tag, GetUserId()), -1);
++	/* The leader's owner's alone, as its commit will be */
++	if (qslot >= 0 && KyberWatch->queries[qslot].owner == kyber_watch_recording_owner)
 +		(void) insert_entry_locked(qslot, dbOid, relOid, blkno, offnum,
 +								   kyber_watch_recording_id,
-+								   pg_atomic_read_u64(&KyberWatch->generation));
++								   pg_atomic_read_u64(&KyberWatch->generation), true);
 +	LWLockRelease(&KyberWatch->query_lock);
 +}
 +
@@ -2696,9 +3073,50 @@ index 0000000000..54511beb4c
 +}
 +
 +/*
-+ * Installs what the recording took as the query's WatchLocks, in place of its last ones. Returns how many it installed,
-+ * or -1 where the shared table had no room for all of them (a query slot, or an entry): the query then hears only part
-+ * of what it read, and its caller must hear the rest some other way.
++ * Takes tables whole in the recording until it fits `budget` entries (its share, KYBER_WATCH_MAX_PER_QUERY, or what its
++ * role's share leaves), the tables with the most targets first, or every table it read once the shared table is half
++ * full. A table taken whole reaches the query by any write to it: more reruns, never fewer.
++ */
++static void
++escalate_recording(int64 budget)
++{
++	HASH_SEQ_STATUS status;
++	LocalRelCount *rc;
++	int64		total = 0;
++	bool		crowded = pg_atomic_read_u64(&KyberWatch->active_entries) >= KYBER_WATCH_MAX_ENTRIES / 2;
++
++	hash_seq_init(&status, rec_rels);
++	while ((rc = (LocalRelCount *) hash_seq_search(&status)) != NULL)
++	{
++		if (!rc->whole_rel && crowded)
++		{
++			rc->whole_rel = true;
++			pg_atomic_fetch_add_u64(&KyberWatch->total_escalations, 1);
++		}
++		total += rc->whole_rel ? 1 : 1 + rc->npages + rc->ntids;
++	}
++	while (total > budget)
++	{
++		LocalRelCount *most = NULL;
++
++		hash_seq_init(&status, rec_rels);
++		while ((rc = (LocalRelCount *) hash_seq_search(&status)) != NULL)
++			if (!rc->whole_rel && (most == NULL || rc->npages + rc->ntids > most->npages + most->ntids))
++				most = rc;
++		if (most == NULL)
++			break;
++		most->whole_rel = true;
++		total -= most->npages + most->ntids;
++		pg_atomic_fetch_add_u64(&KyberWatch->total_escalations, 1);
++	}
++}
++
++/*
++ * Installs what the recording took as the query's WatchLocks, in place of its last ones, for the backend's owner and
++ * in the share of the role it runs as. Returns how many it installed; KYBER_WATCH_FULL where the shared table had no
++ * room for all of them (a query slot, or an entry), or KYBER_WATCH_ROLE_FULL where the role's share had none: the query
++ * then hears only part of what it read, and its caller must hear the rest some other way; or KYBER_WATCH_NOT_OWNED,
++ * installing none, where the query is another owner's.
 + */
 +int
 +KyberWatchCommitRecord(uint64 query_id, Oid dbOid,
@@ -2708,13 +3126,22 @@ index 0000000000..54511beb4c
 +	int32		old_head = -1;
 +	int			inserted = 0;
 +	bool		full = false;
++	bool		role_full = false;
++	bool		not_owned = false;
++	int32		got;
 +	HASH_SEQ_STATUS status;
 +	LocalRelCount *rc;
 +	LocalTargetKey *tk;
 +	Oid		   *rels_arr = NULL;
 +	int			nrels = 0;
++	uint64		owner = kyber_watch_recording_owner;
++	uint64		tag = kyber_watch_recording_tag;
++	Oid			roleid = GetUserId();
++	int64		budget = KYBER_WATCH_MAX_PER_QUERY;
 +
 +	kyber_watch_recording_id = 0;
++	kyber_watch_recording_owner = 0;
++	kyber_watch_recording_tag = 0;
 +	kyber_watch_recording_db = InvalidOid;
 +	kyber_watch_is_parallel = false;
 +
@@ -2727,6 +3154,19 @@ index 0000000000..54511beb4c
 +		return 0;
 +	}
 +
++	/* What the role's share leaves it, beside what the query holds now, which these replace */
++	LWLockAcquire(&KyberWatch->query_lock, LW_SHARED);
++	{
++		KyberWatchRoleCount *count = role_count(roleid, false);
++
++		qslot = find_query_slot(query_id, dbOid, NULL);
++		if (count != NULL)
++			budget = Min(budget, (int64) KYBER_WATCH_ROLE_ENTRIES - count->nentries +
++						 (qslot >= 0 && KyberWatch->queries[qslot].roleid == roleid ? KyberWatch->queries[qslot].nentries : 0));
++	}
++	LWLockRelease(&KyberWatch->query_lock);
++	escalate_recording(budget);
++
 +	if (watched_rels_out && nwatched_rels_out)
 +	{
 +		int			max_rels = (int) hash_get_num_entries(rec_rels);
@@ -2737,16 +3177,34 @@ index 0000000000..54511beb4c
 +
 +	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
 +
-+	qslot = find_query_slot(query_id, NULL);
-+	if (qslot < 0)
-+		qslot = alloc_query_slot(query_id, dbOid);
++	qslot = find_query_slot(query_id, dbOid, NULL);
++	if (owner == 0 || (qslot >= 0 && KyberWatch->queries[qslot].owner != owner))
++	{
++		/* Another owner's query, or a backend of no instance's: its WatchLocks stay as they are. */
++		not_owned = true;
++		qslot = -1;
++	}
++	else if (qslot < 0)
++	{
++		qslot = alloc_query_slot(query_id, dbOid, owner, tag, roleid);
++		role_full = qslot == -2;
++	}
 +	else
 +	{
-+		/* Save old entries to remove AFTER installing new ones (zero gap) */
-+		old_head = KyberWatch->queries[qslot].head_entry;
-+		KyberWatch->queries[qslot].head_entry = -1;
-+		KyberWatch->queries[qslot].nentries = 0;
-+		KyberWatch->queries[qslot].nappended = 0;
++		KyberWatchQuerySlot *slot = &KyberWatch->queries[qslot];
++
++		/* Save old entries to remove AFTER installing new ones (zero gap); they leave the role's count now. */
++		old_head = slot->head_entry;
++		role_adjust(slot->roleid, 0, -slot->nentries);
++		if (slot->roleid != roleid)
++		{
++			role_adjust(slot->roleid, -1, 0);
++			slot->roleid = roleid;
++			role_adjust(roleid, 1, 0);
++		}
++		slot->head_entry = -1;
++		slot->nentries = 0;
++		slot->nappended = 0;
 +	}
 +
 +	if (qslot >= 0)
@@ -2761,12 +3219,16 @@ index 0000000000..54511beb4c
 +				rels_arr[nrels++] = rc->relOid;
 +			if (rc->whole_rel)
 +			{
-+				if (insert_entry_locked(qslot, dbOid, rc->relOid,
-+										InvalidBlockNumber, InvalidOffsetNumber,
-+										query_id, ver) >= 0)
++				got = insert_entry_locked(qslot, dbOid, rc->relOid,
++										  InvalidBlockNumber, InvalidOffsetNumber,
++										  query_id, ver, true);
++				if (got >= 0)
 +					inserted++;
 +				else
++				{
 +					full = true;
++					role_full |= got == -2;
++				}
 +			}
 +		}
 +
@@ -2790,19 +3252,23 @@ index 0000000000..54511beb4c
 +				if (p != NULL && p->whole_page)
 +					continue;
 +			}
-+			if (insert_entry_locked(qslot, dbOid, tk->relOid,
-+									tk->blkno, tk->offnum,
-+									query_id, ver) >= 0)
++			got = insert_entry_locked(qslot, dbOid, tk->relOid,
++									  tk->blkno, tk->offnum,
++									  query_id, ver, true);
++			if (got >= 0)
 +				inserted++;
 +			else
++			{
 +				full = true;
++				role_full |= got == -2;
++			}
 +		}
 +
 +		/* Now safely unlink the previous watch entries for this query */
 +		if (old_head >= 0)
 +			unlink_entry_list_locked(old_head);
 +	}
-+	else
++	else if (!not_owned)
 +		full = true;
 +
 +	LWLockRelease(&KyberWatch->query_lock);
@@ -2816,7 +3282,11 @@ index 0000000000..54511beb4c
 +		*watched_rels_out = rels_arr;
 +	if (nwatched_rels_out)
 +		*nwatched_rels_out = nrels;
-+	return full ? -1 : inserted;
++	if (not_owned)
++		return KYBER_WATCH_NOT_OWNED;
++	if (role_full)
++		return KYBER_WATCH_ROLE_FULL;
++	return full ? KYBER_WATCH_FULL : inserted;
 +}
 +
 +/*
@@ -2840,8 +3310,12 @@ index 0000000000..54511beb4c
 +	LocalTargetKey *tk;
 +	Oid		   *rels_arr = NULL;
 +	int			nrels = 0;
++	uint64		owner = kyber_watch_recording_owner;
++	uint64		tag = kyber_watch_recording_tag;
 +
 +	kyber_watch_recording_id = 0;
++	kyber_watch_recording_owner = 0;
++	kyber_watch_recording_tag = 0;
 +	kyber_watch_recording_db = InvalidOid;
 +	kyber_watch_is_parallel = false;
 +
@@ -2862,9 +3336,11 @@ index 0000000000..54511beb4c
 +
 +	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
 +
-+	qslot = find_query_slot(query_id, NULL);
-+	if (qslot < 0)
-+		qslot = alloc_query_slot(query_id, dbOid);
++	qslot = find_query_slot(query_id, dbOid, NULL);
++	if (owner == 0 || (qslot >= 0 && KyberWatch->queries[qslot].owner != owner))
++		qslot = -1;
++	else if (qslot < 0)
++		qslot = Max(alloc_query_slot(query_id, dbOid, owner, tag, GetUserId()), -1);
 +
 +	if (qslot >= 0)
 +	{
@@ -2877,7 +3353,7 @@ index 0000000000..54511beb4c
 +				break; \
 +			if (slot->nappended >= KYBER_WATCH_MAX_APPENDED || \
 +				pg_atomic_read_u64(&KyberWatch->active_entries) >= KYBER_WATCH_MAX_ENTRIES / 2 || \
-+				insert_entry_locked(qslot, dbOid, (rel), (blk), (off), query_id, ver) < 0) \
++				insert_entry_locked(qslot, dbOid, (rel), (blk), (off), query_id, ver, true) < 0) \
 +				full = true; \
 +			else \
 +			{ \
@@ -2932,86 +3408,190 @@ index 0000000000..54511beb4c
 +		*watched_rels_out = rels_arr;
 +	if (nwatched_rels_out)
 +		*nwatched_rels_out = nrels;
-+	return full ? -1 : added;
++	return full ? KYBER_WATCH_FULL : added;
 +}
 +
++/* Unregisters the query the backend's owner numbers `tag`, in the backend's database. */
 +void
-+KyberWatchUnregister(uint64 query_id)
++KyberWatchUnregister(uint64 tag)
 +{
-+	int32		prev = -1;
 +	int32		qslot;
++	bool		freed = false;
 +
-+	if (KyberWatch == NULL || query_id == 0)
++	if (KyberWatch == NULL || watch_owner == 0)
 +		return;
 +
 +	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
-+	qslot = find_query_slot(query_id, &prev);
-+	if (qslot >= 0)
++	/* Every slot of it: two sessions of one instance that ran a new query at once each made one. */
++	while ((qslot = find_tagged_slot(watch_owner, tag, MyDatabaseId)) >= 0)
 +	{
-+		uint32		qb = (uint32) (murmurhash64(query_id) & KYBER_WATCH_QBUCKET_MASK);
-+		int32		head = KyberWatch->queries[qslot].head_entry;
++		int32		prev = -1;
 +
-+		if (prev >= 0)
-+			KyberWatch->queries[prev].next_in_qbucket = KyberWatch->queries[qslot].next_in_qbucket;
-+		else
-+			KyberWatch->qbuckets[qb] = KyberWatch->queries[qslot].next_in_qbucket;
-+
-+		KyberWatch->queries[qslot].query_id = 0;
-+		KyberWatch->queries[qslot].head_entry = -1;
-+		KyberWatch->queries[qslot].nentries = 0;
-+		KyberWatch->queries[qslot].next_in_qbucket = KyberWatch->free_query_head;
-+		KyberWatch->free_query_head = qslot;
-+
-+		pg_atomic_fetch_sub_u64(&KyberWatch->active_queries, 1);
-+		unlink_entry_list_locked(head);
-+		pg_atomic_fetch_add_u64(&KyberWatch->generation, 1);
++		(void) find_query_slot(KyberWatch->queries[qslot].query_id, MyDatabaseId, &prev);
++		free_query_slot_locked(qslot, prev);
++		freed = true;
 +	}
++	if (freed)
++		pg_atomic_fetch_add_u64(&KyberWatch->generation, 1);
 +	LWLockRelease(&KyberWatch->query_lock);
 +}
 +
++/* Unregisters every query of the database, whoever's. */
 +void
 +KyberWatchClearDatabase(Oid dbOid)
 +{
-+	int			qb;
++	int			i;
 +
 +	if (KyberWatch == NULL)
 +		return;
-+
 +	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
-+	for (qb = 0; qb < KYBER_WATCH_QBUCKETS; qb++)
++	for (i = 0; i < KYBER_WATCH_MAX_INSTANCES; i++)
++		if (KyberWatch->instances[i].owner != 0 && KyberWatch->instances[i].dbOid == dbOid)
++			clear_owner_locked(dbOid, KyberWatch->instances[i].owner);
++	LWLockRelease(&KyberWatch->query_lock);
++}
++
++/* Unregisters the database's queries of the backend's instance. */
++void
++KyberWatchClearOwn(Oid dbOid)
++{
++	if (KyberWatch == NULL || watch_owner == 0)
++		return;
++	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
++	clear_owner_locked(dbOid, watch_owner);
++	LWLockRelease(&KyberWatch->query_lock);
++}
++
++/* -------------------------------------------------------------------------
++ * Owners
++ * -------------------------------------------------------------------------
++ */
++
++/* A backend's end leaves its instance, whose last session's takes its queries' WatchLocks away. */
++static void
++watch_leave(int code, Datum arg)
++{
++	KyberWatchInstance *inst;
++
++	if (KyberWatch == NULL || watch_instance < 0)
++		return;
++	/* As ProcKill does: a FATAL error may have left a lock held. */
++	LWLockReleaseAll();
++	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
++	inst = &KyberWatch->instances[watch_instance];
++	if (inst->owner == watch_owner && --inst->nsessions <= 0)
 +	{
-+		int32		prev = -1;
-+		int32		idx = KyberWatch->qbuckets[qb];
++		clear_owner_locked(inst->dbOid, inst->owner);
++		memset(inst, 0, sizeof(*inst));
++	}
++	LWLockRelease(&KyberWatch->query_lock);
++	watch_instance = -1;
++	watch_owner = 0;
++}
 +
-+		while (idx >= 0)
++/*
++ * Joins the backend to the instance `name` of its database and role, made with the number `fresh` if it has no session
++ * yet, and returns the instance's number: the owner of every query the backend records, unregisters or clears from
++ * now on, and of no other's. An empty name makes an instance no other backend joins, as a database's worker does. 0
++ * where the table of instances is full. A backend joins one instance, for its life.
++ */
++uint64
++KyberWatchJoin(const char *name, uint64 fresh)
++{
++	int			i;
++	int			free_idx = -1;
++	int			found_idx = -1;
++	Oid			roleid = GetUserId();
++
++	Assert(fresh != 0);
++	if (KyberWatch == NULL || watch_owner != 0)
++		return watch_owner;
++	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
++	for (i = 0; i < KYBER_WATCH_MAX_INSTANCES; i++)
++	{
++		KyberWatchInstance *inst = &KyberWatch->instances[i];
++
++		if (inst->owner == 0)
 +		{
-+			int32		next = KyberWatch->queries[idx].next_in_qbucket;
-+
-+			if (KyberWatch->queries[idx].dbOid == dbOid)
-+			{
-+				int32		head = KyberWatch->queries[idx].head_entry;
-+
-+				if (prev >= 0)
-+					KyberWatch->queries[prev].next_in_qbucket = next;
-+				else
-+					KyberWatch->qbuckets[qb] = next;
-+
-+				KyberWatch->queries[idx].query_id = 0;
-+				KyberWatch->queries[idx].head_entry = -1;
-+				KyberWatch->queries[idx].nentries = 0;
-+				KyberWatch->queries[idx].next_in_qbucket = KyberWatch->free_query_head;
-+				KyberWatch->free_query_head = idx;
-+
-+				pg_atomic_fetch_sub_u64(&KyberWatch->active_queries, 1);
-+				unlink_entry_list_locked(head);
-+			}
-+			else
-+				prev = idx;
-+			idx = next;
++			if (free_idx < 0)
++				free_idx = i;
++		}
++		else if (name[0] != '\0' && inst->dbOid == MyDatabaseId && inst->roleid == roleid &&
++				 strncmp(inst->name, name, NAMEDATALEN) == 0)
++		{
++			found_idx = i;
++			break;
 +		}
 +	}
-+	pg_atomic_fetch_add_u64(&KyberWatch->generation, 1);
++	if (found_idx < 0 && free_idx >= 0)
++	{
++		KyberWatchInstance *inst = &KyberWatch->instances[free_idx];
++
++		inst->owner = fresh;
++		inst->dbOid = MyDatabaseId;
++		inst->roleid = roleid;
++		inst->nsessions = 0;
++		strlcpy(inst->name, name, NAMEDATALEN);
++		found_idx = free_idx;
++	}
++	if (found_idx >= 0)
++	{
++		KyberWatch->instances[found_idx].nsessions++;
++		watch_instance = found_idx;
++		watch_owner = KyberWatch->instances[found_idx].owner;
++	}
 +	LWLockRelease(&KyberWatch->query_lock);
++	if (watch_owner != 0)
++		on_shmem_exit(watch_leave, (Datum) 0);
++	return watch_owner;
++}
++
++/* The owner this backend acts for: 0 for a database's worker, or a session that joined no instance. */
++uint64
++KyberWatchOwner(void)
++{
++	return watch_owner;
++}
++
++/* The id of the query the backend's owner numbers `tag`, in its database: 0 where it holds no WatchLocks. */
++uint64
++KyberWatchResolve(uint64 tag)
++{
++	int32		qslot;
++	uint64		id = 0;
++
++	if (KyberWatch == NULL || watch_owner == 0)
++		return 0;
++	LWLockAcquire(&KyberWatch->query_lock, LW_SHARED);
++	qslot = find_tagged_slot(watch_owner, tag, MyDatabaseId);
++	if (qslot >= 0)
++		id = KyberWatch->queries[qslot].query_id;
++	LWLockRelease(&KyberWatch->query_lock);
++	return id;
++}
++
++/*
++ * Keeps, in place and in order, the ids of `query_ids` that are the backend's owner's queries in its database, each
++ * replaced by the owner's number for it (its tag), and drops the rest: how many it kept.
++ */
++int
++KyberWatchOwnTags(uint64 *query_ids, int n)
++{
++	int			kept = 0;
++	int			i;
++
++	if (KyberWatch == NULL || n <= 0 || watch_owner == 0)
++		return 0;
++	LWLockAcquire(&KyberWatch->query_lock, LW_SHARED);
++	for (i = 0; i < n; i++)
++	{
++		int32		qslot = find_query_slot(query_ids[i], MyDatabaseId, NULL);
++
++		if (qslot >= 0 && KyberWatch->queries[qslot].owner == watch_owner)
++			query_ids[kept++] = KyberWatch->queries[qslot].tag;
++	}
++	LWLockRelease(&KyberWatch->query_lock);
++	return kept;
 +}
 +
 +/* -------------------------------------------------------------------------
@@ -3020,20 +3600,42 @@ index 0000000000..54511beb4c
 + */
 +
 +static void
++xact_hit_index_reset(void)
++{
++	if (xact_hit_index != NULL)
++		hash_destroy(xact_hit_index);
++	xact_hit_index = NULL;
++}
++
++static void
 +note_xact_hit(uint64 query_id)
 +{
 +	SubTransactionId subxid = GetCurrentSubTransactionId();
++	XactHitIndex *ix;
++	bool		found;
 +	int			i;
 +
-+	for (i = xact_hits_len - 1; i >= 0; i--)
++	if (xact_hit_index == NULL)
 +	{
-+		if (xact_hits[i].query_id == query_id)
++		HASHCTL		ctl;
++
++		memset(&ctl, 0, sizeof(ctl));
++		ctl.keysize = sizeof(uint64);
++		ctl.entrysize = sizeof(XactHitIndex);
++		ctl.hcxt = TopMemoryContext;
++		xact_hit_index = hash_create("kyber xact hits", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
++		for (i = 0; i < xact_hits_len; i++)
 +		{
++			ix = (XactHitIndex *) hash_search(xact_hit_index, &xact_hits[i].query_id, HASH_ENTER, &found);
 +			/* Keep the outer-most subxid so subxact abort won't drop an outer hit */
-+			if (xact_hits[i].subxid <= subxid)
-+				return;
++			if (!found || xact_hits[i].subxid < xact_hits[ix->idx].subxid)
++				ix->idx = i;
 +		}
 +	}
++	ix = (XactHitIndex *) hash_search(xact_hit_index, &query_id, HASH_FIND, NULL);
++	/* Keep the outer-most subxid so subxact abort won't drop an outer hit */
++	if (ix != NULL && xact_hits[ix->idx].subxid <= subxid)
++		return;
 +	if (xact_hits_len >= xact_hits_cap)
 +	{
 +		int			newcap = xact_hits_cap == 0 ? 64 : xact_hits_cap * 2;
@@ -3047,6 +3649,8 @@ index 0000000000..54511beb4c
 +	}
 +	xact_hits[xact_hits_len].query_id = query_id;
 +	xact_hits[xact_hits_len].subxid = subxid;
++	ix = (XactHitIndex *) hash_search(xact_hit_index, &query_id, HASH_ENTER, &found);
++	ix->idx = xact_hits_len;
 +	xact_hits_len++;
 +}
 +
@@ -3371,13 +3975,13 @@ index 0000000000..54511beb4c
 +	LWLockAcquire(&KyberWatch->query_lock, LW_EXCLUSIVE);
 +	for (i = 0; i < nq; i++)
 +	{
-+		int32		qslot = find_query_slot(qids[i], NULL);
++		int32		qslot = find_query_slot(qids[i], dbOid, NULL);
 +
 +		if (qslot >= 0)
 +			(void) insert_entry_locked(qslot, dbOid, relOid,
 +									   newblkno, InvalidOffsetNumber,
 +									   qids[i],
-+									   pg_atomic_read_u64(&KyberWatch->generation));
++									   pg_atomic_read_u64(&KyberWatch->generation), false);
 +	}
 +	pg_atomic_fetch_add_u64(&KyberWatch->total_splits, (uint64) nq);
 +	LWLockRelease(&KyberWatch->query_lock);
@@ -3423,6 +4027,7 @@ index 0000000000..54511beb4c
 +		xact_hits_flat[i] = xact_hits[i].query_id;
 +	*nhits = xact_hits_len;
 +	xact_hits_len = 0;
++	xact_hit_index_reset();
 +	return xact_hits_flat;
 +}
 +
@@ -3430,6 +4035,7 @@ index 0000000000..54511beb4c
 +KyberWatchAtAbort(void)
 +{
 +	xact_hits_len = 0;
++	xact_hit_index_reset();
 +}
 +
 +void
@@ -3456,6 +4062,7 @@ index 0000000000..54511beb4c
 +			xact_hits[w++] = xact_hits[i];
 +	}
 +	xact_hits_len = w;
++	xact_hit_index_reset();
 +}
 +
 +/* -------------------------------------------------------------------------
@@ -3488,14 +4095,14 @@ index 0000000000..54511beb4c
 +	if (KyberWatch == NULL || query_id == 0)
 +		return 0;
 +	LWLockAcquire(&KyberWatch->query_lock, LW_SHARED);
-+	qslot = find_query_slot(query_id, NULL);
++	qslot = find_query_slot(query_id, MyDatabaseId, NULL);
 +	if (qslot >= 0)
 +		n = KyberWatch->queries[qslot].nentries;
 +	LWLockRelease(&KyberWatch->query_lock);
 +	return n;
 +}
 diff --git a/src/backend/storage/lmgr/predicate.c b/src/backend/storage/lmgr/predicate.c
-index d82114ffca..96c4691715 100644
+index d82114f..96c4691 100644
 --- a/src/backend/storage/lmgr/predicate.c
 +++ b/src/backend/storage/lmgr/predicate.c
 @@ -207,6 +207,7 @@
@@ -3577,7 +4184,7 @@ index d82114ffca..96c4691715 100644
  	 * Bail out quickly if there are no serializable transactions running.
  	 * It's safe to check this without taking locks because the caller is
 diff --git a/src/backend/utils/cache/inval.c b/src/backend/utils/cache/inval.c
-index 30048e153e..f74fff7b79 100644
+index 30048e1..f74fff7 100644
 --- a/src/backend/utils/cache/inval.c
 +++ b/src/backend/utils/cache/inval.c
 @@ -115,6 +115,7 @@
@@ -3614,10 +4221,10 @@ index 30048e153e..f74fff7b79 100644
  
 diff --git a/src/include/access/kyber_ring.h b/src/include/access/kyber_ring.h
 new file mode 100644
-index 0000000000..fde0635d98
+index 0000000..30020bd
 --- /dev/null
 +++ b/src/include/access/kyber_ring.h
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,164 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_ring.h
@@ -3718,8 +4325,17 @@ index 0000000000..fde0635d98
 +extern Size KyberRingShmemSize(void);
 +extern void KyberRingShmemInit(void);
 +
++/* Who has the ring keep a database's frames (KyberRingSetEnabledBy): its worker, kyber-proxy's sessions, or a caller of KyberRingSetEnabled. */
++#define KYBER_RING_OWNERS			1
++#define KYBER_RING_OWNER_WORKER		0x0001
++#define KYBER_RING_OWNER_SESSION	0x0002
++#define KYBER_RING_OWNER_ANY		0x8000
++
 +/* Activation & watched-relation registration */
 +extern void KyberRingSetEnabled(Oid dboid, bool enabled);
++extern void KyberRingSetEnabledBy(Oid dboid, uint32 owners, bool enabled);
++#define KYBER_RING_SESSIONS			1	/* KyberRingSessionWant */
++extern void KyberRingSessionWant(bool want);
 +extern void KyberRingWatchRel(Oid dboid, Oid relid, RelFileNumber relnumber);
 +extern bool KyberRingIsEnabled(void);
 +
@@ -3775,10 +4391,10 @@ index 0000000000..fde0635d98
 +#endif							/* KYBER_RING_H */
 diff --git a/src/include/storage/kyber_watch.h b/src/include/storage/kyber_watch.h
 new file mode 100644
-index 0000000000..247d2fcb28
+index 0000000..4f0817b
 --- /dev/null
 +++ b/src/include/storage/kyber_watch.h
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,108 @@
 +/*-------------------------------------------------------------------------
 + *
 + * kyber_watch.h
@@ -3801,6 +4417,13 @@ index 0000000000..247d2fcb28
 +
 +#define KYBER_CORE_HOOKS 1
 +#define KYBER_WATCH_APPEND 1		/* KyberWatchAppendRecord, KyberWatchRecordForget */
++#define KYBER_WATCH_OWNERS 1		/* a query's slot is its database's */
++#define KYBER_WATCH_REGISTRANTS 1	/* KyberWatchJoin: each query's owner, its tag and role, and each role's share */
++
++/* What KyberWatchCommitRecord and KyberWatchAppendRecord return below 0 */
++#define KYBER_WATCH_FULL		(-1)	/* not all of them found room in the shared table: a slot, or an entry */
++#define KYBER_WATCH_NOT_OWNED	(-2)	/* the query is another owner's: another instance's, or the worker's */
++#define KYBER_WATCH_ROLE_FULL	(-3)	/* not all of them found room in the share of the role it runs as */
 +
 +/* Statistics snapshot for kyber_watch_stats() */
 +typedef struct KyberWatchStatsData
@@ -3821,6 +4444,8 @@ index 0000000000..247d2fcb28
 +
 +/* Fast inline-able state checks */
 +extern PGDLLIMPORT uint64 kyber_watch_recording_id;
++extern PGDLLIMPORT uint64 kyber_watch_recording_owner;
++extern PGDLLIMPORT uint64 kyber_watch_recording_tag;
 +extern bool KyberWatchActive(void);
 +
 +static inline bool
@@ -3829,16 +4454,29 @@ index 0000000000..247d2fcb28
 +	return kyber_watch_recording_id != 0;
 +}
 +
-+/* Recording lifecycle (called by live query executor) */
-+extern void KyberWatchBeginRecord(uint64 query_id, Oid dbOid);
++/* Recording, from a live query's executor. A function here whose arguments or meaning change takes a new name, so that an extension built for an older patch fails to load. */
++extern void KyberWatchBeginQuery(uint64 query_id, uint64 tag, Oid dbOid);
 +extern int	KyberWatchCommitRecord(uint64 query_id, Oid dbOid,
 +								   Oid **watched_rels_out, int *nwatched_rels_out);
 +extern int	KyberWatchAppendRecord(uint64 query_id, Oid dbOid,
 +								   Oid **watched_rels_out, int *nwatched_rels_out);
 +extern void KyberWatchRecordForget(Oid relOid);
 +extern void KyberWatchAbortRecord(void);
-+extern void KyberWatchUnregister(uint64 query_id);
++extern void KyberWatchUnregister(uint64 tag);
 +extern void KyberWatchClearDatabase(Oid dbOid);
++extern void KyberWatchClearOwn(Oid dbOid);
++
++/*
++ * Owners. A query's WatchLocks are the instance's whose session recorded them (KyberWatchJoin): a database's worker
++ * joins one of its own, and kyber-proxy's sessions one per proxy, which they share and whose last session's end takes
++ * them away. A backend acts for its own instance's queries alone, and one that joined none for none. An instance
++ * numbers its queries itself (their tags), and the hits it reads name them by those numbers (KyberWatchOwnTags); their
++ * ids, which the ring's frames carry, come from one counter for every owner on the server.
++ */
++extern uint64 KyberWatchJoin(const char *name, uint64 fresh);
++extern uint64 KyberWatchOwner(void);
++extern uint64 KyberWatchResolve(uint64 tag);
++extern int	KyberWatchOwnTags(uint64 *query_ids, int n);
 +
 +/* Hooks called from predicate.c */
 +extern void KyberWatchRecordRelation(Relation relation);
@@ -3851,7 +4489,7 @@ index 0000000000..247d2fcb28
 +extern void KyberWatchCheckTable(Relation relation);
 +
 +/* Parallel worker propagation */
-+extern void KyberWatchSetParallelRecording(uint64 query_id, Oid dbOid);
++extern void KyberWatchSetParallelRecording(uint64 query_id, uint64 tag, Oid dbOid, uint64 owner);
 +
 +/* Transaction hit-set harvesting (called from kyber_ring.c at commit/abort) */
 +extern const uint64 *KyberWatchTakeXactHits(int *nhits);

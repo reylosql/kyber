@@ -126,7 +126,10 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await sql.query("update t set v = 1 where id = 1");
     await live.sync();
     assert.deepEqual(live.data, [{ v: 1 }]);
-    assert.equal((await slot(name))?.active, true);
+    assert.ok(await slot(name), "the database has its slot");
+    // Let go of between decodes, and still never idle to Postgres: idle_replication_slot_timeout counts only a slot with an inactive_since.
+    if (version >= 17)
+      assert.deepEqual(await admin.query(`select inactive_since from pg_replication_slots where database = '${name}'`), [{ inactive_since: null }]);
     await live.close();
     await sql.end();
     await admin.query(`drop database ${name}`);
@@ -249,7 +252,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
-  test("past max_slot_wal_keep_size, Postgres ends the worker: a new one makes a new slot, and every live query reads again", { timeout: 120_000 }, async () => {
+  test("past max_slot_wal_keep_size, Postgres drops the slot without waiting on a rerun (on 16, by ending the worker): a new worker makes a new slot, and every live query reads again", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();
     await sql.query("create table filler (pad text)");
     await admin.query("alter system set max_slot_wal_keep_size = '16MB'");
@@ -278,18 +281,35 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await reader.next();
     const pid = (await workerPid(name))!;
     await sql.query("update t set v = 1 where id = 10");
-    await until("the rerun waits on the lock", 5000, async () => (await admin.query(`select 1 from pg_stat_activity where pid = ${pid} and wait_event_type = 'Lock'`)).length > 0);
-    for (let i = 0; i < 5; i++) {
-      await sql.query("insert into filler select repeat('x', 100) from generate_series(1, 200000)");
-      await admin.query("select pg_switch_wal()");
-      await admin.query("checkpoint");
-      if ((await workerPid(name)) !== pid) break;
+    try {
+      await until("the rerun waits on the lock", 5000, async () => (await admin.query(`select 1 from pg_stat_activity where pid = ${pid} and wait_event_type = 'Lock'`)).length > 0);
+      // On 16 the worker holds its slot for its run too (SLOT_LET_GO in worker.c), so the checkpointer ends it, as it can one that waits on a lock.
+      const holds = version === 16;
+      for (let i = 0; i < 5 && (holds ? (await workerPid(name)) === pid : (await slot(name)) !== undefined); i++) {
+        await sql.query("insert into filler select repeat('x', 100) from generate_series(1, 200000)");
+        await admin.query("select pg_switch_wal()");
+        await admin.query("checkpoint");
+      }
+      if (holds) {
+        await until("Postgres ended the worker", 30_000, async () => (await workerPid(name)) !== pid);
+        assert.match(readFileSync(`${dir}.log`, "utf8"), new RegExp(`terminating process ${pid} `));
+      } else {
+        // The worker let go of the slot for its run, so the checkpointer invalidated it at once, and dropped it, and the worker still waits on the lock.
+        assert.equal(await slot(name), undefined, "invalidated and dropped");
+        const log = readFileSync(`${dir}.log`, "utf8");
+        assert.match(log, /invalidating[^\n]*(slot|kyber_worker)/);
+        assert.doesNotMatch(log, new RegExp(`terminating process ${pid} `), "the checkpointer did not wait on the worker");
+        assert.equal(await workerPid(name), pid);
+      }
+    } finally {
+      // The lock's transaction has an xid, which the next slot would wait on.
+      unlock();
+      await held;
+      await holder.end();
     }
-    await until("Postgres ended the worker", 30_000, async () => (await workerPid(name)) !== pid);
-    assert.match(readFileSync(`${dir}.log`, "utf8"), /(terminating process|invalidating)[^\n]*(slot|kyber_worker)/);
-    unlock();
-    await held;
-    await holder.end();
+    // Its run done, the worker goes to decode, finds the slot gone, and ends.
+    await until("the worker ended", 30_000, async () => (await workerPid(name)) !== pid);
+    if (version !== 16) assert.match(readFileSync(`${dir}.log`, "utf8"), /kyber's worker lost its slot/);
     // The client is told by the new epoch, subscribes again, and a new slot takes the query on.
     const batch = await reader.next(30_000);
     assert.equal(batch.resynced, true);
@@ -307,10 +327,63 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name} with (force)`);
   });
 
+  test("a run stuck in a function that checks no interrupt holds no WAL past max_slot_wal_keep_size, and keeps no checkpoint waiting", { timeout: 300_000 }, async (t) => {
+    if (version === 16) return t.skip("on Postgres 16 the worker holds its slot throughout");
+    const { name, sql } = await fresh();
+    await sql.query("create table filler (pad text)");
+    // `jsonb @>` over arrays of arrays checks no interrupt: each of the n elements on the right scans the n on the left, matching only the last. Neither kyber.rerun_timeout nor the overrun watchdog can end it, since both act at the next interrupt check.
+    const call = (n: string) => `select (('[' || repeat('[1],', ${n}) || '[2]]')::jsonb @> ('[' || repeat('[2],', ${n}) || '[2]]')::jsonb) as x`;
+    // An n that takes about 20 s on this machine: the time grows as its square.
+    const timed = Date.now();
+    await sql.query(call("4000"));
+    const n = Math.round(4000 * Math.sqrt(20_000 / Math.max(Date.now() - timed, 1)));
+    await admin.query("alter system set max_slot_wal_keep_size = '16MB'");
+    await admin.query("select pg_reload_conf()");
+    const live = await sql.watch<{ v: number }>("select v from t where id = 2", []);
+    const reader = new Reader(live);
+    await reader.next();
+    const pid = (await workerPid(name))!;
+    const subscriber = open(name, 1);
+    const checkpointer = open("postgres", 1);
+    try {
+      await subscriber.query("select * from kyber.subscribe(9, $1, array[$2])", [call("$1::int"), String(n)]);
+      await until("the worker is in the call", 10_000, async () => (await admin.query(`select 1 from pg_stat_activity where pid = ${pid} and wait_event is null`)).length > 0);
+      await sleep(500);
+      assert.equal((await admin.query(`select 1 from pg_stat_activity where pid = ${pid} and wait_event is null`)).length, 1, "still in it");
+      for (let i = 0; i < 3; i++) {
+        await sql.query("insert into filler select repeat('x', 100) from generate_series(1, 100000)");
+        await admin.query("select pg_switch_wal()");
+      }
+      // The slot is past what it may keep. The checkpoint that invalidates it once waited for its holder to let go, which a process takes at an interrupt check, so it waited for the call.
+      await checkpointer.query("set statement_timeout = '10s'");
+      const started = Date.now();
+      await checkpointer.query("checkpoint");
+      assert.ok(Date.now() - started < 10_000, "the checkpoint waited on nothing");
+      assert.equal(await slot(name), undefined, "the slot was invalidated, and dropped");
+      assert.equal(await workerPid(name), pid, "while the worker was still in the call");
+      await checkpointer.query("checkpoint");
+    } finally {
+      // The call ends in its own time; the watchdog's signal ends the worker then, and the next worker refuses the query.
+      await until("the stuck worker ended", 240_000, async () => (await workerPid(name)) !== pid);
+      await checkpointer.end();
+      await subscriber.end();
+      await admin.query("alter system reset max_slot_wal_keep_size");
+      await admin.query("select pg_reload_conf()");
+    }
+    const batch = await reader.next(60_000);
+    assert.equal(batch.resynced, true);
+    await sql.query("update t set v = 2 where id = 2");
+    await live.sync();
+    assert.deepEqual(live.data, [{ v: 2 }]);
+    await live.close();
+    await sql.end();
+    await admin.query(`drop database ${name} with (force)`);
+  });
+
   test("the last subscription gone, the worker drops its slot and ends within a minute and a bit, and takes nothing with it", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 4", []);
-    assert.equal((await slot(name))?.active, true);
+    assert.ok(await slot(name), "the database has its slot");
     await live.close();
     await until("the worker ended", 90_000, async () => (await workerPid(name)) === undefined);
     assert.equal(await slot(name), undefined, "no slot left to hold WAL");
@@ -670,7 +743,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
   test("a server stopped with a live query keeps no slot, without kyber or wal_level = logical too, and the client comes back after a restart", { timeout: 120_000 }, async () => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 5", []);
-    assert.equal((await slot(name))?.active, true);
+    assert.ok(await slot(name), "the database has its slot");
     const slots = () => readdirSync(join(dir, "pg_replslot"));
     const conf = join(dir, "postgresql.conf");
     const settings = readFileSync(conf, "utf8");

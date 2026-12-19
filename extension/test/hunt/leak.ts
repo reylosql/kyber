@@ -26,6 +26,10 @@
 //               holds up to max_files_per_process, and a cache rebuild that reads the catalogs from disk opens dozens at once
 //   shm         what the process maps as shared memory: the delivery area, as it grows; macOS only
 //   undelivered kyber.server().undelivered_bytes with every client caught up: bodies nothing will free
+//   sweeperUsed, sweeperMalloc, sweeperFds   the same of the database's sweeper, while it has one
+//   deletes     how many processes deleted a slow expired row at once ("kyber delete", one a row), at most, since the last sample
+//   deleteUsed  the most any of them held in use, of its contexts, in the middle of its delete
+//   postmasterMalloc, postmasterFds          the postmaster's, which starts each of them and keeps what it forgets to free
 //
 // vmmap takes its sample from a forked corpse: on the live process it suspends the worker for as long as it takes, and a
 // rerun suspended past its limit and grace ends the worker, as a query that took no notice of its timeout.
@@ -67,7 +71,7 @@ const kb = (n: number) => `${(n / 1024).toFixed(0)} kB`;
 
 // --- What a slope may be. A real leak passes both: bytes an operation, and what the whole run grew by. Allocators step by blocks, so neither alone. ---
 
-type Measure = "memory" | "used" | "malloc" | "allocs" | "footprint" | "fds" | "shm" | "undelivered";
+type Measure = "memory" | "used" | "malloc" | "allocs" | "footprint" | "fds" | "shm" | "undelivered" | "sweeperUsed" | "sweeperMalloc" | "sweeperFds" | "deletes" | "deleteUsed" | "postmasterMalloc" | "postmasterFds";
 const LIMITS: Record<Measure, { floor: number; perOp: number; unit: string }> = {
   memory: { floor: 256 * 1024, perOp: 1, unit: "B" },
   used: { floor: 32 * 1024, perOp: 0.5, unit: "B" },
@@ -78,6 +82,13 @@ const LIMITS: Record<Measure, { floor: number; perOp: number; unit: string }> = 
   // The delivery area grows by doubling, to twice kyber.delivery_memory at most (the mixed run's 16 MB, each workload's 8 or 64 MB).
   shm: { floor: 256 * 1024 * 1024, perOp: 0, unit: "B" },
   undelivered: { floor: 256 * 1024, perOp: 0, unit: "B" },
+  sweeperUsed: { floor: 32 * 1024, perOp: 0.5, unit: "B" },
+  sweeperMalloc: { floor: 512 * 1024, perOp: 2, unit: "B" },
+  sweeperFds: { floor: 8, perOp: 0, unit: "fds" },
+  deletes: { floor: 1, perOp: 0, unit: "processes" },
+  deleteUsed: { floor: 32 * 1024, perOp: 0.5, unit: "B" },
+  postmasterMalloc: { floor: 512 * 1024, perOp: 2, unit: "B" },
+  postmasterFds: { floor: 8, perOp: 0, unit: "fds" },
 };
 const MEASURES = Object.keys(LIMITS) as Measure[];
 
@@ -104,6 +115,14 @@ type Sample = {
   shm: number | null;
   fds: number | null;
   rss: number | null;
+  sweeper: number | null;
+  sweeperUsed: number | null;
+  sweeperMalloc: number | null;
+  sweeperFds: number | null;
+  deletes: number | null;
+  deleteUsed: number | null;
+  postmasterMalloc: number | null;
+  postmasterFds: number | null;
   contexts: Contexts | null;
 };
 type Contexts = { total: number; used: number; runUsed: number; heldUsed: number; byName: Named; cats: Record<string, number> };
@@ -200,6 +219,8 @@ function parseContexts(lines: string[]): Contexts {
   let used = 0;
   let runUsed = 0;
   let heldUsed = 0;
+  // The top context's level is 1 from Postgres 18, and 0 before.
+  const base = lines.some((l) => l.includes("level: 0; ")) ? 1 : 0;
   for (const line of lines) {
     const grand = /Grand total: (\d+) bytes in \d+ blocks; \d+ free \(\d+ chunks\); (\d+) used/.exec(line);
     if (grand) {
@@ -209,7 +230,7 @@ function parseContexts(lines: string[]): Contexts {
     }
     const m = /level: (\d+); (?:(\d+) more child contexts containing|([^:]+):) (\d+) total in \d+ blocks?; \d+ free \(\d+ chunks\); (\d+) used/.exec(line);
     if (!m) continue;
-    const level = Number(m[1]);
+    const level = Number(m[1]) + base;
     const t = Number(m[4]);
     const u = Number(m[5]);
     // Past a hundred children a parent's are summed, on a line of the parent's level: the name is the parent's.
@@ -251,16 +272,16 @@ class Probe {
   async server(): Promise<any> {
     return JSON.parse(((await this.admin.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s);
   }
-  /** One at a time: each takes the log from where it stood. */
-  contexts(pid: number): Promise<Contexts | null> {
-    const next = this.#lock.then(() => this.#contexts(pid));
+  /** One at a time: each takes the log from where it stood. Null when the process has not said them in `ms`, as one that ended. */
+  contexts(pid: number, ms = 60_000): Promise<Contexts | null> {
+    const next = this.#lock.then(() => this.#contexts(pid, ms));
     this.#lock = next.catch(() => null);
     return next;
   }
-  async #contexts(pid: number): Promise<Contexts | null> {
+  async #contexts(pid: number, ms: number): Promise<Contexts | null> {
     const from = statSync(this.log).size;
     await this.admin.query("select pg_log_backend_memory_contexts($1)", [pid]);
-    const deadline = Date.now() + 60_000;
+    const deadline = Date.now() + ms;
     const tag = `[${pid}]`;
     while (Date.now() < deadline) {
       await sleep(100);
@@ -276,12 +297,60 @@ class Probe {
   }
 }
 
+/** The processes that delete a slow expired row of this database, each a second or so: a sample at rest sees none, so they are looked for all the while. */
+class Deletes {
+  /** How many have run, and how many at once at most. */
+  started = 0;
+  most = 0;
+  #since = { most: 0, used: null as number | null };
+  #seen = new Set<string>();
+  #stopped = false;
+  #done: Promise<void>;
+  readonly #client: Client;
+  readonly #probe: Probe;
+  constructor(client: Client, probe: Probe) {
+    this.#client = client;
+    this.#probe = probe;
+    this.#done = this.#look();
+  }
+  async running(): Promise<{ pid: number; since: string }[]> {
+    return this.#client.query<{ pid: number; since: string }>("select pid, backend_start::text as since from pg_stat_activity where backend_type = 'kyber delete' and datname = current_database()");
+  }
+  async #look() {
+    while (!this.#stopped) {
+      const now = await this.running().catch(() => []);
+      this.most = Math.max(this.most, now.length);
+      this.#since.most = Math.max(this.#since.most, now.length);
+      for (const { pid, since } of now) {
+        const id = `${pid} ${since}`;
+        if (this.#seen.has(id)) continue;
+        this.#seen.add(id);
+        this.started++;
+        const c = await this.#probe.contexts(pid, 3000).catch(() => null);
+        if (c) this.#since.used = Math.max(this.#since.used ?? 0, c.used);
+      }
+      await sleep(100);
+    }
+  }
+  /** The most at once, and the most one held, since this was last asked. */
+  take() {
+    const r = this.#since;
+    this.#since = { most: 0, used: null };
+    return r;
+  }
+  async stop() {
+    this.#stopped = true;
+    await this.#done;
+  }
+}
+
 // --- Workloads ---
 
 type Ctx = {
   url: string;
   admin: Client;
   probe: Probe;
+  deletes: Deletes;
   /** A client for this workload, ended with it. */
   client(max?: number, extra?: Record<string, unknown>): Client;
   /** A number for a name this workload makes: never used in this run, or in the mixed run one of a few, so that what Postgres keeps per name saturates. */
@@ -306,6 +375,8 @@ type Workload = {
   round(c: Ctx, state: any): Promise<number>;
   /** What must have been reached, from the change in kyber.server() over the run; a reason when it was not. */
   covers?(before: any, after: any, c: Ctx): Promise<string | null> | string | null;
+  /** On the commit ring the worker streams nothing, keeps no rows past a LIMIT window and no state for an aggregate over joins (docs/design.md), so there the work is run and measured with nothing it must reach. */
+  decodingOnly?: boolean;
   /** Growth that is not a leak but cannot be avoided, in bytes per operation, and why: anything past it is still a finding. */
   known?: { perOp: number; why: string };
   /** What the queries and their read sets hold moves by up to megabytes either way as runs rebuild it: `used` leaves it out, and the measures that see blocks allow for it. */
@@ -651,6 +722,7 @@ const workloads: Workload[] = [
   },
   {
     name: "reserve",
+    decodingOnly: true,
     // The rows a LIMIT window's runs read past it, kept as keys and sort values: taken one at a time and eight at once as the window loses its first rows, and read again when they run out.
     db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2" },
     stateInQueries: true,
@@ -730,6 +802,7 @@ const workloads: Workload[] = [
   },
   {
     name: "join_aggregates",
+    decodingOnly: true,
     // What the worker keeps for the groups of an aggregate over joins: states moved by the join rows a commit to either table takes away and adds, read again by group, made for every group at once, let go at a run, and the read set each of those statements adds to.
     db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2", "kyber.delta_probation": "0" },
     stateInQueries: true,
@@ -1406,6 +1479,7 @@ const workloads: Workload[] = [
   },
   {
     name: "stream",
+    decodingOnly: true,
     db: { logical_decoding_work_mem: "64kB", "kyber.rerun_max_share": "100" },
     stateInQueries: true,
     must: ["prepared"],
@@ -1474,6 +1548,70 @@ const workloads: Workload[] = [
       const rows = await c.admin.query<{ n: string }>("select coalesce(sum(stream_txns), 0)::text as n from pg_stat_replication_slots");
       return Number(rows[0]!.n) > 5 ? null : `only ${rows[0]!.n} transactions streamed`;
     },
+  },
+  {
+    // Expired rows whose delete takes longer than the sweeper gives one (KYBER_BOX_MS, extension/src/sweep.c): each goes in a process of its own, one at a time, two owners in turn. One a round fails there, and waits for another try until it is gone.
+    name: "slow_deletes",
+    must: ["a process a row", "a delete that fails"],
+    async setup(c) {
+      const q = (s: string) => c.admin.query(s);
+      await q("create sequence lk_slow_failed");
+      await q(`create function lk_slow_go() returns trigger language plpgsql as $$ begin
+        perform pg_sleep(1.3);
+        if old.fails then perform nextval('public.lk_slow_failed'); raise exception 'this row stays'; end if;
+        return old; end $$`);
+      for (const n of [1, 2]) {
+        await q(`do $$ begin if not exists (select from pg_roles where rolname = 'lk_slow_${n}') then create role lk_slow_${n}; end if; end $$`);
+        await q(`create table lk_slow_${n} (id int primary key, ends timestamptz not null, fails bool not null default false)`);
+        await q(`create index on lk_slow_${n} (ends)`);
+        await q(`create table lk_slow_of_${n} (slow int not null references lk_slow_${n} on delete cascade, note text not null)`);
+        await q(`create index on lk_slow_of_${n} (slow)`);
+        await q(`create trigger slow before delete on lk_slow_${n} for each row execute function lk_slow_go()`);
+        for (const t of [`lk_slow_${n}`, `lk_slow_of_${n}`]) await q(`alter table ${t} owner to lk_slow_${n}`);
+        await q(`grant usage on sequence lk_slow_failed to lk_slow_${n}`);
+        await q(`select kyber.expiry('lk_slow_${n}', 'ends')`);
+      }
+    },
+    async round(c, st) {
+      const EACH = 3;
+      st.c ??= c.client(2);
+      st.n ??= 0;
+      if (!st.h) {
+        st.h = new Holds();
+        for (const n of [1, 2]) st.h.add(`select id from lk_slow_${n} order by id`);
+      }
+      await st.h.ensure(st.c);
+      const ran = c.deletes.started;
+      const failed = async () => Number((await c.admin.query<{ n: string }>("select case when is_called then last_value else 0 end::text as n from lk_slow_failed"))[0]!.n);
+      const failedBefore = await failed();
+      const from = st.n;
+      st.n += EACH + 1;
+      for (const n of [1, 2]) {
+        // Written before they expire, so that a sweep meets none without its rows below.
+        await c.admin.query(`insert into lk_slow_${n} select g, 'infinity' from generate_series($1::int + 1, $1::int + ${EACH}) g`, [from]);
+        await c.admin.query(`insert into lk_slow_of_${n} select g, repeat('x', 100) from generate_series($1::int + 1, $1::int + ${EACH}) g, generate_series(1, 200)`, [from]);
+      }
+      await c.admin.query("insert into lk_slow_1 values ($1::int, now(), true)", [from + EACH + 1]);
+      for (const n of [1, 2]) await c.admin.query(`update lk_slow_${n} set ends = now() where not fails`);
+      const left = async () => Number((await c.admin.query<{ n: string }>("select ((select count(*) from lk_slow_1 where not fails) + (select count(*) from lk_slow_2))::text as n"))[0]!.n);
+      const deadline = Date.now() + LONG;
+      while ((await left()) > 0 || (await failed()) === failedBefore) {
+        if (Date.now() > deadline) throw new Error(`${await left()} slow rows left after ${LONG / 1000} s`);
+        await sleep(200);
+      }
+      c.hit("a delete that fails");
+      // As its owner would end one that nothing can delete.
+      await c.admin.transaction(async (tx: any) => {
+        await tx.query("set local session_replication_role = replica");
+        await tx.query("delete from lk_slow_1 where fails");
+      });
+      for (const until = Date.now() + 10_000; (await c.deletes.running()).length > 0; await sleep(100)) if (Date.now() > until) throw new Error("a process that deletes a row stayed with none left");
+      await st.h.sync();
+      if (c.deletes.started - ran >= 2 * EACH + 1) c.hit("a process a row");
+      return 2 * EACH + 1;
+    },
+    covers: (a, b, c) =>
+      [c.deletes.most > 1 ? `${c.deletes.most} processes deleted rows of one database at once` : null, a.expiry.sweeper !== b.expiry.sweeper ? `the sweeper ended: ${a.expiry.sweeper}, then ${b.expiry.sweeper}` : null].filter(Boolean).join("; ") || null,
   },
   {
     // Nothing but the worker's own loop and a commit a round, which says what noise the measures have.
@@ -1570,17 +1708,24 @@ const unexplained = (c: Contexts) => c.total - c.cats.queries! - c.cats.readsets
 function analyse(name: string, samples: Sample[], mids: { c: Contexts; malloc?: number | null }[], w: { known?: Workload["known"]; stateInQueries?: boolean }, failures: string[], seconds: number, restarts: number, coverage: string | null): Result {
   const findings: string[] = [];
   const fits: Result["fits"] = {};
-  const judged = w.stateInQueries ? samples.map((s) => (s.used !== null && s.contexts ? { ...s, used: s.used - s.contexts.heldUsed } : s)) : samples;
+  // A sweeper that ended took what it had grown with it: only the last one's samples are a slope of one process.
+  const sweeper = samples.at(-1)?.sweeper;
+  const judged = samples.map((s) => ({
+    ...s,
+    ...(w.stateInQueries && s.used !== null && s.contexts ? { used: s.used - s.contexts.heldUsed } : {}),
+    ...(s.sweeper === sweeper ? {} : { sweeperUsed: null, sweeperMalloc: null, sweeperFds: null }),
+  }));
   for (const m of MEASURES) {
     const f = w.stateInQueries && (m === "memory" || m === "malloc") ? fit(judged, m, QUERY_STATE_FLOOR) : fit(judged, m);
     fits[m] = f;
-    if (f?.found && !(args.sanitized && (m === "malloc" || m === "allocs" || m === "footprint"))) {
+    if (f?.found && !(args.sanitized && (m === "malloc" || m === "allocs" || m === "footprint" || m === "sweeperMalloc" || m === "postmasterMalloc"))) {
       if (w.known && (m === "memory" || m === "used" || m === "malloc" || m === "allocs" || m === "footprint") && (m === "allocs" ? f.slope <= w.known.perOp / 100 : f.slope <= w.known.perOp)) continue;
       findings.push(`${m} grows ${f.slope.toFixed(m === "allocs" ? 3 : 1)} ${LIMITS[m].unit} per op, ${f.net} net over ${samples.length} samples`);
     }
   }
   if (coverage) findings.push(`did not reach its path: ${coverage}`);
   if (samples.length < 6) findings.push(`only ${samples.length} samples after the warm-up`);
+  else if (samples.every((s) => s.contexts === null)) findings.push("the worker's contexts were never read, so nothing judged what they hold in use");
   if (restarts > 0) findings.push(`the worker restarted ${restarts} times`);
   if (failures.length > samples.length / 3) findings.push(`${failures.length} rounds failed; the first: ${failures[0]}`);
   // What grew, by context name: the last third's median against the first third's.
@@ -1621,7 +1766,7 @@ function analyse(name: string, samples: Sample[], mids: { c: Contexts; malloc?: 
 function print(r: Result) {
   const f = (m: Measure) => {
     const x = r.fits[m];
-    return x ? `${m} ${x.slope.toFixed(m === "allocs" ? 3 : 1)}/op (${x.net >= 0 ? "+" : ""}${m === "fds" || m === "allocs" ? x.net : kb(x.net)})` : `${m} n/a`;
+    return x ? `${m} ${x.slope.toFixed(m === "allocs" ? 3 : 1)}/op (${x.net >= 0 ? "+" : ""}${LIMITS[m].unit === "B" ? kb(x.net) : x.net})` : `${m} n/a`;
   };
   say(`[${r.name}] ${r.rounds} samples, ${r.ops} ops, ${r.reruns} reruns, ${Math.round(r.seconds)} s; ${MEASURES.map(f).join("; ")}`);
   if (r.grew.length) say(`[${r.name}] grew: ${r.grew.slice(0, 6).map((g) => `${g.name} ${kb(g.total)} (${g.n >= 0 ? "+" : ""}${g.n})`).join(", ")}`);
@@ -1635,14 +1780,19 @@ const withTimeout = <T>(p: Promise<T>, ms: number, what: string) => {
   return Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`${what} took more than ${ms} ms`)), ms)))]).finally(() => clearTimeout(t!));
 };
 
-async function measure(probe: Probe, sentinel: Live, keep: Client, round: number, ops: number, withContexts = true): Promise<Sample> {
+async function measure(probe: Probe, deletes: Deletes, sentinel: Live, keep: Client, round: number, ops: number): Promise<Sample> {
   // Past everything committed, then past the worker's next walk of its contexts.
   await keep.query("update lk_sentinel set n = n + 1");
   await sentinel.sync({ timeout: LONG }).catch(() => {});
   await sleep(1200);
   const s = await probe.server();
   const pid = s.worker as number;
-  const [vm, fds, contexts] = await Promise.all([vmStats(pid).catch(() => null), fdCount(pid).catch(() => null), withContexts ? probe.contexts(pid).catch(() => null) : null]);
+  const of = (p: number) => Promise.all([vmStats(p).catch(() => null), fdCount(p).catch(() => null)]);
+  const [[vm, fds], contexts] = await Promise.all([of(pid), probe.contexts(pid).catch(() => null)]);
+  const sweeper = (s.expiry?.sweeper ?? null) as number | null;
+  const [[sweeperVm, sweeperFds], swept] = sweeper ? await Promise.all([of(sweeper), probe.contexts(sweeper, 5000).catch(() => null)]) : [[null, null], null];
+  const [postmasterVm, postmasterFds] = await of(Number(await run("ps", ["-o", "ppid=", "-p", String(pid)])));
+  const slow = deletes.take();
   return {
     round,
     ops,
@@ -1666,16 +1816,25 @@ async function measure(probe: Probe, sentinel: Live, keep: Client, round: number
     shm: vm?.shm ?? null,
     rss: vm?.rss ?? null,
     fds,
+    sweeper,
+    sweeperUsed: swept ? swept.used - swept.runUsed : null,
+    sweeperMalloc: sweeperVm?.malloc ?? null,
+    sweeperFds,
+    deletes: slow.most,
+    deleteUsed: slow.used,
+    postmasterMalloc: postmasterVm?.malloc ?? null,
+    postmasterFds,
     contexts,
   };
 }
 
-function makeContext(url: string, admin: Client, probe: Probe, mixed: boolean, clients: Client[], hits: Map<string, number>): Ctx {
+function makeContext(url: string, admin: Client, probe: Probe, deletes: Deletes, mixed: boolean, clients: Client[], hits: Map<string, number>): Ctx {
   let counter = 0;
   return {
     url,
     admin,
     probe,
+    deletes,
     mixed,
     next: () => (mixed ? ++counter % 200 : ++counter),
     hit: (label) => void hits.set(label, (hits.get(label) ?? 0) + 1),
@@ -1728,7 +1887,8 @@ async function runOne(w: Workload, admin: Client, log: string): Promise<Result> 
   const dbAdmin = new Postgres(url, { max: 4 });
   const probe = new Probe(dbAdmin, log);
   const hits = new Map<string, number>();
-  const ctx = makeContext(url, dbAdmin, probe, false, clients, hits);
+  const deletes = new Deletes(dbAdmin, probe);
+  const ctx = makeContext(url, dbAdmin, probe, deletes, false, clients, hits);
   const { keep, sentinel } = await startSentinel(dbAdmin, url, clients);
   await w.setup(ctx);
   const st: any = {};
@@ -1747,7 +1907,7 @@ async function runOne(w: Workload, admin: Client, log: string): Promise<Result> 
     } catch (e) {
       failures.push(`round ${round}: ${String(e)}`);
     }
-    const s = await measure(probe, sentinel, keep, round, ops);
+    const s = await measure(probe, deletes, sentinel, keep, round, ops);
     if (s.pid !== pid) {
       // What it grew went with the process: the slope starts over.
       restarts++;
@@ -1760,9 +1920,12 @@ async function runOne(w: Workload, admin: Client, log: string): Promise<Result> 
     say(`[${w.name}] round ${round + 1}/${total} ops=${ops} reruns=${s.reruns} queries=${s.queries} memory=${kb(s.memory)} used=${s.used === null ? "n/a" : kb(s.used)} malloc=${s.malloc === null ? "n/a" : kb(s.malloc)} allocs=${s.allocs} footprint=${s.footprint === null ? "n/a" : kb(s.footprint)} fds=${s.fds} shm=${s.shm === null ? "n/a" : kb(s.shm)}`);
   }
   await stopPeak();
+  await deletes.stop();
   const after = await probe.server();
   const missing = (w.must ?? []).filter((m) => !hits.has(m));
-  const coverage = [w.covers && before ? await w.covers(before, after, ctx) : null, missing.length ? `never reached: ${missing.join(", ")}` : null].filter(Boolean).join("; ") || null;
+  const [{ core, mode }] = await ctx.admin.query("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode");
+  const ring = JSON.parse(core).core_hooks === true && mode !== "logical";
+  const coverage = [w.covers && before && !(ring && w.decodingOnly) ? await w.covers(before, after, ctx) : null, missing.length ? `never reached: ${missing.join(", ")}` : null].filter(Boolean).join("; ") || null;
   const res = analyse(w.name, samples, mids, w, failures, (performance.now() - started) / 1000, restarts, coverage);
   res.hits = Object.fromEntries(hits);
   await endAll(clients);
@@ -1785,7 +1948,8 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
   const dbAdmin = new Postgres(url, { max: 8 });
   const probe = new Probe(dbAdmin, log);
   const hits = new Map<string, number>();
-  const ctx = makeContext(url, dbAdmin, probe, true, clients, hits);
+  const deletes = new Deletes(dbAdmin, probe);
+  const ctx = makeContext(url, dbAdmin, probe, deletes, true, clients, hits);
   const { keep, sentinel } = await startSentinel(dbAdmin, url, clients);
   for (const w of chosen) await w.setup(ctx);
   const states = new Map(chosen.map((w) => [w.name, {} as any]));
@@ -1814,7 +1978,7 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
         } while (Date.now() < until);
       }),
     );
-    const s = await measure(probe, sentinel, keep, cycle, ops);
+    const s = await measure(probe, deletes, sentinel, keep, cycle, ops);
     if (s.pid !== pid) {
       restarts++;
       pid = s.pid;
@@ -1826,6 +1990,7 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
     if (cycle % 5 === 0) writeOut([]);
   }
   await stopPeak();
+  await deletes.stop();
   say(`[mixed] operations by workload: ${JSON.stringify(opsBy)}`);
   say(`[mixed] paths reached: ${JSON.stringify(Object.fromEntries(hits))}`);
   const res = analyse("mixed", samples, mids, { known: { perOp: 30, why: "the mixed run's ddl makes and drops a function a round, which Postgres keeps once compiled, and a type; every other workload's names come from a small pool, whose cost saturates in the warm-up" } }, failures.slice(0, 200), (performance.now() - started) / 1000, restarts, null);

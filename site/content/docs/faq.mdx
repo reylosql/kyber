@@ -39,7 +39,7 @@ Changed queries are re-verified against full runs every 60 seconds. Queries unde
 </Accordion>
 <Accordion title="Why did DROP DATABASE fail while live queries were running?" id="faq-drop-db">
 
-Without `shared_preload_libraries = 'kyber'`, an active worker holds a temporary replication slot that blocks `DROP DATABASE` (even `WITH (FORCE)`). Stop the worker first with `ALTER DATABASE <name> ALLOW_CONNECTIONS false`, then drop the database. Preloading `kyber` removes this step.
+Without `shared_preload_libraries = 'kyber'`, `DROP DATABASE` fails while a worker is running. Adding `WITH (FORCE)` ends the worker unless it is decoding at that moment, except on Postgres 16 where the worker holds its slot continuously and force-drop is always refused. Stop the worker first with `ALTER DATABASE <name> ALLOW_CONNECTIONS false`, then drop the database (or preload Kyber to drop immediately).
 
 </Accordion>
 </Accordions>

@@ -15,17 +15,7 @@
  */
 #include "postgres.h"
 
-#if defined(__has_include)
-#if __has_include("access/kyber_ring.h") && __has_include("storage/kyber_watch.h")
-#define HAVE_KYBER_CORE 1
-#include "access/kyber_ring.h"
-#include "storage/kyber_watch.h"
-#endif
-#endif
-
-#ifndef HAVE_KYBER_CORE
-#define HAVE_KYBER_CORE 0
-#endif
+#include "core.h"
 
 #include "access/relation.h"
 #include "access/transam.h"
@@ -39,6 +29,7 @@
 #include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "funcapi.h"
+#include "lib/qunique.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/params.h"
@@ -50,6 +41,7 @@
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/proc.h"
+#include "catalog/pg_authid.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -90,6 +82,42 @@ use_core_ring_mode(void)
 #endif
 }
 
+/*
+ * The functions here are kyber-proxy's, and each needs what Postgres's own replication functions
+ * need: the REPLICATION attribute, or a superuser. A logical slot reads every table's changes, and a
+ * read set's terms test the values of rows its caller may not select; the ring, its watch locks and
+ * the query ids they go by are every proxy's, of every database. Checked in each function, a slot's
+ * too, and not by their grants alone, which a lock-down's GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA
+ * kyber hands to an application's role. kyber.core_info shows its counts to these roles alone, and
+ * kyber.ivm_delta_join runs its caller's own SELECT as its caller.
+ */
+static void
+require_replication(const char *fn)
+{
+	if (!has_rolreplication(GetUserId()))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied for function %s", fn),
+				 errdetail("Only roles with the REPLICATION attribute may use it, as for a logical replication slot.")));
+}
+
+#if HAVE_KYBER_CORE
+/*
+ * On the ring, a session acts on WatchLocks only for the kyber-proxy instance it registered as (kyber.watch_register):
+ * the queries that instance's sessions record, and no other's, the database's worker's among them.
+ */
+static void
+require_registered(const char *fn)
+{
+	if (KyberWatchOwner() == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("%s needs this session registered with kyber.watch_register() first", fn),
+				 errdetail("On the commit ring, a session acts only for the kyber-proxy instance it registered as."),
+				 errhint("A kyber-proxy that does not register is older than the kyber extension: upgrade kyber-proxy.")));
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * kyber.core_info() -> text (JSON)
  * -------------------------------------------------------------------------
@@ -100,8 +128,19 @@ kyber_core_info(PG_FUNCTION_ARGS)
 {
 	StringInfoData buf;
 
+	kyber_refuse_in_worker();
 	initStringInfo(&buf);
 #if HAVE_KYBER_CORE
+	/*
+	 * Its counts move with commits to rows the caller may not read, as kyber.server()'s do, so they go to the same
+	 * roles, and to a role kyber-proxy's functions take (require_replication), which reads every change anyway and
+	 * needs the ring's position from here: a proxy whose role lacks pg_read_all_stats would read 0.
+	 */
+	if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS) && !has_rolreplication(GetUserId()))
+	{
+		appendStringInfo(&buf, "{\"core_hooks\":true,\"ring_enabled\":%s}", KyberRingIsEnabled() ? "true" : "false");
+		PG_RETURN_TEXT_P(cstring_to_text_with_len(buf.data, buf.len));
+	}
 	{
 		KyberRingStatsData rs;
 		KyberWatchStatsData ws;
@@ -152,15 +191,70 @@ kyber_core_enable(PG_FUNCTION_ARGS)
 #if HAVE_KYBER_CORE
 	bool		en = PG_ARGISNULL(0) ? true : PG_GETARG_BOOL(0);
 
-	KyberRingSetEnabled(MyDatabaseId, en);
+	kyber_refuse_in_worker();
+	require_replication("kyber.core_enable");
+	/* This session's want alone, which ends with it: another's stays. */
+	KyberRingSessionWant(en);
 	PG_RETURN_INT64((int64) KyberRingWritePos());
 #else
+	kyber_refuse_in_worker();
+	require_replication("kyber.core_enable");
+	PG_RETURN_INT64(0);
+#endif
+}
+
+/* -------------------------------------------------------------------------
+ * kyber.watch_register(instance text) -> bigint
+ *
+ * Registers this session as one of kyber-proxy instance `instance`'s, in its
+ * database and as its role: the WatchLocks of the queries the instance's
+ * sessions record are theirs to rerun, unregister and clear, and no other
+ * session's, and they go when the last of its sessions ends. Returns the
+ * instance's number. A session registers once, for its life.
+ * -------------------------------------------------------------------------
+ */
+PG_FUNCTION_INFO_V1(kyber_watch_register);
+Datum
+kyber_watch_register(PG_FUNCTION_ARGS)
+{
+#if HAVE_KYBER_CORE
+	static char registered[NAMEDATALEN];
+	char	   *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	uint64		owner;
+
+	kyber_refuse_in_worker();
+	require_replication("kyber.watch_register");
+	if (name[0] == '\0' || strlen(name) >= NAMEDATALEN)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("a kyber-proxy instance's name is from 1 to %d bytes", NAMEDATALEN - 1)));
+	if (KyberWatchOwner() != 0)
+	{
+		if (strcmp(registered, name) != 0)
+			ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("this session is registered as kyber-proxy instance \"%s\" already", registered)));
+		PG_RETURN_INT64((int64) KyberWatchOwner());
+	}
+	owner = KyberWatchJoin(name, (uint64) kyber_next_id());
+	if (owner == 0)
+		ereport(ERROR, (errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						errmsg("the commit ring has no room for another kyber-proxy instance"),
+						errhint("End the sessions of instances that are no longer running.")));
+	strlcpy(registered, name, NAMEDATALEN);
+	PG_RETURN_INT64((int64) owner);
+#else
+	kyber_refuse_in_worker();
+	require_replication("kyber.watch_register");
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("kyber.watch_register requires a Kyber-patched PostgreSQL server (Gear 2)")));
 	PG_RETURN_INT64(0);
 #endif
 }
 
 /* -------------------------------------------------------------------------
  * kyber.watch_unregister(query_id bigint) -> void
+ *
+ * Unregisters one of this session's instance's queries.
  * -------------------------------------------------------------------------
  */
 PG_FUNCTION_INFO_V1(kyber_watch_unregister);
@@ -170,22 +264,34 @@ kyber_watch_unregister(PG_FUNCTION_ARGS)
 #if HAVE_KYBER_CORE
 	int64		qid = PG_GETARG_INT64(0);
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.watch_unregister");
+	require_registered("kyber.watch_unregister");
 	if (qid > 0)
 		KyberWatchUnregister((uint64) qid);
+#else
+	kyber_refuse_in_worker();
+	require_replication("kyber.watch_unregister");
 #endif
 	PG_RETURN_VOID();
 }
 
 /* -------------------------------------------------------------------------
  * kyber.watch_clear() -> void
+ *
+ * Unregisters every query of this session's instance: not another
+ * instance's, nor the worker's.
  * -------------------------------------------------------------------------
  */
 PG_FUNCTION_INFO_V1(kyber_watch_clear);
 Datum
 kyber_watch_clear(PG_FUNCTION_ARGS)
 {
+	kyber_refuse_in_worker();
+	require_replication("kyber.watch_clear");
 #if HAVE_KYBER_CORE
-	KyberWatchClearDatabase(MyDatabaseId);
+	require_registered("kyber.watch_clear");
+	KyberWatchClearOwn(MyDatabaseId);
 #endif
 	PG_RETURN_VOID();
 }
@@ -298,21 +404,27 @@ settle_committed(TransactionId xid, void *arg)
  *                  as_role regrole) -> text (JSON)
  *
  * One run of a live query for kyber-proxy, in the session that calls it, held
- * to what the worker holds its own runs to (kyber_session_run_begin): read-only,
- * in a subtransaction rolled back after it, as its role, under the worker's
- * hooks. Its position (the ring's CSN, or the WAL position) is read before its
+ * to what the worker holds its own runs to and entered as the worker enters
+ * its own (kyber_session_run_begin): read-only, in a subtransaction rolled
+ * back after it, as its role and its session's, with that role's settings and
+ * then the subscriber's, under kyber.rerun_timeout and the worker's hooks. Its position (the ring's CSN, or the WAL position) is read before its
  * snapshot is taken, so every commit at or before the position is one its rows
  * show. On the ring, the commits its snapshot did not show that wrote before
  * its watch locks were in place are reported too: "rerun" when one has
  * committed, "settle" with the snapshot when one has not, whose commit then
  * reaches the query only by its xid.
+ *
+ * On the ring, the session must be registered (kyber.watch_register), and
+ * query_id is its instance's own number for the query, which kyber.ring_poll
+ * names its hits by: no other instance's sessions can name it. The WatchLocks
+ * themselves take an id from the counter that numbers the worker's queries
+ * too, so that no two owners' meet.
  * -------------------------------------------------------------------------
  */
 PG_FUNCTION_INFO_V1(kyber_watch_exec);
 Datum
 kyber_watch_exec(PG_FUNCTION_ARGS)
 {
-	int64		query_id;
 	char	   *sql;
 	char	  **params = NULL;
 	bool	   *pnulls = NULL;
@@ -334,30 +446,58 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 	uint64	   *settle_xip = NULL;
 	int			settle_nxip = 0;
 	KyberSessionRun run;
+#if HAVE_KYBER_CORE
+	int64		query_id;
+	uint64		watch_id = 0;
+#endif
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.watch_exec");
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 						errmsg("kyber.watch_exec requires query_id and sql")));
 
-	query_id = PG_GETARG_INT64(0);
-	(void) query_id;			/* the watch locks it names are the ring's alone */
 	sql = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	if (PG_NARGS() > 2 && !PG_ARGISNULL(2))
 		params = unpack_text_array(PG_GETARG_ARRAYTYPE_P(2), &nparams, &pnulls);
 	if (PG_NARGS() > 3 && !PG_ARGISNULL(3))
 	{
+		int			i;
+
 		settings = unpack_text_array(PG_GETARG_ARRAYTYPE_P(3), &nsettings, NULL);
 		if (nsettings % 2 != 0)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							errmsg("settings must be alternating name, value pairs")));
+		/* The worker ends its live queries at their deadline, and kyber-proxy, which holds this one, does not: refused, rather than delivered past it. */
+		for (i = 0; i < nsettings; i += 2)
+			if (settings[i] != NULL && pg_strcasecmp(settings[i], "kyber.expires_at") == 0 && settings[i + 1] != NULL && settings[i + 1][0] != '\0')
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("a live query kyber-proxy runs cannot have a deadline (kyber.expires_at)"),
+								errhint("One made with kyber.subscribe ends at its deadline.")));
 	}
 	if (PG_NARGS() > 4 && !PG_ARGISNULL(4))
 	{
 		as_role = PG_GETARG_OID(4);
-		if (OidIsValid(as_role) && !has_privs_of_role(GetUserId(), as_role))
+		/* As kyber.subscribe holds it: a role the caller could SET ROLE to. */
+		if (OidIsValid(as_role) && !kyber_may_act_as(GetUserId(), as_role))
 			ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 							errmsg("permission denied to watch as role %u", as_role)));
 	}
+
+#if HAVE_KYBER_CORE
+	query_id = PG_GETARG_INT64(0);
+	if (use_ring && query_id > 0)
+	{
+		/*
+		 * The WatchLocks of the query this session's instance numbers query_id, replaced; or, where it holds none, new
+		 * ones under an id from the counter that numbers every live query on the server.
+		 */
+		require_registered("kyber.watch_exec");
+		watch_id = KyberWatchResolve((uint64) query_id);
+		if (watch_id == 0)
+			watch_id = (uint64) kyber_next_id();
+	}
+#endif
 
 	/* The position is read before the snapshot is taken, which a transaction's snapshot taken earlier would not be. */
 	if (IsolationUsesXactSnapshot())
@@ -374,7 +514,12 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 	if (!use_ring)
 		cur_lsn = RecoveryInProgress() ? GetXLogReplayRecPtr(NULL) : GetXLogInsertRecPtr();
 
-	kyber_session_run_begin(&run, as_role);
+	/* What this session keeps of the subscriber's settings for its life is bounded before any is set. */
+	if (!core_check_settings_bound(nsettings, settings))
+		ereport(ERROR, (errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+						errmsg("kyber.watch_exec: too many distinct custom settings or time zones on this backend")));
+	/* As its role and its session's, with its role's settings and then the subscriber's, under its limits, for the subtransaction alone. */
+	kyber_session_run_begin(&run, as_role, nsettings, settings);
 	PG_TRY();
 	{
 		int			i;
@@ -387,19 +532,6 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 #if HAVE_KYBER_CORE
 		bool		recording = false;
 #endif
-
-		/* The subscriber's settings, as its role, for the subtransaction alone */
-		if (!core_check_settings_bound(nsettings, settings))
-			ereport(ERROR, (errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-							errmsg("kyber.watch_exec: too many distinct custom settings or time zones on this backend")));
-		for (i = 0; i < nsettings; i += 2)
-		{
-			if (settings[i] == NULL || kyber_setting_skipped(settings[i]))
-				continue;
-			(void) set_config_option(settings[i], settings[i + 1],
-									 PGC_USERSET, PGC_S_SESSION,
-									 GUC_ACTION_LOCAL, true, 0, false);
-		}
 
 		/* Activate observer.c capture BEFORE prepare/execute for full refusal parity */
 		if (use_ring)
@@ -478,14 +610,16 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 		/* A snapshot of the run's own, taken after the position was read */
 		PushActiveSnapshot(GetTransactionSnapshot());
 #if HAVE_KYBER_CORE
-		if (use_ring && query_id > 0)
+		if (watch_id != 0)
 		{
-			KyberWatchBeginRecord((uint64) query_id, MyDatabaseId);
+			KyberWatchBeginQuery(watch_id, (uint64) query_id, MyDatabaseId);
 			recording = true;
 		}
 #endif
 		rc = SPI_execute_plan_with_paramlist(plan, paramLI, true,
 											 kyber_max_result_rows > 0 ? kyber_max_result_rows + 1 : 0);
+		/* A run past its limit fails, though a function caught the cancel and it finished. */
+		kyber_session_run_check(&run);
 
 #if HAVE_KYBER_CORE
 		if (recording)
@@ -497,14 +631,26 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			int			nxip = snap->takenDuringRecovery ? snap->subxcnt : snap->xcnt;
 			uint64		next;
 
-			nlocks = KyberWatchCommitRecord((uint64) query_id, MyDatabaseId,
+			nlocks = KyberWatchCommitRecord(watch_id, MyDatabaseId,
 											&watched_rels, &nwatched_rels);
 			recording = false;
 #ifdef KYBER_FAULTS
 			if (kyber_watch_faults)
 				nlocks = -1;
 #endif
+			/* The id is this session's instance's, which no other owner is handed (kyber_next_id) */
+			if (nlocks == KYBER_WATCH_NOT_OWNED)
+				elog(ERROR, "the WatchLocks of live query " INT64_FORMAT " are another owner's", query_id);
 			/* Its WatchLocks would cover part of what it read, and nothing here hears the rest. */
+			if (nlocks == KYBER_WATCH_ROLE_FULL)
+			{
+				KyberWatchUnregister((uint64) query_id);
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("The live queries of role \"%s\" hold their share of the commit ring's WatchLocks, so this one cannot be watched",
+								GetUserNameFromId(GetUserId(), false)),
+						 errhint("Close some of that role's live queries.")));
+			}
 			if (nlocks < 0)
 			{
 				KyberWatchUnregister((uint64) query_id);
@@ -550,7 +696,7 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 			char	   *why = pstrdup(kyber_capture_refusal());
 
 #if HAVE_KYBER_CORE
-			if (use_ring && query_id > 0)
+			if (watch_id != 0)
 				KyberWatchUnregister((uint64) query_id);
 #endif
 			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -670,10 +816,11 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 		edata = CopyErrorData();
 		FlushErrorState();
 #if HAVE_KYBER_CORE
-		if (use_ring && query_id > 0)
+		if (watch_id != 0)
 			KyberWatchAbortRecord();
 #endif
 		kyber_capture_reset();
+		kyber_session_run_describe(&run, edata);
 		kyber_session_run_end(&run);
 		/* As the worker words it: a read-only run refuses a write in Postgres's words, which name no live query */
 		if (edata->sqlerrcode == ERRCODE_READ_ONLY_SQL_TRANSACTION)
@@ -697,6 +844,8 @@ Datum
 kyber_ring_poll(PG_FUNCTION_ARGS)
 {
 #if !HAVE_KYBER_CORE
+	kyber_refuse_in_worker();
+	require_replication("kyber.ring_poll");
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 			 errmsg("kyber.ring_poll requires a Kyber-patched PostgreSQL server (Gear 2)")));
@@ -715,6 +864,8 @@ kyber_ring_poll(PG_FUNCTION_ARGS)
 	bool		overrun = false;
 	TimestampTz deadline;
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.ring_poll");
 	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("set-valued function called in context that cannot accept a set")));
@@ -732,7 +883,8 @@ kyber_ring_poll(PG_FUNCTION_ARGS)
 	rsinfo->setDesc = tupdesc;
 	MemoryContextSwitchTo(oldcxt);
 
-	KyberRingSetEnabled(MyDatabaseId, true);
+	/* This session's want of the frames, which ends with it (kyber.core_enable). */
+	KyberRingSessionWant(true);
 
 	readbuf = (char *) palloc(bufsize);
 	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), Max(wait_ms, 0));
@@ -795,8 +947,11 @@ kyber_ring_poll(PG_FUNCTION_ARGS)
 			Datum	   *hit_datums = NULL;
 			Datum	   *rel_datums = NULL;
 			int			nrels = 0;
+			int			nhits = 0;
 			uint32		i;
 
+			CHECK_FOR_INTERRUPTS();
+			/* KyberRingRead hands over whole frames alone, each one's counts checked against its length. */
 			memcpy(&hdr, readbuf + off, sizeof(hdr));
 			if (hdr.magic != KYBER_RING_MAGIC || hdr.total_len == 0 || off + hdr.total_len > got)
 				break;
@@ -806,26 +961,26 @@ kyber_ring_poll(PG_FUNCTION_ARGS)
 				p = readbuf + off + MAXALIGN(sizeof(KyberRingTxnHeader));
 				if (hdr.nhits > 0)
 				{
-					hit_datums = (Datum *) palloc(sizeof(Datum) * hdr.nhits);
-					for (i = 0; i < hdr.nhits; i++)
-					{
-						uint64		qid;
+					uint64	   *qids = (uint64 *) palloc(sizeof(uint64) * hdr.nhits);
 
-						memcpy(&qid, p + (Size) i * sizeof(uint64), sizeof(uint64));
-						hit_datums[i] = Int64GetDatum((int64) qid);
-					}
+					memcpy(qids, p, (Size) hdr.nhits * sizeof(uint64));
+					/* This session's instance's queries alone, by its own numbers for them: no other instance's, nor the worker's. */
+					nhits = KyberWatchOwnTags(qids, (int) hdr.nhits);
+					hit_datums = (Datum *) palloc(sizeof(Datum) * Max(nhits, 1));
+					for (i = 0; i < (uint32) nhits; i++)
+						hit_datums[i] = Int64GetDatum((int64) qids[i]);
+					pfree(qids);
 					p += MAXALIGN((Size) hdr.nhits * sizeof(uint64));
 				}
 
 				if (hdr.nchanges > 0)
 				{
-					rel_datums = (Datum *) palloc(sizeof(Datum) * hdr.nchanges);
+					Oid		   *relids = (Oid *) palloc(sizeof(Oid) * hdr.nchanges);
+
 					for (i = 0; i < hdr.nchanges; i++)
 					{
 						KyberRingChangeHeader ch;
 						Oid			relid;
-						int			j;
-						bool		dup = false;
 
 						memcpy(&ch, p, sizeof(ch));
 						p += MAXALIGN(sizeof(KyberRingChangeHeader)) +
@@ -834,17 +989,19 @@ kyber_ring_poll(PG_FUNCTION_ARGS)
 						relid = ch.relid;
 						if (!OidIsValid(relid) && RelFileNumberIsValid(ch.relnumber))
 							relid = RelidByRelfilenumber(ch.spcoid, ch.relnumber);
-						if (!OidIsValid(relid))
-							continue;
-						for (j = 0; j < nrels; j++)
-							if (DatumGetObjectId(rel_datums[j]) == relid)
-							{
-								dup = true;
-								break;
-							}
-						if (!dup)
-							rel_datums[nrels++] = ObjectIdGetDatum(relid);
+						if (OidIsValid(relid))
+							relids[nrels++] = relid;
 					}
+					/* Each once: sorted, not each searched for among the rest, which a frame of many tables made quadratic. */
+					if (nrels > 1)
+					{
+						qsort(relids, nrels, sizeof(Oid), oid_cmp);
+						nrels = (int) qunique(relids, nrels, sizeof(Oid), oid_cmp);
+					}
+					rel_datums = (Datum *) palloc(sizeof(Datum) * Max(nrels, 1));
+					for (i = 0; i < (uint32) nrels; i++)
+						rel_datums[i] = ObjectIdGetDatum(relids[i]);
+					pfree(relids);
 				}
 
 				vals[0] = Int64GetDatum((int64) cursor);
@@ -852,8 +1009,8 @@ kyber_ring_poll(PG_FUNCTION_ARGS)
 				vals[2] = Int64GetDatum((int64) hdr.xid);
 				vals[3] = LSNGetDatum(hdr.lsn);
 				vals[4] = Int32GetDatum((int32) hdr.flags);
-				vals[5] = PointerGetDatum(hdr.nhits > 0
-										  ? construct_array(hit_datums, hdr.nhits, INT8OID,
+				vals[5] = PointerGetDatum(nhits > 0
+										  ? construct_array(hit_datums, nhits, INT8OID,
 															sizeof(int64), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE)
 										  : construct_empty_array(INT8OID));
 				vals[6] = PointerGetDatum(nrels > 0
@@ -1058,6 +1215,8 @@ kyber_logical_init(PG_FUNCTION_ARGS)
 	MemoryContext old;
 	TransactionId settled_xmin;
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.logical_init");
 	if (logical_dctx != NULL)
 		PG_RETURN_LSN(logical_confirmed);
 
@@ -1159,6 +1318,8 @@ kyber_logical_set(PG_FUNCTION_ARGS)
 	int			i,
 				j;
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.logical_set");
 	if (logical_dctx == NULL)
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("kyber.logical_init() must be called in this session first")));
@@ -1198,6 +1359,8 @@ kyber_logical_drop(PG_FUNCTION_ARGS)
 {
 	int64		qid = PG_GETARG_INT64(0);
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.logical_drop");
 	if (logical_dctx != NULL)
 		kyber_decoder_drop(logical_dctx, qid);
 	PG_RETURN_VOID();
@@ -1223,6 +1386,8 @@ kyber_logical_poll(PG_FUNCTION_ARGS)
 	TimestampTz deadline;
 	int			i;
 
+	kyber_refuse_in_worker();
+	require_replication("kyber.logical_poll");
 	if (logical_dctx == NULL || logical_slot_name[0] == '\0')
 		ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("kyber.logical_init() must be called in this session first")));

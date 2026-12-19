@@ -13,7 +13,7 @@ Only a superuser can change Kyber's server settings:
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
 | `kyber.rerun_timeout` | `10s` | Maximum time for one rerun (`0` disables); exceeding it ends that live query. | Lower to what your slowest live query needs, because each database worker runs reruns serially. |
-| `kyber.max_worker_memory` | 1/16 of server RAM (min `16MB`) | Memory one database worker may hold in read sets, row hashes, plans, and caches (`-1` auto, `0` unlimited). | Lower if several databases run live queries, since each worker takes its own sixteenth. |
+| `kyber.max_worker_memory` | 1/16 of server RAM (min `16MB`) | Memory one database worker may hold in read sets, row hashes, plans, and caches (`-1` auto, `0` unlimited). At the cap, lighter roles evict the heaviest role's largest queries before new subscriptions are refused. | Lower if several databases run live queries, since each worker takes its own sixteenth. |
 | `kyber.max_result_rows`, `kyber.max_result_bytes` | `100,000` rows, `8MB` | Maximum size of a single live query's result; exceeding either ends that query. | Page with `LIMIT`, or raise for larger results. |
 | `kyber.delivery_memory` | `64MB` | Server-wide shared memory for unread batches; clients past 25% are evicted and resync. | Raise if `evictions` in `kyber.server()` climbs. |
 | `kyber.rerun_max_share` | `10` (10%) | Maximum share of worker CPU per live query (`100` disables); a 100 ms run waits at least 900 ms. | Lower to stop one busy query from starving others; raise to track commits closer. |
@@ -37,7 +37,7 @@ Postgres's own settings also bound live queries:
 | --- | --- |
 | `wal_level = logical` | Required on Postgres 14 through 18. Postgres 19 turns logical WAL on automatically at the first live query. |
 | `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per active database, plus extra workers if using [ephemeral state](/docs/ephemeral-state). |
-| `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk; past the cap, the worker exits and clients resubscribe. |
+| `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk. Past the cap, Postgres drops the slot at the next checkpoint (even during a stuck run) and clients resubscribe. The worker releases its slot between decodes, so `pg_replication_slots` shows it inactive most of the time (monitors alerting on inactive slots will fire). On Postgres 16, the worker holds the slot continuously, so it stays active and the cap waits for a stuck run to end. |
 
 ## Access control and per-role bounds
 
@@ -54,8 +54,8 @@ ALTER ROLE app SET kyber.rerun_max_share = 5;
 
 How access control and role limits behave:
 
-- **Calling role checked:** Subscriptions check the client's login role (directly or through inheritance), not the target of `sql.as({ role })`. Revoking `EXECUTE` ends that role's active live queries on the next worker pass with a `LiveError`.
-- **Grant the full schema:** The driver calls six functions in the `kyber` schema, not only `kyber.subscribe`.
+- **Calling role checked:** Subscriptions check the client's login role (directly or through inheritance), not the target of `sql.as({ role })`. Revoking `EXECUTE` ends that role's active live queries on the next worker pass (including subscriptions started in open transactions) with a `LiveError`.
+- **Grant the full schema:** The driver calls six functions in the `kyber` schema, not only `kyber.subscribe`. Functions used by `kyber-proxy` also require the `REPLICATION` attribute, so this grant gives no access to a replication slot.
 - **Strictest limit wins:** Reruns obey the tightest `kyber.rerun_timeout` and `kyber.rerun_max_share` across the server, database, calling role, and impersonated role. Non-superusers cannot raise either limit, and `statement_timeout` is not a ceiling because sessions can reset it to `0`.
 
 Keep grants intact across dumps and extension updates:
@@ -118,7 +118,7 @@ Memory accounting notes:
 - **Resident overhead:** Actual worker RSS is roughly `1.5×` what `kyber.max_worker_memory` accounts for (excluding shared buffers), plus one active rerun holding up to `kyber.max_result_bytes` and its output bodies (up to ~4× that).
 - **Multiple databases:** The worker memory limit applies per active database worker (1/16 of host or cgroup RAM, minimum 16 MB).
 
-Inspect live telemetry for the current database with `kyber.server()`:
+Inspect live telemetry for the current database with `kyber.server()`. Reading the counters requires `pg_read_all_stats` privileges; other roles get JSON without those counts (no error, so dashboards show blank metrics):
 
 ```sh
 sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
@@ -151,9 +151,12 @@ Live queries work without preloading. Adding `shared_preload_libraries = 'kyber'
 
 ## Upgrades and DROP DATABASE
 
-Because the worker's logical replication slot is temporary, a stopped server holds no slot. To upgrade Kyber, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. Upgrading from `v0.1.x` to `v0.2.0`? Remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards first — only test builds expose them in `v0.2.0`. For major Postgres upgrades, install Kyber for the target version and run `pg_upgrade` as usual.
+Because the worker's logical replication slot is temporary, a stopped server holds no slot:
 
-Without preloading, `DROP DATABASE` fails while a worker holds its slot even with `WITH (FORCE)`. Disallow connections first so the worker exits, then drop:
+- **Upgrading Kyber:** Install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. Updating from `v0.2.x` warns for any existing foreign key on `kyber.connections` or `kyber.proxies` whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted); updating from `v0.1.x` also requires removing `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards first.
+- **Major Postgres upgrades:** Install Kyber for the target Postgres version and run `pg_upgrade` as usual.
+
+Without preloading, `DROP DATABASE` fails while a worker is running; adding `WITH (FORCE)` ends the worker unless it is decoding, except on Postgres 16 where the worker holds its slot continuously and `WITH (FORCE)` is always refused. Disallow connections first to stop the worker reliably, then drop:
 
 ```sql
 ALTER DATABASE app ALLOW_CONNECTIONS false;
@@ -164,4 +167,4 @@ DROP DATABASE app;
 
 Like any Postgres C extension background worker, an abnormal exit or OOM kill triggers Postgres crash recovery across all sessions on that server. Clients reconnect, resubscribe, and catch up automatically (~1.2 s in tests).
 
-Bound `kyber.max_worker_memory` to stay clear of the OOM killer, or run live queries on a [physical standby](/docs/replicas) to isolate the primary. Queries that ignore `kyber.rerun_timeout` do not crash Postgres: the worker exits, clients resubscribe, and the next worker refuses that query.
+Bound `kyber.max_worker_memory` to stay clear of the OOM killer, or run live queries on a [physical standby](/docs/replicas) to isolate the primary. Functions that catch their timeout still end at `kyber.rerun_timeout` without stopping the worker; only uninterruptible code (such as a long loop in C or PL/Perl) makes the worker exit, clients resubscribe, and the next worker refuse that query.

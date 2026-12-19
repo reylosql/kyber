@@ -38,7 +38,7 @@ impl std::fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProtocolError::Io(e) => write!(f, "io error: {e}"),
-            ProtocolError::FrameTooLarge(n) => write!(f, "frame length {n} exceeds max {MAX_FRAME_LEN}"),
+            ProtocolError::FrameTooLarge(n) => write!(f, "frame length {n} exceeds the most allowed"),
             ProtocolError::EmptyFrame => write!(f, "frame length must be >= 1 (missing msg_type)"),
             ProtocolError::InvalidJson(e) => write!(f, "invalid JSON payload: {e}"),
             ProtocolError::InvalidUtf8(e) => write!(f, "invalid UTF-8 payload: {e}"),
@@ -291,6 +291,11 @@ pub fn encode_raw_frame(msg_type: u8, payload: &[u8], dst: &mut BytesMut) {
 
 /// Decode one complete raw frame from `src`, returning `Ok(None)` if incomplete.
 pub fn decode_raw_frame(src: &mut BytesMut) -> Result<Option<(u8, Bytes)>, ProtocolError> {
+    decode_raw_frame_max(src, MAX_FRAME_LEN)
+}
+
+/// `decode_raw_frame`, refusing a frame longer than `max`.
+pub fn decode_raw_frame_max(src: &mut BytesMut, max: usize) -> Result<Option<(u8, Bytes)>, ProtocolError> {
     if src.len() < 4 {
         return Ok(None);
     }
@@ -298,7 +303,7 @@ pub fn decode_raw_frame(src: &mut BytesMut) -> Result<Option<(u8, Bytes)>, Proto
     if len == 0 {
         return Err(ProtocolError::EmptyFrame);
     }
-    if len > MAX_FRAME_LEN {
+    if len > max {
         return Err(ProtocolError::FrameTooLarge(len));
     }
     if src.len() < 4 + len {
@@ -347,15 +352,16 @@ pub fn parse_client_frame(msg_type: u8, payload: &[u8]) -> Result<ClientFrame, P
 /// leading `WATCH ` keyword (case-insensitive) and trailing semicolons.
 pub fn normalize_watch_sql(raw: &str) -> String {
     let trimmed = raw.trim();
-    let without_watch = if trimmed.len() >= 6
-        && trimmed[..5].eq_ignore_ascii_case("WATCH")
-        && trimmed.as_bytes()[5].is_ascii_whitespace()
-    {
-        trimmed[6..].trim()
-    } else {
-        trimmed
-    };
+    let without_watch = after_watch_keyword(trimmed).map(str::trim).unwrap_or(trimmed);
     without_watch.trim_end_matches(';').trim().to_string()
+}
+
+/// What follows a leading `WATCH` keyword and one whitespace character, or None where the text does not start so.
+/// Read by bytes: a client's text can put any character at any byte, and a slice of a `str` that ends inside a
+/// character panics. The six bytes it passes over are ASCII, so what follows starts on a character.
+pub fn after_watch_keyword(sql: &str) -> Option<&str> {
+    let b = sql.as_bytes();
+    (b.len() >= 6 && b[..5].eq_ignore_ascii_case(b"WATCH") && b[5].is_ascii_whitespace()).then(|| &sql[6..])
 }
 
 /// Read one complete raw frame from an async stream. Returns `Ok(None)` on clean EOF.
@@ -363,8 +369,17 @@ pub async fn read_raw_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
 ) -> Result<Option<(u8, Bytes)>, ProtocolError> {
+    read_raw_frame_max(reader, buf, MAX_FRAME_LEN).await
+}
+
+/// `read_raw_frame`, refusing a frame longer than `max` before reading it.
+pub async fn read_raw_frame_max<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max: usize,
+) -> Result<Option<(u8, Bytes)>, ProtocolError> {
     loop {
-        if let Some(frame) = decode_raw_frame(buf)? {
+        if let Some(frame) = decode_raw_frame_max(buf, max)? {
             return Ok(Some(frame));
         }
         if buf.capacity() - buf.len() < 4096 {
@@ -446,6 +461,18 @@ mod tests {
         assert!(!format!("{hello:?}").contains("s3cret"));
 
         assert!(decode_raw_frame(&mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_watch_keyword_is_read_by_bytes_whatever_characters_the_text_holds() {
+        for text in ["ééé", "WATCHé", "WATC\u{e9}xx", "\u{1f600}\u{1f600}", "WATCH", "wAtCh\tSELECT 1", "WATCH  SELECT 'é';"] {
+            let _ = normalize_watch_sql(text);
+            let _ = after_watch_keyword(text);
+        }
+        assert_eq!(after_watch_keyword("watch\tselect 'é'"), Some("select 'é'"));
+        assert_eq!(after_watch_keyword("ééé"), None);
+        assert_eq!(normalize_watch_sql(" WATCH  SELECT 'é'; "), "SELECT 'é'");
+        assert_eq!(normalize_watch_sql("ééé"), "ééé");
     }
 
     #[test]

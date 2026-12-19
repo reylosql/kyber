@@ -53,7 +53,11 @@ Verify the server's certificate and require TLS 1.3 directly in the URL:
 const sql = postgres("postgres://db.example.com/app?sslmode=verify-full&ssl_min_protocol_version=TLSv1.3");
 ```
 
-The `ssl_min_protocol_version` and `ssl_max_protocol_version` parameters map to Node's `ssl` options, require TLS, and default to `verify-full` if no `sslmode` is given. They cannot be combined with `prefer`, `allow`, `disable`, a custom socket, or a prebuilt TLS context. For legacy URLs, `requiressl=1` encrypts without verifying identity, and `gssencmode=disable` is accepted as a no-op.
+TLS parameters accepted in connection URLs:
+
+- **Protocol bounds:** The `ssl_min_protocol_version` and `ssl_max_protocol_version` parameters map to Node's `ssl` options, require TLS, and default to `verify-full` if no `sslmode` is given. They cannot be combined with `prefer`, `allow`, `disable`, a custom socket, or a prebuilt TLS context.
+- **Legacy options:** Passing `requiressl=1` encrypts without verifying identity, and `gssencmode=disable` is accepted as a no-op.
+- **Channel binding:** Setting `channel_binding=require` keeps live queries on the Postgres wire protocol and skips the HTTPS path (which sends the password in a header).
 
 ### Exact values
 
@@ -124,7 +128,8 @@ How identity execution stays safe and fast:
 
 - **Full isolation:** Nothing set inside a statement, trigger, or `SECURITY DEFINER` function leaks to the next query. Unauthorized roles are rejected before running.
 - **Pipelined lanes:** Identity queries pipeline over up to half the pool's connections, releasing idle lanes after a few milliseconds. Each reset writes a unique token checked by the next statement; if a reset is interrupted, trailing statements retry on another lane and the tainted connection is closed. Statements with an `AbortSignal` always take a dedicated connection.
-- **Transaction rules:** Explicit `BEGIN`/`COMMIT` statements inside an identity query are refused (use `user.begin()`, which also rejects inner `COMMIT`s). Multi-statement SQL runs in its own transaction, and `COPY` is refused.
+- **Restrictions:** Explicit `BEGIN`/`COMMIT`/`ROLLBACK` statements and `COPY` are refused (use `user.begin()`, which also rejects inner `COMMIT`s), `largeObject`, `listen`, and `subscribe` are omitted, and `standard_conforming_strings` is refused alongside wire-encoding settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`). Multi-statement SQL runs in its own transaction.
+- **Matching identity on `watch()`:** A live query runs as the identity of the `sql` that built it; passing a query built on another `sql` to `user.watch(query)` fails with an error showing how to build or watch it on the matching client.
 - **Shared live reruns:** Live queries with the same SQL, parameters, role, and settings share one worker rerun and one client subscription ([below](#shared-subscriptions)). A role bypassing RLS with no per-user settings reruns once for all viewers; per-user RLS reruns once per distinct user, sharing one query plan where possible.
 
 ### Connections
@@ -132,6 +137,7 @@ How identity execution stays safe and fast:
 Tie ephemeral rows (cursors, presence) to a client's lifetime by referencing `kyber.connections` with `sql.openConnection()`:
 
 ```sql
+grant references (id) on kyber.connections to app;  -- unless app owns the database
 create table cursors (
   connection_id uuid not null default kyber.connection_id() references kyber.connections on delete cascade,
   x int,
@@ -147,7 +153,10 @@ socket.on("close", () => conn.close());                                         
 sql.as({ role: "authenticated", settings: { "request.jwt.claims": claims, ...conn.settings } });  // beside a user's identity
 ```
 
-The client opens one proxy for all its connections, renews it every third of `proxyLapse` (30 s default), and closes it on `sql.end()`. If the process dies, the proxy lapses and Postgres deletes its connections and cascading rows automatically. Each connection's `ended` promise resolves to `"closed"` or `"lapsed"`. Requires Kyber preloaded ([extension rules](../extension/README.md#connections)).
+Connection lease lifecycle and privileges (requires Kyber preloaded; see [extension rules](../extension/README.md#connections)):
+
+- **Proxy lease:** The client opens one proxy for its connections, renews it every third of `proxyLapse` (30 s default), and closes it on `sql.end()`. If the process dies, the proxy lapses and Postgres deletes its connections and cascading rows. Each connection's `ended` promise resolves to `"closed"` or `"lapsed"`.
+- **Foreign keys:** Creating a foreign key to `kyber.connections` requires `REFERENCES (id)` from the database owner. Grant it only to trusted roles, as referencing foreign keys and triggers run in the session that closes the connection.
 
 ### Prepared statements
 
@@ -354,7 +363,7 @@ Pass `expiresAt` as epoch seconds (a JWT's `exp`), a `Date`, a `Temporal.Instant
 
 - **Row events (Firestore shape):** List results emit `added` (`row`, `newIndex`), `removed` (`row`, `oldIndex`), and `changed` (`row`, `previous`, `oldIndex`, `newIndex`) with sequential indices and minimal moves.
 - **Row identity (`key`):** Matched by your `key` function, else the query's inferred unique key (e.g., Reylo's `id`), else full row equality (so an unkeyed update arrives as `removed` + `added`). Non-list results (Standard Query cardinality `one`, `maybeOne`, `none`, or non-array outputs) emit only `changed` with `value` and `previous`, and disallow row handlers at the type level.
-- **Transaction IDs (`txids`):** Every batch lists newly reflected `pg_current_xact_id()::text` IDs. Under heavy DDL (including `CREATE TEMP TABLE`) or fast standby replay, a commit can decode after a run already reflected it — it won't appear in `txids`, though `awaitTxId()` still resolves for it.
+- **Transaction IDs (`txids`):** Every batch lists newly reflected `pg_current_xact_id()::text` IDs. Under heavy DDL (including `CREATE TEMP TABLE`) or fast standby replay, a commit can decode after a run already reflected it and omit `txids`. Queries reading rows their role cannot all see (under row-level security, another role's `security_barrier` view, or a `SECURITY DEFINER` function) always return empty `txids` and send nothing for unchanged commits; both `awaitTxId()` and `sync()` still work.
 - **Ordering:** Rows arrive in Postgres's order (including `ORDER BY` ties). Without `ORDER BY`, results behave as a multiset: unchanged rows keep their index, updated rows replace their old slot, and new rows append. Add a unique tie-breaker to `ORDER BY` for deterministic positions.
 - **Read-your-writes:** `await live.awaitTxId(txid)` and `await live.sync()` resolve once `live.data` reflects the commit (even if it changed nothing), rejecting on rollback or after `timeout` (10 s default). `sync()` takes one round trip; `awaitTxId()` usually takes zero via server proofs.
 

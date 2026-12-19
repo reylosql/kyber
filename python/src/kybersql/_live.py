@@ -11,7 +11,7 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
@@ -112,6 +112,36 @@ def _transient(e: BaseException) -> bool:
     return isinstance(e, (psycopg.OperationalError, errors.AdminShutdown, errors.CannotConnectNow)) and not isinstance(e, errors.InsufficientPrivilege)
 
 
+class _Named:
+    """The transactions a live query's deliveries named, the latest ``keeps`` of them: one older than those is
+    answered by asking the server whether it committed, as kybersql's ``Named`` does, so a long life of commits
+    grows nothing."""
+
+    def __init__(self, keeps: int = 1000) -> None:
+        self._keeps = keeps
+        self._came: dict[str, None] = {}
+
+    def __contains__(self, txid: object) -> bool:
+        return txid in self._came
+
+    def __len__(self) -> int:
+        return len(self._came)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._came)
+
+    def clear(self) -> None:
+        self._came.clear()
+
+    def update(self, txids: Iterable[str]) -> None:
+        for txid in txids:
+            if txid in self._came:
+                continue
+            self._came[txid] = None
+            if len(self._came) > self._keeps:
+                del self._came[next(iter(self._came))]
+
+
 class _Columns:
     """How one result's columns decode: a loader per column, from the pool's adapters."""
 
@@ -152,7 +182,7 @@ class LiveQuery(Generic[Row]):
         self._cols_of: list[tuple[str, int]] | None = None
         self._queue: asyncio.Queue[Delivery[Row] | BaseException] = asyncio.Queue()
         self._first: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self._named: set[str] = set()
+        self._named = _Named()
         self.started = False
         self.resync = False
         self.closed = False

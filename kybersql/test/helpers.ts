@@ -21,6 +21,11 @@ export async function liveSkip(url: string | undefined): Promise<string | false>
   }
 }
 
+/** Skips a test that needs kyber preloaded on a server that does not preload it, with the reason .github/scripts/matrix.sh allows there. */
+export function needsPreload(t: TestContext, why: string): void {
+  t.skip(`needs kyber preloaded: ${why}`);
+}
+
 /**
  * Whether this build should have probation, independently of the setting and counters under test.
  */

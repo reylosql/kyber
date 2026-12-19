@@ -22,6 +22,7 @@ export interface Options {
   connection: Record<string, string>;
   ssl: unknown;
   connect_timeout: number;
+  channel_binding?: unknown;
 }
 
 export interface Opening {
@@ -50,7 +51,9 @@ export type Endpoint = (opening: Opening, signal: AbortSignal) => Promise<Stream
 export function endpoint(o: Options): Endpoint | undefined {
   const { user, pass, database, host, port } = o;
   if (o.path || o.socket || o.open || o.target_session_attrs || host.length !== 1 || !host[0] || !port[0] ||
-      typeof user !== "string" || typeof pass !== "string" || !pass || !database || (o.ssl !== "require" && o.ssl !== "verify-full")) return;
+      typeof user !== "string" || typeof pass !== "string" || !pass || !database || (o.ssl !== "require" && o.ssl !== "verify-full") ||
+      // The request carries the password itself, which SCRAM with channel binding never sends.
+      o.channel_binding === "require") return;
   if (o.connection.client_encoding && !/^utf-?8$/i.test(o.connection.client_encoding)) return;
   const connection = { client_encoding: "UTF8", ...o.connection, application_name: "kybersql live" };
   const startup = Object.entries(connection).filter(([, value]) => value).map(([key, value]) => [key, String(value)]);

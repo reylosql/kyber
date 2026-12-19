@@ -41,6 +41,8 @@ export function identityOf(identity: unknown): As | undefined {
     if (typeof value !== "string") throw new TypeError(`An identity's setting ${name} is text, not ${typeof value}`);
     if (name.toLowerCase() === "role" || name.toLowerCase() === "session_authorization") throw new TypeError(`An identity's role is its role, not the setting ${name}`);
     if (DECODING.has(name.toLowerCase())) throw new TypeError(`An identity cannot set ${name}, which changes the text this client reads a value from`);
+    // Off, a backslash escapes a quote in '…': where a string ends in a statement's text would differ between the server and this client, which reads each statement's text (client.ts) to keep a transaction's own end out of it.
+    if (name.toLowerCase() === "standard_conforming_strings") throw new TypeError(`An identity cannot set ${name}, which changes where a string ends in a statement's text`);
     names.push(name);
     values.push(value);
   }

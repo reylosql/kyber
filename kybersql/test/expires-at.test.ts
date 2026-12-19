@@ -193,10 +193,12 @@ describe("kyber.expires_at", { skip }, () => {
   });
 
   test("a sync() waiting at the deadline rejects with the expiry", async () => {
+    // A throttle of a minute holds the write's delivery until the next whole minute, so this sync() is still waiting when the deadline comes, unless that minute turns before it.
+    const left = 60_000 - (Date.now() % 60_000);
+    if (left < 2000) await sleep(left);
     const deadline = soon(600);
     await using live = await sql.watch<Row>(text, [], { expiresAt: deadline, throttle: 60_000, share: false });
     await write(3);
-    // A throttle of a minute holds the write's delivery, so this sync() is still waiting when the deadline comes.
     await assert.rejects(live.sync({ timeout: 5000 }), expired);
   });
 

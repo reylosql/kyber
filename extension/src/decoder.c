@@ -167,6 +167,7 @@ typedef struct DRange
 {
 	int			nterms;
 	DTerm	   *terms;
+	bool		guarded;		/* `H`: it holds a policy's terms with the statement's (in_some_range) */
 } DRange;
 
 typedef struct DRel
@@ -192,7 +193,16 @@ typedef struct DRel
 	struct Watcher *watcher;	/* its entry in the index by relation */
 	bool		driving;		/* on the delta path, its query's driving table, or one of its partitions: its changes are handed over */
 	int			sec_idx;		/* -1, or secondary joined table index (0..KYBER_DELTA_MAX_SEC-1) probed on change */
+	bool		guarded;		/* a range of it is guarded (DRange.guarded) */
+	Bitmapset  *policy_atts;	/* `P`: on a guarded table, the columns its policies read (observer.c's CapRel.policy_atts) */
 } DRel;
+
+/* Whether a term reads a column its table's policies read (DRel.policy_atts): of a guarded range, it may be the policy's. */
+static inline bool
+policy_term(DRel *rel, DTerm *t)
+{
+	return t->att > 0 && bms_is_member(t->att, rel->policy_atts);
+}
 
 typedef struct DSub
 {
@@ -279,6 +289,8 @@ typedef struct Watcher
 	struct Span *spans;
 	struct Watcher *next;		/* its read set's next */
 	struct Entry *entries;		/* its entries in the index by value */
+	bool		guarded;		/* indexed with guarded ranges: counted in its relation's nguarded */
+	int			unusable;		/* terms of its guarded ranges that could not be weighed for any row, counted in its relation's unusable */
 } Watcher;
 
 typedef struct Entry
@@ -307,6 +319,17 @@ typedef struct ByRel
 	Oid			keytypes[INDEX_MAX_KEYS];
 	Oid			keysend[INDEX_MAX_KEYS];
 	bool		keysend_ready;
+	/*
+	 * Indexed read sets with guarded ranges, the columns their tables' policies read, and the longest value of a term on
+	 * one, which only grow (guarded_unknown). A change whose row leaves such a column's value out, or holds one too long
+	 * for such a term to ask, or any change once a term on such a column is unusable, is checked against every indexed
+	 * read set: an index would leave a guarded range out by a term of the statement's, where the policy's could not be
+	 * weighed.
+	 */
+	int			nguarded;
+	int			unusable;
+	Bitmapset  *guarded_atts;
+	Size		guarded_bytes;
 } ByRel;
 
 
@@ -733,6 +756,10 @@ byrel_for(State *st, Oid relid)
 		br->nkeyed = 0;
 		br->nkeyatts = 0;
 		br->keysend_ready = false;
+		br->nguarded = 0;
+		br->unusable = 0;
+		br->guarded_atts = NULL;
+		br->guarded_bytes = 0;
 	}
 	return br;
 }
@@ -932,10 +959,33 @@ add_watcher(State *st, DSub *sub, Oid relid, DRel *rel)
 	if (rel == NULL)
 		return;
 	rel->watcher = w;
+	/* The columns a guarded table's policies read, and the longest value of a guarded term on one: kept for as long as the relation is watched, never taken back. */
+	if (rel->guarded)
+	{
+		MemoryContext old = MemoryContextSwitchTo(st->cxt);
+		ListCell   *lc;
+
+		br->guarded_atts = bms_add_members(br->guarded_atts, rel->policy_atts);
+		MemoryContextSwitchTo(old);
+		foreach(lc, rel->ranges)
+		{
+			DRange	   *range = lfirst(lc);
+			int			i;
+
+			for (i = 0; range->guarded && i < range->nterms; i++)
+				if (policy_term(rel, &range->terms[i]))
+					br->guarded_bytes = Max(br->guarded_bytes, strlen(range->terms[i].hex) / 2);
+		}
+	}
 	if (index_watcher(st, br, w))
 	{
 		w->indexed = true;
 		br->nindexed++;
+		if (rel->guarded)
+		{
+			w->guarded = true;
+			br->nguarded++;
+		}
 	}
 	else
 	{
@@ -986,6 +1036,13 @@ unindex_sub(State *st, DSub *sub)
 			dlist_delete(&w->scan_node);
 		if (w->indexed)
 			w->br->nindexed--;
+		if (w->guarded)
+		{
+			w->br->nguarded--;
+			w->br->unusable -= w->unusable;
+			w->guarded = false;
+			w->unusable = 0;
+		}
 		/* Whatever index_watcher counted and linked, even where it did not finish. */
 		if (w->counted)
 		{
@@ -1015,7 +1072,11 @@ unindex_sub(State *st, DSub *sub)
 		}
 		/* The last read set on a relation takes its entry along: the relation may be gone for good. */
 		if (dlist_is_empty(&w->br->watchers))
+		{
+			bms_free(w->br->guarded_atts);
+			w->br->guarded_atts = NULL;
 			hash_search(st->byrel, &w->br->relid, HASH_REMOVE, NULL);
+		}
 	}
 	sub->watchers = NULL;
 }
@@ -1321,10 +1382,34 @@ parse_readset(DSub *sub, const char *p, const char *end)
 					range = NULL;
 					break;
 				}
+			case 'P':
+				{
+					char	   *s = line + 1;
+
+					if (rel == NULL)
+						return "policy columns before their table";
+					while (*s == ' ')
+						s++;
+					while (*s)
+					{
+						long		att = strtol(s, &s, 10);
+
+						if (att < 1 || att > MaxAttrNumber || (*s != ',' && *s != '\0'))
+							return "a malformed policy column";
+						rel->policy_atts = bms_add_member(rel->policy_atts, (int) att);
+						if (*s == ',')
+							s++;
+					}
+					break;
+				}
 			case 'G':
+			case 'H':
 				if (rel == NULL)
 					return "a range before its table";
 				range = palloc0(sizeof(DRange));
+				/* `H`: the range holds a policy's terms (observer.c's CapRel.guarded). */
+				range->guarded = line[0] == 'H';
+				rel->guarded |= range->guarded;
 				rel->ranges = lappend(rel->ranges, range);
 				break;
 			case 'T':
@@ -1928,7 +2013,16 @@ kyber_decoder_novel(LogicalDecodingContext *ctx, int64 id, StringInfo readset)
 						head = NULL;
 					break;
 				}
+			case 'P':
+				/* A guarded table's policy columns go wherever its line goes: a range of it kept without them would lose its guard. */
+				if (head != NULL)
+				{
+					headlen = (int) (p - head);
+					keep = false;
+				}
+				break;
 			case 'G':
+			case 'H':
 				range = !whole && !open;
 				keep = range;
 				break;
@@ -2229,6 +2323,21 @@ callable_term(DTerm *t, Oid value_type)
 			OidIsValid(value_type) &&
 			IsBinaryCoercible(t->coltype, p->proargtypes.values[0]) &&
 			IsBinaryCoercible(value_type, p->proargtypes.values[1]);
+
+		/*
+		 * Each type coerces to a polymorphic argument alone: anyrange takes any range and anyelement
+		 * any value, so a range of numerics and an int8 both pass, and the function reads the int8 as
+		 * a numeric's pointer. Together they must resolve as a call would, and an anycompatible
+		 * pair, which a call coerces to one type first, must be one type already.
+		 */
+		if (ok && (IsPolymorphicType(p->proargtypes.values[0]) || IsPolymorphicType(p->proargtypes.values[1])))
+		{
+			Oid			actual[2] = {t->coltype, value_type};
+
+			ok = check_generic_type_consistency(actual, p->proargtypes.values, 2) &&
+				((!IsPolymorphicTypeFamily2(p->proargtypes.values[0]) && !IsPolymorphicTypeFamily2(p->proargtypes.values[1])) ||
+				 getBaseType(actual[0]) == getBaseType(actual[1]));
+		}
 		t->plain = p->proleakproof;
 	}
 	ReleaseSysCache(tp);
@@ -2373,6 +2482,13 @@ term_stop(void)
 	return overran;
 }
 
+/* Whether a ready term would work past TERM_WORK on the value `v` of `att`: term_true presumes it a match, unasked. */
+static bool
+past_work(DTerm *t, Datum v, Form_pg_attribute att)
+{
+	return (uint64) t->bytes * value_bytes(v, att) > TERM_WORK;
+}
+
 static bool
 term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cxt)
 {
@@ -2403,7 +2519,7 @@ term_true(DTerm *t, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cx
 			term_presumed = true;
 		return true;
 	}
-	if ((uint64) t->bytes * value_bytes(v, att) > TERM_WORK)
+	if (past_work(t, v, att))
 	{
 		term_presumed = true;
 		return true;
@@ -2448,6 +2564,60 @@ kyber_term_fault(int code)
  *
  * A term can also take too long (TERM_MS). The limit's cancel is raised where the function checks for interrupts, which is a place it may be left from, and it stops here as the term's own error does: the term counts as a match from then on.
  */
+/*
+ * A term of a guarded range on a column its table's policies read can no longer be weighed for any row, and may be the
+ * policy's: from now on every change to its table is checked against every indexed read set (guarded_unknown), and the
+ * range matches whole (guard_unweighable). A term on another column is the statement's alone, and stays a match.
+ */
+static void
+guarded_unusable(DRel *rel, DTerm *t)
+{
+	Watcher    *w = rel->watcher;
+
+	if (w != NULL && w->guarded && policy_term(rel, t))
+	{
+		w->unusable++;
+		w->br->unusable++;
+	}
+}
+
+/*
+ * Whether a guarded range cannot be weighed for this row by its policy's terms: a column its table's policies read
+ * (DRel.policy_atts) is gone, retyped since the capture, or left out of the change, an unchanged TOASTed value; or a
+ * term on such a column can weigh no row. A row its subscriber cannot see fails a policy's term, which it could then
+ * pass by the statement's terms alone. Nothing here calls a term's function, nor turns on a value the subscriber
+ * chose.
+ */
+static bool
+guard_unweighable(DRel *rel, DRange *range, Datum *values, bool *nulls, TupleDesc desc)
+{
+	int			x = -1;
+	int			i;
+
+	while ((x = bms_next_member(rel->policy_atts, x)) >= 0)
+	{
+		Form_pg_attribute att;
+
+		if (x > desc->natts)
+			return true;
+		att = TupleDescAttr(desc, x - 1);
+		if (att->attisdropped)
+			return true;
+		if (!nulls[x - 1] && att->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(values[x - 1])))
+			return true;
+	}
+	for (i = 0; i < range->nterms; i++)
+	{
+		DTerm	   *t = &range->terms[i];
+
+		if (!policy_term(rel, t))
+			continue;
+		if (t->unusable || TupleDescAttr(desc, t->att - 1)->atttypid != t->coltype)
+			return true;
+	}
+	return false;
+}
+
 static bool
 in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryContext cxt)
 {
@@ -2455,6 +2625,7 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 	uint32		interrupts = InterruptHoldoffCount;
 	uint32		cancels = QueryCancelHoldoffCount;
 	DTerm	   *volatile at = NULL;
+	DRange	   *volatile at_range = NULL;
 	volatile bool found = false;
 
 	PG_TRY();
@@ -2466,14 +2637,68 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 			DRange	   *range = lfirst(lc);
 			int			i;
 			bool		all = true;
+			bool		unknown = false;
 
-			for (i = 0; i < range->nterms && all; i++)
+			/*
+			 * A guarded range holds a table's policy terms beside the statement's, and a row its subscriber cannot see
+			 * fails a policy's. Where the policy's terms cannot be weighed for this row, the rest, the subscriber's own
+			 * conditions, would say whether a row it cannot see met them: the range matches whole (guard_unweighable).
+			 * Otherwise the terms on the policy's columns are asked first, and the rest only once those all hold, so no
+			 * term of the statement's alone is asked of a row the policy refuses: one past TERM_WORK, by a value the
+			 * subscriber chose, then says nothing of that row. A term on a policy's column past TERM_WORK is put off: it
+			 * may be the statement's, and then the policy's own term refuses a hidden row; where every other holds, it
+			 * may be the policy's, and the range matches whole. A non-leakproof term of the statement's comes after the
+			 * policy's in the scan's own order (Postgres's planner orders them so), which its read set keeps.
+			 */
+			at_range = range;
+			if (range->guarded)
 			{
-				at = &range->terms[i];
-				all = term_true(at, values, nulls, desc, cxt);
+				bool		deferred = false;
+
+				for (i = 0; i < range->nterms; i++)
+					if (!range->terms[i].ready && policy_term(rel, &range->terms[i]))
+					{
+						at = &range->terms[i];
+						prepare_term(at, cxt);
+						if (at->unusable)
+							guarded_unusable(rel, at);
+					}
+				unknown = guard_unweighable(rel, range, values, nulls, desc);
+				for (i = 0; i < range->nterms && all && !unknown; i++)
+				{
+					DTerm	   *t = &range->terms[i];
+
+					if (!policy_term(rel, t))
+						continue;
+					/* Every policy column is in the row, untoasted, and of its type (guard_unweighable). */
+					if (t->kind != 'n' && t->kind != 'm' && !nulls[t->att - 1] &&
+						past_work(t, values[t->att - 1], TupleDescAttr(desc, t->att - 1)))
+						deferred = true;
+					else
+					{
+						at = t;
+						all = term_true(at, values, nulls, desc, cxt);
+					}
+				}
+				unknown = unknown || (all && deferred);
+				for (i = 0; i < range->nterms && all && !unknown; i++)
+					if (!policy_term(rel, &range->terms[i]))
+					{
+						at = &range->terms[i];
+						all = term_true(at, values, nulls, desc, cxt);
+					}
 			}
-			if (all)
+			else
+				for (i = 0; i < range->nterms && all; i++)
+				{
+					at = &range->terms[i];
+					all = term_true(at, values, nulls, desc, cxt);
+				}
+			if (all || unknown)
 			{
+				/* A match it presumes goes to a run, as one past TERM_WORK does. */
+				if (unknown)
+					term_presumed = true;
 				found = true;
 				break;
 			}
@@ -2496,6 +2721,8 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 		/* A cancel from elsewhere says nothing of the term: this row alone counts as a match. */
 		if (!cancelled || overran)
 		{
+			if (!at->unusable && at_range != NULL && at_range->guarded)
+				guarded_unusable(rel, at);
 			at->unusable = true;
 			at->ready = true;
 		}
@@ -3526,7 +3753,7 @@ hand_over(State *st, Watcher *w, ChangeView *v)
 	if (w->sub->noted_stamp == st->stamp)
 		return true;
 	if (v->change == NULL)
-		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL, st->xid, st->txn->end_lsn);
+		v->change = kyber_change_make(v->desc, v->newt, v->oldt, v->insert, v->whole_old || v->relation->rd_rel->relreplident == REPLICA_IDENTITY_FULL, false, st->xid, st->txn->end_lsn);
 	if (w->rel->driving)
 	{
 		if (!kyber_delta_note(w->sub->id, v->change, v->desc))
@@ -3740,6 +3967,49 @@ check_by_value(State *st, ByRel *br, ChangeView *v, bool old_row)
 	}
 }
 
+/*
+ * Whether a change may leave a guarded range's policy unweighed (guard_unweighable, in_some_range): a column a guarded
+ * table's policies read is gone, or the row leaves its value out, an unchanged TOASTed one, or holds one too long for
+ * the longest guarded term on such a column to ask (TERM_WORK); or a term on such a column can weigh no row at all. The
+ * indexes place a range by one of its terms, which may be the statement's, where the policy's could not be weighed: so
+ * such a change is checked against every indexed read set, and in_some_range says which guarded ranges match whole.
+ */
+static bool
+guarded_unknown(ByRel *br, ChangeView *v)
+{
+	int			pass;
+
+	if (br->unusable > 0)
+		return true;
+	for (pass = 0; pass < 2; pass++)
+	{
+		Datum	   *values;
+		bool	   *nulls;
+		int			x = -1;
+
+		if (pass == 0 ? v->newt == NULL : v->oldt == NULL)
+			continue;
+		view_row(v, pass == 1, &values, &nulls);
+		while ((x = bms_next_member(br->guarded_atts, x)) >= 0)
+		{
+			Form_pg_attribute att;
+
+			if (x > v->desc->natts)
+				return true;
+			att = TupleDescAttr(v->desc, x - 1);
+			if (att->attisdropped)
+				return true;
+			if (nulls[x - 1])
+				continue;
+			if (att->attlen == -1 && VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(values[x - 1])))
+				return true;
+			if ((uint64) br->guarded_bytes * value_bytes(values[x - 1], att) > TERM_WORK)
+				return true;
+		}
+	}
+	return false;
+}
+
 /* A change to a row, decoded or captured (kyber_message), against the read sets on its table. */
 static void
 match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old)
@@ -3767,8 +4037,8 @@ match_change(State *st, Relation relation, HeapTuple newt, HeapTuple oldt, bool 
 		check(st, dlist_container(Watcher, scan_node, iter.cur), &view);
 	if (br->nindexed > 0)
 	{
-		/* A change the indexes cannot place is checked against every indexed read set. */
-		bool		every = view.newt == NULL && view.oldt == NULL;
+		/* A change the indexes cannot place is checked against every indexed read set, and so is one a guarded range's term cannot weigh. */
+		bool		every = (view.newt == NULL && view.oldt == NULL) || (br->nguarded > 0 && guarded_unknown(br, &view));
 
 		if (!every && view.newt)
 			check_by_value(st, br, &view, false);

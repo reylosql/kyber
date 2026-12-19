@@ -245,11 +245,57 @@ describe("a live query's settings", { skip }, () => {
     await temp.end();
     await live.sync();
     assert.equal(await reruns(), before);
-    await sql.query(`alter role ${R} set app.other = 'x'`);
+    await sql.query(`alter database ${name} set app.other = 'x'`);
     await live.sync();
     assert.equal(await reruns(), before + 1, "a change to the catalog is a sweep");
-    await sql.query(`alter role ${R} reset app.other`);
+    await sql.query(`alter database ${name} reset app.other`);
     await live.close();
+  });
+
+  test("a role's own settings, changed from this database or another, rerun only the queries that run as it; the database's rerun every query", async () => {
+    // A placeholder the worker's process has had reads as '' once reset, where a new session's reads as null.
+    const text = "select nullif(current_setting('app.mark', true), '') as mark, id from public.t order by id";
+    const read = async () => JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s).reruns as number;
+    // The count as of the worker's last pass, which a first run's result reaches the client before.
+    const reruns = async () => {
+      for (let n = await read(); ; ) {
+        await sleep(50);
+        const m = await read();
+        if (m === n) return m;
+        n = m;
+      }
+    };
+    const mine = await sql.as({ role: R }).watch<{ mark: string | null }>(text, []);
+    const others = await sql.watch<{ mark: string | null }>(text);
+    const marks = () => [mine.data[0]!.mark, others.data[0]!.mark];
+    try {
+      // Each statement, where it ran, how many of the two it reruns, and the marks after.
+      const steps: [Postgres, string, number, (string | null)[]][] = [
+        [sql, `alter role ${R} set app.mark = 'r'`, 1, ["r", null]],
+        // Any role may set its own, from a database where it has no live query: here it reaches none.
+        [admin, `alter role ${R2} set app.mark = 'r2'`, 0, ["r", null]],
+        [admin, `alter role ${R} reset app.mark`, 1, [null, null]],
+        [sql, `alter database ${name} set app.mark = 'd'`, 2, ["d", "d"]],
+        [admin, `alter role ${R2} reset app.mark`, 0, ["d", "d"]],
+        [sql, `alter database ${name} reset app.mark`, 2, [null, null]],
+      ];
+      for (const [on, statement, runs, expected] of steps) {
+        await mine.sync();
+        await others.sync();
+        const before = await reruns();
+        await on.query(statement);
+        await mine.sync();
+        await others.sync();
+        assert.equal((await reruns()) - before, runs, statement);
+        assert.deepEqual(marks(), expected, statement);
+      }
+    } finally {
+      await mine.close();
+      await others.close();
+      await sql.query(`alter role ${R} reset app.mark`);
+      await sql.query(`alter role ${R2} reset app.mark`);
+      await sql.query(`alter database ${name} reset app.mark`);
+    }
   });
 
   // A date's text read back too, which DateStyle's order decides: '03/04/2026' is a day in March under MDY and one in April under DMY.

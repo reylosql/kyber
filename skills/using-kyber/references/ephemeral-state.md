@@ -21,7 +21,7 @@ Kyber adds opt-in table knobs backed by Postgres shared memory and background wo
 | Coalesced writes | `kyber.loss_window('t', '50 ms', coalesced => true)` | Shared memory per PK, flushed to logged table | Drops buffered window | Yes | Rapid per-key upserts (positions, counters, status) |
 | Expiry and connections | `kyber.expiry('t', 'expires_at')`, `sql.openConnection()` | Regular or unlogged table | Normal table rules; lapsed proxies swept after restart | Yes | Sessions, leases, socket-bound presence |
 
-Preloaded mechanisms require `shared_preload_libraries = 'kyber'` and a Postgres restart. Calling `kyber.track()`, `kyber.loss_window()`, or `kyber.expiry()` requires table ownership, so run them in migrations as the table owner rather than from a restricted app role. Reserve room in `max_worker_processes`: loss windows take 1 server-wide flusher, and expiry or coalesced writes take 1 server-wide launcher plus 1 sweeper per active database.
+Preloaded mechanisms require `shared_preload_libraries = 'kyber'` and a Postgres restart. Calling `kyber.track()`, `kyber.loss_window()`, or `kyber.expiry()` requires table ownership, so run them in migrations as the table owner rather than from a restricted app role. Reserve room in `max_worker_processes`: loss windows take 1 server-wide flusher, and expiry or coalesced writes take 1 server-wide launcher, 1 sweeper per active database, and up to 1 `kyber delete` worker per database while a slow row is deleted.
 
 ## Tracked unlogged tables
 
@@ -66,7 +66,7 @@ Transactions touching only windowed tables commit with `synchronous_commit = off
 
 ## Coalesced writes
 
-Pass `coalesced => true` when rapid writes hit the same primary key within milliseconds. Writes buffer per key in shared memory (`kyber.coalesce_memory`, `64 MB` default, 8,192 pending transactions), and Kyber's sweeper lands only the newest row per key in one commit per window:
+Pass `coalesced => true` when rapid writes hit the same primary key within milliseconds. Writes buffer per key in shared memory (`kyber.coalesce_memory`, `64 MB` default, 8,192 pending transactions), and Kyber's sweeper lands only the newest row per key per window (committing per table owner and splitting past 0.4 s, including large single transactions):
 
 ```sql
 CREATE TABLE cursors_durable (
@@ -92,8 +92,10 @@ Coalesced tables enforce strict rules, and violating them fails the statement or
 | Refused writes | `ON CONFLICT ... DO NOTHING`, `UPDATE`, `MERGE`, `RETURNING`, and broader `DELETE` statements |
 | Privileges | `INSERT` requires `SELECT` on key columns and `UPDATE` on non-key columns |
 | Transactions | May write multiple coalesced tables together (shortest window wins); mixing any non-coalesced table, row locks, or DDL fails at commit, and `PREPARE TRANSACTION` fails at prepare time |
+| Buffer limits | `kyber.coalesce_memory` (`64 MB` default) across up to 8,192 pending transactions; one role in one database may hold up to 3/4 of either limit (1/2 while another role waits), and a single transaction is capped at the same memory |
+| Writers | A write replaces an earlier buffered write to the same key only when sent by the same role under the same settings; writes under different roles or settings land in order without coalescing |
 | Visibility and sync | No session (including the writer) sees buffered rows until the sweeper commits them; `live.sync()` and `live.awaitTxId()` do not wait for buffered writes |
-| Deferred validation | Sweeper applies writes under the caller's role, `search_path`, `kyber.connection`, and custom settings; writes rejected by constraints, RLS, or triggers drop and increment `coalesced.dropped` in `kyber.server()` |
+| Deferred validation | Sweeper applies writes under the caller's role, `search_path`, `kyber.connection`, and custom settings; locked rows, slow triggers (over 1 s), serialization failures, and deadlocks retry per key from 0.1 s up to 1 min without blocking other keys. Writes refused by constraints, RLS, or trigger errors drop and increment `coalesced.dropped` in `kyber.server()` (foreign-key refusals retry four times over ~1.5 s first); clean shutdown flushes for up to 20 s while making progress |
 | Immediate bypass | `COPY`, `TRUNCATE`, and foreign-key cascades write immediately without buffering |
 
 ## Expiry and socket-bound connections
@@ -115,13 +117,18 @@ CREATE INDEX ON sessions (expires_at);
 SELECT kyber.expiry('sessions', 'expires_at');
 ```
 
-Use `kyber.expiry()` instead of `WHERE expires_at > now()`, which Kyber refuses because the clock advances without a commit. Requirements: preloaded `kyber`, a non-temporary table (logged or unlogged) without `FORCE ROW LEVEL SECURITY`, a `timestamptz` column (`timestamp` without time zone is refused), and a non-partial index leading with that column. Dropping the last such index is refused until expiry ends via `SELECT kyber.expiry('sessions', null)`.
+Expiry rules and time limits:
+
+- **Requirements:** Use `kyber.expiry()` instead of `WHERE expires_at > now()`, which Kyber refuses because the clock advances without a commit. Requires preloaded Kyber, a non-temporary table (logged or unlogged) without `FORCE ROW LEVEL SECURITY`, a `timestamptz` column (`timestamp` without time zone is refused), and a non-partial index leading with that column. Dropping the last such index is refused until expiry ends via `SELECT kyber.expiry('sessions', null)`.
+- **Time limits and locks:** Locked tables skip immediately until the next sweep, and locked rows skip while others delete. Each row delete (cascades and triggers included) gets 1 s, and tables owned by one role share 0.4 s per sweep (owners using all of it run last for 30 s). Rows whose delete exceeds 1 s (such as large lapsed proxies) move to a dedicated `kyber delete` worker (1 min first try, 10 min after; failed tries wait 10× their runtime, up to 1 h) while other rows continue.
 
 ### Socket-bound connections
 
 Reference `kyber.connections` with `ON DELETE CASCADE` to delete presence rows when a socket closes or an app server crashes. This works on logged and tracked `UNLOGGED` tables; put `connection_id` first in an index so cascade deletes avoid sequential scans:
 
 ```sql
+GRANT REFERENCES (id) ON kyber.connections TO app;  -- unless app owns the database
+
 CREATE UNLOGGED TABLE room_presence (
   connection_id uuid NOT NULL DEFAULT kyber.connection_id()
     REFERENCES kyber.connections ON DELETE CASCADE,
@@ -166,5 +173,6 @@ void conn.ended.then((how) => {
 
 - The `kybersql` client opens one proxy lease per instance via `kyber.open_proxy()`, renews it every third of `proxyLapse` (30 s default, set via `postgres(url, { proxyLapse })`), and closes it on `sql.end()`.
 - Call `await sql.end()` on `SIGTERM` and `SIGINT` so presence rows vanish immediately on deploy. If an app process dies without closing sockets, its proxy lapses and the sweeper cascades deletes beneath it.
+- Referencing `kyber.connections` or `kyber.proxies` requires `REFERENCES (id)` from the database owner (grant only to trusted roles, because referencing foreign keys and triggers run in the session that closes the connection).
 - Put `WITH CHECK (connection_id = kyber.connection_id())` on write policies (`FOR INSERT`, `FOR UPDATE`, `FOR DELETE`) only, never inside a `FOR ALL USING (...)` or `SELECT` policy. Putting `kyber.connection_id()` in a `SELECT` policy injects it into watched queries and fails every watch with `LiveError`.
 - Under a role lock-down (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`), also run `GRANT EXECUTE ON FUNCTION kyber.connection_id() TO authenticated;` for any `as` role that writes to tables using `kyber.connection_id()` in defaults or RLS policies.

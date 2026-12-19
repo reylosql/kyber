@@ -148,7 +148,7 @@ describe("catalog changes under a live query", { skip }, () => {
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, name);
     for (const r of roles) await admin.query(`drop role if exists ${r}`);
   };
@@ -292,6 +292,51 @@ describe("catalog changes under a live query", { skip }, () => {
     assert.equal((await server()).reruns - before, 0, "unrelated DDL ran the query again");
     await sql.query(`alter default privileges revoke select on tables from ${R}`);
     await live.close();
+  });
+
+  test("an overflowed DDL transaction in another database reruns none of this one's queries", async (t) => {
+    // The commit ring carries a frame marked DDL across databases, for commit order; one marked overflow says nothing
+    // of its changes, and this worker had taken that for a catalog change of its own and reran every query. Another
+    // database's local DDL reaches none of ours, and a shared-catalog change reaches us as its own invalidation.
+    if (!(await onRing(sql))) return t.skip("the server has no commit ring");
+    const other = `${name}_other`;
+    const dropOther = async () => {
+      await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${other}' and backend_type = 'kyber worker'`);
+      for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${other}'`)).length > 0; i++) await sleep(50);
+      await admin.query(`drop database if exists ${other} with (force)`);
+    };
+    await dropOther();
+    await admin.query(`create database ${other} template template0`);
+    const b = new Postgres(Object.assign(new URL(url!), { pathname: `/${other}` }).href, { max: 2 });
+    try {
+      await b.query("create extension kyber");
+      await b.query("create table big (id int primary key, pad text not null)");
+      await b.query("insert into big values (1, 'x')");
+      // A live query there, so the ring keeps writes to big and its frames carry their bytes.
+      const bl = await b.watch<{ id: number }>("select id from big where id = 1");
+      await bl.sync();
+
+      await run(sql, `${table("x1")}`);
+      const live = await sql.watch<{ id: number }>(list("x1", "where owner = 1"), []);
+      await live.sync();
+      await sleep(300);
+      const before = (await server()).reruns;
+      // In the other database: a DDL transaction that also writes to its watched table past the ring's 1 MB
+      // per-transaction budget, so its frame is marked both DDL and overflow and reaches every worker.
+      await b.transaction(async (tx) => {
+        await tx.query("alter table big add column note text");
+        await tx.query("insert into big select g, repeat('x', 200) from generate_series(2, 20000) g");
+      });
+      await bl.sync();
+      await live.sync();
+      await sleep(300);
+      assert.equal((await server()).reruns - before, 0, "another database's overflowed DDL ran the query again");
+      await bl.close();
+      await live.close();
+    } finally {
+      await b.end();
+      await dropOther();
+    }
   });
 
   test("DDL that changes only how a table is stored or planned reruns none of its queries, and DDL on a unique index or on how its rows are logged does", async () => {
@@ -454,5 +499,44 @@ describe("catalog changes under a live query", { skip }, () => {
     // A query that leaves the column out holds none of them.
     const live = await sql.watch<{ id: number }>("select id from many_t order by id", []);
     await live.close();
+  });
+
+  test("rows a table holds after a rewrite retyped its column reach the query whole until it runs again, and it runs on them", async () => {
+    // Read through an index on the column, and a table whose lock keeps the query from running again until the test lets it go.
+    await run(sql, "create table rw (id int primary key, v text not null); insert into rw select g, g::text from generate_series(1, 200) g; create index on rw (v); create table rw_gate (k int); insert into rw_gate values (1); analyze rw, rw_gate");
+    const text = "select id from rw where v = '7' and exists (select 1 from rw_gate) order by id";
+    const settings = { enable_seqscan: "off", enable_bitmapscan: "off" };
+    const worker = async () => (await admin.query<{ pid: number }>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`)).map((r) => r.pid);
+    const live = await sql.as({ settings }).watch<{ id: number }>(text, []);
+    try {
+      await live.sync();
+      sameRows(live.data, [{ id: 7 }], text);
+      const pids = await worker();
+      let open!: () => void;
+      const gate = plain.transaction(async (tx) => {
+        await tx.query("lock table rw_gate in access exclusive mode");
+        await new Promise<void>((r) => (open = r));
+      });
+      await sleep(200);
+      // Each row's bytes now hold an int where the query's last run read text.
+      await sql.query("alter table rw alter column v type int using (v::int * 1000003)");
+      await sleep(500);
+      for (let i = 1; i <= 20; i++) await sql.query("delete from rw where id = $1", [i]);
+      await sql.query("insert into rw select g, g * 1000003 from generate_series(1000, 1100) g");
+      await sql.query("update rw set v = 7 where id = 1050");
+      await sleep(500);
+      open();
+      await gate;
+      await live.sync();
+      const fresh = await sql.transaction(async (tx) => {
+        for (const [k, v] of Object.entries(settings)) await tx.query("select set_config($1, $2, true)", [k, v]);
+        return await tx.query<{ id: number }>(text);
+      });
+      assert.deepEqual(fresh, [{ id: 1050 }]);
+      sameRows(live.data, fresh, text);
+      assert.deepEqual(await worker(), pids, "the worker that ran the query is the one still running it");
+    } finally {
+      await live.close();
+    }
   });
 });

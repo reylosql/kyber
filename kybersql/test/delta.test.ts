@@ -21,7 +21,7 @@ describe("the delta path", { skip }, () => {
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta' and active")).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta'")).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, "kyber_test_delta");
   };
   before(async () => {
@@ -1446,6 +1446,83 @@ describe("the delta path", { skip }, () => {
     await live.close();
   });
 
+  // A probe that stands a changed row's values in for a table, or reads a table without its policies, would evaluate the subscriber's own joins, WHERE and sublinks on a row the policies hide from it. Which keys that reached, and whether an expression of the subscriber's raised an error on it, are work kyber.server() counts for any role: the same hidden write with another value must cost the same.
+  test("a row the policies hide from a query's role is evaluated by none of its expressions: a joined table's image, and a sublink's probe either side", async () => {
+    const own = "lower(owner::text) = lower(current_user::text)";
+    await sql.query(`grant usage on schema public to kyber_delta_reader`);
+    const unlike: string[] = [];
+    /** What each of two writes that differ only in a value the policies hide cost, and the result after each. */
+    const alike = async (live: LiveQuery<Record<string, unknown>[]>, text: string, write: (value: number) => string, values: [number, number], what: string) => {
+      const cost: Record<string, number>[] = [];
+      for (const value of values) {
+        await live.sync();
+        const a = await server();
+        await sql.query(write(value));
+        await live.sync();
+        const b = await server();
+        cost.push({ reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes });
+        await sameAsRun(live.data, sql.as({ role: "kyber_delta_reader" }), text, [], `${what}: the result after a hidden ${value}`);
+      }
+      if (JSON.stringify(cost[0]) !== JSON.stringify(cost[1])) unlike.push(`${what}: a hidden ${values[0]} cost ${JSON.stringify(cost[0])}, a hidden ${values[1]} ${JSON.stringify(cost[1])}`);
+    };
+    const visible = async (live: LiveQuery<Record<string, unknown>[]>, write: string) => {
+      for (let i = 0; i < 3; i++) {
+        await sql.query(write);
+        await live.sync();
+      }
+    };
+
+    // A joined table's image: an expression of the statement that divides by zero for one hidden value and not the other.
+    await sql.query("create table hid_d (id int primary key, grp int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into hid_d select g, g % 4 from generate_series(1, 40) g");
+    await sql.query("create table hid_s (id int primary key, d_id int not null, secret int not null, owner name not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into hid_s select g, g, 1, 'kyber_delta_reader' from generate_series(1, 20) g");
+    await sql.query("alter table hid_s enable row level security");
+    await sql.query(`create policy own on hid_s using (${own})`);
+    await sql.query("grant select on hid_d, hid_s to kyber_delta_reader");
+    await sql.query("analyze hid_d");
+    await sql.query("analyze hid_s");
+    const joined = "select d.grp, count(*)::int as n from hid_d d join hid_s s on s.d_id = d.id where 1 / (case when s.secret = 42 then 0 else 1 end) = 1 group by d.grp order by d.grp";
+    const image = await sql.as({ role: "kyber_delta_reader" }).watch<Record<string, unknown>>(joined, []);
+    await visible(image, "update hid_s set secret = secret where id = 1");
+    await alike(image, joined, (v) => `insert into hid_s values (${1000 + v}, 5, ${v}, 'someone')`, [42, 43], "an image");
+    await image.close();
+
+    // A sublink's table the subscriber writes, and a driving table whose policies hide some rows: how many rows hold the value it writes.
+    await sql.query("create table hid_p (id int primary key, secret int not null, owner name not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into hid_p select g, 1000 + g, 'kyber_delta_reader' from generate_series(1, 20) g");
+    await sql.query("insert into hid_p values (101, 42, 'someone'), (102, 42, 'someone'), (103, 42, 'someone')");
+    await sql.query("alter table hid_p enable row level security");
+    await sql.query(`create policy own on hid_p using (${own})`);
+    await sql.query("create table hid_a (id int primary key, v int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into hid_a values (1, 1001)");
+    await sql.query("grant select on hid_p, hid_a to kyber_delta_reader");
+    await sql.query("analyze hid_p");
+    await sql.query("analyze hid_a");
+    const exists = "select id, secret from hid_p p where exists (select 1 from hid_a a where a.v = p.secret) order by id";
+    const driving = await sql.as({ role: "kyber_delta_reader" }).watch<Record<string, unknown>>(exists, []);
+    await visible(driving, "update hid_a set v = v where id = 1");
+    await alike(driving, exists, (v) => `insert into hid_a values (${v}, ${v})`, [42, 43], "a sublink over a driving table under policies");
+    await driving.close();
+
+    // A driving table with no policy, and a sublink's own table under one: how many driving rows the hidden row's value names.
+    await sql.query("create table hid_c (id serial primary key, cat int not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into hid_c (cat) select v from generate_series(1, 3) v, generate_series(1, v) n");
+    await sql.query("create table hid_l (id int primary key, cat int not null, owner name not null) with (autovacuum_enabled = false)");
+    await sql.query("insert into hid_l values (1, 1, 'kyber_delta_reader')");
+    await sql.query("alter table hid_l enable row level security");
+    await sql.query(`create policy own on hid_l using (${own})`);
+    await sql.query("grant select on hid_c, hid_l to kyber_delta_reader");
+    await sql.query("analyze hid_c");
+    await sql.query("analyze hid_l");
+    const liked = "select id, cat from hid_c c where exists (select 1 from hid_l l where l.cat = c.cat) order by id";
+    const inner = await sql.as({ role: "kyber_delta_reader" }).watch<Record<string, unknown>>(liked, []);
+    await visible(inner, "update hid_l set cat = cat where id = 1");
+    await alike(inner, liked, (v) => `insert into hid_l values (${100 + v}, ${v}, 'someone')`, [1, 3], "a sublink whose table is under policies");
+    await inner.close();
+    assert.deepEqual(unlike, [], "two hidden writes that differ only in a hidden value cost alike");
+  });
+
   test("DDL: a column dropped, added, retyped or renamed, and the replica identity changed", async () => {
     const t = await table(", extra text");
     const text = `select * from ${t} where owner = 17 order by id`;
@@ -2468,7 +2545,6 @@ describe("the delta path", { skip }, () => {
     try {
       await holder.started;
       await writer.started;
-      const a = await server();
       locking = side.transaction(async (tx) => await tx.query(`lock table ${t} in access exclusive mode`));
       for (let i = 0; i < 500 && (await sql.query(`select 1 from pg_locks where relation = '${t}'::regclass and not granted`)).length === 0; i++) await sleep(10);
       await writer.commit();
@@ -2476,16 +2552,19 @@ describe("the delta path", { skip }, () => {
       await sql.query(`update ${other} set title = 'c' where id = 33`);
       // Its sync would wait for the blocked one's commit, which comes first.
       await otherReader.next(5000);
+      // Probed or run: the blocked query tries again 200 ms after its commit, as this write comes, and a commit that lands while a batch starts reaches its queries in the batch's catch-up, after the batch chose what it probes, so they run (turn_probes). Either is a fresh run's.
       await sameAsRun(onOther.data, sql, otherText, "the other table's live query carried on");
+      assert.equal(onOther.repairCount, 0);
       assert.equal(reader.drain().length, 0, "the blocked query shows nothing");
+      // What the worker does from here is the blocked query's turn alone.
+      const a = await server();
       await holder.commit();
       await locking;
       await live.sync();
       const b = await server();
-      // The other table's query probed its change too.
       // A run in its place says which way it came: a check that met the lock, a probe that gave way, the breaker, or a client that subscribed again.
       if (b.delta_revalidations === a.delta_revalidations)
-        assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 2], `the change was probed once the lock was gone, not run (${b.delta_checks - a.delta_checks} checks, ${b.probes - a.probes} probes, ${b.delta_breaks - a.delta_breaks} breaks, ${live.repairCount + onOther.repairCount} repairs)`);
+        assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [0, 1], `the blocked change was probed once the lock was gone, not run (${b.delta_checks - a.delta_checks} checks, ${b.probes - a.probes} probes, ${b.delta_breaks - a.delta_breaks} breaks, ${live.repairCount} repairs)`);
       await sameAsRun(live.data, sql, text);
       assert.equal(live.repairCount, 0);
     } finally {
@@ -3141,6 +3220,48 @@ describe("the delta path", { skip }, () => {
     }
   });
 
+  // A partner read by an interval is a span in a tree of them per column, which a rebuild through a node flattens into an array the node's count sizes: an error partway through adding one, which the probe carries on from, is to leave every count right, balanced or not, or the next rebuild through a node one short writes past its array. The build checks every count after each such error, and ends the worker at one wrong.
+  faultsTest("an error at any step of adding a probe's interval to the tree of them leaves every count in it right, which a build with -DKYBER_FAULTS checks", { timeout: 300_000 }, async () => {
+    if (ring) return;
+    await sql.query("create table delta_band (id int primary key, name text) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_banded (id int primary key, owner int not null, band int) with (autovacuum_enabled = false)");
+    await sql.query("create index on delta_banded (owner)");
+    await sql.query("insert into delta_band select g, 'band' || g from generate_series(1, 4000) g");
+    await sql.query("insert into delta_banded select g, g % 3, g * 10 from generate_series(1, 300) g");
+    await sql.query("analyze delta_band, delta_banded");
+    await admin.query("alter database kyber_test_delta set kyber.rerun_max_share = 100");
+    await admin.query("alter database kyber_test_delta set kyber.extend_faults = 1");
+    try {
+      // Each row's partners by an interval with no equality: three queries' runs put 300 spans in the tree of delta_band's ids.
+      const text = "select i.id, o.name from delta_banded i join delta_band o on o.id >= i.band and o.id < i.band + 1 where i.owner = $1 order by i.id";
+      const nested = sql.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
+      // Each move's interval goes in at its own place in the tree, and each addition fails at its next step, until one goes through: then the steps begin again with a new worker.
+      for (const [round, at] of Array.from({ length: 16 }, (_, i) => 1005 + 170 * i).entries()) {
+        await restart();
+        const lives = await Promise.all([0, 1, 2].map((o) => nested.watch<{ id: number }>(text, [o], { key: (r) => r.id })));
+        const { worker } = await server();
+        let failed = 0;
+        for (let band = at; band < at + 100; band++) {
+          const a = await server();
+          await sql.query("update delta_banded set band = $1 where id = $2", [band, 3 + (band % 3)]);
+          await Promise.all(lives.map((l) => l.sync()));
+          const b = await server();
+          assert.equal(b.worker, worker, `round ${round}, band ${band}: the worker lived through it`);
+          if (b.deltas > a.deltas) break;
+          failed++;
+        }
+        // An addition here makes 24 allocating calls, each of which failed once and cost a run.
+        assert.ok(failed >= 15, `round ${round}: every step failed once, ${failed} moves`);
+        for (const [o, live] of lives.entries()) await sameAsRun(live.data, sql, text, [o], `round ${round}`);
+        await Promise.all(lives.map((l) => l.close()));
+      }
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.extend_faults");
+      await admin.query(`alter database kyber_test_delta set kyber.rerun_max_share = ${share}`);
+      await restart();
+    }
+  });
+
   test("a policy's subquery under a family of identities: each probe is its own identity's", async () => {
     await sql.query("create table delta_member (room int, u int, primary key (room, u)) with (autovacuum_enabled = false)");
     await sql.query("create table delta_msg (id int primary key, room int not null, body text) with (autovacuum_enabled = false)");
@@ -3429,8 +3550,9 @@ describe("the delta path", { skip }, () => {
       assert.equal(live.repairCount, 0, `${what}: no repair`);
     };
     await sameAsRun(live.data, asUser, rooms);
-    await step(() => sql.query("insert into delta_sl_members values (3, 1)"), delta, "joined a room");
-    await step(() => sql.query("delete from delta_sl_members where room = 1 and user_id = 1"), delta, "left a room");
+    // A policy's sublink is followed by runs: its probe would read the messages without the policy, every message of the room a membership names, and how many it found is work any role can count.
+    await step(() => sql.query("insert into delta_sl_members values (3, 1)"), rerun, "joined a room");
+    await step(() => sql.query("delete from delta_sl_members where room = 1 and user_id = 1"), rerun, "left a room");
     await step(() => sql.query("insert into delta_sl_msgs values (61, 3, 'new')"), delta, "a message in a room joined");
     await live.close();
   });

@@ -1129,11 +1129,12 @@ kyber_maintain_end(KyberMaintEval *ev)
 }
 
 /*
- * A change's row as the expressions read it, in `slot`: false when a column they read is not in the change. An unchanged value that lives in TOAST is a pointer there, which says only that it did not change, so it is taken from the old row where the change holds that whole.
+ * A change's row as the expressions read it, in `slot`, its new one or its old: false when a column they read is not in the change. A value that lives in TOAST is a pointer there, and its new row's is taken from the old one where that says it (kyber_change_kept).
  */
 static bool
-load_row(KyberMaintEval *ev, TupleTableSlot *slot, HeapTuple tuple, HeapTuple other)
+load_row(KyberMaintEval *ev, TupleTableSlot *slot, const KyberChange *c, bool new)
 {
+	HeapTuple	tuple = new ? c->newt : c->oldt;
 	KyberMaintain *m = ev->m;
 	int			natts = ev->desc->natts;
 	int			x = -1;
@@ -1148,18 +1149,8 @@ load_row(KyberMaintEval *ev, TupleTableSlot *slot, HeapTuple tuple, HeapTuple ot
 			return false;
 		if (slot->tts_isnull[att - 1] || TupleDescAttr(ev->desc, att - 1)->attlen != -1 || !VARATT_IS_EXTERNAL(DatumGetPointer(slot->tts_values[att - 1])))
 			continue;
-		if (other != NULL)
-		{
-			bool		isnull;
-			Datum		d = heap_getattr(other, att, ev->desc, &isnull);
-
-			if (!isnull && !VARATT_IS_EXTERNAL(DatumGetPointer(d)))
-			{
-				slot->tts_values[att - 1] = d;
-				continue;
-			}
-		}
-		return false;
+		if (!new || !kyber_change_kept(c, ev->desc, att, &slot->tts_values[att - 1]))
+			return false;
 	}
 	ExecStoreVirtualTuple(slot);
 	return true;
@@ -1285,13 +1276,13 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 		if (keys->old[i] == KYBER_OLD_UNKNOWN)
 			ok = false;
 		else if (keys->old[i] != KYBER_OLD_NONE && strcmp(keys->oldkey[i], key) == 0)
-			ok = keys->old[i] == KYBER_OLD_WHOLE && load_row(ev, ev->old, c->oldt, NULL) && contribute(ev, g, grp, ev->old, false, true);
+			ok = keys->old[i] == KYBER_OLD_WHOLE && load_row(ev, ev->old, c, false) && contribute(ev, g, grp, ev->old, false, true);
 		if (ok && c->newt != NULL)
 		{
 			if (keys->newkey[i] == NULL)
 				ok = false;
 			else if (strcmp(keys->newkey[i], key) == 0)
-				ok = load_row(ev, ev->row, c->newt, c->whole_old ? c->oldt : NULL) && contribute(ev, g, grp, ev->row, true, true);
+				ok = load_row(ev, ev->row, c, true) && contribute(ev, g, grp, ev->row, true, true);
 		}
 		/* Its states are no longer its own: the fold the caller begins makes them again, and until then nothing reads them. The group stays, so that the others are still every group there is. */
 		if (!ok)

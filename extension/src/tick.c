@@ -738,6 +738,19 @@ check_table(Oid relid)
 }
 
 /*
+ * A table checked as kyber.loss_window checks it, held from dropping until this transaction ends, and
+ * checked again: for a restore's row (kyber_check_owner), which then commits before any DROP of the
+ * table can.
+ */
+void
+kyber_hold_loss_window_table(Oid relid)
+{
+	check_table(relid);
+	LockRelationOid(relid, AccessShareLock);
+	check_table(relid);
+}
+
+/*
  * Refuses a table that cannot be coalesced: its rows are kept by its primary key, which ON CONFLICT
  * takes as its arbiter, and a statement on it writes it alone.
  */
@@ -787,8 +800,43 @@ check_coalescing(Oid relid)
 }
 
 /*
+ * Kyber's own SQL, in whoever's session it runs: its names resolve in pg_catalog, never in a schema
+ * of the session's search_path, where a role can make an operator or function that an unqualified
+ * name would find (a function of `oid = regclass`, say), which would then run as whoever the
+ * statement runs as. Every statement kyber writes runs between these two; kyber_fixed_path_end
+ * takes the nest level kyber_fixed_path_begin returned, and an error unwinds it with its
+ * transaction.
+ */
+int
+kyber_fixed_path_begin(void)
+{
+	int			nest = NewGUCNestLevel();
+
+	(void) set_config_option("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	return nest;
+}
+
+void
+kyber_fixed_path_end(int nest)
+{
+	/*
+	 * false: as a rollback does, every setting made since goes back, the session's too. Kyber's own
+	 * statements set nothing they keep, and whatever else runs inside them (a trigger or an event
+	 * trigger they fire) has no business leaving a setting in the caller's session, as in the
+	 * sweeper's role scope (sweep.c).
+	 */
+	AtEOXact_GUC(false, nest);
+}
+
+/*
  * Runs one statement on one of kyber's tables as that table's owner, the only role that may write it,
  * under a fixed search_path (sweep.c's tables too). Returns false where the table is gone.
+ *
+ * It reads the table as it is now, under the latest snapshot rather than the transaction's, as
+ * Postgres's own foreign keys do: these rows are about relations, which the catalog shows as they
+ * are now. Under REPEATABLE READ a DROP whose snapshot predates a row naming its table (one
+ * kyber.expiry committed while the DROP waited for its lock) would otherwise leave that row behind,
+ * for whatever table takes the OID next.
  */
 bool
 kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values)
@@ -799,6 +847,7 @@ kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, 
 	Oid			save_userid;
 	int			save_sec_context;
 	int			save_nestlevel;
+	SPIPlanPtr	plan;
 	int			ret;
 
 	if (!OidIsValid(relid))
@@ -806,15 +855,17 @@ kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, 
 	rel = table_open(relid, RowExclusiveLock);
 	GetUserIdAndSecContext(&save_userid, &save_sec_context);
 	SetUserIdAndSecContext(rel->rd_rel->relowner, save_sec_context | SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
-	save_nestlevel = NewGUCNestLevel();
-	(void) set_config_option("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	save_nestlevel = kyber_fixed_path_begin();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "kyber: SPI_connect failed");
-	ret = SPI_execute_with_args(sql, nargs, types, values, NULL, false, 0);
+	plan = SPI_prepare(sql, nargs, types);
+	if (plan == NULL)
+		elog(ERROR, "kyber: writing kyber.%s failed: %s", table, SPI_result_code_string(SPI_result));
+	ret = SPI_execute_snapshot(plan, values, NULL, GetLatestSnapshot(), InvalidSnapshot, false, true, 0);
 	if (ret < 0)
 		elog(ERROR, "kyber: writing kyber.%s failed: %s", table, SPI_result_code_string(ret));
 	SPI_finish();
-	AtEOXact_GUC(true, save_nestlevel);
+	kyber_fixed_path_end(save_nestlevel);
 	SetUserIdAndSecContext(save_userid, save_sec_context);
 	table_close(rel, NoLock);
 	return true;

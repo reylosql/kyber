@@ -247,11 +247,15 @@ test("a live query with together: false delivers a commit without waiting for a 
       },
     });
     medium = await db.watch<{ n: number }>(slow, []);
-    const queries = async () => ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;
-    const before = await queries();
+    // The worker publishes its counts at the end of a pass, after it has delivered that pass's first results: a sync is answered by a later one.
+    const queries = async (last: LiveQuery<{ n: number }[]>) => {
+      await last.sync();
+      return ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;
+    };
+    const before = await queries(medium);
     // The same statement, waiting: a query of its own in the worker.
     const waits = await db.watch<{ n: number }>(cheap, []);
-    assert.equal(await queries(), before + 1);
+    assert.equal(await queries(waits), before + 1);
     for (let i = 1; i <= 20; i++) {
       const [{ x }] = (await db.query<{ x: string }>("with w as (update pub_apart set n = $1 where id = 1 returning 1) select pg_current_xact_id()::text as x from (select count(*) from w) c", [i])) as [{ x: string }];
       await fast.awaitTxId(x);

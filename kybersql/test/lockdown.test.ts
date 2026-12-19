@@ -15,8 +15,8 @@ const dumps = skip ? false : existsSync(`${await bindir(url!)}/pg_dump`);
 const name = "kyber_test_lockdown";
 const restored = "kyber_test_lockdown_restored";
 const role = (s: string) => `kyberlock_${s}`;
-const [APP, APP2, OTHER, IDENT, INHERITS, NOINHERIT, SLOW] = ["app", "app2", "other", "ident", "inherits", "noinherit", "slow"].map(role) as [string, string, string, string, string, string, string];
-const roles = [INHERITS, NOINHERIT, APP, APP2, OTHER, IDENT, SLOW];
+const [APP, APP2, OTHER, IDENT, INHERITS, NOINHERIT, SLOW, NOSET] = ["app", "app2", "other", "ident", "inherits", "noinherit", "slow", "noset"].map(role) as [string, string, string, string, string, string, string, string];
+const roles = [INHERITS, NOINHERIT, NOSET, APP, APP2, OTHER, IDENT, SLOW];
 const subscribe = "kyber.subscribe(bigint, text, text[], text[], regrole)";
 const refused = (who: string, fn = "subscribe") => (e: unknown) =>
   e instanceof LiveError && e.message.includes(`permission denied for kyber.${fn}()`) && e.message.includes(`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO ${who}`);
@@ -133,6 +133,45 @@ describe("who may start a live query", { skip }, () => {
     }
   });
 
+  test("a revoke that commits while kyber.subscribe waits for its own commit reaches the live query it asked for", async () => {
+    // The worker takes a request once its transaction commits, which a revoke can come before: the role was checked when it asked, and not since.
+    const ask = async (who: string, channel: string, role: string | null, revoke: string, undo: string) => {
+      const { id, epoch } = await as(who).transaction(async (tx) => {
+        const [row] = (await tx.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, $2, null, null, $3::regrole)", [channel, mine, role])) as [{ id: string; epoch: string }];
+        await sql.query(revoke);
+        return row;
+      });
+      try {
+        for (const deadline = Date.now() + 30_000; Date.now() < deadline; ) {
+          const rows = await as(who).query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 0, 200, $2)", [channel, epoch]);
+          // A body for the subscription, not the worker's word that it is still making its slot.
+          const bodies = rows.filter((r) => r.sub === id).map((r) => JSON.parse(r.body) as { error?: string; code?: string; rows?: unknown[] });
+          if (bodies.length > 0) return bodies;
+        }
+        throw new Error("no body within 30 s");
+      } finally {
+        await as(who).query("select kyber.unsubscribe($1)", [id]);
+        await sql.query(undo);
+      }
+    };
+    // A membership: the live query would run as a role its subscriber can no longer SET ROLE to.
+    const unset = await ask(APP, "7700000101", IDENT, `revoke ${IDENT} from ${APP}`, `grant ${IDENT} to ${APP}`);
+    assert.equal(unset.length, 1, JSON.stringify(unset));
+    assert.equal(unset[0]!.rows, undefined, "no row of the role's");
+    assert.equal(unset[0]!.code, "42501");
+    assert.equal(unset[0]!.error, `permission to subscribe as role "${IDENT}" denied`);
+    // EXECUTE on kyber.subscribe: a role the lock-down no longer lets start live queries.
+    const locked = await ask(APP2, "7700000102", null, `revoke execute on function ${subscribe} from ${APP2}`, `grant execute on function ${subscribe} to ${APP2}`);
+    assert.equal(locked.length, 1, JSON.stringify(locked));
+    assert.equal(locked[0]!.rows, undefined, "no row of the role's");
+    assert.equal(locked[0]!.code, "42501");
+    assert.match(locked[0]!.error!, /may no longer start live queries/);
+    // Asked again with the right back, each starts.
+    const again = await as(APP).as({ role: IDENT }).watch<{ who: string; id: number }>(mine);
+    assert.deepEqual(again.data, [{ who: IDENT, id: 2 }]);
+    await again.close();
+  });
+
   test("each function the driver calls, revoked alone from a granted role", async () => {
     const one = async (fn: string, signature: string, f: () => Promise<void>) => {
       await sql.query(`revoke execute on function kyber.${signature} from ${APP2}`);
@@ -160,6 +199,43 @@ describe("who may start a live query", { skip }, () => {
         await live.sync();
         await live.close();
       });
+  });
+
+  test("the lock-down's grant of every function gives no role kyber-proxy's: a logical slot, the ring and its watches need REPLICATION", async () => {
+    const denied = (fn: string) => (e: unknown) => (e as { code?: string }).code === "42501" && (e as Error).message === `permission denied for function kyber.${fn}`;
+    for (const [fn, call] of [
+      ["logical_init", "kyber.logical_init()"],
+      ["logical_set", "kyber.logical_set(1, '')"],
+      ["logical_drop", "kyber.logical_drop(1)"],
+      ["logical_poll", "kyber.logical_poll(0)"],
+      ["core_enable", "kyber.core_enable(false)"],
+      ["watch_register", "kyber.watch_register('app')"],
+      ["watch_exec", "kyber.watch_exec(1, 'select 1')"],
+      ["watch_clear", "kyber.watch_clear()"],
+      ["watch_unregister", "kyber.watch_unregister(1)"],
+      ["ring_poll", "kyber.ring_poll(0, 0)"],
+    ] as const)
+      await assert.rejects(as(APP).query(`select * from ${call}`), denied(fn), fn);
+    assert.deepEqual(await as(APP).query("select count(*)::int as n from pg_replication_slots where slot_name like 'kyber_proxy%'"), [{ n: 0 }]);
+  });
+
+  test("kyber.watch_exec runs as a role its caller could SET ROLE to, as kyber.subscribe does, never one whose privileges alone it holds", async () => {
+    const watch = (r: Postgres, as_role: string) => r.query<{ w: string }>(`select kyber.watch_exec(0, 'select current_user::text as who, id from notes order by id', null, null, '${as_role}')::text as w`);
+    // As kyber-proxy's role, which has REPLICATION.
+    await admin.query(`alter role ${APP} replication`);
+    try {
+      assert.deepEqual(JSON.parse((await watch(as(APP), IDENT))[0]!.w).rows, [[IDENT, "2"]], "a role it may SET ROLE to");
+    } finally {
+      await admin.query(`alter role ${APP} noreplication`);
+    }
+    const version = Number((await admin.query<{ v: string }>("select current_setting('server_version_num') as v"))[0]!.v);
+    if (version < 160000) return;
+    // From Postgres 16 a membership can give a role another's privileges and not its identity: a policy on current_user is that identity's.
+    await admin.query(`create role ${NOSET} login replication`);
+    await admin.query(`grant ${IDENT} to ${NOSET} with inherit true, set false`);
+    await sql.query(`grant execute on function kyber.watch_exec(bigint, text, text[], text[], regrole) to ${NOSET}`);
+    await assert.rejects(as(NOSET).query(`set role ${IDENT}`), /permission denied to set role/);
+    await assert.rejects(watch(as(NOSET), IDENT), /permission denied to watch as role/);
   });
 
   test("pg_dump and pg_restore keep the lock-down", { skip: dumps ? false : "the test server's pg_dump is not on this machine" }, async () => {
@@ -264,6 +340,31 @@ describe("what one role's live queries may cost the others", { skip }, () => {
     await assert.rejects(as(GATE).watch(slow(1)), timedOut(300));
     const free = await as(FREE).watch(slow(0.6));
     await free.close();
+  });
+
+  test("kyber.watch_exec, kyber-proxy's run, is entered as the worker's are: as its role's session, with that role's settings, under its kyber.rerun_timeout", async () => {
+    // As kyber-proxy calls it: a superuser's session, the one connection throughout.
+    const one = new Postgres(at(), { max: 1 });
+    clients.push(one);
+    const exec = async (text: string, settings: string[] | null = null) =>
+      JSON.parse((await one.query<{ w: string }>("select kyber.watch_exec(0, $1, null, $2::text[], $3::regrole)::text as w", [text, settings, PERSON]))[0]!.w).rows as (string | null)[][];
+    await admin.query(`alter role ${PERSON} in database ${db} set app.flavor = 'role'`);
+    // is_superuser is the role's, not the caller's, as it is in the worker: a policy may ask it.
+    assert.deepEqual(await exec("select current_user::text, current_setting('is_superuser'), current_setting('app.flavor', true)"), [[PERSON, "off", "role"]]);
+    // The subscriber's settings over the role's.
+    assert.deepEqual(await exec("select current_setting('app.flavor', true)", ["app.flavor", "mine"]), [["mine"]]);
+    // One client's slow run no longer holds a session every other client's runs wait for.
+    await admin.query(`alter role ${PERSON} in database ${db} set kyber.rerun_timeout = '300ms'`);
+    const started = Date.now();
+    await assert.rejects(exec(slow(3)), /ran past kyber\.rerun_timeout \(300 ms\)/);
+    assert.ok(Date.now() - started < 2500, `ended after ${Date.now() - started} ms`);
+    // A subscriber's setting is the role's to make, as in the worker: Postgres refuses one that would lift the limit, or change the role.
+    await assert.rejects(exec("select 1", ["kyber.rerun_timeout", "0"]), /permission denied to set parameter "kyber\.rerun_timeout"/);
+    await assert.rejects(exec("select 1", ["role", "postgres"]), /cannot set parameter "role"/);
+    // The caller's session is as it was: its user, its settings (a custom one's name stays, as Postgres keeps any it has met, with no value), and no timer of the run's left to cancel what it runs next.
+    assert.deepEqual(await one.query("select current_user = session_user as same, current_setting('is_superuser') as su, coalesce(current_setting('app.flavor', true), '') as f, pg_sleep(0.5)::text as slept"), [
+      { same: true, su: "on", f: "", slept: "" },
+    ]);
   });
 
   test("kyber.rerun_timeout set for the role a query runs as bounds it, whoever subscribed", async () => {

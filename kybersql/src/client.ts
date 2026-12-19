@@ -363,9 +363,13 @@ function pastQuote(text: string, i: number, q: string, escapes: boolean): number
   return i;
 }
 
+/** A dollar quote's opening delimiter, read where `lastIndex` points, its tag as long as Postgres's lexer takes it: any length. */
+const DOLLAR_TAG = /\$([A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/y;
+
 /** Past a dollar-quoted string that starts at `i`, or past the `$` alone where none does (a parameter, `$1`). */
 function pastDollar(text: string, i: number): number {
-  const m = /^\$([A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/.exec(text.slice(i, i + 64));
+  DOLLAR_TAG.lastIndex = i;
+  const m = DOLLAR_TAG.exec(text);
   if (!m) return i + 1;
   const end = text.indexOf(m[0], i + m[0].length);
   return end < 0 ? text.length : end + m[0].length;

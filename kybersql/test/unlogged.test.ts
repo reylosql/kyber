@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres, type Transaction } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, ownServer, ownServerSkip, Reader, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, needsPreload, onRing, ownServer, ownServerSkip, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -123,7 +123,7 @@ describe("tracked unlogged tables", { skip }, () => {
     ));
 
   test("a write to a row no live query read reruns none of them, keyed or not", async (t) => {
-    if (!preloaded) return t.skip("a tracked table's rows reach the worker only through the preload's shared memory");
+    if (!preloaded) return needsPreload(t, "a tracked table's rows reach the worker only through the preload's shared memory");
     await sql.query("create unlogged table u3 (id int primary key, room int)");
     // No key at all: what a change reaches is read from its whole old row.
     await sql.query("create unlogged table u4 (room int, who text)");

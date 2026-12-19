@@ -220,6 +220,7 @@ Pass `'kyber.expires_at', '2026-12-16T20:00:00Z'` in `settings` to end a subscri
 - **Accepted values:** Epoch seconds (such as a JWT's `exp`), any `timestamptz` the subscribing session parses (include an offset), or `'infinity'` for no deadline. Epoch milliseconds are refused, and invalid values fail `kyber.subscribe` with SQLSTATE class `22`.
 - **Expiration and reconnects:** At the deadline (commits or not), the worker sends a final error body with code `28000` (a delivery already being written in that pass can land just after). Subscribing past the deadline returns that error as the first body, so resubscribing after a restart or lost lease cannot extend it.
 - **Sharing:** Subscriptions with different deadlines share one query and one rerun.
+- **Proxy watches:** Watches through `kyber-proxy` refuse `kyber.expires_at`, because the proxy holds its clients' live queries itself and does not end them at a deadline. Use `kyber.subscribe` for subscriptions with a deadline.
 
 Older workers ignore `kyber.expires_at`. To detect support, load the library and check for the setting (`false` means the server cannot enforce a deadline):
 
@@ -312,7 +313,10 @@ If the referenced body is missing, treat it as lost and repair that subscription
 | `["a", i, row]` | Insert `row` at index `i` (`0 <= i <= length`) |
 | `["m", from, to]` | Remove row at `from`, then insert it at `to` |
 
-Server edits match rows by full content, so updates arrive as a remove plus an add. Empty `edits` arrays indicate commits touched the query without changing output (or carry late-decoded `txids` already reflected earlier). `txids` lists committed `pg_current_xact_id()::text` IDs first named by this result.
+Edit and transaction-ID behavior:
+
+- **Matching and empty edits:** Server edits match rows by full content, so updates arrive as a remove plus an add. Empty `edits` arrays indicate commits touched the query without changing output (or carry late-decoded `txids` already reflected earlier).
+- **Transaction IDs (`txids`):** Lists committed `pg_current_xact_id()::text` IDs first named by this result. Queries that read rows their role cannot all see (a table under row-level security, another role's `security_barrier` view, or a `SECURITY DEFINER` function) always return `"txids":[]` and send nothing for commits that leave their result unchanged; use [proofs](#proofs) or `sync()` to wait for their commits.
 
 **Errors and warnings:**
 

@@ -11,7 +11,9 @@
  * Nothing is freed before what replaces it is allocated, and the one node an
  * insertion adds is allocated before the insertion moves anything: an error,
  * which a probe catches in kyber_decoder_extend and carries on from, leaves a
- * tree that holds every span it held, balanced or not.
+ * tree that holds every span it held, balanced or not. Each node's count moves
+ * on the way down, before anything below it can fail, so that it is right
+ * after such an error too: a rebuild sizes its array by it.
  */
 typedef struct EndPoint
 {
@@ -181,6 +183,22 @@ new_leaf(Span *s)
 	return leaf;
 }
 
+#ifdef KYBER_FAULTS
+/* A build for tests only: the spans below a node, each node's count held to them, which every rebuild sizes its array by. */
+static int
+spans_counted(Branch *b)
+{
+	int			n;
+
+	if (!b)
+		return 0;
+	n = 1 + spans_counted(b->child[0]) + spans_counted(b->child[1]);
+	if (n != b->count)
+		elog(FATAL, "kyber: a node of a span tree counts %d spans and holds %d", b->count, n);
+	return n;
+}
+#endif
+
 static Branch *
 insert_span(Branch *b, Span *s, Branch *leaf)
 {
@@ -198,6 +216,8 @@ insert_span(Branch *b, Span *s, Branch *leaf)
 		b->top = s;
 		s = down;
 	}
+	/* Counted on the way down: an error in a rebuild below leaves every node above it holding what it counts. */
+	b->count++;
 	side = start_cmp(s, b->cut, b->tie) > 0;
 	b->child[side] = insert_span(b->child[side], s, leaf);
 	return balance_branch(b);
@@ -225,6 +245,7 @@ remove_span(Branch *b, Span *s)
 	}
 	else
 		side = start_cmp(s, b->cut, b->tie) > 0;
+	b->count--;
 	b->child[side] = remove_span(b->child[side], s);
 	return balance_branch(b);
 }
@@ -381,7 +402,21 @@ link_span(State *st, Watcher *w, Span *s)
 	/* In the watcher's list first: unlink_spans finds it in the tree once the insertion has begun. */
 	s->next = w->spans;
 	w->spans = s;
+#ifdef KYBER_FAULTS
+	/* What an error partway leaves (kyber.extend_faults): every count right, balanced or not. */
+	PG_TRY();
+	{
+		s->group->root = insert_span(s->group->root, s, leaf);
+	}
+	PG_CATCH();
+	{
+		(void) spans_counted(s->group->root);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+#else
 	s->group->root = insert_span(s->group->root, s, leaf);
+#endif
 	MemoryContextSwitchTo(old);
 }
 

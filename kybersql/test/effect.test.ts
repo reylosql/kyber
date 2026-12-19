@@ -6,6 +6,7 @@ import { PgClient, PgTypes } from "@effect/sql-pg";
 import { Cause, Effect, Exit, Fiber, ManagedRuntime, Queue, Redacted, Stream } from "effect";
 import { SqlClient, SqlError, Statement } from "effect/sql";
 import { watch } from "../src/effect.ts";
+import { decoderFor } from "../src/effect-values.ts";
 import { Postgres } from "./reference/index.ts";
 import type { StandardQueryV1 } from "../src/standard.ts";
 import { dropWithWorker, liveSkip } from "./helpers.ts";
@@ -384,4 +385,14 @@ describe("kybersql/effect", { skip }, () => {
     assert.equal(await subscriptions(), 0);
     assert.equal(await listening(), 0);
   });
+});
+
+// No Postgres output function writes these: a server or anything between that sends one gets a refusal, never a loop that reads past the text.
+test("an array, range or multirange whose text ends before its syntax does is refused", () => {
+  const cases: [number, string][] = [[3904, "[1"], [3904, '["1'], [1009, '{"abc}'], [4451, "{[1,2}"], [4451, '{["1,2}']];
+  for (const [oid, text] of cases) assert.throws(() => (decoderFor(oid) as (t: string) => unknown)(text), /ends before its syntax does/, text);
+  assert.deepEqual((decoderFor(4451) as (t: string) => unknown)("{[1,2),[5,7)}"), [
+    { lower: 1, upper: 2, lowerInclusive: true, upperInclusive: false, empty: false },
+    { lower: 5, upper: 7, lowerInclusive: true, upperInclusive: false, empty: false },
+  ]);
 });

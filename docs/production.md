@@ -7,7 +7,7 @@ Kyber is a preview that runs inside Postgres. This guide covers settings, role a
 | Setting | Default | What it bounds | When to change it |
 | --- | --- | --- | --- |
 | `kyber.rerun_timeout` | 10 s | Maximum time for one rerun. Exceeding it ends that live query with an error naming the setting. | Lower to what your slowest live query needs. Because each database's worker runs one query at a time, one slow query stalls the rest. `0` disables the limit; also configurable [per role](#per-role-limits). |
-| `kyber.max_worker_memory` | 1/16 of server RAM | Memory one database's worker may hold (read sets, row hashes, plans, caches). Past it, new queries are refused and growing ones end. | Lower if several databases run live queries, since each worker takes its own sixteenth ([sizing](#sizing-and-memory)). |
+| `kyber.max_worker_memory` | 1/16 of server RAM | Memory one database's worker may hold (read sets, row hashes, plans, caches). At the cap, a new query from a role holding less memory evicts the largest queries of the role holding the most; otherwise new subscriptions are refused, and growing queries end. | Lower if several databases run live queries, since each worker takes its own sixteenth ([sizing](#sizing-and-memory)). |
 | `kyber.max_result_rows`, `kyber.max_result_bytes` | 100,000 rows, 8 MB | Maximum size of a single live query's result. Exceeding either ends the query. | [Page with `LIMIT`](../kybersql/README.md#paging), or raise for larger results. Each rerun buffers its rows' text and sends full results to new subscribers. |
 | `kyber.delivery_memory` | 64 MB | Shared memory across the server for results awaiting delivery. Clients falling more than a quarter behind reconnect and resync. | Raise if `evictions` in `kyber.server()` climbs. |
 | `kyber.rerun_max_share` | 10% | Share of worker time one live query may consume. At 10%, a 100 ms rerun waits at least 900 ms before running again. Sub-millisecond queries wait only when another query is queued. | Lower to stop a busy query from starving others; raise to keep a query closer to commits. |
@@ -39,8 +39,8 @@ Postgres's own settings matter too:
 | Setting | Why |
 | --- | --- |
 | `wal_level = logical` | Required before Postgres 19. Postgres 19 turns logical WAL on automatically at the first live query. |
-| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per database with live queries, on top of existing usage. [Loss windows](#loss-windows) add one server-wide worker; [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) add one server-wide launcher plus one sweeper per active database. |
-| `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk. Past the limit, the worker exits and live queries resubscribe. |
+| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per database with live queries, on top of existing usage. [Loss windows](#loss-windows) add one server-wide worker; [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) add one server-wide launcher, one sweeper per active database, and up to one `kyber delete` worker per database while a slow row is being deleted. |
+| `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk. Past the limit, Postgres drops the slot at the next checkpoint (even during a stuck run) and live queries resubscribe. Because the worker releases its slot between decodes, `pg_replication_slots` shows the slot inactive most of the time, which triggers monitors that alert on inactive slots. On Postgres 16, the worker holds the slot continuously (showing active), so the cap waits for a stuck run to end. |
 
 ## Access to live queries
 
@@ -88,6 +88,8 @@ GRANT
 (7 rows)
 ```
 
+Functions used by `kyber-proxy` also require the `REPLICATION` attribute, so granting `EXECUTE` on schema `kyber` gives `app` no access to a replication slot.
+
 Unapproved roles get standard Postgres permission errors from SQL:
 
 ```text
@@ -106,7 +108,7 @@ LiveError: This client's role may not use live queries: permission denied for ky
 How the grant behaves:
 
 - **Checked on the calling role.** The role calling `kyber.subscribe` must hold the grant (directly or by inheritance). With `sql.as({ role })`, that is the client's login role — the impersonated role needs no grant, and a role that can only `SET ROLE` without inheriting is refused.
-- **Revocation ends active queries.** Revoking `EXECUTE` (or the inherited role membership) terminates that role's live queries on the worker's next pass, leaving other roles untouched:
+- **Revocation ends active queries.** Revoking `EXECUTE` (or an inherited role membership) terminates that role's live queries on the worker's next pass, including subscriptions started in transactions still open at the revoke, leaving other roles untouched:
 
   ```text
   LiveError: permission denied for function subscribe: role "app" may no longer start live queries, so the ones it started end. GRANT EXECUTE ON FUNCTION kyber.subscribe TO app allows it again
@@ -239,10 +241,11 @@ Tables updated many times per second by key (cursors, presence) can buffer write
 SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
 ```
 
-- **Savings:** one row version per key per window, written in a single commit and seen by live queries as one change.
-- **Crash loss:** buffered writes (at most one window while the sweeper keeps up). Clean shutdown flushes them first.
-- **Requirements:** Kyber preloaded, one `max_worker_processes` slot for the database's sweeper, and shared memory up to `kyber.coalesce_memory` (64 MB server-wide).
-- **Writer visibility:** writes immediately return `INSERT 0 1` and become readable once the sweeper commits them. Writes rejected at flush time by a policy or constraint are dropped, counted, and logged.
+- **Savings:** one row version per key per window; each table owner's writes land in commits of their own (splitting past 0.4 s, including large single transactions), and live queries see each commit's rows as one change.
+- **Crash loss:** buffered writes (at most one window while the sweeper keeps up). Clean shutdown flushes pending writes for up to 20 seconds while making progress; writes whose rows stay locked or whose triggers still fail are lost.
+- **Requirements:** Kyber preloaded, one `max_worker_processes` slot for the database's sweeper, and shared memory up to `kyber.coalesce_memory` (64 MB server-wide across up to 8,192 pending transactions; one role in one database may hold up to three quarters of either limit, or half while another role waits, and a single transaction is capped at the same memory).
+- **Writers:** A write replaces an earlier buffered write to the same key only when sent by the same role under the same settings. Writes under different roles or settings do not coalesce, though they still land in order.
+- **Writer visibility:** writes immediately return `INSERT 0 1` and become readable once the sweeper commits them. Writes blocked by locks, slow triggers (over 1 second), serialization failures, or deadlocks retry on their own from 0.1 s up to 1 minute without blocking other keys; writes refused by a policy, constraint, or trigger error are dropped, counted, and logged (foreign-key refusals retry four times over ~1.5 s first).
 
 ## Expiry and connections
 
@@ -253,9 +256,9 @@ SELECT kyber.expiry('sessions', 'expires_at');
 ```
 
 - **Timing:** expired rows delete within `kyber.sweep_interval` (100 ms) while the sweeper keeps up. Connection-owned rows delete within the proxy lapse plus one sweep after the process dies.
-- **Requirements:** Kyber preloaded, one server-wide launcher worker, and one sweeper worker per database with active expirations (all counted against `max_worker_processes`). If no worker slot is free, Postgres logs a message once a minute and rows wait.
+- **Requirements:** Kyber preloaded, one server-wide launcher worker, one sweeper per active database, and up to one `kyber delete` worker per database while a slow row is being deleted (all counted against `max_worker_processes`). If no worker slot is free, Postgres logs a message and rows wait.
 - **Cost:** one indexed `DELETE` transaction per table per sweep. Live queries observe each delete as an ordinary commit.
-- **Locks and blockers:** tables locked over 1 second wait until the next sweep; on deadlocks the sweeper yields. Rows blocked by a foreign key or trigger remain while others delete. Failures log at most once a minute per table. Database-exclusive DDL (`DROP DATABASE`) stops the sweeper first.
+- **Locks, blockers, and time limits:** locked tables skip immediately until the next sweep, locked rows are skipped while others delete, and the sweeper yields on deadlocks. Each row delete (cascades and triggers included) gets 1 second, and tables owned by one role share 0.4 s per sweep (owners using all of it run last for 30 s). A row whose own delete exceeds 1 second moves to a dedicated `kyber delete` worker (1 minute first try, 10 minutes after; failed tries wait 10× their runtime, up to 1 hour) while other rows continue; this is how large lapsed proxies delete. Rows blocked by foreign keys or raising triggers stay and retry, logging at most once a minute per table; `DROP DATABASE` stops the sweeper first.
 - **Standbys:** configure expiry on the primary; deletes replicate normally.
 
 ## Unlogged tables
@@ -320,7 +323,7 @@ How memory adds up in practice:
 
 ## `kyber.server()`
 
-The `kyber.server()` function returns the current database worker's state as JSON. Any role with `EXECUTE` may call it (everyone until [locked down](#live-queries-for-some-roles-only)); statement text is redacted unless `pg_stat_activity` would show it to the caller. Sample output from the quickstart database after one live query and one update:
+The `kyber.server()` function returns the current database worker's state as JSON for any role with `EXECUTE` (everyone until [locked down](#live-queries-for-some-roles-only)). Counts require `pg_read_all_stats` privileges; other roles receive JSON without counts (showing only worker status, slot wait, and `pg_stat_activity`-redacted statement lists), so dashboards show blank metrics without an error. Sample output from the quickstart database after one live query and one update:
 
 ```sh
 sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
@@ -417,11 +420,11 @@ See [the extension's README](../extension/README.md) for every field. You can in
 
 The worker's logical replication slot is temporary, so a stopped server holds none.
 
-- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`.
+- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`. Updating from v0.2.x warns for any existing foreign key on `kyber.connections` or `kyber.proxies` whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
 - **Major Postgres upgrades (`pg_upgrade`):** install Kyber for the new Postgres version and run `pg_upgrade` as usual — no slot gets in the way.
 - **Uninstalling:** run `DROP EXTENSION kyber` in each database, remove `kyber` from `shared_preload_libraries` if present, and lower `wal_level` if nothing else needs it.
 
-Dropping a database fails while its worker holds an active slot, even with `WITH (FORCE)`. Disallow connections first so the worker exits, then drop:
+Without preloading, `DROP DATABASE` fails while a worker is running; adding `WITH (FORCE)` ends the worker unless it is decoding, except on Postgres 16 where the worker holds its slot continuously and `WITH (FORCE)` is always refused. Disallow connections first to stop the worker reliably, then drop:
 
 ```sh
 sudo -u postgres psql -c "ALTER DATABASE waitdemo ALLOW_CONNECTIONS false"
@@ -447,4 +450,4 @@ LOG:  database system was not properly shut down; automatic recovery in progress
 
 Unrelated sessions saw `the database system is in recovery mode`. The live query reconnected automatically, resubscribed, and caught up 1.2 s later with a full resync.
 
-To isolate your primary from worker crashes, run live queries [on a standby](#on-a-standby). Keep `kyber.max_worker_memory` bounded so the worker stays clear of the OOM killer. A query that ignores its timeout does not crash the server: the worker exits cleanly, clients resubscribe, and the next worker refuses that query.
+To isolate your primary from worker crashes, run live queries [on a standby](#on-a-standby). Keep `kyber.max_worker_memory` bounded so the worker stays clear of the OOM killer. Functions that catch their timeout still end at `kyber.rerun_timeout` while the worker keeps running; only code that never checks for cancellation (such as a long loop in C or PL/Perl) makes the worker exit cleanly, clients resubscribe, and the next worker refuse that query.

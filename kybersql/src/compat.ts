@@ -600,6 +600,8 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
       [Symbol.asyncDispose]: () => end(),
     },
   );
+  // postgres.js's own, which would run as the client's own role whatever identity this sql has.
+  if (as) for (const key of ["largeObject", "listen", "subscribe"]) delete sql[key];
   return sql;
 }
 
@@ -726,16 +728,18 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
     const options = (hasParams ? second : first) as object | undefined;
     return watch.call(inner.unsafe(q, params), options);
   }
-  if (isQuery(q)) return q.watch!.call(q, rest[0] as object | undefined);
+  if (isQuery(q)) {
+    // A query runs as the identity of the sql that made it: watched through an sql of another, it would run as the
+    // one it was made with, not the one it was watched through.
+    if (q.watch === inTransactionWatch || identityKeys.get(q.watch as WatchFn) === identityKeys.get(watch)) return q.watch!.call(q, rest[0] as object | undefined);
+    return Promise.reject(new TypeError("A query runs as the identity of the sql that made it: watch it through that sql, or make it on this one, as sql.as(identity)`...`"));
+  }
   try {
     if (adaptedQuery(q) && !standardQuery(q)) {
       const adapted = adaptedProps(q);
-      const options = (rest[0] ?? {}) as object;
-      const as = identity ? { ...options, as: { ...identity } } : options;
-      return watchStatement(p, () => inner.unsafe(adapted.text, [...adapted.params] as never[]), as, adapted);
+      return watchStatement(p, () => inner.unsafe(adapted.text, [...adapted.params] as never[]), runAs(rest[0], identity), adapted);
     }
-    const options = identity ? { ...((rest[1] ?? {}) as object), as: { ...identity } } : ((rest[1] ?? {}) as WatchOptions<unknown>);
-    return p.manager.subscribe(standardStatement(q, rest[0]), options);
+    return p.manager.subscribe(standardStatement(q, rest[0]), runAs(rest[1], identity) as WatchOptions<unknown>);
   } catch (e) {
     return Promise.reject(e);
   }
@@ -804,11 +808,24 @@ function liveTypes(sql: PgSql) {
   };
 }
 
+/**
+ * A live query's options, as `identity`, or as the client's own role without one: whom it runs as is the sql's it was
+ * watched through, and never an `as` among the caller's options, which `identityOf` has not checked.
+ */
+function runAs(options: unknown, identity: Identity | undefined): object {
+  return { ...((options ?? {}) as object), as: identity ? { ...identity } : undefined };
+}
+
+/** Each `watch` of an `sql`'s queries, by the identity it runs them as: the same text for the same role and settings. */
+const identityKeys = new WeakMap<WatchFn, string>();
+
 /** `.watch()` for the queries of an `sql`: as its client's role, or as `identity`. */
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
-  return function watch(this: Query, options?: object) {
-    return watchStatement(p, () => this, identity ? { ...(options ?? {}), as: { ...identity } } : (options ?? {}));
+  const watch = function watch(this: Query, options?: object) {
+    return watchStatement(p, () => this, runAs(options, identity));
   };
+  identityKeys.set(watch, JSON.stringify(identity ? [identity.role ?? null, Object.entries(identity.settings ?? {})] : null));
+  return watch;
 }
 
 /**
@@ -1104,6 +1121,7 @@ function copyOn(on: PgSql, q: Query): Query {
     Object.defineProperty(q, "active", { get: () => c.active, set: () => {}, configurable: true });
   }
   if (q.cursorRows) c.cursorRows = q.cursorRows;
+  if (q.onlyDescribe) c.onlyDescribe = true;
   if (q.forEachFn) c.forEachFn = (row: unknown, result: unknown) => (q.forEachFn as (row: unknown, result: unknown) => unknown)(row, result);
   if (q.built) c.built = q.built;
   return c;
@@ -1149,6 +1167,8 @@ function behind(on: PgSql, as: As, q: Query): Behind {
     placed.add(e);
     const x = e as { index?: number; skipped?: boolean };
     if (typeof x.index !== "number") return e;
+    // The identity's own statement failed: what postgres.js adds to its error is that statement's, the identity's values and the lane's token, never the caller's.
+    if (x.index === 0) for (const key of ["query", "parameters", "args", "types"]) delete (e as Record<string, unknown>)[key];
     if (!q.parts) delete x.index, delete x.skipped;
     else if (x.index > 0) x.index -= 1;
     else delete x.index;
@@ -1392,7 +1412,7 @@ function router(p: Parts, as: As | undefined): Handler {
       parseAfresh(p, q);
       if (as && special(q)) {
         if (q.streaming) return fail(q, new TypeError("COPY as an identity is not supported: run it as the client's own role"));
-        if (q.onlyDescribe) return toBase(q);
+        // A describe too: it reads the catalog as the role and search_path it runs with.
         return void viaTransaction(p, as, q);
       }
       if (q.parts) {

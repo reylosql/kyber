@@ -82,6 +82,12 @@ test("an advertised listener sends nothing before it verifies both the chain and
   }
 });
 
+test("a client that requires channel binding sends its password over no HTTPS request", () => {
+  const o = { host: ["db.example.com"], port: [5432], ssl: "verify-full", user: "app", pass: "test", database: "db", connection: {}, connect_timeout: 5 };
+  assert.equal(typeof endpoint(o), "function");
+  assert.equal(endpoint({ ...o, channel_binding: "require" }), undefined);
+});
+
 test("a host without the endpoint falls back to the routed Postgres listener", { timeout: 10000 }, async (t) => {
   const certs = certificates();
   t.after(certs.cleanup);

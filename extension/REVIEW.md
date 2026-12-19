@@ -169,6 +169,17 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
   - For each new exit path, note whether it runs outside a transaction.
   - A catch that swallows an error leaves `InterruptHoldoffCount` and `QueryCancelHoldoffCount` as they were before its `PG_TRY`: it puts them back, or, in the worker, holds cancels off again (`hold_cancel`).
 
+### A slot's holder
+
+Postgres asks whoever holds a replication slot to let go before it invalidates the slot, and waits: the checkpointer of the whole server, or a standby's replay. A process lets go at its next interrupt check. Hold the worker's slot only where every call checks for interrupts, which a subscriber's code does not promise.
+
+- **Taught by:** a rerun called `jsonb @>` over arrays of arrays, quadratic and with no interrupt check, while the worker held its temporary slot. Neither `kyber.rerun_timeout` nor the overrun watchdog could end the call, `max_slot_wal_keep_size` held nothing back, WAL grew for as long as the call ran, and the checkpointer waited on the slot (a security review's F1). The worker now holds its slot only while it decodes (`hold_slot`, `let_slot_go`).
+- **Check:**
+  - The slot is held only inside `decode_to`. Nothing a subscriber's statement, setting or function decides runs there but the output plugin's terms, which `TERM_WORK` and `TERM_MS` bound.
+  - A slot let go of is ephemeral in memory and temporary on disk, so whoever takes it next drops it, and no start keeps it. Code that takes it back checks that it is still the one let go of (`take_slot_back`), and the worker ends when it is not.
+  - A wait on a condition variable, latch or lock while the slot is held has an interrupt check that a recovery conflict or a termination reaches.
+  - What another process does with the slot is Postgres's code for that version, its minor releases included, so read it in each before changing what the slot looks like to it. A standby on 16 stopped when its startup process invalidated an ephemeral slot: 16 drops the slot's statistics again after its release (`SLOT_LET_GO`).
+
 ## Catalog, invalidations and snapshots
 
 The worker decodes as of each commit and reruns as of now, in one process. These rules come from the places where those two views met.
@@ -190,10 +201,12 @@ A relcache or syscache callback fires for every message the process takes in, ot
   - The relcache callback counted messages taken in during a replay, which caused an extra rerun and an empty delivery at whatever transaction happened to be replaying (9aaf6e3).
   - On the commit ring, a frame of DDL reached the queries of every relation the callback saw named since the last pass. A VACUUM's message ran queries. A domain's new check names no relation, so it reached none (a131169b).
   - The syscache callback told the queue's messages from decoding's replays of them by whether the count of messages taken in had moved since the last one it handled. Messages no callback hears move it too: another database's, a snapshot's, a cache nothing watches. A replay after one of them counted as new, and where the queue's own message had already been swept, a function's message ran its queries twice.
+  - On the ring, an overflowed frame — one the ring dropped the changes of — reran every query of the worker's database, to be safe about what it could not see. A frame marked DDL is published for every database, for commit order, and the worker takes those in too. So another database's overflowed DDL reran every query here, though its own changes reached none of them (a change to a shared catalog reaches us as that catalog's own invalidation, whatever the frame carries).
 - **Check:**
   - A new callback states which messages it is meant to see, and how it excludes the rest.
   - A callback that tells the queue's messages from replays by the count has it marked seen wherever decoding may replay next with nothing in between that takes in messages (`kyber_invalidations_seen`): before each record, after `begin` and `stream_start`, and after `commit`, `stream_stop` and `stream_abort`.
   - On the ring, a frame of DDL reaches queries by the relations its own messages named (`KyberRingTxnHeader.ninval`).
+  - On the ring, an overflowed frame reruns this database's queries only when it is this database's own, or a backend's with no database (`hdr.dboid == MyDatabaseId || !OidIsValid(hdr.dboid)`); a change to a shared catalog reaches the queries that read it through that catalog's invalidation message, which every worker takes in.
 
 ### Invalidation counts and the snapshot they guard
 
@@ -244,9 +257,10 @@ Read the catalog or a syscache only inside a transaction. That includes the hash
 - **Taught by:**
   - The worker computed its database's hash in the `pg_database` cache at start, outside any transaction, and assertion builds ended every worker (9c26e2d).
   - On the commit ring, the worker weighs a row against its query's filter terms outside any transaction. The term for a `LIMIT`'s last row took the sort column's comparison whatever its type, and an enum's, a record's or a range's reads the type cache the first time it runs (9f6498ad).
+  - There, a term that compared text under a collation other than the database's or `"C"` asked for that collation at each row. The run had left it in a cache, which a release build read, and an assertion build ended the worker.
 - **Check:**
   - Run an assertion build (`hunt.sh`) on any change to the worker's start or main loop.
-  - A filter term on the commit ring takes only a type `hybrid_safe_type` accepts and a built-in collation. Where its function's first call looks something up, as an array's operators and a collation do, the run calls it once inside its transaction (`hybrid_term_warm`).
+  - What weighs a row says whether a transaction is open there. Decoding weighs one inside its own, under its historic snapshot, where a term may look up what it needs. The commit ring's rows are weighed with none open, so nothing there may need a lookup: a filter term takes only a type `hybrid_safe_type` accepts and a collation `hybrid_safe_collation` does, and a key is sent only by a type's function that `type_send_is_pure` lists. An array's operators look up the element type on their first call, which the run makes inside its transaction (`hybrid_term_warm`).
 
 ### A portal's snapshot
 
@@ -287,6 +301,26 @@ On the commit ring, a commit shows in snapshots once it leaves the proc array, a
   - Both halves of the settle step ask the same question. A frame that can lack rows of a table the run depended on (`ring_complete_xid`) reaches the query whatever it carries, as `settle_hit` has it. One that carries them all reaches it only with a change to a table the run read that its filters do not refuse (`core_ring_frame_matches`, not the hit's `core_ring_hit_matches`).
   - A commit's slot names its database, or no database where its frame can reach another database's queries: a catalog change, or a prepared transaction.
 
+### Where a pass ends
+
+The worker takes in commits, and then reads its clients' requests and runs its queries. Writers can commit faster than it takes commits in, so a loop that ends when there are no more may never end.
+
+- **Taught by:** on the commit ring, a pass read until it found the ring empty. While commits kept coming to a table many queries read, it never did: the worker ran no query and took no request, and in a soak it grew from 0.7 to 2.3 GB in a minute.
+- **Check:**
+  - A pass takes its end before it starts: the WAL flushed by then (`decode_to`), or the ring's write position (`decode_available`). On the ring, the end is read after the slots the pass's proofs go by (`KyberRingInflightXid`, `KyberRingInflightLSN`), so that a commit they no longer name has its frame before it.
+  - Nothing after a pass takes the ring to be empty. The position `sync()` goes by is the one taken as the pass began. The clients that have asked are counted before the pass, which answers them and no later one. The settle step lets go of a query once the worker has read as far as the ring went when the last transaction it waits on had published its frame (`batch_begin`), and a frame that waits for its commit's flush is not read yet.
+  - Under more commits than the worker can weigh, each pass is as long as what came during the last one, up to the ring's size. A bound on a pass is no answer to too much work.
+  - `kybersql/test/progress.test.ts` holds a query's first answer to come while the commits do.
+
+### Frames read together
+
+One pass of the worker reads many frames of the commit ring, and a query's last run can show any of them and not the one before it: a transaction is visible before its frame is in the ring, and one that drops many files publishes it long after. So what a frame says is kept by its own xid until each query has been asked about it, and no frame's xid answers for another's.
+
+- **Taught by:** a pass kept what its frames of DDL said in one list, under the last one's xid. A query whose last run showed that last commit was told nothing of the DDL before it: the view it read was replaced, and its result stayed the old view's. Any role's DDL could be that last commit, from any database of the server. A review found it, and the fix added this rule.
+- **Check:**
+  - Whatever a pass gathers from its frames for later holds each frame's xid and position with it (`RingDdl`), and reaches a query by them (`on_hit`), as decoding reaches one at each commit. What has no room goes to every query, whatever its last run showed (`catalog_changed`).
+  - `kybersql/test/server.test.ts` stops a backend between its commit and its frame (`dropper`), for a test of what comes in between.
+
 ### A commit's position and its flush
 
 `RecordTransactionCommit` resets `XactLastRecEnd`, and an asynchronous commit shows in snapshots before its record is flushed. A live query shows a commit only once it is flushed, as logical decoding reads only what is.
@@ -314,10 +348,17 @@ A later change to anything a probe read must reach its query, as a change to wha
   - On the commit ring, a probe registers what it read only after reading it. A commit after the batch's snapshot renamed a join partner, and the batch's catch-up read its frame before the probe ran. The probe then read that partner for the first time, at the snapshot, and no WatchLock covered the row, so the query kept the old name (be19efc8).
   - On the commit ring, a probe took no WatchLocks and marked each table it read beside the driving table instead, so every change to that table reached the query until its next run. With a message moving in every room, each room's query probed and marked the authors table, and every rename reached all 500 queries where logical decoding reached one (db3d9e19).
 - **Check:**
-  - Each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it reads between `KyberWatchBeginRecord` and `ring_probe_watches`, which installs its WatchLocks beside the run's, or where they find no room marks what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
+  - Each new probe, or new read inside one, does one of three things. It extends the read set (`kyber_decoder_extend`). On the ring, it reads between `KyberWatchBeginQuery` and `ring_probe_watches`, which installs its WatchLocks beside the run's, or where they find no room marks what it read until the query's next run (`ring_delta_note_probed`). Or it sends the turn to a run.
   - A scan the probe's executor began before the recording did locks nothing more on a rescan, and a TID scan locks only the rows it found: those tables are taken whole (`kyber_capture_whole_rels`, `probe_lock_rowless`).
   - The driving rows a probe reads by key reach the query by the ring's index of its keys (`ring_delta_note_key`), and its WatchLocks leave the driving tables out: a probe of a partitioned table reads every partition (`probes_partitions`), so they would reach the query with every write to a partition its statement prunes. A secondary probe reads driving rows by a partner's values, and keeps them.
   - On the ring, a commit the probe's snapshot does not show, which wrote before the probe's WatchLocks were installed, reaches the query too: by its frame where the batch read it (`ring_seen_after_probe`), and by the settle step where it is still to come (`ring_probe_settle`).
+
+### Rows a probe reads that the policies hide
+
+A probe that stands a changed row's values in for a table, or reads a table without its policies, evaluates the subscriber's own joins, `WHERE` and sublinks on rows the policies hide from it. The result stays right, since each key's own probe is the statement whole, but how many keys a probe found, and whether it raised an error, are work `kyber.server()` counts for any role.
+
+- **Taught by:** a joined table's image (`image_rte`) and a sublink's lookup (`kyber_sec_probe_stmt`) both dropped the table's policies. A role watching 64 statements, each dividing by zero on a hidden row past a threshold, read the exact value of a column hidden from it from the rerun count after one write by another role. Writing values into a table it owned, read by an `EXISTS` over a table whose policies hid rows from it, a role read how many hidden rows held each value it wrote.
+- **Check:** a probe that leaves out a table's policies, or puts the changed row's values in its place, is made only for tables with no `securityQuals` for the query's role (`classify_images`, `classify_sublinks`, maintain.c's `inner_joins`), and any other table's changes run.
 
 ### What a map says of a row it does not hold
 
@@ -358,6 +399,38 @@ On the commit ring, a change reaches a query through the WatchLocks its last run
   - A filter term that no condition of the scan gives, the statement's own LIMIT watermark (`hybrid_watermark`), holds only while nothing but a run moves the window's last row past it: a row that leaves a full window sends its query to a run.
   - Until a query's next run takes WatchLocks, every change to a table its last run read names its commit to it (`ring_pending_watch`).
 
+### Rows a subscriber cannot see
+
+The worker weighs a change against a query's read set under no policy, and each rerun or probe it starts delays every other live query in the database, which any role can time with a live query of its own. So which queries a change to a row the subscriber cannot see reaches must not turn on that row's values. Postgres conceals a row by row-level security, a `security_barrier` view or a `SECURITY DEFINER` function, and so does Kyber. It applies a table's policies, those for the role the table is checked as, as conditions of that table's own scan (`process_security_barrier_quals`), while such a view or function restricts what its caller sees by anything it likes: a join, a grouping, a limit, or the caller's own arguments. A plain view conceals nothing, since a function or a cast of the caller's own can run before its condition.
+
+- **Taught by:**
+  - A role subscribed 15 statements bounding a column a plpgsql membership policy hid from it (`secret > 1000`, `> 2000`, …), and read from the gaps in a live query of its own table, written every 2 ms, how many of them each hidden write reran: about 2.4 bits of the value per write on a loaded machine, and the exact count on a quiet write. The policy's function gave no term, so the ranges held only the statement's bounds.
+  - A policy the observer reads (`owner = current_user`) lost its term past the fourth unique lookup of a nested loop, and past the 64th of any other, where a range is kept without its filter's terms: a join with a list of candidate values said which of them a hidden row held.
+  - A `SECURITY DEFINER` function's scans held the bounds its caller passed as arguments.
+  - Once those reads were whole, the first probe of a hidden query on the delta path to start the policy function's executor sent its query to a run, and the planner checks the statement's leakproof conditions before the policy, so only a hidden row that passed them did (the fix that added this rule).
+  - The decoder presumed a term it could not weigh: an unchanged TOASTed value, or one past TERM_WORK. With `label = current_user` over a label in TOAST, or a policy's long value over a longer label in line, the statement's own bounds decided whether a hidden row's update reached each query. The first fix matched such a range whole when any of its terms was presumed, the statement's too. The subscriber picks the length of a statement's value, which sets where TERM_WORK falls, so the hidden row's length chose which statements its write reached.
+  - The commit ring's filter, on a guarded table locked whole, did three such things. On the delta path it noted the key of a hidden row that the scan's index condition (the statement's bound) let in, and a transaction of 100 hidden rows beside one of the subscriber's own sent the query to a run once those keys passed `RING_NOTED_MAX`, exactly when the hidden values passed the bound. It stopped at the first term it could not ask of a row, a policy column in TOAST, so where the statement's bound came first that bound decided. And the frame's candidates, sorted by the statement's equality term, passed over such a row by its value. A policy over an array, compressed in line in a hidden row, refused nothing and left the statement's terms to decide.
+- **Check:**
+  - A new place that leaves a condition of a scan out of a range, or out of a hybrid filter on the commit ring, tells a guarded scan's state (`st->guard == GUARD_TERMS`, `h->lost`), and that scan reads its table whole (`coarsen`) rather than keep the range.
+  - Whether a plan conceals rows is asked of its tables in one way: the role each is checked as (`checked_as`), the policies for that role, and a `security_barrier` view anywhere in the plan's range table (`reads_barrier`). `scan_guard` and `note_hidden` both use it, and a third place would too. A plan Kyber rewrites keeps its views' entries (`flatten_grouped` passes over a view).
+  - A new kind of scan that records ranges takes its guard from `scan_guard` (through `hook_node`), and on the commit ring a guarded scan's table is locked whole (`rel->seq`).
+  - A probe of a hidden query whose plan could start an executor of its own is captured from the first (`probe_prepare`).
+  - A guarded range is matched whole only on what the subscriber does not choose: a column the table's policies read (`P`, `policy_columns`) that the change leaves out, or that was retyped or dropped, or a term on such a column that is unusable (`guard_unweighable`), or one past TERM_WORK where every other term on those columns holds (`in_some_range`). Its terms on those columns are asked first, and a statement's term on another column only for a row they pass. Each change that could match whole goes to every indexed read set (`guarded_unknown`), so no index leaves a range out by a statement's term. The residual is a fixed size class of a hidden policy value: held out of line in TOAST, past about 2 kB, or in line but past TERM_WORK for the policy's own term. A row of the second class still answers the statement's own terms on the policy's columns.
+  - On the commit ring, a guarded filter (`KyberHybridFilter.guarded`) asks a row its policy's terms first (`policy_weigh`), and a row whose policy columns it cannot weigh passes whole and goes to a run (`KYBER_FILTER_PRESUMED`). Nothing weighs a guarded filter's row by part of its terms: `ring_filter_by_part` gates the candidates' screen (`ring_filter_candidates`) and the noting of a refused row's key (`ring_filter_notes`), and a new place that passes over a row by some of a filter's terms goes through one of those.
+  - `kybersql/test/hidden.test.ts` holds each shape to the same reruns, probes and delta-path changes whatever the hidden value, and a new shape gets a case there.
+
+### A policy's condition that is not on its scan
+
+Postgres applies a policy as a condition of the table's scan, and the planner says it elsewhere where it can. A scan of a partial index leaves out a condition the index's predicate implies, since every row the index holds passes it. Where the statement fixes the policy's column to a value of its own (`tenant = 2`, under `tenant = current_setting('app.tenant')::int`), the planner leaves the scan the statement's half and compares the two values above it, once (`process_implied_equality`, EXPLAIN's One-Time Filter). What stays on the scan is then the subscriber's own choice.
+
+- **Taught by:** the commit ring's filter was made of what the scan's own node says. Through an index on `(secret) where shown`, under the policy `using (shown)`, it held only the statement's bound on `secret`, so which queries a hidden row's write reached told which bounds its value passed. A role that asked for another tenant's rows was told the same by a result that stayed empty, through a SQL function's query and a shared-plan family too. Logical decoding had both right: a range carries its index's predicate, and a scan that never ran records none.
+- **Check:**
+  - A place that makes terms of a scan's conditions takes them from everywhere the planner can have put one: the scan, its index condition, a partial index's predicate (`with_predicate`) and the gates above it (`hybrid_scan_shut`). A bitmap scan's recheck condition holds its predicate.
+  - A gate that let the run through makes the two halves one condition, and the filter stands. One that did not, or was never asked, leaves a guarded scan no filter: every write to its table reaches the query.
+  - A gate's outcome is read from its own state, for each run of a shared-plan family. Whether the scan ever ran is the family's, and says nothing of one member's run.
+  - A policy that reads no column of its table stays on the scan (`process_security_barrier_quals`), where it is no term.
+  - `kybersql/test/hidden.test.ts` holds each shape to one cost whatever the hidden value, and to a plan whose scan does not say the policy's condition.
+
 ## Values and arguments
 
 A `Datum` carries no type, and an argument or field can be NULL or never set. These rules are about checking before reading.
@@ -389,9 +462,11 @@ Read a `Datum` only as the type it was made with. Check the descriptor where the
 - **Taught by:**
   - SPI ran two statements through one receiver made for the first, applying its output functions to the second statement's datums. That crashed the server and disclosed a heap pointer (5d3fd82).
   - An operator's `sk_subtype` of `anyenum` or `anyarray` was taken for the type of the value (b9e5f9c).
+  - A read set's term named `range_contains_elem(anyrange, anyelement)` on a `numrange` column with an `int8` value. `IsBinaryCoercible` accepts each polymorphic argument alone, so the function read the `int8` as a `numeric` and the backend crashed.
 - **Check:**
   - A receiver or cache built from a `TupleDesc` refuses any other descriptor.
   - A type taken from an operator or an opclass is checked with `get_typtype` for `TYPTYPE_PSEUDO`.
+  - A function with polymorphic arguments is checked against all its actual types together (`check_generic_type_consistency`), never one argument at a time.
 
 ### The version of a row a tuple was formed under
 
@@ -401,6 +476,40 @@ A tuple that `heap_form_tuple` made says which version of its row type it was fo
 - **Check:**
   - A tuple formed from decoded values and kept for a later batch has its `t_ctid` set invalid.
   - A kept tuple is read only after the columns it was formed by are found to match the reader's (`same_shape`).
+
+### A ring row's layout and the descriptor that reads it
+
+A commit ring frame carries a change's rows as the heap wrote them. A query's filter reads them by the tuple descriptor its last run captured, and the delta path by the one its plan was made with. A rewrite that changes a column's type gives the table another file, whose rows are laid out by the new type, and the query keeps its filter until it runs again, which a lock on any table it reads can put off.
+
+No frame need have said so first. A transaction's locks go before its frame is in the ring, and a rewrite deletes the old file in between, so a writer that waited for the `ALTER` can have its row read before anything says the table changed.
+
+- **Taught by:**
+  - A table owner retyped a text column to int while a live query that read it through an index waited to run behind a lock on another table it read. The worker read the rewritten table's new rows by the old descriptor, as text, and stopped at an assertion in `nocachegetattr` on an assertion-enabled build; the server restarted every session.
+  - The fix held the filters to their file, and the delta path to what the DDL frames read so far had named. The lookup of the queries that hold a row's key asked neither. One transaction that retyped a text column to `timestamptz` and inserted rows ended the worker with SIGSEGV, release builds too, since a timestamp's bytes read as a text's length put the key up to a gigabyte away. A review found it, and the fix put the delta path under the file as well.
+- **Check:**
+  - A filter weighs only rows of the file its run read (`ring_filter_fits`), and a delta plan's descriptors read only rows of the files they were found to describe (`kyber_delta_fits`): a change to another file of its table reaches the query whole, and a run answers it. On logical decoding a change comes with its table's own descriptor, and the plan's is held to that one (`kyber_delta_desc_ok`).
+  - What says a row may be read is the row's own file, never what the frames before it said.
+  - A new place that reads a ring row by a descriptor kept from before compares the change's `relnumber` with the one kept. `kybersql/test/catalog.test.ts` holds the shape for a filter, and `kybersql/test/server.test.ts` for a delta plan, in one transaction and with the row's frame first.
+
+### A column a row says nothing of
+
+`ALTER TABLE … ADD COLUMN … DEFAULT` rewrites no row. One written before it stores nothing for the column, and Postgres reads the value the column was added with from the table's descriptor, which keeps it with the constraints (`constr->missing`, from `pg_attribute.attmissingval`). `CreateTupleDescCopy` leaves the constraints out, and a row read by its copy has NULL there, with no error.
+
+- **Taught by:** on the commit ring, a live query with a condition on such a column kept a row that was deleted or given another key, until something else ran it. Its filter read the column as NULL in the row as it was, so the change met no condition of the query's, or of the policy its role reads the table under. The delta path's descriptors were copied with their constraints, and the filter's without. Logical decoding hands each change over with its table's own descriptor, and had it right.
+- **Check:**
+  - A descriptor kept to read a table's rows by is copied with `CreateTupleDescCopyConstr`. `CreateTupleDescCopy` is for a result's, whose rows have every column.
+  - One kept for each live query leaves out the defaults and the checks (`num_defval`, `num_check`), which no reader of rows needs: their texts doubled what a live query holds, on a table with nine defaults and three checks.
+  - `kybersql/test/terms.test.ts` holds the shape, under a statement's condition and a policy's.
+
+### What a TOAST pointer in a change says
+
+Decoding puts a changed value together from its TOAST chunks, so a pointer left in a logged row is a value the change left alone, and the old row, where it was logged whole, holds the value itself. A commit ring frame carries rows as the heap stores them: a pointer there is any value stored out of line, the one the change wrote among them.
+
+- **Taught by:** on the commit ring, a kept `sum(length(body))` took an update that wrote a long text over a short one for no change to it. The new row's pointer read as one left alone, so the state took in the old row's text again, and the total stayed wrong until the group was read anew. The crash hunt's soak found it.
+- **Check:**
+  - Code that reads a change's new row, and finds a pointer, asks `kyber_change_kept` for the value, or says the change does not hold it. Nothing else takes an old row's value for a new row's.
+  - Whoever makes a change says whether its rows are as stored (`kyber_change_make`).
+  - `kybersql/test/aggregates.test.ts` moves a value out of line and back under kept aggregates.
 
 ### What a classification proved from the catalog
 
@@ -441,6 +550,56 @@ Any role can log a logical decoding message under any prefix, as `pg_logical_emi
   - The plugin checks a message's MAC (`kyber_track_signed`) before it reads anything else in it, and a forged one changes nothing.
   - A transaction id in a message is held to the one decoding replays (`txn->xid`).
 
+### SQL kyber runs in a caller's session
+
+An event trigger, a trigger or a function of kyber's runs in the session of whoever set it off, as that role, under that session's `search_path`. Postgres resolves an operator by exact match first, through the path, so an unqualified `oid = regclass`, which `pg_catalog` lacks, finds whatever a role made in a schema earlier on the path. Run kyber's own statements under a fixed path, and qualify them.
+
+- **Taught by:** `kyber_check_altered` ran its query with an unqualified `oid = regclass` under the caller's path. A role that could create in `public` made that operator, and the next `ALTER TABLE` a superuser ran made the role a superuser.
+- **Check:**
+  - Every SPI statement in an event trigger, a trigger or a function a role can call runs between `kyber_fixed_path_begin` and `kyber_fixed_path_end`, with its operators written `OPERATOR(pg_catalog.=)` and its casts to `pg_catalog` types.
+  - The surface test (`kybersql/test/surface.test.ts`) shadows each operator kyber's statements use, and runs every DDL that fires kyber's event triggers under that path.
+
+### Rows that name a relation
+
+A row of kyber's that names a table by OID must go when the table goes. After wraparound, the next table to take the OID takes the row's expiry or loss window. Event triggers miss a temporary table dropped at session end, and a `REPEATABLE READ` drop's snapshot misses a row committed while the drop waited.
+
+- **Taught by:** a temporary table's expiry row outlived its session, and a `REPEATABLE READ` drop left a row kyber.expiry committed while it waited. A table that later took the OID had its rows deleted by the sweeper.
+- **Check:**
+  - Anything that writes such a row, a restore's `INSERT` included (`kyber.check_owner`), refuses a temporary table and holds the table with a lock until it commits.
+  - kyber's own reads and writes of these tables use the latest snapshot (`kyber_write_as_owner`), as foreign keys do.
+
+### Functions a lock-down grants
+
+The usual lock-down grants `EXECUTE` on every function in the schema, so a function's `REVOKE ... FROM PUBLIC` keeps no role out. A function that makes a replication slot or changes state shared with other roles checks its caller's attributes itself.
+
+- **Taught by:** `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO app` handed out `kyber.logical_init`, so a role without `REPLICATION` made a slot. Its read sets then told it whether new rows of a table it could not read matched values it chose. `kyber.watch_exec` ran as any role whose privileges its caller had, rather than a role it could `SET ROLE` to.
+- **Check:**
+  - Every function of kyber-proxy's (the logical bridge, the ring, its watches) calls `require_replication` itself, a slot's too.
+  - A function that runs as another role checks `kyber_may_act_as`, as `kyber.subscribe` does.
+
+### Grants on kyber's tables
+
+A grant on one of kyber's tables reaches further than the table. `REFERENCES` lets a role hang a foreign key and triggers on its rows. Those run inside whatever deletes a referenced row, in that session.
+
+- **Taught by:** `REFERENCES (id)` on `kyber.connections` was granted to `PUBLIC`. A role's child table pinned another role's connection open, and a cascade trigger ran in the victim's `kyber.close_connection`, where it changed the victim's `search_path`.
+- **Taught by:** the first fix granted it to the role that owned the database at install. In a database made from a template the app's role held nothing and could make no presence table, and after a change of owner the old one still held it.
+- **Check:**
+  - A grant to `PUBLIC` on a table of kyber's is `SELECT` on columns any role may read, or `INSERT` behind `kyber.check_owner`, and nothing else.
+  - A grant meant for the database's owner names `pg_database_owner`, never the role that owns it now.
+  - An update script that takes a grant back names what the grant left behind: a foreign key made before still cascades.
+  - The code a close runs, a referencing table's key and triggers, is of roles the database's owner chose, and the docs say so.
+
+### Writes applied as their writer
+
+A write held for later and applied as its writer is checked against the writer's privileges and policies only when it is applied. One writer's write must never stand in for another's.
+
+- **Taught by:**
+  - A coalesced table kept the newest write for each key, whoever made it. A tenant's write to another tenant's key, which its policy refused when applied, replaced the write the key's owner had committed. That write never landed.
+  - A write kept for a later try was tried again after the writes that had come since. One writer's older write to a key landed over another's newer one.
+- **Check:**
+  - A write supersedes another only when both have the same role and the same settings (`same_writer`).
+  - A write waits for the one before it of its key, by whatever the key's type calls equal (`chain_writes`).
+
 ## The worker's session
 
 The worker is one Postgres session shared by every subscriber, and it holds a replication slot. A subscriber's statement therefore runs in a process with powers and state that its own backend lacks.
@@ -477,6 +636,108 @@ Undo a role change in the reverse order of making it: restore the user and secur
   - Each `SetUserIdAndSecContext` is restored before any `SetSessionAuthorization`.
   - Run an assertion build.
 
+### What a role's code leaves in a shared session
+
+The sweeper is one session that every role of its database shares: a coalesced write runs its writer's triggers there, and expiry its table owner's. Run a role's code as that role's session too, at a settings nest level of its own that its end rolls back, and reset after it what no rollback undoes.
+
+- **Taught by:**
+  - The sweeper ended each role's nest level with `AtEOXact_GUC(true, …)`, which merges its settings into the session. A trigger's `SET timezone`, `set_config(…, false)` or `SET default_transaction_read_only` reached the next role's writes, and the last dropped every later write in the database. A session advisory lock and a `setseed` stayed as well. `session_user` and `is_superuser` read the bootstrap superuser, so a policy on `session_user` passed a coalesced write that it refused as a direct one.
+  - A trigger's `SET CONSTRAINTS ALL DEFERRED` lasted for the rest of the transaction. Postgres refuses a deferred trigger in a security-restricted operation, so the next role's write to a table with a deferrable foreign key was dropped.
+- **Check:**
+  - A role's code in the sweeper runs between `kyber_role_scope_begin` and `kyber_role_scope_end`, and an error path calls `kyber_role_leftovers` after its rollback.
+  - `AtEOXact_GUC(true, …)` never ends a role's nest level.
+  - Constraints are immediate again before each statement that runs a role's code (`kyber_box_next`), and no transaction holds the work of two owners of tables.
+  - Any new place where a role's code runs in a session shared with other roles undoes settings with `AtEOXact_GUC(false, …)` or a rollback, and resets session advisory locks and the seed.
+
+### A process that runs every role's code must outlive it, and end when asked
+
+A cancel is an error, and PL/pgSQL catches it (`exception when query_canceled`). `exit_on_error` and `transaction_timeout` are settings any role may make, and each ends the session. So code in a shared process can refuse to end, or end the process for every other role.
+
+- **Taught by:**
+  - The sweeper's SIGTERM handler sent itself a cancel, to finish its coalesced writes first. A trigger that caught it in a loop kept the sweeper for good: `pg_terminate_backend` and `DROP DATABASE … WITH (FORCE)` failed, a fast shutdown timed out, and the next sweeper met the same row after a restart.
+  - A trigger that set `exit_on_error` and raised ended the sweeper, with no note for the next one. Expiry stopped for every role of the database, and one such coalesced write ended a new sweeper every 5 ms.
+- **Check:**
+  - A process that runs roles' code fixes both settings for its life (`kyber_settings_may_end_session`), and a run in a client's session fixes them while it lasts. A setting a later Postgres adds that ends a session goes in that list.
+  - The cancel that ends such code is sent again at each of its subtransactions' rollbacks (`resend_cancel`, `resend_limits_cancel`), as a handler looks for one before its first statement.
+  - Behind the cancel is a timer that sets `ProcDiePending`, for code that looks for no interrupt, or that catches each without a handler of PL/pgSQL's.
+  - What ends the process inside a role's code is counted against that role: the sweeper rests the table's owner (`rest_owner`), and the worker refuses the query (`note_session_ended`).
+  - What such a process had taken out of shared memory goes back at its exit (`kyber_coalesce_abandon`).
+  - A test of what comes after such an end turns the first two off, in a build with `-DKYBER_FAULTS` (`kyber.end_faults`).
+
+### What one role may take of a shared process's time
+
+Limit a role's work by whose it is, the owner of the table it is for, and not by statement, table or write: a role can have any number of those.
+
+- **Taught by:**
+  - Each table had a turn of 2 s in a sweep. One role's 40 tables, each with one row whose trigger slept 0.9 s, held every other role's expired rows and coalesced writes back for 35 s at each sweep.
+  - Coalesced writes that failed with an error that passes went back to the head of the queue, and took all of the next turn. No other role's write landed while they failed, and `DROP DATABASE … WITH (FORCE)` gave up waiting for the sweeper.
+- **Check:**
+  - Work a role causes in the sweeper runs in a turn of the owner's (`kyber_turn_begin`), through `kyber_box_run`. One that uses its share up goes after every other (`make_late`).
+  - What is tried again waits longer each time, and is tried after what was never tried.
+  - A wait for a lock in a shared process is bounded by what the rest of it can wait.
+
+### A turn that is cut leaves the next one less to do
+
+Work that does not fit its turn is thrown away when the turn is cut. Done the same way again, it never ends, however many turns it gets. Each statement in a turn either keeps what it did, or is tried smaller next time, and none needs more than a turn before its first row.
+
+- **Taught by:**
+  - A delete of all a table's expired rows was cut at its turn's end and tried again whole. Past about three million rows it never went.
+  - What went on from there read 1,000 rows at a time in an order that made Postgres sort the whole backlog for each read. A million rows took a minute in place of a second.
+  - The pass that goes around locked rows sorted the backlog too, was cut each time, and kept its place. One locked row held back a million others.
+- **Check:**
+  - After a cut, the next turn does less or goes on from where it was (`SWEPT_CUT` in `halve`, `delete_expired` and `pass_locked`).
+  - A read of many rows is a cursor whose plan is kept to an index (`read_call`), so no sort, hash or scan of the whole table comes before its first row, whatever the table's statistics say.
+  - The test has as many rows as take several turns, a locked one and a slow one among them.
+
+### A function refused by name
+
+A refusal by function OID covers every way a plan can call that function: a call, an operator, and a support function. Any role may create an operator on any function.
+
+- **Taught by:** `unobserved_call`, `moving_call` and `session_refusal` read a plan's calls but not its operators, so an operator on `pg_sleep` slept in the worker, and one on `current_setting` read `application_name`.
+- **Check:** a new refusal reads `c.funcs`, `c.opfuncs` and `c.support`, in `plan_refusal` and in `kyber_plan_refused_call`.
+
+### What the worker keeps for its life
+
+Hold a value the worker keeps for good to the same bound whatever supplies it: the subscriber's settings, a role's or database's settings (any role may `ALTER ROLE … SET` for itself), or a function's body.
+
+- **Taught by:** `zone_refusal` held a subscriber's `TimeZone` to the zones Postgres knows by name, but a role's own `TimeZone` was applied before it at every run, even where the subscriber's replaced it. 600 POSIX zones grew the worker by 14 MB, until its budget recycled it and every live query in the database.
+- **Check:** a new limit on a subscriber's value also covers `apply_role_settings`, and any other path that sets the same thing.
+
+### Entering a run
+
+A flag that says the session is inside a run is saved at each entry and restored at its exit, never cleared, and each of kyber's own SQL functions that a run could reach refuses inside one.
+
+- **Taught by:** `kyber.watch_exec` set `session_rerun`, but `refuse_in_worker` read only whether the process was a worker, so `kyber.next` waited inside a run. A nested `kyber.watch_exec` cleared the flag for the rest of the outer run.
+- **Check:**
+  - A new SQL function of kyber's calls `kyber_refuse_in_worker()`, unless a run may call it.
+  - `kyber_session_run_begin` and `kyber_session_run_end` nest.
+
+### Rights checked before a commit
+
+A privilege checked in a caller's transaction holds only until that transaction commits, and the worker takes the caller's request after it. Check again where the worker makes the subscription, with the catalog as the worker sees it then, by the one rule every later check uses.
+
+- **Taught by:** `kyber.subscribe` checked its caller's membership in the role, and its `EXECUTE` by being called, in the caller's transaction. A revoke that committed before the caller's commit reached the worker as a role change while no query was there to flag, so the live query ran as the revoked role, and delivered its rows, until some later role change anywhere in the cluster.
+- **Check:**
+  - The worker holds every subscription to `subscription_refusal` as it takes the request (`read_requests`) and after every role or grant change it hears of (`recheck_subscribers`). A new way for a subscription to join a query goes through the first.
+  - A check made in a caller's session is a courtesy to that caller, never the one that counts.
+
+### A request the worker reads
+
+A request the worker reads is in one of two places: the shared room clients' requests pass through, or, on a standby, the worker's own copy of one it holds until replay reaches its position (`hold_request`). Each is freed its own way.
+
+- **Taught by:** the refusal `subscription_refusal` added freed its request as a shared one. A held copy has no shared room, so `dsa_free` of an invalid pointer crashed a standby's worker, and with it the standby, whenever a revoke or a dropped role reached a subscription that was waiting for replay.
+- **Check:** `read_requests` is done with every request, taken or refused, through `done_request`, and refuses through `refuse_request`. `free_request` asserts its request is in the shared room.
+
+### One way into a run
+
+Every run of a live query, the worker's and one in an ordinary session, enters as the worker enters its own: as the query's role and its session too, with the settings a login of that role takes and then the subscriber's, under the run's limits. A run that sets only the current user reads the caller's session user and `is_superuser`, which a policy may ask.
+
+- **Taught by:** `kyber.watch_exec` set the current user and the subscriber's settings alone. Under a superuser connection, `current_setting('is_superuser')` read `on`, so a policy that asked it showed a role every row; the role's `ALTER ROLE … SET` was never applied; and with no `kyber.rerun_timeout` one client's slow runs held every executor of kyber-proxy for 51 s.
+- **Check:**
+  - A run enters through `enter_role`, `apply_settings` and `run_timeout`, in the worker, or through `kyber_session_run_begin`, which uses them, in an ordinary session. Never `SetUserIdAndSecContext` alone.
+  - A run in an ordinary session puts back what it armed: the statement's own timeout, `LockTimeout`, the session user.
+  - `apply_settings` sets a subscriber's settings after the run has entered its role, so Postgres judges each as that role's `SET LOCAL` and refuses, with a reason, a limit the role may not lift and `role` or `session_authorization`. It skips only what would reach past the run (`setting_stays_the_sessions`). Dropping a setting silently instead loses a refusal a test expects, and a setting such as `kyber.qual_capture` that a role may make.
+
 ### The worker's replication slot
 
 Some Postgres functions assert that the process holds no replication slot, or take one. User SQL must not reach them in the worker by any path: a plan's expressions, a PL/pgSQL expression, or an aggregate's support functions.
@@ -504,9 +765,28 @@ A rescan through `ExecReScan` works out again only what depends on a changed par
 - **Taught by:**
   - A family's runs returned the previous query's rows (9f9ff59).
   - Under a policy's `team in (select …)` on a partitioned table, each partition's scan held a copy of the sub-select. The first copy asked rebuilt its table and cleared the shared plan's mark, and the other partitions filtered the next identity's rows by the last one's teams. Postgres's own fix for copies (5b730e81fb, in the minor releases of November 2026) gives each copy a flag, set as its node is rescanned while the plan under it is still marked: a node rescanned after the first copy rebuilt finds no mark, so the flag does not help a rescan the worker forces.
+  - The executor makes copies of its own, which no walk of the plan finds: an Agg compiles its aggregates' arguments and FILTERs once for each phase of its grouping sets, and again when its hash table spills. On a Postgres without 5b730e81fb, a hashed sub-select in an aggregate's FILTER kept one identity's table for the next query in the family, and an identity's live result counted rows by another identity's private rows.
 - **Check:**
   - Code that runs one executor state again for another query marks every InitPlan as stale, and leaves out plans with a function in `FROM`, a `WITH` query or a Gather, which hands its workers the parameters once, as they start (`kyber_plan_probes_alone`).
-  - A plan in which two expressions hash one sub-select runs for one query alone (`kyber_plan_shares_a_run`), and a verdict is asked of the plan the executor runs, never of another plan of the same statement (the batch probe's). New executor state kept by an expression, not by a plan node, needs the same question: what tells each copy to start over.
+  - A plan in which two expressions hash one sub-select runs for one query alone (`kyber_plan_shares_a_run`), and a verdict is asked of the plan the executor runs, never of another plan of the same statement (the batch probe's). An executor state is asked too, before it runs for a query that is not the one it last ran for (`executor_hashes_twice`): every `SubPlanState` is on its parent's `subPlan` list, so two over one hashed plan are found wherever the copies came from. New executor state kept by an expression, not by a plan node, needs the same question: what tells each copy to start over.
+
+### What another extension's hooks are handed
+
+Every executor kyber starts goes through the hooks of whatever else the server preloads. What it is started with is valid to read and to copy as it stands then, not as it will stand by its first run.
+
+- **Taught by:** a probe starts one executor for every key of a batch, and started it with key parameters marked not null over no value, to be bound later. pgaudit's hook copies a statement's parameters. A text or uuid key was read at address 0, which ended the worker and restarted the server on about every commit while the query was live. Supabase's image preloads pgaudit.
+- **Check:**
+  - A parameter with no value yet is null.
+  - A build with `-DKYBER_FAULTS` or assertions copies the parameters at each start (`kyber_ExecutorStart`), so every test that starts an executor covers it.
+
+### Queries that share an executor state
+
+Queries of one kept plan run one after another on one executor state, in one subtransaction or settings nest level, and differ only in what the plan's key leaves out: their parameters and the values of their placeholder settings. Before each query's turn, set everything that query differs in from the query's own fields, never from places or counts worked out on another query.
+
+- **Taught by:** the family's placeholder settings were set at the places they held in the first query's settings, read in each other query's. The key leaves `kyber.throttle` out, so two queries of one plan can hold their settings in different orders: one identity ran with another's `app.user` and was delivered that identity's rows, and a place past the end of a shorter array crashed the worker, which any role that can subscribe could do on purpose.
+- **Check:**
+  - Code that moves an executor state from one query to the next reads each query's settings and parameters from that query (`apply_identity`), and treats any difference from the first query beyond what the key leaves out as an error, after which the query runs alone.
+  - A setting a key leaves out (`statement_key`) is one that cannot change the plan or what a run returns, or is set again for every query.
 
 ### SQL signatures and the library
 
@@ -517,3 +797,12 @@ A C function may read only the arguments its SQL declaration passes. So the inst
   - A diff to `sql/kyber--*.sql` that changes a signature of a released version adds a version.
   - `PG_NARGS()` guards any optional trailing argument.
   - A function that returns a row builds it from the declared row type (`get_call_result_type`), so a library newer than a database's declaration returns the columns that declaration names.
+
+### The server patch's functions and the library
+
+The extension calls the patched server's functions by name, and the linker checks nothing but the name. So a function `patches/postgres-18-kyber-core.patch` exports never changes its arguments, or what they mean, under the name a released patch gave it: the changed one takes a new name.
+
+- **Taught by:** `KyberWatchBeginRecord` gained an argument in the middle. A library built for the older patch still loaded on the new server, where it passed a database as the query's number and left the database to chance, so its live queries' WatchLocks stood for nothing. It is `KyberWatchBeginQuery` now, and the older library fails to load.
+- **Check:**
+  - Compare the patch's `extern` lines with the last release's: `git show v<version>:patches/postgres-18-kyber-core.patch`. A changed one has a new name, or at least one function every older library calls does.
+  - A library built for this patch asks at compile time for what only this patch has (`core.h`), and runs on logical decoding without it.

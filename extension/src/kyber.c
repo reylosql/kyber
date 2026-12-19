@@ -18,7 +18,7 @@
 
 PG_MODULE_MAGIC;
 
-#define PGKYBER_VERSION "0.2.0"
+#define PGKYBER_VERSION "0.3.0"
 
 void		_PG_init(void);
 
@@ -80,6 +80,8 @@ char	   *kyber_expires_at = "";
 int			kyber_delta_faults = 0;
 /* How long, in ms, a worker that is ending sleeps once it has given up its pid: a descheduled process, made long. */
 int			kyber_exit_delay = 0;
+/* Whether the code a worker or a sweeper runs may end it, by its settings or by catching its cancels: a stand-in for what still can, C and PL/Tcl's elog FATAL. */
+bool		kyber_end_faults = false;
 /* The OID of the database whose workers end as they start, before they reach kyber's shared memory, as one that loads another build of kyber does. */
 int			kyber_start_faults = 0;
 /* Which part of a proof of progress the worker leaves out: 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off. */
@@ -262,6 +264,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, a worker that is ending sleeps once it has given up its pid.",
 							NULL,
 							&kyber_exit_delay, 0, 0, PG_INT32_MAX, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomBoolVariable("kyber.end_faults",
+							 "A build for tests only: whether the code a worker or a sweeper runs may end it, by what it sets or by catching each cancel.",
+							 "Stands in for code in C, which nothing stops, so that a test sees what the next worker and sweeper do. Read as each starts. Never in a release build.",
+							 &kyber_end_faults, false, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.start_faults",
 							"A build for tests only: the OID of the database whose workers end as they start, before they reach kyber's shared memory.",
 							"As a worker does that loads another build of kyber than its server's sessions, so that a test sees its live queries refused rather than kept waiting. Never in a release build.",

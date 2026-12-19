@@ -1,9 +1,15 @@
 //! Signing clients in. The proxy keeps no passwords: Postgres checks each client's own, on a connection the
 //! proxy opens as that client to the proxy's database, and the client's watches run as the user it signed in as.
+//!
+//! A sign-in counts only where Postgres asked for a password and the client's checked out. A connection the proxy
+//! opens comes from the proxy's own OS user and address, so a pg_hba.conf line that lets it in on those alone (peer
+//! or ident for the proxy's OS user, trust for its address or socket) would let every local process that reaches
+//! the proxy in as anyone that line lets in, the superuser among them. Such sign-ins are refused unless the proxy
+//! is started with --allow-passwordless.
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -20,6 +26,8 @@ pub struct Auth {
     base: Config,
     /// The database every client signs in to: the one the proxy's executors and change feed use.
     pub database: String,
+    /// Whether a sign-in Postgres let in with no password (trust, peer, ident) counts.
+    allow_passwordless: bool,
 }
 
 /// A signed-in PG wire v3 passthrough connection plus a live mirror of Postgres's
@@ -112,18 +120,25 @@ impl AsyncWrite for RawPgStream {
     }
 }
 
+/// The authentication requests that ask the client for its password: cleartext (3), MD5 (5) and SASL (10).
+const PASSWORD_REQUESTS: [u32; 3] = [3, 5, 10];
+
 /// Transparent PG wire v3 backend-stream wrapper that observes `ReadyForQuery` (`'Z'`)
 /// frames directly from Postgres so the proxy forwards the exact transaction state
-/// (`'I'` idle, `'T'` in transaction, `'E'` failed transaction) to clients.
+/// (`'I'` idle, `'T'` in transaction, `'E'` failed transaction) to clients, and whether
+/// Postgres asked for a password before it let the connection in.
 struct StatusSpy<S> {
     inner: S,
     tx_status: Arc<AtomicU8>,
     ready_seq: Arc<AtomicU64>,
     ready_notify: Arc<Notify>,
+    asked_password: Arc<AtomicBool>,
     hdr: [u8; 5],
     hdr_len: usize,
     rem: usize,
     in_ready: bool,
+    /// The first four bytes of an authentication request ('R'), its code, as they arrive.
+    auth: Option<([u8; 4], usize)>,
 }
 
 impl<S> Drop for StatusSpy<S> {
@@ -138,16 +153,19 @@ impl<S> StatusSpy<S> {
         tx_status: Arc<AtomicU8>,
         ready_seq: Arc<AtomicU64>,
         ready_notify: Arc<Notify>,
+        asked_password: Arc<AtomicBool>,
     ) -> Self {
         Self {
             inner,
             tx_status,
             ready_seq,
             ready_notify,
+            asked_password,
             hdr: [0u8; 5],
             hdr_len: 0,
             rem: 0,
             in_ready: false,
+            auth: None,
         }
     }
 
@@ -159,6 +177,16 @@ impl<S> StatusSpy<S> {
                     self.ready_seq.fetch_add(1, Ordering::Release);
                     self.ready_notify.notify_waiters();
                     self.in_ready = false;
+                }
+                if let Some((code, n)) = self.auth.as_mut() {
+                    code[*n] = b;
+                    *n += 1;
+                    if *n == 4 {
+                        if PASSWORD_REQUESTS.contains(&u32::from_be_bytes(*code)) {
+                            self.asked_password.store(true, Ordering::Release);
+                        }
+                        self.auth = None;
+                    }
                 }
                 self.rem -= 1;
             } else {
@@ -175,6 +203,7 @@ impl<S> StatusSpy<S> {
                     self.hdr_len = 0;
                     self.rem = len.saturating_sub(4);
                     self.in_ready = msg_type == b'Z' && self.rem == 1;
+                    self.auth = (msg_type == b'R' && self.rem >= 4).then_some(([0u8; 4], 0));
                 }
             }
         }
@@ -300,8 +329,9 @@ fn map_pg_connect_err(e: tokio_postgres::Error, password_missing: bool) -> SignI
 }
 
 impl Auth {
-    /// Reads the database the proxy's own URL signs in to.
-    pub async fn new(pg_url: &str) -> Result<Auth, String> {
+    /// Reads the database the proxy's own URL signs in to. `allow_passwordless` lets a client in where Postgres asks
+    /// it for no password.
+    pub async fn new(pg_url: &str, allow_passwordless: bool) -> Result<Auth, String> {
         let base: Config = pg_url
             .parse()
             .map_err(|e| format!("invalid --pg URL: {e}"))?;
@@ -319,6 +349,7 @@ impl Auth {
         Ok(Auth {
             base,
             database: row.get(0),
+            allow_passwordless,
         })
     }
 
@@ -328,6 +359,7 @@ impl Auth {
         Auth {
             base: "postgres://postgres@127.0.0.1:1/postgres".parse().unwrap(),
             database: "postgres".to_string(),
+            allow_passwordless: false,
         }
     }
 
@@ -440,21 +472,13 @@ impl Auth {
     /// Signs `user` in to the proxy's database, giving `password` if Postgres asks for one. The connection is the
     /// client's own: Postgres runs what it sends as that user.
     pub async fn sign_in(&self, user: &str, password: Option<&str>) -> Result<Client, SignInError> {
-        let empty = HashMap::new();
-        match self.config_for(user, password, &empty).connect(NoTls).await {
-            Ok((client, connection)) => {
-                tokio::spawn(async move {
-                    let _ = connection.await;
-                });
-                Ok(client)
-            }
-            Err(e) => Err(map_pg_connect_err(e, password.is_none())),
-        }
+        Ok(self.sign_in_pg(user, password, &HashMap::new()).await?.client)
     }
 
     /// Signs a PG wire v3 client in, forwarding its `StartupMessage` runtime parameters (`options`,
     /// `TimeZone`, `search_path`, `DateStyle`, `application_name`, custom `app.*` GUCs) and attaching
-    /// a `ReadyForQuery` status spy to the underlying stream.
+    /// a `ReadyForQuery` status spy to the underlying stream. Refused where Postgres asked for no password,
+    /// unless the proxy allows that.
     pub async fn sign_in_pg(
         &self,
         user: &str,
@@ -465,11 +489,13 @@ impl Auth {
         let tx_status = Arc::new(AtomicU8::new(b'I'));
         let ready_seq = Arc::new(AtomicU64::new(0));
         let ready_notify = Arc::new(Notify::new());
+        let asked_password = Arc::new(AtomicBool::new(false));
         let spy = StatusSpy::new(
             stream,
             Arc::clone(&tx_status),
             Arc::clone(&ready_seq),
             Arc::clone(&ready_notify),
+            Arc::clone(&asked_password),
         );
         let cfg = self.config_for(user, password, startup_params);
         match cfg.connect_raw(spy, NoTls).await {
@@ -477,6 +503,10 @@ impl Auth {
                 tokio::spawn(async move {
                     let _ = connection.await;
                 });
+                if !self.allow_passwordless && !asked_password.load(Ordering::Acquire) {
+                    // The client goes as the connection closes.
+                    return Err(passwordless_refusal(user));
+                }
                 Ok(PgSessionConn {
                     client,
                     tx_status,
@@ -489,6 +519,16 @@ impl Auth {
     }
 }
 
+/// Why a sign-in Postgres let in with no password does not count.
+fn passwordless_refusal(user: &str) -> SignInError {
+    SignInError::Refused {
+        code: "28000".to_string(),
+        message: format!(
+            "kyber-proxy signs a client in only once Postgres has checked its password, and Postgres let \"{user}\" in without one (trust, peer or ident in pg_hba.conf), on a connection from the proxy's own OS user and address: start kyber-proxy with --allow-passwordless to let such sign-ins in"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,11 +538,13 @@ mod tests {
         let tx_status = Arc::new(AtomicU8::new(b'I'));
         let ready_seq = Arc::new(AtomicU64::new(0));
         let ready_notify = Arc::new(Notify::new());
+        let asked = Arc::new(AtomicBool::new(false));
         let mut spy = StatusSpy::new(
             (),
             Arc::clone(&tx_status),
             Arc::clone(&ready_seq),
             Arc::clone(&ready_notify),
+            Arc::clone(&asked),
         );
 
         // AuthenticationOk + ReadyForQuery('T') + DataRow containing 'Z' + ReadyForQuery('E') + ReadyForQuery('I')
@@ -530,6 +572,56 @@ mod tests {
         // EmptyQueryResponse ('I', len=4) + ReadyForQuery('I')
         spy.scan(&[b'I', 0, 0, 0, 4, b'Z', 0, 0, 0, 5, b'I']);
         assert_eq!(tx_status.load(Ordering::Acquire), b'I');
+        assert!(!asked.load(Ordering::Acquire), "AuthenticationOk alone asks for no password");
+    }
+
+    /// Each authentication request a server can send before AuthenticationOk, and whether it asks the client for its
+    /// password: only those count as Postgres having checked who the client is.
+    #[test]
+    fn status_spy_tells_a_password_request_from_a_sign_in_that_asked_none() {
+        let request = |code: u32, extra: &[u8]| {
+            let mut frame = vec![b'R'];
+            frame.extend_from_slice(&((8 + extra.len()) as u32).to_be_bytes());
+            frame.extend_from_slice(&code.to_be_bytes());
+            frame.extend_from_slice(extra);
+            frame
+        };
+        let cases: [(&str, Vec<u8>, bool); 7] = [
+            ("trust, peer or ident: AuthenticationOk alone", request(0, &[]), false),
+            ("cleartext password", request(3, &[]), true),
+            ("MD5 password", request(5, &[1, 2, 3, 4]), true),
+            ("SASL (SCRAM)", request(10, b"SCRAM-SHA-256\0\0"), true),
+            ("SASL continue alone", request(11, b"r=x"), false),
+            ("a DataRow that holds a password request's bytes", {
+                let inner = request(10, &[]);
+                let mut frame = vec![b'D'];
+                frame.extend_from_slice(&((4 + inner.len()) as u32).to_be_bytes());
+                frame.extend_from_slice(&inner);
+                frame
+            }, false),
+            ("a ParameterStatus, then AuthenticationOk", {
+                let mut frame = vec![b'S', 0, 0, 0, 8, b'a', 0, b'b', 0];
+                frame.extend_from_slice(&request(0, &[]));
+                frame
+            }, false),
+        ];
+        for (name, wire, asks) in cases {
+            for chunk in [1, 3, wire.len()] {
+                let asked = Arc::new(AtomicBool::new(false));
+                let mut spy = StatusSpy::new(
+                    (),
+                    Arc::new(AtomicU8::new(b'I')),
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(Notify::new()),
+                    Arc::clone(&asked),
+                );
+                for part in wire.chunks(chunk) {
+                    spy.scan(part);
+                }
+                spy.scan(&request(0, &[]));
+                assert_eq!(asked.load(Ordering::Acquire), asks, "{name}, in chunks of {chunk}");
+            }
+        }
     }
 
     #[test]

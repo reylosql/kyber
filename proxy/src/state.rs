@@ -252,10 +252,27 @@ impl Default for StatsCounters {
 pub struct CoordinatorState {
     inner: Mutex<Inner>,
     pub stats: StatsCounters,
+    /// Every signed-in client, for the check that each may still hold what it holds (`server::check_rights`).
+    pub(crate) signed_in: Mutex<Vec<Weak<crate::server::ClientContext>>>,
     /// `(epoch, processed_csn, all_clean)` for `SYNC` waiters.
     processed_tx: watch::Sender<(u64, u64, bool)>,
     rerun_tx: mpsc::UnboundedSender<i64>,
     me: Weak<CoordinatorState>,
+    /// The name this proxy's sessions register under (`kyber.watch_register`): its WatchLocks are theirs alone.
+    instance: String,
+}
+
+/// A name no other proxy's sessions give: its process, and a seed the standard library draws from the OS.
+fn instance_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    format!("kyber-proxy-{}-{:016x}", std::process::id(), h.finish())
 }
 
 impl CoordinatorState {
@@ -278,10 +295,16 @@ impl CoordinatorState {
                 settling: HashSet::new(),
             }),
             stats: StatsCounters::default(),
+            signed_in: Mutex::new(Vec::new()),
             processed_tx,
             rerun_tx,
             me: me.clone(),
+            instance: instance_name(),
         })
+    }
+
+    pub fn instance(&self) -> &str {
+        &self.instance
     }
 
     pub fn set_mode(&self, mode: FeedMode) {
@@ -397,6 +420,18 @@ impl CoordinatorState {
     }
 
     /// Look up the canonical `QueryKey` for a `query_id` (used by executor workers).
+    /// The role each of these subscriptions runs as (every watch the proxy makes names one), None for one that is gone.
+    pub(crate) fn sub_roles(&self, sub_ids: &[u64]) -> Vec<Option<String>> {
+        let g = self.inner.lock().unwrap();
+        sub_ids
+            .iter()
+            .map(|sub| {
+                let q = g.queries.get(g.sub_to_query.get(sub)?)?;
+                q.key.as_role.clone()
+            })
+            .collect()
+    }
+
     pub fn get_query_key(&self, query_id: i64) -> Option<QueryKey> {
         let g = self.inner.lock().unwrap();
         g.queries.get(&query_id).map(|q| q.key.clone())

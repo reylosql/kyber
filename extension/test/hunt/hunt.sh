@@ -65,7 +65,10 @@ for setting in ${settings[@]+"${settings[@]}"}; do
   value="$(printf '%s' "${setting#*=}" | sed -E 's/^ +//; s/ +$//')"
   psql_ -c "alter system set $name = '$value'" || { echo "HUNT_SETTINGS: $setting is not a setting this server takes"; exit 2; }
 done
+# HUNT_BESIDE=1 runs pgaudit, pg_stat_statements and auto_explain beside kyber.
+[ -z "${HUNT_BESIDE:-}" ] || "$root/scripts/beside.sh" "$bin" "$port" || exit 2
 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "/tmp/kyber-cluster-$port.log" -w restart > /dev/null
+[ -z "${HUNT_BESIDE:-}" ] || "$root/scripts/beside.sh" check "$bin" "$port" || exit 2
 psql_ -c "create extension kyber"
 log="/tmp/kyber-cluster-$port.log"
 url="postgres://postgres@127.0.0.1:$port/postgres"

@@ -673,11 +673,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 4 order by id", [], { key: (r) => r.id });
     await live.sync();
+    const { title } = live.data[0]!;
     await standby.query("select pg_wal_replay_pause()");
     try {
       await sql.query("update items set title = 'while paused' where id = 4");
       await assert.rejects(live.sync({ timeout: 700 }), /did not catch up/);
-      assert.equal(live.data[0]!.title, "item 4");
+      assert.equal(live.data[0]!.title, title);
     } finally {
       await standby.query("select pg_wal_replay_resume()");
     }
@@ -767,6 +768,101 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
+  test("on a standby, a subscription held for replay whose subscriber loses the right meanwhile is refused with the reason once replay lets it start, and the worker goes on", { timeout: 60_000 }, async () => {
+    await primary.query("create role kyber_held_victim login");
+    await primary.query("create role kyber_held_mallory login");
+    await primary.query("grant select on items to kyber_held_victim");
+    await primary.query("grant kyber_held_victim to kyber_held_mallory");
+    await replayed();
+    const sql = client(primaryUrl, { max: 2, watchUrl: standbyUrl });
+    const warm = await sql.watch<{ title: string }>("select title from items where id = 8");
+    const before = await server(standby);
+    const mallory = client(urlOf(standbyPort).replace("postgres@", "kyber_held_mallory@"), { max: 1 });
+    const channel = "7700000035";
+    const requestBytes = async () => (await server(standby) as State & { request_bytes: number }).request_bytes;
+    await standby.query("select pg_wal_replay_pause()");
+    let sub: { id: string; epoch: string };
+    try {
+      // The right goes on the primary first. The standby, which has not replayed that, still takes the subscription, whose position is past it: so the replay that lets it start has always brought the revoke. A position before the revoke would let it start between the two, and give a first result the role still had the right to.
+      await primary.query("revoke kyber_held_victim from kyber_held_mallory");
+      const [{ lsn }] = (await primary.query<{ lsn: string }>("select pg_current_wal_lsn()::text as lsn")) as [{ lsn: string }];
+      // As the driver asks on a standby: after where the primary is, which replay has not reached.
+      sub = ((await mallory.query<{ id: string; epoch: string }>(
+        "with ready as materialized (select pg_catalog.set_config('kyber.subscribe_after', $3, true) as after) select id::text, epoch::text from ready, lateral kyber.subscribe($1, $2, null, null, 'kyber_held_victim'::regrole)",
+        [channel, "select id, title from items where id = 18", lsn],
+      )) as [{ id: string; epoch: string }])[0];
+      // The worker has read it from the shared room, and holds its own copy until replay reaches the position.
+      await until("the worker holds the request", async () => (await requestBytes()) === 0, 5_000);
+    } finally {
+      await standby.query("select pg_wal_replay_resume()");
+    }
+    await replayed();
+    const seen: { sub: string; body: string }[] = [];
+    let after = "0";
+    const t0 = Date.now();
+    while (!seen.some((r) => r.sub === sub.id) && Date.now() - t0 < 20_000) {
+      const rows = await mallory.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 500, $3)", [channel, after, sub.epoch]);
+      if (rows.length) after = rows.at(-1)!.seq;
+      seen.push(...rows);
+    }
+    const bodies = seen.filter((r) => r.sub === sub.id).map((r) => JSON.parse(r.body) as { error?: string; code?: string; rows?: unknown });
+    assert.equal(bodies.length, 1, JSON.stringify(seen));
+    assert.match(bodies[0]!.error ?? "", /permission to subscribe as role "kyber_held_victim" denied/);
+    assert.equal(bodies[0]!.code, "42501");
+    // The same worker, with nothing of the request left in the shared room's count.
+    const now = await server(standby);
+    assert.equal(now.worker, before.worker);
+    assert.equal(now.epoch, before.epoch);
+    assert.equal(await requestBytes(), 0);
+    await primary.query("update items set title = 'after' where id = 8");
+    await warm.sync({ timeout: 20_000 });
+    assert.deepEqual(warm.data, [{ title: "after" }]);
+    await warm.close();
+    await sql.end();
+  });
+
+  test("on a standby, one role's subscriptions waiting for replay take none of the room another client's subscription needs, and one role's are held to an eighth of kyber.delivery_memory", { timeout: 60_000 }, async () => {
+    await primary.query("create role kyber_held_hog login");
+    await primary.query("create role kyber_held_other login");
+    await primary.query("grant select on items to kyber_held_hog, kyber_held_other");
+    await replayed();
+    const hog = client(urlOf(standbyPort).replace("postgres@", "kyber_held_hog@"), { max: 1 });
+    const other = client(urlOf(standbyPort).replace("postgres@", "kyber_held_other@"), { max: 1 });
+    // A comment of so many kB: the worker parses a statement only once replay lets it start.
+    const pad = (kB: number) => `/* ${"x".repeat(kB * 1024)} */`;
+    const subscribe = async (sql: Postgres, channel: string, query: string, after?: string) =>
+      ((await sql.query<{ id: string; epoch: string }>(
+        "with ready as materialized (select pg_catalog.set_config('kyber.subscribe_after', $3, true) as after) select id::text, epoch::text from ready, lateral kyber.subscribe($1, $2)",
+        [channel, query, after ?? ""],
+      )) as [{ id: string; epoch: string }])[0];
+    const next = async (sql: Postgres, channel: string, epoch: string, wait: number) =>
+      await sql.query<{ sub: string; body: string }>("select sub::text, body from kyber.next($1, 0, $2, $3)", [channel, String(wait), epoch]);
+    // One role asks, as big as a request may be and then smaller, for live queries at a position replay will not reach, until the room for requests is full.
+    const hogChannel = "7700000041";
+    let epoch = "";
+    for (const kB of [...Array(10).fill(1000), ...Array(4).fill(64)]) {
+      try {
+        epoch = (await subscribe(hog, hogChannel, `select 1 as held ${pad(kB)}`, "FFFFFFFF/0")).epoch;
+      } catch (e) {
+        assert.match((e as Error).message, /kyber has no room for this transaction's live query requests/);
+      }
+    }
+    // The worker has read them: what waits for replay is its own to keep, not the shared room's.
+    const deadline = Date.now() + 3_000;
+    const requestBytes = async () => (JSON.parse(((await standby.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { request_bytes: number }).request_bytes;
+    while ((await requestBytes()) > 0 && Date.now() < deadline) await sleep(25);
+    // Another role's subscription, well within what a request may be, is taken and runs.
+    const mine = await subscribe(other, "7700000042", `select id from items where id = 7 ${pad(100)}`);
+    let body: { rows?: string[][]; error?: string } | undefined;
+    for (let i = 0; i < 20 && !body; i++) body = (await next(other, "7700000042", mine.epoch, 500)).map((r) => JSON.parse(r.body) as typeof body).find((b) => b?.rows || b?.error);
+    assert.deepEqual(body?.rows, [["7"]], JSON.stringify(body));
+    // And the one role's past an eighth of kyber.delivery_memory were refused at once, with the reason.
+    const refused = (await next(hog, hogChannel, epoch, 500)).map((r) => JSON.parse(r.body) as { error?: string; code?: string }).filter((b) => b.error);
+    assert.ok(refused.length > 0, "the role's requests past its share are refused");
+    assert.match(refused[0]!.error!, /this standby's worker holds \d+ kB of live queries this role asked for, waiting for replay to reach where the primary was when each was asked for: it holds 8192 kB of them for one role at most/);
+    assert.equal(refused[0]!.code, "53400");
+  });
+
   test("a first result arrives while a transaction is open on the primary, and that transaction's commit reaches it", async () => {
     // A standby's snapshot keeps xids in progress elsewhere than a primary's: a run it does not show must not count as having shown it.
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
@@ -824,6 +920,88 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     assert.equal(live.repairCount, 0);
     await live.close();
     await sql.end();
+  });
+
+  test("a recovery conflict that meets a live query inside a PL/pgSQL EXCEPTION block ends the worker once: the next workers refuse that query, two such queries cannot take turns, and other live queries go on", { timeout: 180_000 }, async () => {
+    const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+    configure("set max_standby_streaming_delay = 0");
+    const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+    try {
+      await sql.query("create table caught_own (id int primary key, n int not null)");
+      await sql.query("insert into caught_own values (1, 0)");
+      // A subtransaction of the query's own, which a recovery conflict ends the session in, holding its table's lock.
+      await sql.query("create function caught_slow() returns int language plpgsql as $$ declare r int; begin begin select n into r from caught_own where id = 1; perform count(*) from generate_series(1, 20000000); exception when division_by_zero then r := -1; end; return r; end $$");
+      await replayed();
+      const other = await sql.watch<{ title: string }>("select title from items where id = 9");
+      // Two queries of the kind, which a client could subscribe by turns: one refused key let the other end the next worker, and the first the one after.
+      const queries = ["7700000036", "7700000037"].map((channel, i) => ({ channel, statement: `select caught_slow() as r, ${i} as k`, id: "", epoch: "" }));
+      const subscribe = async () => {
+        for (const q of queries) Object.assign(q, ((await standby.query<{ id: string; epoch: string }>("select id::text, epoch::text from kyber.subscribe($1, $2)", [q.channel, q.statement])) as [{ id: string; epoch: string }])[0]);
+      };
+      // Its first body: a result, or the refusal.
+      const firstBody = async (q: (typeof queries)[number]) => {
+        let after = "0";
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline; ) {
+          const rows = await standby.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 500, $3)", [q.channel, after, q.epoch]);
+          if (rows.length) after = rows.at(-1)!.seq;
+          const body = rows.filter((r) => r.sub === q.id).map((r) => JSON.parse(r.body) as { error?: string; code?: string; rows?: unknown[] })[0];
+          if (body) return body;
+        }
+        return undefined;
+      };
+      // Lock records for its table, each meeting the worker while a query's run is inside its EXCEPTION block, until a worker ends or the time is up.
+      const lockUntilEnded = async (worker: number, ms: number) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          await primary.transaction(async (tx) => {
+            await tx.query("lock table caught_own in access exclusive mode");
+            await tx.query("update caught_own set n = n + 1");
+          });
+          await sleep(300);
+          const now = await server(standby).catch(() => undefined);
+          if (now && now.worker !== worker) return true;
+        }
+        return false;
+      };
+      // As a client does on a new epoch: subscribe again, once the next worker is up, and every lock record so far has been replayed, so that none is left to meet it.
+      const nextWorker = async (last: number) => {
+        await replayed();
+        await until("the next worker is up", async () => {
+          await primary.query("select kyber.log_standby_snapshot()");
+          const now = await server(standby);
+          return now.worker !== 0 && now.worker !== last;
+        });
+        await subscribe();
+        return server(standby);
+      };
+      const refused = (body: { error?: string; code?: string } | undefined) =>
+        body?.code === "57014" && /a recovery conflict that met it inside a subtransaction of its own, so this one refuses it/.test(body.error ?? "");
+      const first = await server(standby);
+      await subscribe();
+      await sleep(500);
+      assert.ok(await lockUntilEnded(first.worker, 30_000), "the conflict ended the worker");
+      assert.match(readFileSync(`${standbyDir}.log`, "utf8"), /terminating connection due to conflict with recovery/);
+      // The next worker refuses the one that ended the last, and the other, running now, ends it the same way.
+      const second = await nextWorker(first.worker);
+      const bodies = [await firstBody(queries[0]!), await firstBody(queries[1]!)];
+      assert.equal(bodies.filter(refused).length, 1, JSON.stringify(bodies));
+      assert.ok(await lockUntilEnded(second.worker, 30_000), "the other query ended the next worker");
+      // The third refuses both, and the same lock records end no worker now.
+      const third = await nextWorker(second.worker);
+      for (const q of queries) {
+        const body = await firstBody(q);
+        assert.ok(refused(body), JSON.stringify(body ?? null));
+      }
+      assert.equal(await lockUntilEnded(third.worker, 3_000), false, "no third worker ended");
+      // The other live query goes on.
+      await sql.query("update items set title = 'after the conflict' where id = 9");
+      await other.sync({ timeout: 30_000 });
+      assert.deepEqual(other.data, [{ title: "after the conflict" }]);
+      await other.close();
+    } finally {
+      configure("reset max_standby_streaming_delay");
+      await sql.end();
+    }
   });
 
   for (const path of ["probe", "family"]) {

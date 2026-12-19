@@ -59,13 +59,19 @@
 #include "nodes/execnodes.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "optimizer/cost.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/planner.h"
 #include "nodes/primnodes.h"
 #include "parser/parse_coerce.h"
+#include "parser/parse_relation.h"
 #include "parser/parser.h"
+#include "rewrite/rewriteManip.h"
+#include "rewrite/rowsecurity.h"
 #include "port/pg_bswap.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
@@ -77,6 +83,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "utils/rls.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
@@ -135,6 +142,8 @@ typedef struct CapRel
 	Size		filter_bytes;	/* the values its ranges hold of filters */
 	KeyPile		keys;			/* of the rows its scans returned, where it is watched by key */
 	int			nscans;			/* the scans of it started in this capture, a function's body's among them */
+	bool		guarded;		/* a scan of it is GUARD_TERMS: each of its ranges holds the policy's terms, and is written `H` (decoder.c, in_some_range) */
+	Bitmapset  *policy_atts;	/* where guarded, the columns its policies read (policy_columns), written `P`: the decoder matches a range whole where the row leaves one of them out */
 } CapRel;
 
 /* One index whose scan keys bound a hooked node, and the keys it had when last recorded. */
@@ -150,13 +159,28 @@ typedef struct KeySource
 	bool		seen;
 	Term	   *predicate;		/* of a partial index: the terms every row it holds passes */
 	int			npredicate;
+	bool		predicate_lost;	/* a clause of that predicate is not among them */
 	bool		one_row;		/* its keys find at most one row: they are equalities on every column of a unique index */
 } KeySource;
+
+/*
+ * What a scan's rows may hold that its subscriber cannot see, and so how its read of the table is kept (scan_guard): the
+ * worker matches a changed row against what a scan read, as WAL holds the row, under no policy, and a match it makes by
+ * the values of a row the subscriber cannot see costs a rerun every other live query in the database waits for, which a
+ * subscriber with a live query of its own can time.
+ */
+typedef enum ScanGuard
+{
+	GUARD_NONE,					/* no row the scan reads is concealed from its subscriber */
+	GUARD_TERMS,				/* a table under row-level security for the role it is checked as: kept narrow only while each range holds every condition of the scan, the policy's among them */
+	GUARD_WHOLE					/* another role's security_barrier view or SECURITY DEFINER function, which conceals rows by anything it likes: read whole */
+} ScanGuard;
 
 /* Per-hook state owned by cap_cxt so it remains valid after ExecutorEnd frees es_query_cxt and removes NodeHook from node_hooks. */
 typedef struct CapHookState
 {
 	CapRel	   *rel;
+	ScanGuard	guard;			/* scan_guard's, as the hook was made */
 	/* A sequential scan's filter is the range it read */
 	bool		use_qual;
 	bool		qual_recorded;
@@ -164,6 +188,7 @@ typedef struct CapHookState
 	bool		filter_read;
 	bool		filter_never;	/* no row passes it */
 	List	   *filter_ways;	/* Range: each way a row can pass it, one but for an OR's; NIL where it says nothing a term can */
+	bool		filter_lost;	/* a clause of it is in none of those ways, or not in every one */
 	/* ORDER BY ... LIMIT N watermark tracking */
 	bool		wm_active;
 	AttrNumber	wm_att;
@@ -200,6 +225,13 @@ typedef struct NodeHook
 	struct EstateHooks *eh;		/* its executor state's */
 } NodeHook;
 
+/* A node that asks a condition on no row, once, before it runs what is below it (EXPLAIN's One-Time Filter), in its executor's memory. */
+typedef struct Gate
+{
+	ResultState *result;
+	struct Gate *above;
+} Gate;
+
 /* The nodes one executor state hooked, removed when its memory goes. */
 typedef struct EstateHooks
 {
@@ -207,6 +239,8 @@ typedef struct EstateHooks
 	PlanState  *root;
 	List	   *nodes;
 	Bitmapset  *fixed;			/* the executor parameters of one value for the whole run: its uncorrelated InitPlans' */
+	bool		barrier;		/* its plan reads a security_barrier view (reads_barrier) */
+	Gate	   *gate;			/* on the commit ring, the innermost gate above the node instrument() is at */
 } EstateHooks;
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
@@ -237,10 +271,15 @@ typedef struct CapHybridScan
 	bool		empty;
 	bool		none;			/* read some other way too: no filter */
 	ScanState  *ss;				/* the statement's own scan, live during shared-plan family runs; cleared in forget_hooks */
+	Gate	   *gate;			/* the innermost gate above it, as long */
 	List	   *extra;
 	bool		extra_exact;	/* extra is a btree index scan's condition (KyberQualTerm.indexed) */
 	bool		bitmap;			/* a bitmap heap scan's, exact only where no page went lossy */
 	bool		lossy;			/* a page of it did: it read rows its condition refuses */
+	bool		guarded;		/* its scan's rows may hold some its subscriber cannot see (scan_guard): the filter stands only with every condition of the scan among its terms */
+	Bitmapset  *policy_atts;	/* where guarded, the columns its table's policies read (policy_columns), whose terms a row is asked first (policy_weigh) */
+	bool		lost;			/* a condition of the scan is not among them */
+	bool		shut;			/* a gate above it did not let the run through to it: a policy's condition may be there (hybrid_scan_shut) */
 } CapHybridScan;
 
 static List *cap_hybrid_scans = NIL;	/* of CapHybridScan, in cap_cxt */
@@ -259,6 +298,7 @@ static List *cap_rels = NIL;
 static List *cap_depends = NIL;	/* every relation the plans depended on */
 static bool cap_calls_bodies = false;	/* a plan called a function whose body no plan shows (any_procedural_function) */
 static bool cap_may_set = false;	/* a plan called what could set a setting or the role under the run (session_fixed) */
+static bool cap_hidden = false; /* a plan read rows its role may not see all of (note_hidden) */
 static List *cap_types = NIL;	/* every type looked into for the relations of its composite types: see type_relations */
 static int	cap_type_relations = 0;	/* how many of cap_depends are those */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
@@ -293,6 +333,7 @@ typedef struct KyberCaptureFrame
 	List	   *cap_depends;
 	bool		cap_calls_bodies;
 	bool		cap_may_set;
+	bool		cap_hidden;
 	List	   *cap_types;
 	int			cap_type_relations;
 	List	   *cap_watches;
@@ -796,6 +837,8 @@ key_source(KeySource *src, PlanState *ps, Relation heap)
 	src->one_row = finds_one_row(keys, src->nkeys, index);
 	if (kyber_qual_capture && !cap_core_mode)
 		index_predicate(src, index, heap);
+	else
+		src->predicate_lost = !heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL);
 }
 
 /* Whether an index's terms say what a filter's does: a partial index's predicate, or a condition the scan checks again. */
@@ -813,7 +856,10 @@ has_term(const Term *terms, int n, const Term *t)
 
 /*
  * Keeps a range a scan read: its index's terms, with those of its filter in each way a row can pass it. Fewer terms
- * cover more rows, so a range is kept without its filter's past `most` of the table, as under a nested loop.
+ * cover more rows, so a range is kept without its filter's past `most` of the table, as under a nested loop. Not a
+ * guarded scan's (GUARD_TERMS): its filter holds the policy's terms, which a row its subscriber cannot see fails, and a
+ * range without them would match such a row by the subscriber's own conditions. It keeps them up to as many ranges as
+ * a table is kept narrow for, and past them, or past what its values may take, the table is read whole.
  */
 static void
 keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, int most)
@@ -826,8 +872,15 @@ keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, int most)
 
 	if (st->filter_never)
 		return;
-	if (n > 0 && list_length(rel->ranges) + list_length(ways) > most)
+	if (n > 0 && list_length(rel->ranges) + list_length(ways) > (st->guard == GUARD_TERMS ? MAX_RANGES_PER_REL : most))
+	{
+		if (st->guard == GUARD_TERMS && ways != NIL)
+		{
+			coarsen(rel);
+			return;
+		}
 		ways = NIL;
+	}
 	if (ways == NIL)
 	{
 		/* No term: the scan read the whole table, or the whole index. */
@@ -855,8 +908,17 @@ keep_range(CapRel *rel, CapHookState *st, Term *terms, int n, int most)
 		{
 			Size		len = n > 0 && way->terms[i].value ? strlen(way->terms[i].value) : 0;
 
-			if (has_term(terms, n, &way->terms[i]) || rel->filter_bytes + len > MAX_FILTER_BYTES)
+			if (has_term(terms, n, &way->terms[i]))
 				continue;
+			if (rel->filter_bytes + len > MAX_FILTER_BYTES)
+			{
+				if (st->guard == GUARD_TERMS)
+				{
+					coarsen(rel);
+					return;
+				}
+				continue;
+			}
 			range->terms[range->nterms++] = way->terms[i];
 			rel->filter_bytes += len;
 		}
@@ -888,7 +950,11 @@ row_bound_fn(Oid opfamily, Oid lefttype, Oid righttype, int strategy)
 	return OidIsValid(opno) ? get_opcode(opno) : InvalidOid;
 }
 
-/* Records the range a scan's keys cover now. */
+/*
+ * Records the range a scan's keys cover now. A key it cannot make a term of is left out, and the range covers more
+ * rows; not a guarded scan's (GUARD_TERMS), whose key may be the policy's, which the planner makes an index's key where
+ * its operator is leakproof: its table is read whole.
+ */
 static void
 record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 {
@@ -899,6 +965,7 @@ record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 	int			most = src->one_row ? MAX_FILTERED_ROWS : MAX_FILTERED_RANGES;
 	int			n = 0;
 	int			i;
+	bool		lost = src->predicate_lost;
 
 	source_keys(src, &keys, &index, &ready);
 	terms = palloc0(sizeof(Term) * Max(src->nkeys + src->npredicate, 1));
@@ -911,7 +978,10 @@ record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 
 		/* An index on an expression: the term is not on a column, so it is left out. */
 		if (att == 0)
+		{
+			lost = true;
 			continue;
+		}
 		if (k->sk_flags & SK_ISNULL)
 		{
 			if (k->sk_flags & SK_SEARCHNULL)
@@ -925,14 +995,21 @@ record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 		{
 			Oid			fn = k->sk_func.fn_oid;
 
+			/* A row comparison bounds its first column, which says less than the comparison does. */
 			if (k != &keys[i])
+			{
+				lost = true;
 				fn = index->rd_rel->relam == BTREE_AM_OID
 					? row_bound_fn(index->rd_opfamily[k->sk_attno - 1], index->rd_opcintype[k->sk_attno - 1],
 								   OidIsValid(k->sk_subtype) ? k->sk_subtype : index->rd_opcintype[k->sk_attno - 1], keys[i].sk_strategy)
 					: InvalidOid;
+			}
 			/* A stable operator may read a setting, and the decoder calls it under the worker's, not this run's: a timestamptz against a date reads TimeZone. The term is left out, as the decoder would count it a match, and the range covers more rows. */
 			if (!OidIsValid(fn) || !binary_io(src->types[i], &send) || func_volatile(fn) != PROVOLATILE_IMMUTABLE)
+			{
+				lost = true;
 				continue;
+			}
 			t->kind = (k->sk_flags & SK_SEARCHARRAY) ? 'a' : 'v';
 			t->type = src->types[i];
 			t->fn = fn;
@@ -943,7 +1020,12 @@ record_range(CapRel *rel, CapHookState *st, KeySource *src, Relation heap)
 		t->coltype = TupleDescAttr(RelationGetDescr(heap), att - 1)->atttypid;
 		n++;
 	}
-	if (n == 0 || list_length(rel->ranges) < most)
+	if (lost && st->guard == GUARD_TERMS)
+	{
+		coarsen(rel);
+		return;
+	}
+	if (n == 0 || list_length(rel->ranges) < most || st->guard == GUARD_TERMS)
 		for (i = 0; i < src->npredicate; i++)
 			terms[n++] = src->predicate[i];
 	keep_range(rel, st, terms, n, most);
@@ -1630,9 +1712,12 @@ filter_clause(Term *t, Node *node, const FilterOf *of)
 	}
 }
 
-/* Adds the terms of clauses a row passes together to `range`. False where no row passes them. */
+/*
+ * Adds the terms of clauses a row passes together to `range`. False where no row passes them. Each clause that adds no
+ * term counts in *lost, an OR in *lost_ors where that is given: filter_ways may take its arms.
+ */
 static bool
-filter_terms(Range *range, List *clauses, const FilterOf *of)
+filter_terms(Range *range, List *clauses, const FilterOf *of, int *lost, int *lost_ors)
 {
 	ListCell   *lc;
 
@@ -1641,7 +1726,10 @@ filter_terms(Range *range, List *clauses, const FilterOf *of)
 		Term		t;
 
 		if (range->nterms == MAX_FILTER_TERMS)
+		{
+			*lost += list_length(clauses) - foreach_current_index(lc);
 			break;
+		}
 		memset(&t, 0, sizeof(t));
 		t.filter = true;
 		switch (filter_clause(&t, lfirst(lc), of))
@@ -1652,6 +1740,10 @@ filter_terms(Range *range, List *clauses, const FilterOf *of)
 				range->terms[range->nterms++] = t;
 				break;
 			case SAYS_NOTHING:
+				if (lost_ors != NULL && is_orclause(lfirst(lc)))
+					(*lost_ors)++;
+				else
+					(*lost)++;
 				break;
 		}
 	}
@@ -1674,15 +1766,20 @@ filter_range(const Range *with)
  * The ways a row can pass a filter, each a range: the terms of its clauses together, and where one is an OR whose every
  * arm says something, that arm's with them. One such OR, the first: two would take a range for each pair of their arms.
  * NIL where no term says anything, and where no row passes (*never). `also` is clauses every row passes too, whose ORs
- * are taken elsewhere.
+ * are taken elsewhere. *lost, where given, says whether a clause is not held by every way: one that says nothing a term
+ * can, an OR not taken, an arm of the one taken with a clause that says nothing, or a clause past the terms a range holds.
  */
 static List *
-filter_ways(List *clauses, List *also, const FilterOf *of, bool *never)
+filter_ways(List *clauses, List *also, const FilterOf *of, bool *never, bool *lost)
 {
 	Range	   *all = filter_range(NULL);
 	ListCell   *lc;
+	int			dropped = 0;
+	int			ors = 0;
 
-	*never = !filter_terms(all, clauses, of) || !filter_terms(all, also, of);
+	if (lost)
+		*lost = false;
+	*never = !filter_terms(all, clauses, of, &dropped, &ors) || !filter_terms(all, also, of, &dropped, NULL);
 	if (*never)
 		return NIL;
 	foreach(lc, clauses)
@@ -1690,6 +1787,7 @@ filter_ways(List *clauses, List *also, const FilterOf *of, bool *never)
 		BoolExpr   *either = lfirst(lc);
 		List	   *ways = NIL;
 		bool		silent = false;
+		int			arms_dropped = 0;
 		ListCell   *ac;
 
 		if (!is_orclause(either) || list_length(either->args) > MAX_FILTER_WAYS)
@@ -1698,21 +1796,29 @@ filter_ways(List *clauses, List *also, const FilterOf *of, bool *never)
 		{
 			Node	   *arm = lfirst(ac);
 			Range	   *way = filter_range(all);
+			int			arm_dropped = 0;
 
-			if (!filter_terms(way, is_andclause(arm) ? ((BoolExpr *) arm)->args : list_make1(arm), of))
+			/* An arm no row passes needs no range. */
+			if (!filter_terms(way, is_andclause(arm) ? ((BoolExpr *) arm)->args : list_make1(arm), of, &arm_dropped, NULL))
 				continue;
 			if (way->nterms == all->nterms)
 			{
 				silent = true;
 				break;
 			}
+			arms_dropped += arm_dropped;
 			ways = lappend(ways, way);
 		}
 		if (silent)
 			continue;
+		/* Every OR said nothing as a clause: this one is held by its ways where each holds its arm whole, and the rest are not. */
+		if (lost)
+			*lost = dropped > 0 || ors > 1 || arms_dropped > 0;
 		*never = ways == NIL;
 		return ways;
 	}
+	if (lost)
+		*lost = dropped > 0 || ors > 0;
 	return all->nterms > 0 ? list_make1(all) : NIL;
 }
 
@@ -1723,7 +1829,7 @@ filter_has_terms(ScanState *ss, Relation heap, const EstateHooks *eh)
 	FilterOf	of = {heap, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, eh->fixed, true, 0};
 	bool		never;
 
-	return filter_ways(ss->ps.plan->qual, NIL, &of, &never) != NIL;
+	return filter_ways(ss->ps.plan->qual, NIL, &of, &never, NULL) != NIL;
 }
 
 /* Reads a scan's filter, with this run's parameters. Beside an index's keys, its values are kept once for each range, so a long one is left out. */
@@ -1738,8 +1844,16 @@ read_filter(CapHookState *st, ScanState *ss, Relation heap, const EstateHooks *e
 	if (IsA(ss, BitmapHeapScanState) && IsA(outerPlanState(ss), BitmapAndState))
 		also = ((BitmapHeapScan *) ss->ps.plan)->bitmapqualorig;
 	st->filter_read = true;
-	if (kyber_qual_capture && (ss->ps.plan->qual != NIL || also != NIL))
-		st->filter_ways = filter_ways(ss->ps.plan->qual, also, &of, &st->filter_never);
+	st->filter_lost = false;
+	if (ss->ps.plan->qual == NIL && also == NIL)
+		return;
+	if (kyber_qual_capture)
+		st->filter_ways = filter_ways(ss->ps.plan->qual, also, &of, &st->filter_never, &st->filter_lost);
+	else
+		st->filter_lost = true;
+	/* No row passes it, whatever it says of the rest. */
+	if (st->filter_never)
+		st->filter_lost = false;
 }
 
 /* What a partial index's predicate says of every row it holds. The planner leaves a clause the predicate implies out of the scan's filter. */
@@ -1748,15 +1862,19 @@ index_predicate(KeySource *src, Relation index, Relation heap)
 {
 	FilterOf	of = {heap, 1, NULL, NULL, false, MAX_FILTER_VALUE};
 	Range	   *range;
+	int			lost = 0;
+	List	   *pred;
 
 	if (heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL))
 		return;
 	range = filter_range(NULL);
+	pred = RelationGetIndexPredicate(index);
 	/* A predicate no row passes is left out whole: its index is empty, and the planner's to use or not. */
-	if (!filter_terms(range, RelationGetIndexPredicate(index), &of))
+	if (!filter_terms(range, pred, &of, &lost, NULL))
 		return;
 	src->predicate = range->terms;
 	src->npredicate = range->nterms;
+	src->predicate_lost = lost > 0;
 }
 
 /*
@@ -1800,7 +1918,7 @@ hybrid_safe_scalar_type(Oid typid)
  * A type a filter term can weigh outside a transaction: one of hybrid_safe_scalar_type's, an array of one, or a domain
  * over either, whose constraints a filter has no need to check. `array` says which. An array's operators find its
  * element type in the type cache, and keep what they found in their call's own state: kyber_capture_hybrid_filter has
- * each term's run once, inside the run's transaction (hybrid_term_warm), so that none looks there again.
+ * each array term's run once, inside the run's transaction (hybrid_term_warm), so that none looks there again.
  */
 static bool
 hybrid_safe_type(Oid typid, bool *array)
@@ -1828,6 +1946,25 @@ hybrid_array_fn(Oid fn)
 }
 
 /*
+ * Whether a term may compare under a collation outside a transaction: none, the database's own or "C", which Postgres
+ * holds ready. Any other is found by its oid at each call (pg_newlocale_from_collation), in a cache once it has been
+ * read, but only where the catalog could be. Equality under a deterministic one goes by the bytes alone, as it does
+ * under "C", which stands in for it.
+ */
+static bool
+hybrid_safe_collation(Oid fn, Oid *coll)
+{
+	if (!OidIsValid(*coll) || *coll == DEFAULT_COLLATION_OID || *coll == C_COLLATION_OID)
+		return true;
+	if (fn != F_TEXTEQ && fn != F_TEXTNE && fn != F_BPCHAREQ && fn != F_BPCHARNE && !hybrid_array_fn(fn))
+		return false;
+	if (!get_collation_isdeterministic(*coll))
+		return false;
+	*coll = C_COLLATION_OID;
+	return true;
+}
+
+/*
  * The most elements an array term's value may have. Containment and overlap compare every element of one array with
  * every element of the other, and the worker weighs a row against its queries' terms with no time limit, as decoding
  * does every query's: with this, and a row's array weighed only when stored uncompressed, which a page bounds, a term
@@ -1842,10 +1979,11 @@ hybrid_array_fn(Oid fn)
  */
 static void
 extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation heap,
-						 KyberQualTerm **terms_io, int *nterms_io, int *cap_io, bool *empty_io)
+						 KyberQualTerm **terms_io, int *nterms_io, int *cap_io, bool *empty_io, bool *lost_io)
 {
 	ListCell   *lc;
 	TupleDesc	td = RelationGetDescr(heap);
+	int			start = *nterms_io;
 
 	foreach(lc, quals)
 	{
@@ -1921,22 +2059,23 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 				Oid			valtype;
 				Oid			fn = get_opcode(opno);
 				Oid			coltype = TupleDescAttr(td, v->varattno - 1)->atttypid;
+				Oid			coll = op->inputcollid;
 				bool		array;
 				bool		val_array;
 
 				/*
 				 * Hybrid filter evaluates outside a transaction during ring
 				 * decode: only built-in immutable strict operators on built-in
-				 * base types, arrays of them and domains over either, and
-				 * built-in collations, are safe without syscache or transaction
-				 * state (hybrid_safe_type).
+				 * base types, arrays of them and domains over either, under a
+				 * collation that takes no lookup, are safe without syscache or
+				 * transaction state (hybrid_safe_type, hybrid_safe_collation).
 				 */
 				if (!OidIsValid(fn) || fn >= FirstNormalObjectId ||
 					func_volatile(fn) != PROVOLATILE_IMMUTABLE || !func_strict(fn))
 					continue;
 				if (!hybrid_safe_type(coltype, &array) || (array && !hybrid_array_fn(fn)))
 					continue;
-				if (OidIsValid(op->inputcollid) && op->inputcollid >= FirstNormalObjectId)
+				if (!hybrid_safe_collation(fn, &coll))
 					continue;
 				if (!eval_qual_rhs(other, ps, &val, &isnull, &valtype))
 					continue;
@@ -1976,20 +2115,19 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 					t->att = v->varattno;
 					t->coltype = coltype;
 					t->opfn = fn;
-					t->coll = op->inputcollid;
+					t->coll = coll;
 					t->kind = 'v';
 					t->array = array;
 					t->val_byval = typbyval;
 					t->val_len = typlen;
 					t->val = typbyval ? val : datumCopy(val, false, typlen);
-					/* An equality a hash speaks for, by built-in hash functions; text's only under a collation that needs no lookup, and no array's, whose hash function looks up its element type. */
+					/* An equality a hash speaks for, by built-in hash functions; no array's, whose hash function looks up its element type. */
 					{
 						Oid			lhs;
 						Oid			rhs;
 
 						if (!array && get_op_hash_functions(opno, &lhs, &rhs) && OidIsValid(lhs) && OidIsValid(rhs) &&
-							lhs < FirstNormalObjectId && rhs < FirstNormalObjectId &&
-							(!OidIsValid(op->inputcollid) || op->inputcollid == DEFAULT_COLLATION_OID || op->inputcollid == C_COLLATION_OID))
+							lhs < FirstNormalObjectId && rhs < FirstNormalObjectId)
 						{
 							t->hashcol = lhs;
 							t->hashval = rhs;
@@ -1999,6 +2137,9 @@ extract_hybrid_qual_list(List *quals, Index scanrelid, PlanState *ps, Relation h
 			}
 		}
 	}
+	/* Each clause makes one term at most. */
+	if (*nterms_io - start < list_length(quals))
+		*lost_io = true;
 }
 
 /*
@@ -2019,6 +2160,25 @@ hybrid_scan_lossy(CapHybridScan *h)
 	if (b->lossy_pages > 0)
 #endif
 		h->lossy = true;
+}
+
+/*
+ * Whether a gate above a scan kept the run from it. Where a statement fixes a column to a value (tenant = 2) and a
+ * policy holds the column equal to a setting, the role or a sub-select, the planner leaves the scan the statement's
+ * half, and compares the two values above it, once (process_implied_equality). Where a gate let the run through, the
+ * two halves are one condition, and the scan's is the policy's. Where none did, the scan's terms are the subscriber's
+ * own choice.
+ */
+static void
+hybrid_scan_shut(CapHybridScan *h)
+{
+	if (h->ss == NULL)
+		return;
+	h->shut = false;
+	/* One that let the run through is done only where it has nothing below it. */
+	for (Gate *g = h->gate; g != NULL; g = g->above)
+		if (g->result->rs_checkqual || g->result->rs_done)
+			h->shut = true;
 }
 
 static bool is_btree(Relation index);
@@ -2062,13 +2222,14 @@ hybrid_scan_terms(CapHybridScan *h, ScanState *ss, Relation heap, List *extra, b
 	h->terms = NULL;
 	h->nterms = 0;
 	h->empty = false;
+	h->lost = false;
 	if (ss->ps.plan->qual != NIL)
-		extract_hybrid_qual_list(ss->ps.plan->qual, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, heap, &h->terms, &h->nterms, &cap, &h->empty);
+		extract_hybrid_qual_list(ss->ps.plan->qual, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, heap, &h->terms, &h->nterms, &cap, &h->empty, &h->lost);
 	if (!h->empty && extra != NIL)
 	{
 		int			from = h->nterms;
 
-		extract_hybrid_qual_list(extra, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, heap, &h->terms, &h->nterms, &cap, &h->empty);
+		extract_hybrid_qual_list(extra, ((Scan *) ss->ps.plan)->scanrelid, &ss->ps, heap, &h->terms, &h->nterms, &cap, &h->empty, &h->lost);
 		for (int i = from; i < h->nterms; i++)
 			h->terms[i].indexed = exact;
 	}
@@ -2117,8 +2278,18 @@ hybrid_scan_none(Relation heap)
 	hybrid_scan_for(heap, &found)->none = true;
 }
 
+static ScanGuard scan_guard(ScanState *ss, const EstateHooks *eh, List **secured);
+static bool policy_columns(Oid relid, Relation heap, Bitmapset **atts);
+
+/*
+ * A scan's terms, for its table's filter on the commit ring. A guarded scan's (scan_guard) stand only with every
+ * condition of the scan among them, the policy's with the rest, which a row its subscriber cannot see fails: a
+ * scan read whole (GUARD_WHOLE) has none, and its table is weighed by every change to it. A policy's condition the
+ * planner took off the scan counts too: one a partial index's predicate says (with_predicate), or one asked above it
+ * (hybrid_scan_shut).
+ */
 static void
-capture_hybrid_scan(ScanState *ss, List *extra_quals, bool exact, EstateHooks *eh)
+capture_hybrid_scan(ScanState *ss, List *extra_quals, bool exact, EstateHooks *eh, ScanGuard guard)
 {
 	Relation	heap = ss->ss_currentRelation;
 	CapHybridScan *h;
@@ -2128,17 +2299,48 @@ capture_hybrid_scan(ScanState *ss, List *extra_quals, bool exact, EstateHooks *e
 	if (!cap_core_mode || !kyber_qual_capture || cap_hybrid_disqualified || heap == NULL)
 		return;
 	h = hybrid_scan_for(heap, &found);
-	if (found || heap->rd_rel->relkind != RELKIND_RELATION)
+	h->guarded = h->guarded || guard != GUARD_NONE;
+	if (found || heap->rd_rel->relkind != RELKIND_RELATION || guard == GUARD_WHOLE)
 	{
 		h->none = true;
 		h->ss = NULL;
 		return;
 	}
+	/* A row is asked its policy's terms first, by the columns they read: a table whose policies' columns cannot be named has no filter. */
+	if (guard == GUARD_TERMS)
+	{
+		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
+		List	   *secured = NIL;
+		bool		named = true;
+		ListCell   *sc;
+
+		(void) scan_guard(ss, eh, &secured);
+		foreach(sc, secured)
+			named &= policy_columns(lfirst_oid(sc), heap, &h->policy_atts);
+		list_free(secured);
+		MemoryContextSwitchTo(old);
+		if (!named)
+		{
+			h->none = true;
+			h->ss = NULL;
+			return;
+		}
+	}
 	nested = cap_hybrid_root_ended || eh->root != cap_hybrid_root;
+	/* What a gate above the scan came to is known while its executor lives, and a nested one's ends before anything asks. */
+	if (nested && h->guarded && eh->gate != NULL)
+	{
+		h->none = true;
+		h->ss = NULL;
+		return;
+	}
 	{
 		MemoryContext old = MemoryContextSwitchTo(cap_cxt);
 
-		h->tupdesc = CreateTupleDescCopy(RelationGetDescr(heap));
+		/* A row written before a column was added says nothing of it, and has the value the column was added with: one kept with the table's constraints, which a plain copy leaves out. The defaults and checks beside it are texts no filter reads, and each live query would keep a copy. */
+		h->tupdesc = CreateTupleDescCopyConstr(RelationGetDescr(heap));
+		if (h->tupdesc->constr != NULL)
+			h->tupdesc->constr->num_defval = h->tupdesc->constr->num_check = 0;
 		MemoryContextSwitchTo(old);
 	}
 	hybrid_consts_only = nested;
@@ -2154,6 +2356,7 @@ capture_hybrid_scan(ScanState *ss, List *extra_quals, bool exact, EstateHooks *e
 	if (!nested)
 	{
 		h->ss = ss;
+		h->gate = eh->gate;
 		h->extra = extra_quals;
 		h->extra_exact = exact;
 		h->bitmap = IsA(ss, BitmapHeapScanState);
@@ -2196,6 +2399,29 @@ index_only_quals(IndexOnlyScanState *ioss)
 	return quals;
 }
 
+/*
+ * A scan's index conditions, then its partial index's predicate, for capture_hybrid_scan: every row the index holds
+ * passes it, and the planner leaves a condition it implies out of the scan's own. Where that is a policy's, the terms
+ * that are left would weigh a row the policy hides by the statement's bounds alone. A bitmap scan needs none of this:
+ * the condition it checks its pages' rows by again holds the predicate (create_bitmap_subplan). In the memory the
+ * plan's state lives in.
+ */
+static List *
+with_predicate(ScanState *ss, Relation index, List *quals)
+{
+	MemoryContext old;
+	List	   *pred;
+
+	if (heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL))
+		return quals;
+	old = MemoryContextSwitchTo(ss->ps.state->es_query_cxt);
+	pred = RelationGetIndexPredicate(index);
+	ChangeVarNodes((Node *) pred, 1, ((Scan *) ss->ps.plan)->scanrelid, 0);
+	quals = list_concat_copy(quals, pred);
+	MemoryContextSwitchTo(old);
+	return quals;
+}
+
 /* Every hooked scan runs through here: the scan, then what it read. */
 static TupleTableSlot *
 observe(PlanState *node)
@@ -2223,8 +2449,13 @@ observe(PlanState *node)
 
 		/* On the commit ring a scan is hooked for its Limit's watermark alone: it records no read set. */
 		if (!st->filter_read && !cap_core_mode)
+		{
 			read_filter(st, (ScanState *) node, heap, h->eh, h->nsources > 0);
-		if (st->use_qual && !st->qual_recorded && !cap_core_mode)
+			/* A guarded scan's ranges without a clause of its filter would match a row its subscriber cannot see by the rest. */
+			if (st->guard == GUARD_TERMS && st->filter_lost)
+				coarsen(h->rel);
+		}
+		if (st->use_qual && !st->qual_recorded && !cap_core_mode && !h->rel->coarse)
 		{
 			keep_range(h->rel, st, NULL, 0, MAX_FILTERED_RANGES);
 			st->qual_recorded = true;
@@ -2247,6 +2478,9 @@ observe(PlanState *node)
 					for (; st->wm_keyed && had < list_length(h->rel->ranges); had++)
 						st->wm_ranges = lappend(st->wm_ranges, list_nth(h->rel->ranges, had));
 				}
+				/* Its watermark's range holds its filter's terms and not its partial index's predicate, which the planner leaves out of the filter where it implies a clause. */
+				else if (st->guard == GUARD_TERMS && (h->sources[i].npredicate > 0 || h->sources[i].predicate_lost))
+					coarsen(h->rel);
 			}
 		}
 		if (!TupIsNull(slot))
@@ -2356,7 +2590,9 @@ forget_hooks(void *arg)
 			CapHybridScan *h = lfirst(lc);
 
 			hybrid_scan_lossy(h);
+			hybrid_scan_shut(h);
 			h->ss = NULL;
+			h->gate = NULL;
 			h->extra = NIL;
 		}
 		cap_hybrid_root_ended = true;
@@ -2471,6 +2707,189 @@ steps_array_keys(List *sources)
 	return false;
 }
 
+/* The most columns a guarded table's policies may read and still be named to the decoder, each on one line (`P`). */
+#define MAX_POLICY_COLUMNS 100
+
+/*
+ * The columns of the scanned table `heap` that the row-level security policies of `relid`, a table of its scan's chain
+ * (scan_guard), read for a SELECT, by name: a partition's own numbers can differ from its parent's. False where one has
+ * no column of that name there. Every policy for SELECT counts, whoever it is for, and a reference to the whole row, or
+ * an extension's hook that adds policies of its own, counts every column.
+ */
+static bool
+policy_columns(Oid relid, Relation heap, Bitmapset **atts)
+{
+	Relation	secured;
+	bool		named = true;
+	ListCell   *lc;
+
+	if (row_security_policy_hook_permissive != NULL || row_security_policy_hook_restrictive != NULL)
+	{
+		*atts = bms_add_range(*atts, 1, RelationGetDescr(heap)->natts);
+		return true;
+	}
+	secured = relation_open(relid, AccessShareLock);
+	if (secured->rd_rsdesc != NULL)
+		foreach(lc, secured->rd_rsdesc->policies)
+		{
+			RowSecurityPolicy *policy = lfirst(lc);
+			List	   *vars;
+			ListCell   *vc;
+
+			if (policy->polcmd != '*' && policy->polcmd != ACL_SELECT_CHR)
+				continue;
+			vars = pull_vars_of_level((Node *) policy->qual, 0);
+			foreach(vc, vars)
+			{
+				Var		   *v = lfirst(vc);
+				AttrNumber	att;
+
+				if (!IsA(v, Var) || v->varattno == 0)
+				{
+					*atts = bms_add_range(*atts, 1, RelationGetDescr(heap)->natts);
+					continue;
+				}
+				/* A system column: no term reads one, and a scan's condition on one is a lost one (filter_clause). */
+				if (v->varattno < 0)
+					continue;
+				att = relid == RelationGetRelid(heap) ? v->varattno :
+					get_attnum(RelationGetRelid(heap), get_attname(relid, v->varattno, false));
+				if (att == InvalidAttrNumber)
+					named = false;
+				else
+					*atts = bms_add_member(*atts, att);
+			}
+			list_free(vars);
+		}
+	relation_close(secured, AccessShareLock);
+	return named;
+}
+
+/*
+ * Whether a plan reads a security_barrier view. Every version keeps a view's entry in the plan's range table, as the
+ * subquery it became, with this flag: the planner adds the whole range table of each query level whose plan it keeps
+ * (add_rtes_to_flat_rtable), and a scan under a view is in the plan only with the level that names the view. Before
+ * Postgres 16 it drops the entry at a level it never plans or finds empty, which has no scan.
+ */
+static bool
+reads_barrier(PlannedStmt *stmt)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst(lc);
+
+		if (rte->rtekind == RTE_SUBQUERY && rte->security_barrier)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The role a table is checked as, which is also the role its policies are for: the owner of the view that reads it, or
+ * InvalidOid, the current user. A partition's or an inheritance child's entry names none from Postgres 16: the entry of
+ * the table the query named does.
+ */
+static Oid
+checked_as(PlannedStmt *stmt, RangeTblEntry *rte)
+{
+#if PG_VERSION_NUM >= 160000
+	return rte->perminfoindex != 0 ? getRTEPermissionInfo(stmt->permInfos, rte)->checkAsUser : InvalidOid;
+#else
+	return rte->checkAsUser;
+#endif
+}
+
+/*
+ * How a scan's read of its table is kept, by what of its rows is concealed from its subscriber (the session's user,
+ * which the worker makes the run's): note_hidden says why the worker's matching must not turn on such a row's values.
+ * A row is concealed where Postgres conceals it, by row-level security, a security_barrier view or a SECURITY DEFINER
+ * function.
+ *
+ * Under row-level security a scan sees the rows its table's policies pass. The policies are those for the role the
+ * table is checked as: the subscriber, or the owner of the view that reads it. Postgres puts them on the scan of that
+ * table itself (process_security_barrier_quals), and one with no column of the table on a Result above it, which leaves
+ * the scan unrun where it is false: so a range that holds every condition of the scan holds the policy's, and a row the
+ * policies conceal fails a term of every range the scan records, whatever its values (GUARD_TERMS).
+ *
+ * A scan run as another role (a SECURITY DEFINER function's) sees what that role may, and so does one of a table checked
+ * as another role (another role's view). What the subscriber sees of it is what the function returns or the view's query
+ * keeps: a join, a grouping or a limit as much as a condition on the scan, and conditions the caller chose by its
+ * arguments. Nothing on the scan says which rows those are. So a function's scan reads its table whole (GUARD_WHOLE),
+ * unless the subscriber may read every row of the table itself.
+ *
+ * Of views, only a security_barrier one conceals the rows it leaves out. Through a plain view the subscriber can read
+ * them: the planner may run a function or a cast of the subscriber's own before the view's condition ("Rules and
+ * Privileges" in Postgres's documentation). So a plain view's scan is kept as any other. A plan that reads a barrier
+ * view anywhere reads each table of another role's views whole: the barrier may be above a plain view or below one, and
+ * the entries do not say which.
+ *
+ * A partition or an inheritance child is scanned with the policies and privileges of the table the query named, which
+ * the planner left its permissions to: the scan is weighed by that table, and by every table between.
+ */
+static ScanGuard
+scan_guard(ScanState *ss, const EstateHooks *eh, List **secured)
+{
+	EState	   *estate = ss->ps.state;
+	PlannedStmt *stmt = estate->es_plannedstmt;
+	Index		rti = ((Scan *) ss->ps.plan)->scanrelid;
+	Oid			user = GetUserId();
+	Oid			subscriber = GetSessionUserId();
+	ScanGuard	guard = GUARD_NONE;
+	Oid			as;
+	List	   *chain = NIL;
+	RangeTblEntry *rte;
+	ListCell   *lc;
+
+	if (stmt == NULL || rti == 0 || rti > (Index) list_length(estate->es_range_table))
+		return GUARD_WHOLE;
+	rte = exec_rt_fetch(rti, estate);
+	for (;;)
+	{
+		Index		parent = 0;
+
+		if (rte->rtekind != RTE_RELATION)
+			return GUARD_WHOLE;
+		chain = lappend_oid(chain, rte->relid);
+#if PG_VERSION_NUM >= 160000
+		if (rte->perminfoindex != 0)
+			break;
+#else
+		if (rte->requiredPerms != 0)
+			break;
+#endif
+		foreach(lc, stmt->appendRelations)
+			if (((AppendRelInfo *) lfirst(lc))->child_relid == rti)
+				parent = ((AppendRelInfo *) lfirst(lc))->parent_relid;
+		if (parent == 0 || parent > (Index) list_length(estate->es_range_table) || exec_rt_fetch(parent, estate)->rtekind != RTE_RELATION)
+			break;
+		rti = parent;
+		rte = exec_rt_fetch(rti, estate);
+	}
+	as = checked_as(stmt, rte);
+	if (!OidIsValid(as))
+		as = user;
+	if (user != subscriber || (as != user && eh->barrier))
+	{
+		/* Unless the subscriber may read the whole of the table the query names, every row of it. */
+		if (pg_class_aclcheck(rte->relid, subscriber, ACL_SELECT) != ACLCHECK_OK)
+			return GUARD_WHOLE;
+		foreach(lc, chain)
+			if (check_enable_rls(lfirst_oid(lc), subscriber, true) == RLS_ENABLED)
+				return GUARD_WHOLE;
+		return GUARD_NONE;
+	}
+	foreach(lc, chain)
+		if (check_enable_rls(lfirst_oid(lc), as, true) == RLS_ENABLED)
+		{
+			guard = GUARD_TERMS;
+			if (secured != NULL)
+				*secured = lappend_oid(*secured, lfirst_oid(lc));
+		}
+	return guard;
+}
+
 static void
 hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 {
@@ -2481,6 +2900,7 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 	ListCell   *lc;
 	int			n = list_length(sources);
 	int			i = 0;
+	List	   *secured = NIL;
 
 	if (hash_search(node_hooks, &node, HASH_FIND, NULL) != NULL)
 		return;
@@ -2498,6 +2918,36 @@ hook_node(PlanState *node, CapRel *rel, List *sources, EstateHooks *eh)
 		key_source(&srcs[i++], lfirst(lc), ((ScanState *) node)->ss_currentRelation);
 	state = MemoryContextAllocZero(cap_cxt, sizeof(CapHookState));
 	state->rel = rel;
+	state->guard = scan_guard((ScanState *) node, eh, &secured);
+	/*
+	 * Its ranges hold the policy's terms with the rest, and the decoder must know the policy's columns: where a row leaves
+	 * one out, the rest must not decide (`H` and `P`, capture_rels). A table whose policies' columns cannot be named is
+	 * read whole.
+	 */
+	if (state->guard == GUARD_TERMS)
+	{
+		MemoryContext was = MemoryContextSwitchTo(GetMemoryChunkContext(rel));
+		bool		named = true;
+		ListCell   *sc;
+
+		rel->guarded = true;
+		foreach(sc, secured)
+			named &= policy_columns(lfirst_oid(sc), ((ScanState *) node)->ss_currentRelation, &rel->policy_atts);
+		MemoryContextSwitchTo(was);
+		if ((!named || bms_num_members(rel->policy_atts) > MAX_POLICY_COLUMNS) && !rel->coarse)
+			coarsen(rel);
+	}
+	list_free(secured);
+	/* By what the plan is and whose: for every run of it, a family's later queries and a probe's among them. */
+	if (state->guard == GUARD_WHOLE && !cap_core_mode)
+	{
+		if (!rel->coarse)
+			coarsen(rel);
+		rel->coarse_by_plan = true;
+	}
+	/* On the commit ring, hooked for its Limit's watermark: its leaf pages would wake its query by where a hidden row's value falls. */
+	if (state->guard != GUARD_NONE && cap_core_mode)
+		rel->seq = true;
 	cap_sources = lappend(cap_sources, srcs);
 	cap_hooks = lappend(cap_hooks, state);
 	/* Nothing after the entry is made can fail. */
@@ -2683,7 +3133,7 @@ instrument(PlanState *ps, void *context)
 				Relation	heap = ((ScanState *) ps)->ss_currentRelation;
 
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, NIL, false, eh);
+					capture_hybrid_scan((ScanState *) ps, NIL, false, eh, scan_guard((ScanState *) ps, eh, NULL));
 				if (!cap_core_mode && kyber_qual_capture && ps->plan->qual != NIL)
 				{
 					MemoryContext old = MemoryContextSwitchTo(cap_run_cxt);
@@ -2724,13 +3174,17 @@ instrument(PlanState *ps, void *context)
 		case T_IndexOnlyScanState:
 			{
 				CapRel	   *rel;
+				ScanGuard	guard = cap_core_mode ? scan_guard((ScanState *) ps, eh, NULL) : GUARD_NONE;
 
 				/* Its index conditions name the index's columns (INDEX_VAR), so they reach the filter as the table's. */
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, index_only_quals((IndexOnlyScanState *) ps), is_btree(((IndexOnlyScanState *) ps)->ioss_RelationDesc), eh);
+					capture_hybrid_scan((ScanState *) ps, with_predicate((ScanState *) ps, ((IndexOnlyScanState *) ps)->ioss_RelationDesc, index_only_quals((IndexOnlyScanState *) ps)), is_btree(((IndexOnlyScanState *) ps)->ioss_RelationDesc), eh, guard);
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, true);
 				if (cap_core_mode && locks_at_start(((IndexOnlyScanState *) ps)->ioss_RelationDesc))
 					rel->begun = true;
+				/* A guarded scan's leaf pages would wake its query for a row its subscriber cannot see by where its value falls: its table is locked whole. */
+				if (guard != GUARD_NONE)
+					rel->seq = true;
 				break;
 			}
 		case T_SampleScanState:
@@ -2742,14 +3196,17 @@ instrument(PlanState *ps, void *context)
 		case T_IndexScanState:
 			{
 				CapRel	   *rel;
+				ScanGuard	guard = cap_core_mode ? scan_guard((ScanState *) ps, eh, NULL) : GUARD_NONE;
 
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, ((IndexScan *) ps->plan)->indexqualorig, is_btree(((IndexScanState *) ps)->iss_RelationDesc), eh);
+					capture_hybrid_scan((ScanState *) ps, with_predicate((ScanState *) ps, ((IndexScanState *) ps)->iss_RelationDesc, ((IndexScan *) ps->plan)->indexqualorig), is_btree(((IndexScanState *) ps)->iss_RelationDesc), eh, guard);
 				if (node_hooks != NULL && hash_search(node_hooks, &ps, HASH_FIND, NULL) != NULL)
 					break;
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, false);
 				if (cap_core_mode && locks_at_start(((IndexScanState *) ps)->iss_RelationDesc))
 					rel->begun = true;
+				if (guard != GUARD_NONE)
+					rel->seq = true;
 
 				if (!cap_core_mode && !rel->coarse)
 					hook_node(ps, rel, list_make1(ps), eh);
@@ -2759,14 +3216,17 @@ instrument(PlanState *ps, void *context)
 			{
 				List	   *sources = NIL;
 				CapRel	   *rel;
+				ScanGuard	guard = cap_core_mode ? scan_guard((ScanState *) ps, eh, NULL) : GUARD_NONE;
 
 				if (cap_core_mode)
-					capture_hybrid_scan((ScanState *) ps, ((BitmapHeapScan *) ps->plan)->bitmapqualorig, bitmap_exact(outerPlanState(ps)), eh);
+					capture_hybrid_scan((ScanState *) ps, ((BitmapHeapScan *) ps->plan)->bitmapqualorig, bitmap_exact(outerPlanState(ps)), eh, guard);
 				collect_bitmap_sources(outerPlanState(ps), &sources);
 				/* Coarse by what the plan is, so for every run of it: a family's later queries and a probe's later keys start from what note_rel keeps, and this scan records nothing for them. */
 				rel = note_rel(((ScanState *) ps)->ss_currentRelation, sources == NIL || steps_array_keys(sources));
 				if (cap_core_mode && bitmap_locks_at_start(outerPlanState(ps)))
 					rel->begun = true;
+				if (guard != GUARD_NONE)
+					rel->seq = true;
 				if (!cap_core_mode && !rel->coarse)
 					hook_node(ps, rel, sources, eh);
 				break;
@@ -2906,6 +3366,20 @@ instrument(PlanState *ps, void *context)
 				cap_gathers++;
 				done = planstate_tree_walker(ps, instrument, context);
 				cap_gathers--;
+				return done;
+			}
+			break;
+		case T_ResultState:
+			if (cap_core_mode && ((ResultState *) ps)->resconstantqual != NULL)
+			{
+				Gate	   *gate = MemoryContextAlloc(GetMemoryChunkContext(eh), sizeof(Gate));
+				bool		done;
+
+				gate->result = (ResultState *) ps;
+				gate->above = eh->gate;
+				eh->gate = gate;
+				done = planstate_tree_walker(ps, instrument, context);
+				eh->gate = gate->above;
 				return done;
 			}
 			break;
@@ -3444,6 +3918,9 @@ calls_walker(Node *node, void *context)
 		case T_DistinctExpr:
 		case T_NullIfExpr:
 			c->opfuncs = list_append_unique_oid(c->opfuncs, ((OpExpr *) node)->opfuncid);
+			/* An operator is a name for its function (CREATE OPERATOR … FUNCTION = current_setting), which any role may give: what is refused as a call is refused as an operator. */
+			if (((OpExpr *) node)->opfuncid == F_CURRENT_SETTING_TEXT || ((OpExpr *) node)->opfuncid == F_CURRENT_SETTING_TEXT_BOOL)
+				note_setting(linitial(((OpExpr *) node)->args), c);
 			break;
 		case T_ScalarArrayOpExpr:
 			{
@@ -4209,9 +4686,13 @@ plan_refusal(PlannedStmt *stmt, bool *cannot_probe, bool *copies, bool *calls_bo
 	*types = list_copy(c.types);
 	why = unobserved_call(c.funcs);
 	if (why == NULL)
+		why = unobserved_call(c.opfuncs);
+	if (why == NULL)
 		why = unobserved_call(c.support);
 	if (why == NULL)
 		why = session_refusal(c.funcs, c.setting);
+	if (why == NULL)
+		why = session_refusal(c.opfuncs, NULL);
 	if (why == NULL)
 		why = session_refusal(c.support, NULL);
 	if (why == NULL && c.clock)
@@ -4344,9 +4825,13 @@ kyber_plan_refused_call(PlannedStmt *stmt, bool *emits_message, char **unobserve
 	plan_calls(stmt, &c);
 	*unobserved = moving_call(c.funcs);
 	if (*unobserved == NULL)
+		*unobserved = moving_call(c.opfuncs);
+	if (*unobserved == NULL)
 		*unobserved = moving_call(c.support);
 	if (*unobserved == NULL)
 		*unobserved = session_refusal(c.funcs, c.setting);
+	if (*unobserved == NULL)
+		*unobserved = session_refusal(c.opfuncs, NULL);
 	if (*unobserved == NULL)
 		*unobserved = session_refusal(c.support, NULL);
 	if (*unobserved == NULL && c.clock)
@@ -5154,12 +5639,53 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 		note_watch(TYPEOID, GetSysCacheHashValue1(TYPEOID, ObjectIdGetDatum(list_nth_oid(cap_types, i))));
 }
 
+/*
+ * Whether a plan reads rows concealed from its role. The worker matches a change to a read set by the statement's own
+ * conditions on the row as WAL holds it, under no policy, so a change to a concealed row can reach the query when the
+ * row meets them, and anything the worker then says of that commit tells the subscriber the row met them (worker.c's
+ * says_hidden). Three ways in, scan_guard's: a table under row-level security for the role it is checked as; a table
+ * another role's view reads, in a plan with a security_barrier view; and a plan run as another role than the run's, a
+ * SECURITY DEFINER function's, whose reads its caller could not make (enter_role makes the session's user the run's).
+ */
+static void
+note_hidden(PlannedStmt *stmt, bool barrier)
+{
+	Oid			user = GetUserId();
+	ListCell   *lc;
+
+	if (cap_hidden)
+		return;
+	if (user != GetSessionUserId())
+	{
+		cap_hidden = true;
+		return;
+	}
+	foreach(lc, stmt->rtable)
+	{
+		RangeTblEntry *rte = lfirst(lc);
+		Oid			as;
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		as = checked_as(stmt, rte);
+		if ((barrier && OidIsValid(as) && as != user) || check_enable_rls(rte->relid, as, true) == RLS_ENABLED)
+		{
+			cap_hidden = true;
+			return;
+		}
+	}
+}
+
 static void
 kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	/* What a parallel worker's scans returned reaches this backend only in the executor's own counts (wide_rows). */
 	if (capturing && !cap_core_mode && !(eflags & EXEC_FLAG_EXPLAIN_ONLY) && queryDesc->plannedstmt->parallelModeNeeded)
 		queryDesc->instrument_options |= INSTRUMENT_ROWS;
+#if defined(KYBER_FAULTS) || defined(USE_ASSERT_CHECKING)
+	/* What pgaudit's hook does: a parameter that says it is not null over no value ended the worker there, and the server with it. */
+	(void) copyParamList(queryDesc->params);
+#endif
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(queryDesc, eflags);
 	else
@@ -5183,6 +5709,8 @@ kyber_ExecutorStart(QueryDesc *queryDesc, int eflags)
 		EstateHooks *eh = MemoryContextAllocZero(qcxt, sizeof(EstateHooks));
 		MemoryContext old;
 
+		eh->barrier = reads_barrier(queryDesc->plannedstmt);
+		note_hidden(queryDesc->plannedstmt, eh->barrier);
 		eh->cb.func = forget_hooks;
 		eh->cb.arg = eh;
 		eh->root = queryDesc->planstate;
@@ -5352,6 +5880,7 @@ kyber_capture_push(void)
 	saved_cap.cap_depends = cap_depends;
 	saved_cap.cap_calls_bodies = cap_calls_bodies;
 	saved_cap.cap_may_set = cap_may_set;
+	saved_cap.cap_hidden = cap_hidden;
 	saved_cap.cap_types = cap_types;
 	saved_cap.cap_type_relations = cap_type_relations;
 	saved_cap.cap_watches = cap_watches;
@@ -5377,6 +5906,7 @@ kyber_capture_push(void)
 	cap_depends = NIL;
 	cap_calls_bodies = false;
 	cap_may_set = false;
+	cap_hidden = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
 	cap_watches = NIL;
@@ -5441,6 +5971,7 @@ kyber_capture_pop(void)
 	cap_depends = saved_cap.cap_depends;
 	cap_calls_bodies = saved_cap.cap_calls_bodies;
 	cap_may_set = saved_cap.cap_may_set;
+	cap_hidden = saved_cap.cap_hidden;
 	cap_types = saved_cap.cap_types;
 	cap_type_relations = saved_cap.cap_type_relations;
 	cap_watches = saved_cap.cap_watches;
@@ -5496,6 +6027,7 @@ kyber_capture_reset(void)
 	cap_depends = NIL;
 	cap_calls_bodies = false;
 	cap_may_set = false;
+	cap_hidden = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
 	cap_watches = NIL;
@@ -5849,6 +6381,20 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 				appendStringInfo(readset, i ? ",%d:%u" : "%d:%u", rel->keyatts[i], rel->keytypes[i]);
 			appendStringInfoChar(readset, '\n');
 		}
+		/* A guarded table's policy columns (CapRel.policy_atts), right after its line, which novel read sets keep them with. */
+		if (rel->guarded && !bms_is_empty(rel->policy_atts))
+		{
+			int			x = -1;
+			char		sep = ' ';
+
+			appendStringInfoChar(readset, 'P');
+			while ((x = bms_next_member(rel->policy_atts, x)) >= 0)
+			{
+				appendStringInfo(readset, "%c%d", sep, x);
+				sep = ',';
+			}
+			appendStringInfoChar(readset, '\n');
+		}
 		{
 			ListCell   *rc;
 
@@ -5857,7 +6403,8 @@ capture_rels(StringInfo readset, const Oid *except, int nexcept)
 				Range	   *range = lfirst(rc);
 				int			i;
 
-				appendStringInfoString(readset, "G\n");
+				/* A guarded table's range (CapRel.guarded) is `H`: matched whole where its policy cannot be weighed for a row. */
+				appendStringInfoString(readset, rel->guarded ? "H\n" : "G\n");
 				for (i = 0; i < range->nterms; i++)
 				{
 					Term	   *t = &range->terms[i];
@@ -5876,6 +6423,13 @@ bool
 kyber_capture_refused(void)
 {
 	return cap_refused != NULL || !capturing;
+}
+
+/* Whether this capture's plans read rows its role may not see all of (note_hidden). */
+bool
+kyber_capture_hidden(void)
+{
+	return cap_hidden;
 }
 
 /*
@@ -5969,11 +6523,11 @@ kyber_capture_refusal(void)
 
 
 /*
- * A term's function run once, inside the run's transaction, on the term's own value, where its first call looks
- * something up: an array's element type in the type cache, or a collation. It keeps what it found in its call's state
- * or a cache of the process's, so that the worker, weighing a row outside a transaction, reads no catalog. Both sides
- * of such a term have the same type: no operator on two of hybrid_safe_type's collatable types or arrays takes two.
- * A term whose own error stops it (kyber_term_fault) weighs nothing, every row a match; any other error is the run's.
+ * An array term's function run once, inside the run's transaction, on the term's own value: its first call finds the
+ * element type in the type cache, and it keeps what it found in its call's state, so that the worker, weighing a row
+ * outside a transaction, reads no catalog. Both sides of such a term have the same type: no operator on two of
+ * hybrid_safe_type's arrays takes two. A term whose own error stops it (kyber_term_fault) weighs nothing, every row a
+ * match; any other error is the run's.
  */
 static void
 hybrid_term_warm(KyberQualTerm *t)
@@ -5982,7 +6536,7 @@ hybrid_term_warm(KyberQualTerm *t)
 	uint32		save_holdoff = InterruptHoldoffCount;
 	uint32		save_qcancel = QueryCancelHoldoffCount;
 
-	if (!OidIsValid(t->coll) && !OidIsValid(get_element_type(getBaseType(t->coltype))))
+	if (!OidIsValid(get_element_type(getBaseType(t->coltype))))
 		return;
 	PG_TRY();
 	{
@@ -6014,11 +6568,12 @@ hybrid_watermark(const CapHybridScan *h)
 	foreach(lc, cap_hooks)
 	{
 		CapHookState *st = lfirst(lc);
+		Oid			coll = st->wm_coll;
 		bool		array;
 
 		/* Its comparison weighs rows outside a transaction, as any term does: on a type and collation that look up nothing. */
 		if (st->wm_active && st->rel != NULL && st->rel->relid == h->rel && !st->rel->coarse &&
-			hybrid_safe_type(st->wm_coltype, &array) && !array && (!OidIsValid(st->wm_coll) || st->wm_coll < FirstNormalObjectId) &&
+			hybrid_safe_type(st->wm_coltype, &array) && !array && hybrid_safe_collation(st->wm_opfn, &coll) &&
 			st->wm_limit_seen && !st->wm_no_count && st->wm_limit_opt == LIMIT_OPTION_COUNT && st->wm_count > 0 &&
 			Max(st->wm_position, st->wm_rows_seen) >= st->wm_count && st->wm_has_last && !st->wm_last_null)
 			return st;
@@ -6052,6 +6607,10 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 		/* A shared-plan family's member: its own parameters, from the scan still live. */
 		if (h->ss != NULL && h->ss->ss_currentRelation != NULL && cap_run_cxt != NULL)
 			hybrid_scan_terms(h, h->ss, h->ss->ss_currentRelation, h->extra, h->extra_exact);
+		/* Without a condition of a guarded scan, the rest would weigh a row its subscriber cannot see. */
+		hybrid_scan_shut(h);
+		if (h->guarded && (h->lost || h->shut))
+			continue;
 		hybrid_scan_lossy(h);
 		if (h->lossy)
 			for (int i = 0; i < h->nterms; i++)
@@ -6063,8 +6622,10 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 		f = (KyberHybridFilter *) palloc0(sizeof(KyberHybridFilter));
 		f->relid = h->rel;
 		f->relnumber = h->relnum;
-		f->tupdesc = CreateTupleDescCopy(h->tupdesc);
+		f->tupdesc = CreateTupleDescCopyConstr(h->tupdesc);
 		f->empty_always = h->empty;
+		f->guarded = h->guarded;
+		f->policy_atts = bms_copy(h->policy_atts);
 		f->nterms = h->nterms;
 		if (wm != NULL)
 		{
@@ -6116,95 +6677,180 @@ kyber_capture_hybrid_filter(MemoryContext cxt)
 	return head;
 }
 
-/* Whether a tuple passes the filter's terms, or with `indexed` only those of its scan's index condition (KyberQualTerm.indexed). Anything it cannot judge passes. */
-static bool
-filter_matches(const KyberHybridFilter *f, HeapTuple tuple, bool indexed)
+/* How one term weighs a row. */
+typedef enum TermVerdict
 {
-	int			i;
+	TERM_FAILS,
+	TERM_HOLDS,
+	TERM_UNKNOWN,				/* it cannot be asked of the row: its column gone or retyped since the capture, or its value in TOAST */
+	TERM_SKIPPED,				/* an array term, of a row whose array is compressed, which it does not unpack (HYBRID_ARRAY_ITEMS) */
+	TERM_ERRED,					/* its function raised an error */
+} TermVerdict;
 
-	if (f == NULL || tuple == NULL || f->tupdesc == NULL)
-		return true;
-	/* A contradiction among the other terms leaves the scan reading the rows its index condition found. */
-	if (f->empty_always)
-		return indexed;
+static TermVerdict
+term_verdict(const KyberHybridFilter *f, const KyberQualTerm *t, HeapTuple tuple)
+{
+	Form_pg_attribute attr;
+	bool		isnull;
+	Datum		d;
+	volatile TermVerdict verdict = TERM_HOLDS;
+	MemoryContext save_cxt;
+	uint32		save_holdoff;
+	uint32		save_qcancel;
 
-	for (i = 0; i < f->nterms; i++)
+	if (t->att <= 0 || t->att > f->tupdesc->natts)
+		return TERM_UNKNOWN;
+	attr = TupleDescAttr(f->tupdesc, t->att - 1);
+	if (attr->attisdropped || attr->atttypid != t->coltype)
+		return TERM_UNKNOWN;
+	d = heap_getattr(tuple, t->att, f->tupdesc, &isnull);
+	/* Never fetch external TOAST storage outside a transaction. */
+	if (!isnull && attr->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d)))
+		return TERM_UNKNOWN;
+	if (t->kind == 'n')
+		return isnull ? TERM_HOLDS : TERM_FAILS;
+	if (t->kind == 'm')
+		return isnull ? TERM_FAILS : TERM_HOLDS;
+	if (t->kind != 'v')
+		return TERM_HOLDS;
+	if (isnull)
+		return TERM_FAILS;
+	/* Unpacked, a compressed array could cost what no row should (HYBRID_ARRAY_ITEMS). */
+	if (t->array && VARATT_IS_COMPRESSED(DatumGetPointer(d)))
+		return TERM_SKIPPED;
+	save_cxt = CurrentMemoryContext;
+	save_holdoff = InterruptHoldoffCount;
+	save_qcancel = QueryCancelHoldoffCount;
+	PG_TRY();
 	{
-		const KyberQualTerm *t = &f->terms[i];
+		verdict = DatumGetBool(FunctionCall2Coll((FmgrInfo *) &t->flinfo, t->coll, d, t->val)) ? TERM_HOLDS : TERM_FAILS;
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(save_cxt);
+		FlushErrorState();
+		InterruptHoldoffCount = save_holdoff;
+		QueryCancelHoldoffCount = save_qcancel;
+		verdict = TERM_ERRED;
+	}
+	PG_END_TRY();
+	return verdict;
+}
+
+/* Whether a term reads a column its table's policies read (KyberHybridFilter.policy_atts): of a guarded filter, it may be the policy's. */
+static bool
+policy_term(const KyberHybridFilter *f, const KyberQualTerm *t)
+{
+	return t->att > 0 && bms_is_member(t->att, f->policy_atts);
+}
+
+/*
+ * What a guarded filter's policy says of a row, as the decoder weighs a guarded range (decoder.c's in_some_range): a row
+ * its subscriber cannot see fails a policy's term, and could pass the statement's, which its subscriber chose. Where a
+ * column the policies read is gone or in TOAST, or a term on such a column cannot be asked of the row, nothing may
+ * answer for it, and it passes whole; otherwise every term on those columns is asked, in no order that could matter,
+ * and the statement's are asked only of a row they all pass. Nothing here turns on a value the subscriber chose.
+ */
+static KyberFilterVerdict
+policy_weigh(const KyberHybridFilter *f, HeapTuple tuple)
+{
+	int			x = -1;
+	bool		refused = false;
+
+	while ((x = bms_next_member(f->policy_atts, x)) >= 0)
+	{
 		Form_pg_attribute attr;
 		bool		isnull;
 		Datum		d;
 
+		if (x > f->tupdesc->natts)
+			return KYBER_FILTER_PRESUMED;
+		attr = TupleDescAttr(f->tupdesc, x - 1);
+		if (attr->attisdropped)
+			return KYBER_FILTER_PRESUMED;
+		if (attr->attlen != -1)
+			continue;
+		d = heap_getattr(tuple, x, f->tupdesc, &isnull);
+		if (!isnull && VARATT_IS_EXTERNAL(DatumGetPointer(d)))
+			return KYBER_FILTER_PRESUMED;
+	}
+	for (int i = 0; i < f->nterms; i++)
+	{
+		TermVerdict v;
+
+		if (!policy_term(f, &f->terms[i]))
+			continue;
+		v = term_verdict(f, &f->terms[i], tuple);
+		if (v == TERM_FAILS)
+			refused = true;
+		else if (v != TERM_HOLDS)
+			return KYBER_FILTER_PRESUMED;
+	}
+	return refused ? KYBER_FILTER_REFUSES : KYBER_FILTER_PASSES;
+}
+
+/*
+ * What the filter says of a row, by its terms, or with `indexed` by those of its scan's index condition alone
+ * (KyberQualTerm.indexed). A term that cannot be asked of the row lets it pass, and one whose function raised an error
+ * is passed over; a guarded filter's policy weighs it first (policy_weigh).
+ */
+static KyberFilterVerdict
+filter_weigh(const KyberHybridFilter *f, HeapTuple tuple, bool indexed)
+{
+	bool		guarded;
+
+	if (f == NULL || tuple == NULL || f->tupdesc == NULL)
+		return KYBER_FILTER_PASSES;
+	/* A contradiction among the other terms leaves the scan reading the rows its index condition found. */
+	if (f->empty_always)
+		return indexed ? KYBER_FILTER_PASSES : KYBER_FILTER_REFUSES;
+	guarded = f->guarded && !indexed;
+	if (guarded)
+	{
+		KyberFilterVerdict policy = policy_weigh(f, tuple);
+
+		if (policy != KYBER_FILTER_PASSES)
+			return policy;
+	}
+	for (int i = 0; i < f->nterms; i++)
+	{
+		const KyberQualTerm *t = &f->terms[i];
+
 		if (indexed && !t->indexed)
 			continue;
-
-		if (t->att <= 0 || t->att > f->tupdesc->natts)
-			return true;
-		attr = TupleDescAttr(f->tupdesc, t->att - 1);
-		if (attr->attisdropped || attr->atttypid != t->coltype)
-			return true;
-
-		d = heap_getattr(tuple, t->att, f->tupdesc, &isnull);
-		if (!isnull && attr->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d)))
-			return true;		/* Never fetch external TOAST storage outside a transaction */
-
-		if (t->kind == 'n')
+		if (guarded && policy_term(f, t))
+			continue;
+		switch (term_verdict(f, t, tuple))
 		{
-			if (!isnull)
-				return false;
-		}
-		else if (t->kind == 'm')
-		{
-			if (isnull)
-				return false;
-		}
-		else if (t->kind == 'v')
-		{
-			volatile bool matched = true;
-			MemoryContext save_cxt = CurrentMemoryContext;
-			uint32		save_holdoff = InterruptHoldoffCount;
-			uint32		save_qcancel = QueryCancelHoldoffCount;
-
-			if (isnull)
-				return false;
-			/* Unpacked, a compressed array could cost what no row should (HYBRID_ARRAY_ITEMS): this term refuses nothing. */
-			if (t->array && VARATT_IS_COMPRESSED(DatumGetPointer(d)))
-				continue;
-
-			PG_TRY();
-			{
-				Datum		res = FunctionCall2Coll((FmgrInfo *) &t->flinfo, t->coll, d, t->val);
-
-				matched = DatumGetBool(res);
-			}
-			PG_CATCH();
-			{
-				MemoryContextSwitchTo(save_cxt);
-				FlushErrorState();
-				InterruptHoldoffCount = save_holdoff;
-				QueryCancelHoldoffCount = save_qcancel;
-				matched = true;	/* Safe fallback: error counts as a match */
-			}
-			PG_END_TRY();
-
-			if (!matched)
-				return false;
+			case TERM_FAILS:
+				return KYBER_FILTER_REFUSES;
+			case TERM_UNKNOWN:
+				return KYBER_FILTER_PASSES;
+			default:
+				break;
 		}
 	}
-	return true;
+	return KYBER_FILTER_PASSES;
 }
 
-bool
-kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple)
+KyberFilterVerdict
+kyber_hybrid_filter_weigh(const KyberHybridFilter *f, HeapTuple tuple)
 {
-	return filter_matches(f, tuple, false);
+	return filter_weigh(f, tuple, false);
 }
 
-/* Whether the scan could have read a tuple: it passes every term of the scan's index condition. */
+/*
+ * Whether the scan could have read a tuple: it passes every term of the scan's index condition. Never asked of a
+ * guarded filter (the worker's ring_filter_by_part), whose index condition may be the statement's own alone: it would
+ * say so of every row.
+ */
 bool
 kyber_hybrid_filter_index_matches(const KyberHybridFilter *f, HeapTuple tuple)
 {
-	return filter_matches(f, tuple, true);
+	Assert(f == NULL || !f->guarded);
+	if (f != NULL && f->guarded)
+		return true;
+	return filter_weigh(f, tuple, true) != KYBER_FILTER_REFUSES;
 }
 
 void

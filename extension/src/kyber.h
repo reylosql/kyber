@@ -90,6 +90,8 @@ extern bool kyber_core_hooks_available(void);
 extern int kyber_delta_faults;
 extern int kyber_delta_faults_left;
 extern int kyber_exit_delay;
+/* Whether the code a worker or a sweeper runs may end it, by its settings or by catching its cancels, as nothing on a release build lets it (kyber.end_faults). */
+extern bool kyber_end_faults;
 /* The database whose workers end as they start, before they reach kyber's shared memory, from kyber.start_faults. */
 extern int kyber_start_faults;
 /* Which part of a proof of progress the worker leaves out, from kyber.progress_faults. */
@@ -179,6 +181,7 @@ typedef struct KyberNotes
 extern void kyber_capture_note(KyberNotes *notes);
 extern void kyber_capture_note_bodies(void);
 extern bool kyber_capture_refused(void);
+extern bool kyber_capture_hidden(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
@@ -228,6 +231,14 @@ typedef struct KyberHybridFilter
 	int			nterms;
 	KyberQualTerm *terms;
 	bool		empty_always;
+	/*
+	 * Its scan's rows may hold some its subscriber cannot see (scan_guard's GUARD_TERMS): the terms on the columns its
+	 * table's policies read (policy_atts) are asked of a row first, and the rest only of a row those all pass; a row
+	 * whose policy columns cannot be weighed passes whole (KYBER_FILTER_PRESUMED). Nothing weighs such a row by part
+	 * of the terms (the worker's ring_filter_by_part).
+	 */
+	bool		guarded;
+	struct Bitmapset *policy_atts;
 	struct KyberHybridFilter *next;
 	/* The worker's: the run locked the table whole; every change to the table reaches the filter until the next run (ring_filter_mark); and the query is listed for that. */
 	bool		whole;
@@ -238,7 +249,16 @@ typedef struct KyberHybridFilter
 } KyberHybridFilter;
 
 extern KyberHybridFilter *kyber_capture_hybrid_filter(MemoryContext cxt);
-extern bool kyber_hybrid_filter_matches_tuple(const KyberHybridFilter *f, HeapTuple tuple);
+
+/* What a filter says of a row: its terms refuse it, it passes them, or (a guarded filter's alone) its policy's terms cannot be weighed for it and it passes whole, for a run to answer, as decoding's presumed match does. */
+typedef enum KyberFilterVerdict
+{
+	KYBER_FILTER_REFUSES,
+	KYBER_FILTER_PASSES,
+	KYBER_FILTER_PRESUMED,
+} KyberFilterVerdict;
+
+extern KyberFilterVerdict kyber_hybrid_filter_weigh(const KyberHybridFilter *f, HeapTuple tuple);
 extern bool kyber_hybrid_filter_index_matches(const KyberHybridFilter *f, HeapTuple tuple);
 
 /* decoder.c, for the worker */
@@ -296,16 +316,26 @@ extern void kyber_worker_wake(Oid dboid, bool sweep);
 extern void kyber_worker_wake_all(void);
 extern XLogRecPtr kyber_insert_end(void);
 extern void kyber_refuse_in_worker(void);
+/*
+ * A new id from the server-wide counter: the one that numbers every live query, the worker's and kyber-proxy's
+ * (kyber.watch_exec's), and each instance that holds WatchLocks, so that no two of them meet on the commit ring.
+ */
+extern int64 kyber_next_id(void);
+extern bool kyber_may_act_as(Oid member, Oid role);
 extern bool kyber_is_worker(void);
 extern bool kyber_worker_running(void);
 extern bool kyber_worker_reads_ring(void);
 extern bool kyber_flushes_async_commits(void);
+extern bool kyber_settings_may_end_session(bool may);
 
 /* tick.c: loss windows, and the flusher that keeps them */
 extern void kyber_tick_init(void);
 extern void kyber_tick_json(StringInfo s);
+extern int	kyber_fixed_path_begin(void);
+extern void kyber_fixed_path_end(int nest);
 extern bool kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values);
 extern int64 kyber_table_coalesced(Oid relid);
+extern void kyber_hold_loss_window_table(Oid relid);
 extern void kyber_tick_wait_for_flush(void);
 extern bool kyber_tick_windowed(void);
 extern bool kyber_any_coalesced(void);
@@ -314,16 +344,74 @@ extern bool kyber_any_coalesced(void);
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);
 extern void kyber_want_sweeper(Oid dboid);
-extern bool kyber_error_passes(ErrorData *e);
+extern bool kyber_error_passes(const ErrorData *e);
+
+/*
+ * A role's code in the sweeper (sweep.c), which is one process for every role of its database: run by
+ * kyber_box_run alone, for KYBER_BOX_MS at most, in the turn of the role that owns the table it runs
+ * for. An owner of tables has KYBER_OWNER_SHARE_MS of a round for its coalesced writes, and as much for
+ * its expired rows; one that takes all of either is late with it, and goes after the others.
+ */
+#define KYBER_BOX_MS 1000
+#define KYBER_OWNER_SHARE_MS 400
+
+typedef enum KyberBox
+{
+	KYBER_BOX_RAN,
+	KYBER_BOX_FAILED,			/* an error of its own */
+	KYBER_BOX_SLOW,				/* it ran past the box, and was canceled */
+	KYBER_BOX_CUT,				/* its turn ended while it ran, which says nothing of it */
+	KYBER_BOX_NOT_RUN,			/* its turn had too little left: *error is NULL */
+} KyberBox;
+
+extern KyberBox kyber_box_run(const char *name, void (*fn) (void *), void *arg, ErrorData **error);
+extern void kyber_box_next(const char *name);
+extern void kyber_turn_begin(Oid owner, int ms);
+extern bool kyber_turn_over(void);
+extern int	kyber_turn_left(void);
+extern TimestampTz kyber_owner_rests_until(Oid owner);
+extern TimestampTz kyber_writes_late_until(Oid owner);
+extern void kyber_writes_made_late(Oid owner);
+extern void kyber_late_writes_due(Oid owner, TimestampTz due);
+extern void kyber_sweeper_commit(void);
+
+/*
+ * Code of a role in the sweeper, one session every role of its database shares (a coalesced write's triggers, a
+ * delete's under expiry): restricted, as that role, its session's user too, at a nest level of its own. Its end puts back every setting
+ * made inside it, a session's (SET, set_config(…, false)) as well as a transaction's: a commit would keep one made
+ * for the session, and the next role's code would run under it. What outlives a transaction's end goes too
+ * (kyber_role_leftovers): an error that skips the end calls that alone, its rollback having put back the rest.
+ */
+typedef struct KyberRoleScope
+{
+	Oid			save_user;
+	int			save_sec;
+	int			nest;
+} KyberRoleScope;
+
+extern void kyber_role_scope_begin(KyberRoleScope *scope, Oid role);
+extern void kyber_role_scope_end(KyberRoleScope *scope);
+extern void kyber_role_leftovers(void);
 
 /* coalesce.c: a coalesced table's writes, held and written once per window by its database's sweeper */
+
+/* Whose writes an apply writes. */
+typedef enum KyberApply
+{
+	KYBER_APPLY_DUE,			/* every owner's with one due, but the late ones' */
+	KYBER_APPLY_LATE,			/* one late owner's */
+	KYBER_APPLY_ALL,			/* every owner's, due or not: the sweeper ends */
+} KyberApply;
+
+extern bool kyber_coalesce_apply(KyberApply which, Oid late, TimestampTz until);
 extern bool kyber_in_sweeper;
 extern void kyber_coalesce_init(void);
 extern void kyber_coalesce_json(StringInfo s);
 extern bool kyber_coalesce_ticker(Oid dboid, bool on);
 extern TimestampTz kyber_coalesce_due(void);
 extern bool kyber_coalesce_waiting(void);
-extern bool kyber_coalesce_apply(bool all);
+extern uint64 kyber_coalesce_settled(void);
+extern void kyber_coalesce_abandon(bool drop_current);
 extern bool kyber_coalesce_recycle(void);
 extern void kyber_coalesce_discard(Oid dboid);
 
@@ -398,25 +486,42 @@ extern void kyber_track_sweep(XLogRecPtr below);
 extern void kyber_track_discard(Oid dboid);
 
 /*
- * A live query's run in an ordinary session, kyber.watch_exec's for kyber-proxy, held to the rules the worker holds its own runs to: read-only, in a subtransaction rolled back after it so that nothing it did stays on the session for the next subscriber's run there, as its role, and refused what the worker's hooks refuse a run. Begin and end are paired, end on the error path too.
+ * A live query's run in an ordinary session, kyber.watch_exec's for kyber-proxy, held to the rules the worker holds its own runs to and entered as the worker enters its own: read-only, in a subtransaction rolled back after it so that nothing it did stays on the session for the next subscriber's run there, as its role and its session's, with that role's settings and then the subscriber's, under kyber.rerun_timeout and kyber.rerun_lock_timeout, and refused what the worker's hooks refuse a run. Begin and end are paired, end on the error path too; a begin that fails has ended the run itself. Check after the run, and describe an error before the end.
  */
 typedef struct KyberSessionRun
 {
 	bool		was_read_only;
+	bool		was_session_rerun;
 	ResourceOwner owner;
 	MemoryContext cxt;
 	Oid			save_user;
 	int			save_sec;
+	Oid			save_session_user;
+	int			save_lock_timeout;
+	bool		entered;		/* the session's user is the run's */
+	TimestampTz deadline;		/* when it passes its limit; 0 for none */
+	int			limit_ms;
+	const char *limit_name;
+	bool		statement_armed;	/* STATEMENT_TIMEOUT is the run's */
+	TimestampTz statement_was;	/* the statement's own timeout, put back at the end; 0 for none */
+	int			level;			/* the nest level of its subtransaction: any deeper is its own code's */
+	bool		resent;			/* its limit's cancel was sent again (resend_limits_cancel) */
+	bool		might_end;		/* what kyber_settings_may_end_session was before it */
+	struct KyberSessionRun *outer;	/* the run this one is inside, if any */
 } KyberSessionRun;
 
-extern void kyber_session_run_begin(KyberSessionRun *run, Oid role);
+extern void kyber_session_run_begin(KyberSessionRun *run, Oid role, int nsettings, char **settings);
+extern void kyber_session_run_check(KyberSessionRun *run);
+extern void kyber_session_run_describe(KyberSessionRun *run, ErrorData *error);
 extern void kyber_session_run_end(KyberSessionRun *run);
 
 /*
- * Settings a subscriber's array does not change in worker or watch_exec:
- * kyber.* are server limits, role/session_authorization are governed by as_role,
- * client_encoding changes text/binary forms across sessions, and transaction_timeout /
- * exit_on_error terminate the shared backend process.
+ * Settings a role's or a database's pg_db_role_setting gives that a run does not take, the
+ * worker's or kyber.watch_exec's: kyber.* are the server's limits, which run_timeout reads for
+ * itself, role and session_authorization are the run's as_role, client_encoding changes text and
+ * binary forms, and transaction_timeout and exit_on_error end the shared session. A subscriber's
+ * own array is apply_settings'. kyber.watch_exec's bound on a backend's time zones and
+ * placeholders counts none of them.
  */
 static inline bool
 kyber_setting_skipped(const char *name)
@@ -511,6 +616,7 @@ extern bool kyber_channel_floor(KyberChannel *c, uint64 gen, XLogRecPtr *floor);
 extern int kyber_channels_max(void);
 extern int kyber_channels_expire(TimestampTz cutoff, uint64 *leases);
 extern void kyber_channels_reset(Oid dboid);
+extern void kyber_channels_broadcast(Oid dboid);
 extern Size kyber_channels_bytes(Oid dboid);
 
 /* delta.c: a change the worker applies to a result instead of running the query again. */
@@ -525,6 +631,7 @@ typedef struct KyberChange
 	HeapTuple	newt;			/* whole but for unchanged TOASTed values, which stay pointers; NULL for a deletion */
 	HeapTuple	oldt;			/* the replica identity of the row it replaced; NULL when that is the new row's */
 	bool		whole_old;		/* oldt is the row whole, by REPLICA IDENTITY FULL or a tracked table's trigger */
+	bool		stored;			/* its rows are as the heap stores them, the commit ring's: a value out of line is a pointer, changed or not (kyber_change_kept) */
 	Size		size;
 } KyberChange;
 
@@ -570,7 +677,8 @@ extern uint64 kyber_row_append(StringInfo s, uint64 hash, const char *value, boo
 extern bool kyber_delta_note(int64 id, KyberChange *change, TupleDesc desc);
 extern bool kyber_delta_note_sec(int64 id, int sec_idx, KyberChange *change, TupleDesc desc);
 
-extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, TransactionId xid, XLogRecPtr lsn);
+extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple oldt, bool insert, bool whole_old, bool stored, TransactionId xid, XLogRecPtr lsn);
+extern bool kyber_change_kept(const KyberChange *change, TupleDesc desc, AttrNumber att, Datum *value);
 extern void kyber_change_release(KyberChange *change);
 extern Size kyber_change_bytes(void);
 extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);

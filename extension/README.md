@@ -17,11 +17,11 @@ On Postgres 19, that is the entire install — the first live query enables logi
 
 ### Workers, slots, and memory limits
 
-- **Workers and slots:** Each database with active live queries uses one background worker and one temporary logical slot (`max_worker_processes`, `max_replication_slots`). Idle databases hold neither. `kyber.max_databases` (default `32`, set at startup when preloaded) caps concurrent workers across the server (~7.5 KB shared memory per slot at startup). The worker loads its `kyber` output plugin directly without needing `output_plugin_libraries`.
-- **WAL cap:** Set `max_slot_wal_keep_size` so a stalled worker cannot fill the disk. Past the cap, Postgres ends the worker and live queries resubscribe on a fresh slot.
+- **Workers and slots:** Each database with active live queries uses one background worker and one temporary logical slot (`max_worker_processes`, `max_replication_slots`). Idle databases hold neither, and the worker releases its slot between decodes except on Postgres 16. The `kyber.max_databases` setting (default `32`, set at startup when preloaded) caps concurrent workers across the server (~8.2 KB shared memory per slot at startup). The worker loads its `kyber` output plugin directly without needing `output_plugin_libraries`.
+- **WAL cap:** Set `max_slot_wal_keep_size` so a stalled worker cannot fill the disk. Past the cap, Postgres drops the slot at the next checkpoint (even during a stuck run) and live queries resubscribe on a fresh slot. On Postgres 16, the worker holds its slot continuously, so the cap waits for a stuck run to end.
 - **Delivery buffer:** `kyber.delivery_memory` (default `64 MB`, reloadable) bounds server-wide shared memory for queued results, growing on demand. One client channel may use up to a quarter of it before being evicted to resubscribe; single results larger than the whole buffer are refused. Under pressure (4,096 channels or memory full), a tenant evicts heavier users first so one slow client cannot starve others ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#delivery)).
 - **Result size caps:** `kyber.max_result_rows` (default `100,000`, `0` = unlimited) and `kyber.max_result_bytes` (default `8 MB` JSON text, `0` = unlimited) are captured at subscribe time; exceeding either ends that query. Superuser-only (server, role, or session).
-- **Worker memory cap:** `kyber.max_worker_memory` (default 1/16 of host/container/systemd RAM, min `16 MB`, `0` = unlimited) bounds one worker's read sets, row hashes, plans, and caches (`memory` / `max_memory` in `kyber.server()`). Past the cap, new subscriptions are refused and growing queries terminate. `64 MB` holds roughly 6,600–10,700 20-row queries or 107–327 10,000-row queries ([measurements](https://github.com/reylosql/kyber/blob/main/docs/design.md#what-the-worker-holds)).
+- **Worker memory cap:** `kyber.max_worker_memory` (default 1/16 of host/container/systemd RAM, min `16 MB`, `0` = unlimited) bounds one worker's read sets, row hashes, plans, and caches (`memory` / `max_memory` in `kyber.server()`). At the cap, a new query from a role holding less memory evicts the largest queries of the role holding the most (ending them with an error naming the setting); if no role holds more, the new subscription is refused, and growing queries still terminate. A 64 MB budget holds roughly 6,600–10,700 20-row queries or 107–327 10,000-row queries ([measurements](https://github.com/reylosql/kyber/blob/main/docs/design.md#what-the-worker-holds)).
 - **Automatic worker recycling:** If permanent Postgres caches outside live queries exceed half of `kyber.max_worker_memory` while full (and grew by ≥25% since the first batch, or ≥1 GB when unlimited) — or on Linux, if untracked RSS exceeds `max(kyber.max_worker_memory, 256 MB)` — the worker logs a `WARNING` and recycles cleanly (at most once per 10 minutes per database; see `recycles` and `last_recycle` in `kyber.server()` and [why](https://github.com/reylosql/kyber/blob/main/docs/design.md#a-worker-that-holds-too-much)).
 
 ### Rerun limits
@@ -36,7 +36,11 @@ Because reruns execute inside Postgres, superusers can bound any single query's 
 | `kyber.rerun_lock_timeout` | 50 ms (`0` = none) | Max wait for a table lock so reruns never queue behind migrations. Timed-out runs retry cleanly afterward. |
 | `kyber.rerun_max_share` | 10% (`100` = none) | Max worker CPU share per live query (at 10%, a 100 ms run waits ≥900 ms). Sub-millisecond runs wait only if another query is queued. On Linux, OS-preempted time is excluded. |
 
-Inspect running statements in `pg_stat_activity` (`backend_type = 'kyber worker'`). Calling `pg_cancel_backend` cancels the active rerun and its live query without stopping the worker (or restarts a worker still waiting on slot creation). If a rerun ignores cancellation for an extra 10 s (or another timeout duration), the worker exits, clients resubscribe, and the next worker refuses that query. `dblink` is refused inside reruns.
+Inspecting and canceling reruns:
+
+- **Active statements:** View running queries in `pg_stat_activity` (`backend_type = 'kyber worker'`), and cancel one with `pg_cancel_backend` without stopping the worker (or restart a worker waiting on slot creation).
+- **Timeouts:** Functions that catch `query_canceled` still end at `kyber.rerun_timeout` while the worker keeps running. Only uninterruptible code (such as a long loop in C or PL/Perl) makes the worker exit, clients resubscribe, and the next worker refuse that query.
+- **Refused inside reruns:** Setting `exit_on_error` or `transaction_timeout` is refused in live queries and sweeper triggers, and `dblink` is refused inside reruns.
 
 ### Preloading
 
@@ -44,7 +48,7 @@ Live queries work without preloading. Adding `shared_preload_libraries = 'kyber'
 
 | | Without the preload | Preloaded |
 | --- | --- | --- |
-| `DROP DATABASE` | Refused while live queries run and for 5 s after, even `WITH (FORCE)`. Run `ALTER DATABASE … ALLOW_CONNECTIONS false` first to stop the worker. | Works immediately |
+| `DROP DATABASE` | Refused while live queries run and for 5 s after. Adding `WITH (FORCE)` ends the worker unless it is decoding (on Postgres 16, `WITH (FORCE)` is always refused while the worker runs). Run `ALTER DATABASE … ALLOW_CONNECTIONS false` first to stop it reliably. | Works immediately |
 | Commits in other databases | Wake each worker (~12 µs per commit) | Wake nothing |
 | Commit to event on Postgres 14–15, or at `max_wal_senders = 0` | ~9 ms (polls every 10 ms) | Under 1 ms |
 | [Loss windows](#loss-windows) | Refused | Available |
@@ -116,7 +120,7 @@ Windows live in `kyber.loss_windows`, survive `pg_dump`, and drop with their tab
 
 ## Coalesced writes
 
-A coalesced table buffers writes for up to its loss window and flushes only the newest row per key in a single commit — turning 100 updates to one key into one row version:
+A coalesced table buffers writes for up to its loss window and flushes only the newest row per key, turning 100 updates to one key into one row version:
 
 ```sql
 SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
@@ -131,10 +135,11 @@ DELETE FROM cursors WHERE id = 7;                    -- replaces it too: 7 is de
 - **Accepted statements:** `INSERT` (replacing any buffered row for that key), `INSERT … ON CONFLICT (<pk>) DO UPDATE` setting every non-key column from `EXCLUDED`, and `DELETE` with one equality per PK column. `UPDATE`, `MERGE`, `RETURNING`, and other `DELETE`s are refused with instructions.
 - **Privileges:** `INSERT` requires `SELECT` on key columns and `UPDATE` on non-key columns (matching upsert privileges).
 - **Transaction rules:** Must not write other tables, lock rows, run DDL, or use prepared transactions. Rolled-back savepoints discard their buffered writes.
-- **Flushing:** The database's sweeper commits buffered writes within one window under each writer's role, `search_path`, `kyber.connection`, and custom settings (enforcing RLS, constraints, and triggers then). Buffered writes are invisible — even to the writer — until flushed.
-- **Rejections and locks:** Policy/constraint rejections at flush time are dropped, counted in `kyber.server()`, and logged once/min per table. Lock or serialization conflicts retry on the next sweep without blocking other tables.
+- **Flushing:** The database's sweeper commits buffered writes within one window under each writer's role, `search_path`, `kyber.connection`, and custom settings, enforcing RLS, constraints, and triggers then. Each table owner's writes land in commits of their own (splitting across commits past 0.4 s, including large single transactions), and buffered writes stay invisible until flushed. A write that runs past 1 s cancels and retries on its own with backoff from 0.1 s to 1 min, holding back only later writes to the same key.
+- **Writers:** A write replaces an earlier buffered write to the same key only when the same role sent it under the same settings. Writes under different roles or settings do not coalesce, though they still land in order.
+- **Rejections and locks:** Writes refused by a policy, constraint, or trigger error are dropped, counted in `kyber.server()`, and logged once/min per table (foreign-key refusals retry four times over ~1.5 s first in case the referenced row is also buffered). Locked rows, serialization failures, deadlocks, and slow triggers retry on their own from 0.1 s up to 1 min without dropping or blocking other keys.
 - **Immediate operations:** `COPY`, `TRUNCATE`, and cascading foreign-key deletes write immediately as usual.
-- **Memory and crashes:** Buffered writes cap at `kyber.coalesce_memory` (default `64 MB` server-wide, reloadable) across up to 8,192 transactions (256 KB startup overhead); exceeding either fails the transaction. Crashes lose buffered writes; clean shutdown flushes them first.
+- **Memory and crashes:** Buffered writes share `kyber.coalesce_memory` (default `64 MB` server-wide, reloadable) across up to 8,192 pending transactions (408 KB startup overhead). One role in one database may hold up to three quarters of either limit, or half while another role waits, and a single transaction is capped at the same memory; exceeding any cap fails the transaction. Crashes lose buffered writes; clean shutdown flushes pending writes for up to 20 s while making progress (writes whose rows stay locked or whose triggers still fail are lost).
 
 ## Expiry and connections
 
@@ -148,8 +153,9 @@ SELECT kyber.expiry('sessions', null);          -- ends it
 ```
 
 - **Eligibility:** Table owner (or member), non-temporary table without `FORCE ROW LEVEL SECURITY`, indexed `timestamptz` leading column, and Kyber preloaded.
-- **Sweeper workers:** One server-wide launcher plus one sweeper per database with expirations (counted against `max_worker_processes`, capped at `kyber.max_databases`), deleting as table owners every `kyber.sweep_interval` (default `100 ms`, reloadable). Sweepers exit when idle and restart on the next relevant commit.
-- **Locks and blockers:** Tables or rows locked over 1 s wait until the next sweep; on deadlocks the sweeper yields. Rows blocked by foreign keys or raising triggers stay while others delete, retrying with exponential backoff (1 s up to 1 min; past 10,000 blocked rows, remaining rows retry individually). Deferred constraints check per delete; errors log at most once/min per table.
+- **Sweeper workers:** One server-wide launcher plus one sweeper per database with expirations, and up to one `kyber delete` worker per database while a slow row is being deleted (all counted against `max_worker_processes`; sweepers cap at `kyber.max_databases`). Sweepers delete as table owners every `kyber.sweep_interval` (default `100 ms`, reloadable), exit when idle, and restart on the next relevant commit.
+- **Locks and blockers:** Locked tables skip immediately until the next sweep, locked rows are skipped while other rows delete, and the sweeper yields on deadlocks. Rows blocked by foreign keys or raising triggers stay and retry with backoff from 1 s to 1 min (past 10,000 blocked rows, already-expired rows in that table share that backoff while newly expired rows still delete each sweep). Deferred constraints check per delete; errors log at most once per minute per table.
+- **Time limits:** Each row delete (cascades and triggers included) gets 1 s, and tables owned by one role share 0.4 s per sweep (an owner that uses all of it runs last for the next 30 s). A row whose own delete exceeds 1 s moves to a dedicated `kyber delete` worker (1 min first try, 10 min after; failed tries wait 10× their runtime, up to 1 h) while other rows continue. If C code or PL/Tcl `elog FATAL` ends the sweeper, that owner's rows and coalesced writes wait from 1 min up to 1 h while other owners proceed.
 - **DDL protection:** Column renames are tracked automatically. Changing the column away from `timestamptz`, enabling `FORCE ROW LEVEL SECURITY`, or dropping the last leading index is refused until expiry is removed. Dropping the column or table ends expiry.
 
 Expirations live in `kyber.expirations` and survive `pg_dump` ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#expiry-and-connections)).
@@ -159,6 +165,7 @@ Expirations live in `kyber.expirations` and survive `pg_dump` ([design](https://
 Scope rows to a client session by referencing `kyber.connections`. Each connection belongs to a proxy (your app process); if the process stops renewing its proxy before `lapse`, the sweeper deletes the proxy, its connections, and cascading rows:
 
 ```sql
+GRANT REFERENCES (id) ON kyber.connections TO app;  -- unless app owns the database
 CREATE TABLE cursors (
   connection_id uuid NOT NULL DEFAULT kyber.connection_id() REFERENCES kyber.connections ON DELETE CASCADE,
   x int,
@@ -172,6 +179,7 @@ SELECT kyber.close_connection(token);             -- deletes it, and the rows th
 SELECT kyber.close_proxy(proxy_token);            -- deletes it, its connections, and their rows
 ```
 
+- **Foreign keys:** Referencing `kyber.connections` or `kyber.proxies` requires `REFERENCES (id)`, which the database owner holds with grant option. Because a referencing table's foreign keys and triggers run in the session that closes the connection, grant it only to trusted roles.
 - **Tokens:** 64 random hex characters; only SHA-256 hashes are stored. Holding the token authorizes writes or proxy renewals.
 - **RLS protection:** Use `WITH CHECK (connection_id = kyber.connection_id())` to prevent sessions from spoofing another connection's rows.
 - **`kyber.connection_id()`:** Returns the active connection's UUID, `NULL` if `kyber.connection` is unset, or an error if the token is invalid/closed. Disallowed inside live queries.
@@ -205,7 +213,7 @@ Commits fall back to waking every live query on the affected unlogged tables whe
 
 Because the worker's logical slot is temporary, nothing outlives a stopped server or survives past recovery after a crash.
 
-- **Update Kyber:** install the new extension files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database.
+- **Update Kyber:** install the new extension files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database. Updating from v0.2.x warns for any existing foreign key on `kyber.connections` or `kyber.proxies` whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
 - **Upgrade Postgres (`pg_upgrade`):** install Kyber for the target Postgres major version, preserve `shared_preload_libraries = 'kyber'` if used, and run `pg_upgrade` normally.
 - **Uninstall:** run `DROP EXTENSION kyber` in every database, remove `kyber` from `shared_preload_libraries`, restart, and lower `wal_level` if unused.
 
@@ -226,7 +234,7 @@ Because the worker's logical slot is temporary, nothing outlives a stopped serve
 | `kyber.unsubscribe(id)` | Ends a subscription. |
 | `kyber.position() → pg_lsn` | Returns a flushed WAL LSN past every currently visible commit, for `sync()`. |
 | `kyber.log_standby_snapshot() → pg_lsn` | Primary helper (callable by any role, throttled to 1/s when a standby is connected) to accelerate standby slot creation. |
-| `kyber.server() → text` | Returns JSON telemetry for this database's worker and preloaded subsystems (fields below). |
+| `kyber.server() → text` | Returns JSON telemetry for this database's worker and preloaded subsystems (fields below; counts require `pg_read_all_stats` privileges). |
 | `kyber.loss_window(table, interval, coalesced) → interval` | Configures a table's loss window (1 ms–1 min; `null`/`0` disables) and optional [coalesced writes](#coalesced-writes). |
 | `kyber.loss_window(table) → interval` | Returns the table's loss window (`0` if none). |
 | `kyber.expiry(table, column) → name` | Configures automatic row [expiry](#expiry-and-connections) on a `timestamptz` column (`null` disables). |

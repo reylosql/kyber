@@ -72,6 +72,9 @@ describe("what a statement's text sends to a replica", () => {
       "select dblink_exec('x', 'delete from t')",
       "select $$'$$ as a, pg_try_advisory_lock(99) as got, $$'$$ as b",
       "select E'\\'' as a, pg_try_advisory_lock(98) as got -- '",
+      // A dollar quote's tag has no length limit in Postgres's lexer, so a long one still quotes.
+      `select ${"$" + "t".repeat(80) + "$"} ' ${"$" + "t".repeat(80) + "$"}, set_config('a.b', 'c', false)`,
+      `select ${"$" + "t".repeat(80) + "$"} ' ${"$" + "t".repeat(80) + "$"}; select 1`,
       'select "pg_try_advisory_lock"(97)',
       'select "set_config"(\'a.b\', \'c\', false)',
       // A carriage return ends a line comment, as a line feed does.

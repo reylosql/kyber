@@ -124,6 +124,44 @@ test("a proof the listener brings only after the next commit answers that commit
   }
 });
 
+test("a query gets its first answer while commits that other queries weigh come faster than the worker weighs them", { skip, timeout: 120_000 }, async () => {
+  const db = new Postgres(url!, { max: 4 });
+  const writer = new Postgres(url!, { max: 1 });
+  // Each commit writes every row of a table 400 queries read, and none of them shows any.
+  const commits = (n: number, every: number) =>
+    writer.query(`do $$ begin for i in 1..${n} loop exit when (select stop from progress_stop); update progress_busy set n = n + 1; commit; perform pg_sleep(${every}); end loop; end $$`);
+  try {
+    await db.query("drop table if exists progress_busy, progress_quiet, progress_stop");
+    await db.query("create table progress_busy(id int primary key, n int not null default 0) with (autovacuum_enabled = off)");
+    await db.query("insert into progress_busy select g from generate_series(1, 100) g");
+    await db.query("create table progress_quiet(id int primary key)");
+    await db.query("insert into progress_quiet values (1)");
+    await db.query("create table progress_stop(stop boolean not null)");
+    await db.query("insert into progress_stop values (false)");
+    const busy = await Promise.all(Array.from({ length: 400 }, (_, i) => db.watch("select count(*) as n from progress_busy where n < $1", [-i])));
+    // What one commit costs the worker, by how long it takes over 40 at once. Then it has two to weigh for each it has weighed, for 10 s at least.
+    let started = Date.now();
+    await commits(40, 0);
+    await busy[0]!.sync({ timeout: 60_000 });
+    const each = (Date.now() - started) / 40;
+    let writing = true;
+    const written = commits(Math.ceil(20_000 / each), each / 2000).then(() => (writing = false));
+    await sleep(100);
+    started = Date.now();
+    const late = await db.watch("select id from progress_quiet", []);
+    const took = Date.now() - started;
+    const still = writing;
+    await db.query("update progress_stop set stop = true");
+    await written;
+    assert.deepEqual(late.data, [{ id: 1 }]);
+    assert.ok(still && took < 5000, `its first answer took ${took} ms, ${still ? "" : "not "}while commits came, each ${each.toFixed(1)} ms of the worker's`);
+    await Promise.all([late, ...busy].map((live) => live.close()));
+  } finally {
+    await writer.end();
+    await db.end();
+  }
+});
+
 test("each writer sees its own commit through a shared result during DDL and asynchronous writes", { skip }, async () => {
   const db = new Postgres(url!, { max: 8, connection: { synchronous_commit: "off" } });
   try {

@@ -107,7 +107,8 @@ export class Bench {
     await admin.query(`do $$ begin if not exists (select from pg_roles where rolname = '${READER}') then create role ${READER}; end if; end $$`);
     // The log of a deletion gives the row's key alone, which is what a query must remember its rows for. The commit ring gives the row whole.
     await decodeLogically(bench.#live, admin, name);
-    const all = { "kyber.delta_check_seconds": "0", "kyber.delta_scrub_share": "0", "kyber.rerun_max_share": "100", ...((await probationBuilt(admin)) && { "kyber.delta_probation": "0" }), ...settings };
+    // Before Postgres 18 a history's enable_seqscan = off costs its small plans past jit_above_cost, and loading LLVM from a slow disk has held a table's lock for longer than the drop of its schema waits.
+    const all = { jit: "off", "kyber.delta_check_seconds": "0", "kyber.delta_scrub_share": "0", "kyber.rerun_max_share": "100", ...((await probationBuilt(admin)) && { "kyber.delta_probation": "0" }), ...settings };
     for (const [setting, value] of Object.entries(all)) await admin.query(`alter database ${name} set ${setting} = '${value}'`);
     return bench;
   }
@@ -282,6 +283,8 @@ export class Bench {
           look();
         }
       }
+      // A plan cut short after a commit, as the reducer cuts one at the step its failure came up at, still ends with every result held to a run: a wrong state the worker delivers after the client's last look is found all the same, so whether the plan fails never depends on which of the two came first.
+      if (!("sync" in (plan.steps.at(-1) ?? {}))) await sync();
     } catch (e) {
       if (!(e instanceof Found)) throw e;
       // A batch arrives before the worker publishes what it counted, and a sync resolves once it has.

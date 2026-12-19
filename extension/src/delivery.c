@@ -1429,6 +1429,21 @@ kyber_channels_reset(Oid dboid)
 	ntouched = 0;
 }
 
+/* Wakes every client waiting on a channel of the database, to look at its worker again: one ended. */
+void
+kyber_channels_broadcast(Oid dboid)
+{
+	int			i;
+
+	if (table == NULL)
+		return;
+	LWLockAcquire(&table->channels_lock, LW_SHARED);
+	for (i = 0; i < KYBER_MAX_CHANNELS; i++)
+		if (table->channels[i].key.dboid == dboid)
+			ConditionVariableBroadcast(&table->channels[i].cv);
+	LWLockRelease(&table->channels_lock);
+}
+
 /* What a database's channels hold, unread. */
 Size
 kyber_channels_bytes(Oid dboid)

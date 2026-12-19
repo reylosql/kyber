@@ -124,9 +124,9 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
       assert.deepEqual(await slots(), []);
     } else {
       if (version >= 19) assert.equal(await effective(), "logical");
+      // Temporary on disk, so no start keeps it; between decodes the worker lets go of it, and it shows inactive.
       const [slot] = await slots();
-      assert.equal(slot?.temporary, true);
-      assert.equal(slot?.active, true);
+      assert.equal(slot?.slot_name, `kyber_worker_${(await sql.query<{ oid: number }>("select oid from pg_database where datname = current_database()"))[0]!.oid}`);
     }
     assert.equal((await server(sql)).preloaded, false);
     const reader = new Reader(live);
@@ -228,7 +228,7 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     await live.close();
   });
 
-  test("DROP DATABASE: refused while the worker holds its slot, even WITH (FORCE); ALLOW_CONNECTIONS false ends the worker first", { timeout: 60_000 }, async (t) => {
+  test("DROP DATABASE: refused while the worker runs; WITH (FORCE) ends it, as it holds its slot only while it decodes, and on Postgres 16, where it always holds it, ALLOW_CONNECTIONS false does", { timeout: 60_000 }, async (t) => {
     const { name, sql } = await fresh();
     const live = await sql.watch<{ v: number }>("select v from t where id = 1", []);
     if (ring) {
@@ -240,12 +240,31 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
       await live.close().catch(() => {});
       return;
     }
-    await assert.rejects(admin.query(`drop database ${name} with (force)`), /is used by an active logical replication slot/);
-    await assert.rejects(admin.query(`drop database ${name}`), /is used by an active logical replication slot/);
+    // The worker is a session of the database, and while it decodes its slot is active.
+    await assert.rejects(admin.query(`drop database ${name}`), /is being accessed by other users|is used by an active logical replication slot/);
     assert.deepEqual(live.data, [{ v: 0 }], "the refused statement ended nothing");
-    await admin.query(`alter database ${name} allow_connections false`);
-    await dropClosed(name);
+    if (version === 16) {
+      // SLOT_LET_GO in worker.c.
+      await assert.rejects(admin.query(`drop database ${name} with (force)`), /is used by an active logical replication slot/);
+      await admin.query(`alter database ${name} allow_connections false`);
+      await dropClosed(name);
+      assert.equal((await slots()).length, 0);
+      await live.close().catch(() => {});
+      return;
+    }
+    // WITH (FORCE) ends it with the database's other sessions, its slot let go of and dropped with it; only a decode at that moment holds the slot, and refuses the drop as before.
+    await until(`${name} dropped`, 10_000, async () => {
+      try {
+        await admin.query(`drop database ${name} with (force)`);
+        return true;
+      } catch (e) {
+        if (!/is used by an active logical replication slot/.test(String(e))) throw e;
+        return false;
+      }
+    });
+    databases.splice(databases.indexOf(name), 1);
     assert.equal((await slots()).length, 0);
+    await until(`the worker of ${name} ended`, 10_000, async () => (await workers(name)).length === 0);
     await live.close().catch(() => {});
   });
 

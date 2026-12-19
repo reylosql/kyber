@@ -1115,10 +1115,15 @@ kyber_track(PG_FUNCTION_ARGS)
 					 "CREATE OR REPLACE TRIGGER kyber_capture_truncate AFTER TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION kyber.capture();"
 					 "ALTER TABLE %s ENABLE ALWAYS TRIGGER kyber_capture, ENABLE ALWAYS TRIGGER kyber_capture_truncate",
 					 qualified, qualified, qualified);
-	SPI_connect();
-	if (SPI_execute(sql.data, false, 0) < 0)
-		elog(ERROR, "kyber: could not install the triggers on %s", qualified);
-	SPI_finish();
+	{
+		int			nest = kyber_fixed_path_begin();
+
+		SPI_connect();
+		if (SPI_execute(sql.data, false, 0) < 0)
+			elog(ERROR, "kyber: could not install the triggers on %s", qualified);
+		SPI_finish();
+		kyber_fixed_path_end(nest);
+	}
 	PG_RETURN_VOID();
 }
 

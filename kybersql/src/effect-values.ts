@@ -202,6 +202,11 @@ const REFUSED = new Map<number, string>([
   [2249, "record, which Effect reads by its fields' types: select the fields as columns of their own"],
 ]);
 
+/** A value's text that ends before its own syntax does, which no Postgres output function writes: refused, never read past its end. */
+function malformed(kind: string, text: string): TypeError {
+  return new TypeError(`The server sent ${kind === "array" ? "an" : "a"} ${kind} whose text ends before its syntax does: ${JSON.stringify(text.slice(0, 40))}`);
+}
+
 /** The quoted or bare items of an array's or a multirange's text, each with whether it was quoted. */
 function items(text: string, open: string, close: string, kind: string): [string, boolean][] {
   if (text[0] !== open || text[text.length - 1] !== close) throw new TypeError(`Effect reads a one-dimensional ${kind} whose bounds start at 1, and the server sent ${JSON.stringify(text.slice(0, 40))}`);
@@ -215,6 +220,7 @@ function items(text: string, open: string, close: string, kind: string): [string
       i++;
       while (text[i] !== "\"") {
         if (text[i] === "\\") i++;
+        if (i >= end) throw malformed(kind, text);
         item += text[i++];
       }
       out.push([item, true]);
@@ -222,7 +228,10 @@ function items(text: string, open: string, close: string, kind: string): [string
     } else if (text[i] === "[" || text[i] === "(") {
       // A range in a multirange: up to its closing bracket, past any quoted bound.
       let j = i + 1;
-      while (text[j] !== "]" && text[j] !== ")") j = text[j] === "\"" ? pastQuoted(text, j) : j + 1;
+      while (text[j] !== "]" && text[j] !== ")") {
+        if (j >= end) throw malformed(kind, text);
+        j = text[j] === "\"" ? pastQuoted(text, j) : j + 1;
+      }
       out.push([text.slice(i, j + 1), true]);
       i = j + 1;
     } else {
@@ -266,7 +275,10 @@ function asRange(element: Decode): Decode {
   return (text): Range => {
     if (text === "empty") return { lower: null, upper: null, lowerInclusive: false, upperInclusive: false, empty: true };
     let comma = 1;
-    while (text[comma] !== ",") comma = text[comma] === "\"" ? pastQuoted(text, comma) : comma + 1;
+    while (text[comma] !== ",") {
+      if (comma >= text.length) throw malformed("range", text);
+      comma = text[comma] === "\"" ? pastQuoted(text, comma) : comma + 1;
+    }
     const lower = bound(text.slice(1, comma));
     const upper = bound(text.slice(comma + 1, -1));
     return {

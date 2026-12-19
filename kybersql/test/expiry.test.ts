@@ -1,11 +1,11 @@
 // Expiry and connections as rows (extension/src/sweep.c): the column a table's rows expire by, the sweeper that deletes them, proxies that lapse and the connections and rows that end with them. A server of its own: it sweeps every 20 ms, restarts, and makes, copies, renames and drops databases.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { postgres } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { bindir, type OwnServer, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
+import { bindir, faultsTest, type OwnServer, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -362,6 +362,67 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     for (const lapse of ["0.5 seconds", "2 days", "null"]) assert.match(await refusal(admin, `select kyber.open_proxy(${lapse === "null" ? "null" : `'${lapse}'`})`), /a proxy's lapse is from 1 second to 1 day/, lapse);
   });
 
+  test("a proxy's lapse ends its connections at once, whatever holds their rows, and nothing that began before a close renews the proxy or keeps a connection under it", async () => {
+    const proxyOf = async (lapse: string) => ((await admin.query<{ token: string }>("select kyber.open_proxy($1::interval) as token", [lapse])) as [{ token: string }])[0].token;
+    const open = async (proxy: string, db: Pick<Postgres, "query"> = admin) =>
+      ((await db.query<{ id: string; token: string }>("select id::text, token from kyber.open_connection($1)", [proxy])) as [{ id: string; token: string }])[0];
+    const as = (token: string) => client(server.url, { max: 1, connection: { "kyber.connection": token } });
+    const ended = async (token: string) => assert.match(await refusal(as(token), "select kyber.connection_id()"), /kyber.connection names no open connection/);
+
+    // A key with no action keeps a lapsed proxy's rows from the sweeper: what ends its connections is its lapse, not their delete.
+    const early = client(server.url, { max: 1 });
+    await admin.query("create table ex_pinned (c uuid references kyber.connections (id))");
+    const pinned = await proxyOf("1 second");
+    try {
+      const c = await open(pinned);
+      await admin.query("insert into ex_pinned values ($1::uuid)", [c.id]);
+      assert.deepEqual(await as(c.token).query("select kyber.connection_id()::text as id"), [{ id: c.id }]);
+      await early.transaction(async (tx) => {
+        await tx.query("select now(), set_config('kyber.connection', $1, true)", [c.token]);
+        assert.deepEqual(await tx.query("select kyber.connection_id()::text as id"), [{ id: c.id }]);
+        await sleep(1500);
+        assert.deepEqual(await admin.query("select id::text from kyber.connections"), [{ id: c.id }], "its row stays");
+        await ended(c.token);
+        // It has lapsed for a transaction that began before it did too, and a proxy one opens late lapses no sooner for that.
+        assert.deepEqual(await tx.query("select kyber.renew_proxy($1) as renewed", [pinned]), [{ renewed: false }]);
+        await tx.query("savepoint refused");
+        await assert.rejects(tx.query("select * from kyber.open_connection($1)", [pinned]), /the proxy token names no open proxy/);
+        await tx.query("rollback to savepoint refused");
+        await assert.rejects(tx.query("select kyber.connection_id()"), /kyber.connection names no open connection/);
+        await tx.query("rollback to savepoint refused");
+        const [{ token }] = (await tx.query<{ token: string }>("select kyber.open_proxy('1 second') as token")) as [{ token: string }];
+        assert.deepEqual(await tx.query("select kyber.renew_proxy($1) as renewed, kyber.close_proxy($1) as closed", [token]), [{ renewed: true, closed: true }]);
+      });
+    } finally {
+      await admin.query("drop table ex_pinned");
+      await admin.query("select kyber.close_proxy($1)", [pinned]);
+    }
+
+    // A transaction that began before a close neither renews the proxy nor opens a connection under it.
+    const closing = await proxyOf("1 hour");
+    await early.transaction(async (tx) => {
+      await tx.query("select now()");
+      assert.deepEqual(await admin.query("select kyber.close_proxy($1) as closed", [closing]), [{ closed: true }]);
+      assert.deepEqual(await tx.query("select kyber.renew_proxy($1) as renewed", [closing]), [{ renewed: false }]);
+      await tx.query("savepoint refused");
+      await assert.rejects(tx.query("select * from kyber.open_connection($1)", [closing]), /the proxy token names no open proxy/);
+      await tx.query("rollback to savepoint refused");
+    });
+
+    // A connection opened while a close waits for its proxy, which the close's own snapshot does not show, goes with it.
+    const raced = await proxyOf("1 hour");
+    let late = { id: "", token: "" };
+    let closed: Promise<unknown> = Promise.resolve();
+    await early.transaction(async (tx) => {
+      late = await open(raced, tx);
+      closed = admin.query("select kyber.close_proxy($1) as closed", [raced]);
+      await sleep(300);
+    });
+    assert.deepEqual(await closed, [{ closed: true }]);
+    assert.deepEqual(await admin.query("select 1 from kyber.connections where id = $1::uuid", [late.id]), []);
+    await ended(late.token);
+  });
+
   test("kyber.connection_id(): null with no token, the connection's id, an error once it has ended, and a policy that holds a session to its own", async () => {
     await admin.query("create table ex_cursors (connection_id uuid default kyber.connection_id() references kyber.connections (id) on delete cascade, x int)");
     await admin.query("create role ex_writer login");
@@ -517,7 +578,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("no sweeper left for it", 5000, async () => !(await sweepers()).includes("ex_block_renamed"));
   });
 
-  test("a table locked past the lock timeout is passed over until the next sweep; the others are swept", async () => {
+  test("a table another session locks is passed over at each sweep, not waited on, and goes once free; the others are swept meanwhile", async () => {
     await admin.query("create table ex_locked (ends timestamptz)");
     await admin.query("create table ex_free (ends timestamptz)");
     for (const t of ["ex_locked", "ex_free"]) {
@@ -529,20 +590,19 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await holder.transaction(async (tx) => {
       await tx.query("lock table ex_locked in access exclusive mode");
       await sleep(400);
-      await admin.query("insert into ex_free values (now() - interval '1 second')");
-      await until("the free table swept", 5000, async () => (await count(admin, "ex_free")) === 0);
-      await sleep(1200);
+      // Waited on for the lock timeout, as before, the locked table held each sweep up by a second.
+      for (let i = 0; i < 10; i++) {
+        await admin.query("insert into ex_free values (now() - interval '1 second')");
+        await until("the free table swept", 800, async () => (await count(admin, "ex_free")) === 0);
+      }
+      assert.deepEqual(await admin.query("select 1 from pg_locks l join pg_stat_activity a using (pid) where a.backend_type = 'kyber sweeper' and not l.granted"), [], "the sweeper waits for no lock");
     });
     await until("the locked table swept once free", 5000, async () => (await count(admin, "ex_locked")) === 0);
-    assert.match(readFileSync(server.log, "utf8"), /kyber's sweeper could not delete the expired rows of public.ex_locked: canceling statement due to lock timeout/);
+    assert.match(readFileSync(server.log, "utf8"), /kyber's sweeper could not delete the expired rows of public.ex_locked: another session holds or waits for a lock on it/);
     for (const t of ["ex_locked", "ex_free"]) await admin.query(`select kyber.expiry('${t}', null)`);
   });
 
-  test("a row another session holds locked past the lock timeout stays until the next sweep, its own or one its delete cascades to, and the rest go", async () => {
-    // Expiring throughout, so that one sweeper runs the whole test, and its last check sees what the rest left it.
-    await admin.query("create table ex_row_locked_after (ends timestamptz)");
-    await admin.query("create index on ex_row_locked_after (ends)");
-    await admin.query("select kyber.expiry('ex_row_locked_after', 'ends')");
+  test("a row another session holds locked stays until it is free, its own or one its delete cascades to, and the rest go", async () => {
     await admin.query("create table ex_row_locked (id int primary key, ends timestamptz not null)");
     await admin.query("create index on ex_row_locked (ends)");
     await admin.query("select kyber.expiry('ex_row_locked', 'ends')");
@@ -550,7 +610,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     const holder = client(server.url, { max: 1 });
     await holder.transaction(async (tx) => {
       await tx.query("select id from ex_row_locked where id = 3 for update");
-      await until("every row but the locked one", 8000, async () => (await count(admin, "ex_row_locked")) === 1);
+      await until("every row but the locked one", 5000, async () => (await count(admin, "ex_row_locked")) === 1);
       assert.deepEqual(await admin.query("select id from ex_row_locked"), [{ id: 3 }]);
     });
     await until("the locked row once free", 5000, async () => (await count(admin, "ex_row_locked")) === 0);
@@ -569,15 +629,6 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("the kept proxy once free", 5000, async () => (await count(admin, "kyber.proxies")) === 0);
     assert.equal(await count(admin, "ex_row_locked_conn"), 0, "its row went with it");
     await admin.query("drop table ex_row_locked_conn");
-
-    // Giving up on a row at once is for those rows alone: a table locked whole is still waited on for the lock timeout.
-    await holder.transaction(async (tx) => {
-      await tx.query("lock table ex_row_locked_after in access exclusive mode");
-      await until("the sweeper waiting on the table past half a second", 5000, async () =>
-        (await admin.query("select 1 from pg_locks l join pg_stat_activity a using (pid) where a.backend_type = 'kyber sweeper' and not l.granted and clock_timestamp() - l.waitstart > interval '500 ms'")).length > 0,
-      );
-    });
-    await admin.query("select kyber.expiry('ex_row_locked_after', null)");
   });
 
   /** The bytes the sweeper's TopMemoryContext holds itself, from its memory contexts written to the server's log. */
@@ -595,26 +646,32 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     return used;
   };
 
-  test("a table that stays locked costs the sweeper no memory, sweep after sweep", async () => {
-    await admin.query("create table ex_long_locked (ends timestamptz)");
-    await admin.query("create index on ex_long_locked (ends)");
-    await admin.query("select kyber.expiry('ex_long_locked', 'ends')");
+  test("a table that stays locked, and a row that does, cost the sweeper no memory, sweep after sweep", async () => {
+    for (const t of ["ex_long_locked", "ex_long_row"]) {
+      await admin.query(`create table ${t} (ends timestamptz)`);
+      await admin.query(`create index on ${t} (ends)`);
+      await admin.query(`select kyber.expiry('${t}', 'ends')`);
+    }
     // Ended whatever happens: a table left expiring keeps this database's sweeper, which the test of one slot needs free.
     try {
       const holder = client(server.url, { max: 1 });
-      const locked = (ms: number) =>
-        holder.transaction(async (tx) => {
+      const locked = async (ms: number) => {
+        // Due once it is locked.
+        await admin.query("insert into ex_long_row values (now() + interval '300 ms')");
+        await holder.transaction(async (tx) => {
           await tx.query("lock table ex_long_locked in access exclusive mode");
+          await tx.query("select * from ex_long_row for update");
           await sleep(ms);
         });
-      // The first wait's allocations are kept for the next ones.
+      };
+      // The first sweeps' allocations are kept for the next ones.
       await locked(2500);
       const before = await sweeperTopMemory();
-      // Five sweeps or so, each passing the table over after the lock timeout.
-      await locked(5500);
-      assert.equal(await sweeperTopMemory(), before, "the sweeper's TopMemoryContext held more after the table was passed over again and again");
+      // Some hundred sweeps, each passing the table over, and a delete of the row that meets its lock.
+      await locked(5000);
+      assert.equal(await sweeperTopMemory(), before, "the sweeper's TopMemoryContext held more after the table and the row were passed over again and again");
     } finally {
-      await admin.query("select kyber.expiry('ex_long_locked', null)");
+      for (const t of ["ex_long_locked", "ex_long_row"]) await admin.query(`select kyber.expiry('${t}', null)`);
     }
   });
 
@@ -785,6 +842,471 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.deepEqual(await admin.query("select kept from ex_audited"), [{ kept: true }]);
     await admin.query("drop table ex_audited");
     await until("the kept proxy once free", heldWait, async () => (await count(admin, "kyber.proxies")) === 0);
+  });
+
+  // A role that can declare expiry on a table of its own, and one whose rows share the database's one sweeper with it.
+  const roles = async (db: Postgres = admin, dbname = "postgres") => {
+    for (const r of ["ex_attacker", "ex_victim"]) await admin.query(`do $$ begin create role ${r} login; exception when duplicate_object then null; end $$`);
+    await db.query("grant create on schema public to ex_attacker, ex_victim");
+    const as = (role: string) => client(at(dbname).replace("postgres@", `${role}@`), { max: 1 });
+    return { attacker: as("ex_attacker"), victim: as("ex_victim") };
+  };
+  /** A role's table that expires: its BEFORE DELETE trigger sleeps for `seconds` on each row `slow` names, while its switch is on. */
+  const sleepy = async (as: Postgres, table: string, slow = "true", seconds = 20) => {
+    await as.query(`create table ${table} (id int, ends timestamptz)`);
+    await as.query(`create index on ${table} (ends)`);
+    await as.query(`create table ${table}_on (on_ boolean)`);
+    await as.query(`insert into ${table}_on values (true)`);
+    // Its names qualified: the sweeper runs it under pg_catalog's search_path.
+    await as.query(`create function ${table}_sleep() returns trigger language plpgsql as $$ begin if ${slow} and exists (select from public.${table}_on) then perform pg_sleep(${seconds}); end if; return old; end $$`);
+    await as.query(`create trigger ${table}_sleep before delete on ${table} for each row execute function ${table}_sleep()`);
+    await as.query(`select kyber.expiry('${table}', 'ends')`);
+  };
+  /** A role's table that expires, whose trigger never returns and catches every cancel, as plpgsql can by name. */
+  const stubborn = async (as: Postgres, table: string) => {
+    await as.query(`create table ${table} (id int, ends timestamptz)`);
+    await as.query(`create index on ${table} (ends)`);
+    await as.query(`create function ${table}_hold() returns trigger language plpgsql as $$ begin loop begin perform pg_sleep(1000); exception when query_canceled then null; end; end loop; end $$`);
+    await as.query(`create trigger ${table}_hold before delete on ${table} for each row execute function ${table}_hold()`);
+    await as.query(`select kyber.expiry('${table}', 'ends')`);
+  };
+  /** The process of `type` in a database while it runs a role's code that sleeps: its pid, or 0. */
+  const asleep = async (dbname: string, type: "kyber sweeper" | "kyber delete") =>
+    (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = $2 and datname = $1 and wait_event = 'PgSleep'", [dbname, type]))[0]?.pid ?? 0;
+  const sleeping = async (dbname: string, type: "kyber sweeper" | "kyber delete" = "kyber sweeper") => {
+    let pid = 0;
+    await until(`${dbname}'s ${type} in a role's sleep`, 12_000, async () => (pid = await asleep(dbname, type)) !== 0);
+    return pid;
+  };
+  const gone = async (pid: number) => (await admin.query("select 1 from pg_stat_activity where pid = $1", [pid])).length === 0;
+  /** Ends a table's expiry, and the process that deletes a slow row of it, whose lock its DROP would wait for. */
+  const endExpiry = async (as: Postgres, dbname: string, ...tables: string[]) => {
+    for (const t of tables) await as.query(`select kyber.expiry('${t}', null)`);
+    await sleep(100);
+    await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber delete' and datname = $1", [dbname]);
+  };
+  const loggedSince = (since: number, pattern: RegExp) => pattern.test(readFileSync(server.log, "utf8").slice(since));
+  /** Opens a proxy that lapses in a second, with a connection a row of the table references: the proxy's token. */
+  const lapsingWith = async (db: Postgres, table: string) => {
+    const [{ token }] = (await db.query<{ token: string }>("select kyber.open_proxy('1 second') as token")) as [{ token: string }];
+    await db.query(`insert into ${table} select id from kyber.open_connection($1)`, [token]);
+    return token;
+  };
+  const lapsed = async (db: Postgres, token: string) => (await db.query("select 1 from kyber.proxies where token_hash = sha256(convert_to($1, 'UTF8'))", [token])).length === 0;
+
+  test("a role's trigger that sleeps holds up no other table's rows or lapsed proxy past its own turn", async () => {
+    const { attacker, victim } = await roles();
+    await sleepy(attacker, "ex_sleepy");
+    await victim.query("create table ex_victims (id int, ends timestamptz)");
+    await victim.query("create index on ex_victims (ends)");
+    await victim.query("select kyber.expiry('ex_victims', 'ends')");
+    await admin.query("create table ex_victim_presence (c uuid references kyber.connections (id) on delete cascade)");
+    try {
+      await attacker.query("insert into ex_sleepy values (1, now())");
+      await sleeping("postgres");
+      // Each due now, or in a second, behind a delete that would sleep for 20 s.
+      await victim.query("insert into ex_victims values (1, now())");
+      const lapsing = await lapsingWith(admin, "ex_victim_presence");
+      await until("the other role's row", 2500, async () => (await count(admin, "ex_victims")) === 0);
+      await until("the lapsed proxy, and its connection's row", 4000, async () => (await lapsed(admin, lapsing)) && (await count(admin, "ex_victim_presence")) === 0);
+      assert.equal(await count(admin, "ex_sleepy"), 1, "the row that sleeps stays");
+      await until("the slow delete logged", 5000, async () =>
+        /kyber's sweeper could not delete the expired rows of public\.ex_sleepy: a statement on it took longer than the sweeper gives one, 1000 ms at most/.test(readFileSync(server.log, "utf8")));
+    } finally {
+      await endExpiry(attacker, "postgres", "ex_sleepy");
+      await attacker.query("drop table ex_sleepy, ex_sleepy_on");
+      await victim.query("drop table ex_victims");
+      await admin.query("drop table ex_victim_presence");
+    }
+  });
+
+  test("a row whose delete takes seconds goes in a process of its own: its table's other rows go at once, and other owners' slow rows in turn", async () => {
+    const { attacker, victim } = await roles();
+    await sleepy(attacker, "ex_sleepy_one", "old.id = 3", 4);
+    await sleepy(victim, "ex_sleepy_two", "true", 2);
+    try {
+      await attacker.query("insert into ex_sleepy_one select g, now() + interval '200 ms' from generate_series(1, 10) g");
+      await until("every row but the one that sleeps", 5000, async () => (await count(admin, "ex_sleepy_one")) === 1);
+      assert.deepEqual(await admin.query("select id from ex_sleepy_one"), [{ id: 3 }]);
+      await sleeping("postgres", "kyber delete");
+      // Behind the other owner's, in the one process a database has for them.
+      await victim.query("insert into ex_sleepy_two values (1, now())");
+      await attacker.query("insert into ex_sleepy_one values (11, now())");
+      await until("a row that expired meanwhile", 2500, async () => (await rows("ex_sleepy_one", "id = 11")) === 0);
+      assert.equal(await count(admin, "ex_sleepy_one"), 1, "the slow one is still being deleted");
+      await until("the row that takes four seconds", 12_000, async () => (await count(admin, "ex_sleepy_one")) === 0);
+      await until("the other owner's, which takes two", 15_000, async () => (await count(admin, "ex_sleepy_two")) === 0);
+      await until("no process left for either", 3000, async () => (await admin.query("select 1 from pg_stat_activity where backend_type = 'kyber delete'")).length === 0);
+    } finally {
+      await endExpiry(attacker, "postgres", "ex_sleepy_one");
+      await endExpiry(victim, "postgres", "ex_sleepy_two");
+      await attacker.query("drop table ex_sleepy_one, ex_sleepy_one_on");
+      await victim.query("drop table ex_sleepy_two, ex_sleepy_two_on");
+    }
+  });
+
+  test("a backlog of a million rows that expired at one instant goes in seconds, past one that is locked and one that is slow, and another role's rows go meanwhile", { timeout: 120_000 }, async (t) => {
+    const { attacker, victim } = await roles();
+    await attacker.query("create table ex_backlog (id int, ends timestamptz)");
+    await attacker.query("insert into ex_backlog select g, now() from generate_series(1, 1000000) g");
+    await attacker.query("create index on ex_backlog (ends)");
+    await attacker.query("create function ex_backlog_sleep() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return old; end $$");
+    await attacker.query("create trigger ex_backlog_sleep before delete on ex_backlog for each row when (old.id = 500000) execute function ex_backlog_sleep()");
+    await victim.query("create table ex_backlog_other (id int, ends timestamptz)");
+    await victim.query("create index on ex_backlog_other (ends)");
+    await victim.query("select kyber.expiry('ex_backlog_other', 'ends')");
+    const holder = client(server.url, { max: 1 });
+    try {
+      const began = Date.now();
+      await holder.transaction(async (tx) => {
+        await tx.query("select from ex_backlog where id = 1 for update");
+        await attacker.query("select kyber.expiry('ex_backlog', 'ends')");
+        for (let i = 0; i < 3; i++) {
+          await victim.query("insert into ex_backlog_other values (1, now())");
+          await until("the other role's row", 3000, async () => (await count(victim, "ex_backlog_other")) === 0);
+        }
+        // Read and sorted a thousand at a time, as many took a minute; by one delete that had to end within its turn, they never went.
+        await until("every row but the locked one", 40_000, async () => (await count(admin, "ex_backlog")) === 1);
+        t.diagnostic(`the backlog went in ${Date.now() - began} ms`);
+        assert.deepEqual(await admin.query("select id from ex_backlog"), [{ id: 1 }]);
+      });
+      await until("the locked row once free", heldWait, async () => (await count(admin, "ex_backlog")) === 0);
+    } finally {
+      await endExpiry(attacker, "postgres", "ex_backlog");
+      await attacker.query("drop table ex_backlog");
+      await victim.query("drop table ex_backlog_other");
+    }
+  });
+
+  test("a slow row whose delete fails waits ten times as long as it took before the next, so that its transactions are open for little of the time", async () => {
+    const { attacker } = await roles();
+    await attacker.query("create sequence ex_tries");
+    await attacker.query("create table ex_never (id int, ends timestamptz)");
+    await attacker.query("create index on ex_never (ends)");
+    // A sequence keeps its advance through the rollback, so it counts the tries.
+    await attacker.query("create function ex_never() returns trigger language plpgsql as $$ begin perform nextval('public.ex_tries'); perform pg_sleep(1.3); raise exception 'never'; end $$");
+    await attacker.query("create trigger ex_never before delete on ex_never for each row execute function ex_never()");
+    await attacker.query("select kyber.expiry('ex_never', 'ends')");
+    const since = readFileSync(server.log, "utf8").length;
+    const tries = async () => Number((await admin.query<{ n: string }>("select last_value::text as n from ex_tries"))[0]!.n);
+    try {
+      await attacker.query("insert into ex_never values (1, now())");
+      await until("its process's failure logged", 10_000, async () => loggedSince(since, /kyber could not delete an expired row of public\.ex_never: never/));
+      const after = await tries();
+      await sleep(8000);
+      assert.equal(await tries(), after, "none within 13 s of one that took 1.3 s");
+      assert.equal(await count(admin, "ex_never"), 1);
+    } finally {
+      await endExpiry(attacker, "postgres", "ex_never");
+      await attacker.query("drop table ex_never");
+      await attacker.query("drop sequence ex_tries");
+    }
+  });
+
+  test("a lapsed proxy whose cascade takes seconds goes whole, as a crashed app server's would, and other tables' rows go meanwhile; a SIGTERM ends the sweeper, or the process, in one that catches every cancel", async () => {
+    const db = await database("ex_crashed");
+    /** A lapsed proxy whose cascade takes no notice of a cancel: the pid of the sweeper in it. */
+    const deafened = async () => {
+      await db.query("create table ex_deaf (c uuid references kyber.connections (id) on delete cascade)");
+      await db.query("create function ex_deaf() returns trigger language plpgsql as $$ begin loop begin perform pg_sleep(1000); exception when query_canceled then null; end; end loop; end $$");
+      await db.query("create trigger ex_deaf before delete on ex_deaf for each row execute function ex_deaf()");
+      const [{ token }] = (await db.query<{ token: string }>("select kyber.open_proxy('1 second') as token")) as [{ token: string }];
+      await db.query("insert into ex_deaf select id from kyber.open_connection($1)", [token]);
+      return await sleeping("ex_crashed");
+    };
+    try {
+      await db.query("create table ex_crowd (c uuid references kyber.connections (id) on delete cascade)");
+      await db.query("create function ex_crowd() returns trigger language plpgsql as $$ begin perform pg_sleep(0.1); return old; end $$");
+      await db.query("create trigger ex_crowd before delete on ex_crowd for each row execute function ex_crowd()");
+      await db.query("create table ex_after (id int, ends timestamptz)");
+      await db.query("create index on ex_after (ends)");
+      await db.query("select kyber.expiry('ex_after', 'ends')");
+      const [{ token }] = (await db.query<{ token: string }>("select kyber.open_proxy('2 seconds') as token")) as [{ token: string }];
+      await db.query("insert into ex_crowd select (kyber.open_connection($1)).id from generate_series(1, 30)", [token]);
+      // 3 s of cascade, past the second the sweeper gives any delete: a process of its own makes it, in one commit, so no reader sees part of it gone.
+      const seen = new Set<number>();
+      let meanwhile = 0;
+      await until("the lapsed proxy's rows", 20_000, async () => {
+        const n = await count(db, "ex_crowd");
+        seen.add(n);
+        if (n > 0 && (await asleep("ex_crashed", "kyber delete")) !== 0 && meanwhile === 0) {
+          await db.query("insert into ex_after values (1, now())");
+          await until("another table's row while it goes", 1500, async () => (await count(db, "ex_after")) === 0);
+          meanwhile = await count(db, "ex_crowd");
+        }
+        return n === 0;
+      });
+      assert.equal(meanwhile, 30, "the other table's row went while the proxy's were being deleted");
+      assert.deepEqual([...seen].sort((a, b) => a - b), [0, 30], "the proxy goes whole");
+      assert.equal(await count(db, "kyber.proxies"), 0);
+      assert.equal(await count(db, "kyber.connections"), 0);
+
+      const deaf = await deafened();
+      await admin.query("select pg_terminate_backend($1)", [deaf]);
+      await until("the sweeper's end", 3000, async () => await gone(deaf));
+      const alone = await sleeping("ex_crashed", "kyber delete");
+      await admin.query("select pg_terminate_backend($1)", [alone]);
+      await until("the process's end", 3000, async () => await gone(alone));
+    } finally {
+      await db.end();
+      await admin.query("drop database ex_crashed with (force)");
+    }
+  });
+
+  test("a trigger that catches the sweeper's cancel cannot go on: its row waits, the sweeper lives, and every other row and lapsed proxy goes", async () => {
+    const db = await database("ex_wedge");
+    const { attacker } = await roles(db, "ex_wedge");
+    try {
+      await stubborn(attacker, "ex_stubborn");
+      // One block inside another, each catching the cancel.
+      await attacker.query("create table ex_nested (id int, ends timestamptz)");
+      await attacker.query("create index on ex_nested (ends)");
+      await attacker.query(`create function ex_nested_hold() returns trigger language plpgsql as $$ begin
+        loop begin begin perform pg_sleep(1000); exception when query_canceled then perform pg_sleep(1000); end; exception when query_canceled then null; end; end loop; end $$`);
+      await attacker.query("create trigger ex_nested_hold before delete on ex_nested for each row execute function ex_nested_hold()");
+      await attacker.query("select kyber.expiry('ex_nested', 'ends')");
+      await db.query("create table ex_others (id int, ends timestamptz)");
+      await db.query("create index on ex_others (ends)");
+      await db.query("select kyber.expiry('ex_others', 'ends')");
+      await db.query("create table ex_presence (c uuid references kyber.connections (id) on delete cascade)");
+      await until("its sweeper", 5000, async () => (await sweeper(db)).sweeper !== null);
+      const { sweeper: pid } = await sweeper(db);
+      await attacker.query("insert into ex_stubborn values (1, now())");
+      await attacker.query("insert into ex_nested values (1, now())");
+      await db.query("insert into ex_others values (1, now())");
+      const lapsing = await lapsingWith(db, "ex_presence");
+      await until("every other row, the lapsed proxy and its connection's row", 5000, async () =>
+        (await count(db, "ex_others")) + (await count(db, "ex_presence")) === 0 && (await lapsed(db, lapsing)));
+      await sleeping("ex_wedge", "kyber delete");
+      for (let i = 2; i < 5; i++) {
+        await db.query("insert into ex_others values ($1, now())", [i]);
+        await until("a row expired since", 2500, async () => (await count(db, "ex_others")) === 0);
+      }
+      assert.deepEqual([await count(db, "ex_stubborn"), await count(db, "ex_nested")], [1, 1]);
+      assert.equal((await sweeper(db)).sweeper, pid, "one sweeper ran all along");
+    } finally {
+      await admin.query("drop database ex_wedge with (force)");
+    }
+  });
+
+  test("code the sweeper runs cannot set what ends a session: its row stays, with Postgres's error, and the sweeper lives", async () => {
+    const db = await database("ex_enders");
+    const { attacker } = await roles(db, "ex_enders");
+    const since = readFileSync(server.log, "utf8").length;
+    const settings = ["exit_on_error", ...(Number((await admin.query<{ v: string }>("show server_version_num"))[0]!.v) >= 170000 ? ["transaction_timeout"] : [])];
+    try {
+      for (const [i, setting] of settings.entries()) {
+        await attacker.query(`create table ex_ender_${i} (id int, ends timestamptz)`);
+        await attacker.query(`create index on ex_ender_${i} (ends)`);
+        const value = setting === "exit_on_error" ? "on" : "1ms";
+        await attacker.query(`create function ex_ends_${i}() returns trigger language plpgsql as $$ begin perform set_config('${setting}', '${value}', true); perform pg_sleep(0.05); raise exception 'gone'; end $$`);
+        await attacker.query(`create trigger ex_ends before delete on ex_ender_${i} for each row execute function ex_ends_${i}()`);
+        await attacker.query(`select kyber.expiry('ex_ender_${i}', 'ends')`);
+      }
+      await db.query("create table ex_others (id int, ends timestamptz)");
+      await db.query("create index on ex_others (ends)");
+      await db.query("select kyber.expiry('ex_others', 'ends')");
+      await until("its sweeper", 5000, async () => (await sweeper(db)).sweeper !== null);
+      const { sweeper: pid } = await sweeper(db);
+      for (const i of settings.keys()) await attacker.query(`insert into ex_ender_${i} values (1, now())`);
+      for (const [i, setting] of settings.entries())
+        await until(`${setting} refused`, 5000, async () => loggedSince(since, new RegExp(`expired rows of public\\.ex_ender_${i}: parameter "${setting}" cannot be changed`)));
+      await db.query("insert into ex_others values (1, now())");
+      await until("another role's row", 2500, async () => (await count(db, "ex_others")) === 0);
+      assert.equal((await sweeper(db)).sweeper, pid, "one sweeper ran all along");
+      for (const i of settings.keys()) assert.equal(await count(db, `ex_ender_${i}`), 1);
+    } finally {
+      await admin.query("drop database ex_enders with (force)");
+    }
+  });
+
+  test("a role's forty tables, each with a slow delete, hold up another role's rows and coalesced writes no longer than one would", { timeout: 120_000 }, async () => {
+    const db = await database("ex_many");
+    const { attacker, victim } = await roles(db, "ex_many");
+    try {
+      // Each within the second the sweeper gives one, and an error that passes: before, each sweep spent 0.9 s on every one of them.
+      await attacker.query("create function ex_holds() returns trigger language plpgsql as $$ begin perform pg_sleep(0.9); raise exception 'later' using errcode = '40001'; end $$");
+      for (let i = 0; i < 40; i++) {
+        await attacker.query(`create table ex_slow_${i} (id int, ends timestamptz)`);
+        await attacker.query(`create index on ex_slow_${i} (ends)`);
+        await attacker.query(`create trigger ex_holds before delete on ex_slow_${i} for each row execute function ex_holds()`);
+        await attacker.query(`select kyber.expiry('ex_slow_${i}', 'ends')`);
+      }
+      await victim.query("create table ex_prompt (id int, ends timestamptz)");
+      await victim.query("create index on ex_prompt (ends)");
+      await victim.query("select kyber.expiry('ex_prompt', 'ends')");
+      await victim.query("create table ex_coalesced (id int primary key)");
+      await victim.query("select kyber.loss_window('ex_coalesced', '100 ms', coalesced => true)");
+      await until("its sweeper", 5000, async () => (await sweeper(db)).sweeper !== null);
+      for (let i = 0; i < 40; i++) await attacker.query(`insert into ex_slow_${i} values (1, now())`);
+      await sleep(1000);
+      for (let i = 1; i <= 5; i++) {
+        await victim.query("insert into ex_prompt values ($1, now())", [i]);
+        await victim.query("insert into ex_coalesced values ($1)", [i]);
+        await until("the other role's expired row, and its coalesced write", 2500, async () => (await count(db, "ex_prompt")) === 0 && (await count(db, "ex_coalesced")) === i);
+      }
+      for (let i = 0; i < 40; i++) assert.equal(await count(db, `ex_slow_${i}`), 1);
+    } finally {
+      await admin.query("drop database ex_many with (force)");
+    }
+  });
+
+  test("pg_terminate_backend, and DROP DATABASE with and without FORCE, end a sweeper whose trigger catches every cancel, and the process that deletes its row", async () => {
+    for (const [name, force, type] of [
+      ["ex_wedge_terminated", "", "kyber sweeper"],
+      ["ex_wedge_dropped", "", "kyber sweeper"],
+      ["ex_wedge_forced", " with (force)", "kyber sweeper"],
+      ["ex_wedge_alone", "", "kyber delete"],
+      ["ex_wedge_alone_forced", " with (force)", "kyber delete"],
+    ] as const) {
+      const db = await database(name);
+      const { attacker } = await roles(db, name);
+      await stubborn(attacker, "ex_stubborn");
+      await attacker.query("insert into ex_stubborn values (1, now())");
+      const pid = await sleeping(name, type);
+      await attacker.end();
+      await db.end();
+      if (name === "ex_wedge_terminated") {
+        await admin.query("select pg_terminate_backend($1)", [pid]);
+        await until("the sweeper's end", 3000, async () => await gone(pid));
+        await admin.query(`drop database ${name} with (force)`);
+      } else await admin.query(`drop database ${name}${force}`);
+      assert.deepEqual(await admin.query("select 1 from pg_database where datname = $1", [name]), [], name);
+    }
+  });
+
+  test("a fast shutdown ends a sweeper whose trigger catches every cancel, and after the restart that row waits and every other goes", async () => {
+    const db = await database("ex_wedge_restart");
+    const { attacker } = await roles(db, "ex_wedge_restart");
+    await stubborn(attacker, "ex_stubborn_restart");
+    await db.query("create table ex_others (id int, ends timestamptz)");
+    await db.query("create index on ex_others (ends)");
+    await db.query("select kyber.expiry('ex_others', 'ends')");
+    await attacker.query("insert into ex_stubborn_restart values (1, now())");
+    await sleeping("ex_wedge_restart");
+    await attacker.end();
+    await db.end();
+    // pg_ctl's fast shutdown waits for the sweeper, which before ended only at an immediate one.
+    const started = Date.now();
+    server.restart(quick);
+    assert.ok(Date.now() - started < 15_000, `the restart took ${Date.now() - started} ms`);
+    admin = client(server.url, { max: 2 });
+    const again = client(at("ex_wedge_restart"), { max: 1 });
+    try {
+      // Its row is still due: the sweeper started after the restart meets it again.
+      await again.query("insert into ex_others values (1, now())");
+      await until("the other table's row, with no operator's step", 5000, async () => (await count(again, "ex_others")) === 0);
+      await sleeping("ex_wedge_restart", "kyber delete");
+      await again.query("insert into ex_others values (2, now())");
+      await until("a row expired since", 2500, async () => (await count(again, "ex_others")) === 0);
+      assert.equal(await count(again, "ex_stubborn_restart"), 1);
+    } finally {
+      await again.end();
+      await admin.query("drop database ex_wedge_restart with (force)");
+    }
+  });
+
+  faultsTest("where code ends the sweeper all the same, none of its owner's runs for a minute, and every other role's goes on", { timeout: 120_000 }, async () => {
+    server.restart({ ...quick, "kyber.end_faults": "on" });
+    admin = client(server.url, { max: 2 });
+    const db = await database("ex_ended");
+    const { attacker, victim } = await roles(db, "ex_ended");
+    const since = readFileSync(server.log, "utf8").length;
+    const ends = () => readFileSync(server.log, "utf8").slice(since).split("kyber's sweeper ended in code it ran for public.ex_fatal").length - 1;
+    try {
+      await stubborn(attacker, "ex_fatal");
+      for (const [as, t] of [[attacker, "ex_same_owner"], [victim, "ex_other_owner"]] as const) {
+        await as.query(`create table ${t} (id int, ends timestamptz)`);
+        await as.query(`create index on ${t} (ends)`);
+        await as.query(`select kyber.expiry('${t}', 'ends')`);
+      }
+      await attacker.query("insert into ex_fatal values (1, now())");
+      await until("the sweeper's end logged", 10_000, async () => ends() === 1);
+      assert.ok(loggedSince(since, /No code of the role that owns that table runs in the sweeper for 60 s: its expired rows stay, and its coalesced writes wait\. Every other role's go on\./));
+      await attacker.query("insert into ex_same_owner values (1, now())");
+      for (let i = 1; i <= 4; i++) {
+        await victim.query("insert into ex_other_owner values ($1, now())", [i]);
+        await until("the other owner's row", 4000, async () => (await count(db, "ex_other_owner")) === 0);
+        await sleep(1000);
+      }
+      assert.equal(ends(), 1, "the owner's code ended one sweeper, and no other since");
+      assert.equal(await count(db, "ex_same_owner"), 1);
+    } finally {
+      await attacker.end();
+      await victim.end();
+      await db.end();
+      server.restart(quick);
+      admin = client(server.url, { max: 2 });
+      await admin.query("drop database ex_ended with (force)");
+    }
+  });
+
+  /** The CPU time a process of this machine's server has spent, in ms: Linux's /proc/<pid>/schedstat, ps elsewhere. */
+  const cpuMs = (pid: number) => {
+    const stat = `/proc/${pid}/schedstat`;
+    if (existsSync(stat)) return Number(readFileSync(stat, "utf8").split(" ")[0]) / 1e6;
+    const [s, m, h] = execFileSync("ps", ["-o", "time=", "-p", String(pid)]).toString().trim().split(":").reverse().map(Number);
+    return (s! + m! * 60 + (h ?? 0) * 3600) * 1000;
+  };
+
+  test("20,000 rows that refuse, past what the sweeper holds, cost it under 5% of a core more once their table's wait reaches a minute: other rows, the table's newer ones and a lapsed proxy's go meanwhile, and the held ones within a minute once free", { timeout: 300_000 }, async (t) => {
+    // Before, as many held rows kept the sweeper busy for 29 s of every 30.
+    await admin.query("create table ex_flood (id int primary key, ends timestamptz not null)");
+    await admin.query("create index on ex_flood (ends)");
+    await admin.query("create table ex_flood_holder (held int references ex_flood (id) deferrable initially deferred)");
+    await admin.query("create index on ex_flood_holder (held)");
+    await admin.query("insert into ex_flood select g, now() + interval '1 hour' from generate_series(1, 20000) g");
+    await admin.query("insert into ex_flood_holder select g from generate_series(1, 20000) g");
+    await admin.query("create table ex_flood_others (id int, ends timestamptz)");
+    await admin.query("create index on ex_flood_others (ends)");
+    for (const table of ["ex_flood", "ex_flood_others"]) await admin.query(`select kyber.expiry('${table}', 'ends')`);
+    await admin.query("create table ex_flood_presence (c uuid references kyber.connections (id) on delete cascade)");
+    const since = readFileSync(server.log, "utf8").length;
+    /** The sweeper's, once it runs: kyber.expiry's commit asks for it. */
+    const sweeperPid = async () => {
+      let pid: number | undefined;
+      await until("the sweeper", 5000, async () => (pid = (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'kyber sweeper' and datname = 'postgres'"))[0]?.pid) !== undefined);
+      return pid!;
+    };
+    /** The share of a core a process has taken since a moment: its CPU time then, and when that was. */
+    const shareSince = (p: number, then: number, from: number) => (cpuMs(p) - then) / (Date.now() - from);
+    try {
+      // What sweeping every 20 ms costs on this machine, with nothing refused: 1 to 2% of a core on a small cloud machine.
+      const quiet = await sweeperPid();
+      const [quietCpu, quietFrom] = [cpuMs(quiet), Date.now()];
+      await sleep(10_000);
+      const idle = shareSince(quiet, quietCpu, quietFrom);
+      await admin.query("update ex_flood set ends = now() - interval '1 second'");
+      await until("the refusal logged", 10_000, async () => /expired rows of public\.ex_flood: [^\n]*violates foreign key constraint/.test(readFileSync(server.log, "utf8").slice(since)));
+      // The table's wait, a second at first, doubles at each turn that still meets more than the sweeper holds: a minute after about 63 s.
+      await sleep(70_000);
+      const pid = await sweeperPid();
+      const cpu = cpuMs(pid);
+      const started = Date.now();
+
+      await admin.query("insert into ex_flood_others values (1, now())");
+      await until("another table's row", 3000, async () => (await count(admin, "ex_flood_others")) === 0);
+      await lapsingWith(admin, "ex_flood_presence");
+      await until("a lapsed proxy's connection's row", 4000, async () => (await count(admin, "ex_flood_presence")) === 0);
+      await admin.query("insert into ex_flood values (30001, now())");
+      await until("the table's own row that expired since", 3000, async () => (await rows("ex_flood", "id = 30001")) === 0);
+
+      // A full turn of the table's, 0.4 s, and then of a late owner's, a second, each minute.
+      await sleep(started + 60_000 - Date.now());
+      const share = shareSince(pid, cpu, started);
+      t.diagnostic(`the sweeper's share of a core: ${(100 * share).toFixed(1)}%, and ${(100 * idle).toFixed(1)}% with nothing refused`);
+      assert.ok(share - idle < 0.05, `the sweeper took ${(100 * share).toFixed(1)}% of a core, and ${(100 * idle).toFixed(1)}% with nothing refused`);
+      assert.equal(await count(admin, "ex_flood"), 20000, "every held row stays");
+
+      // The table's wait, a minute at most, then the 10,000 rows it held, 1,000 a turn.
+      const freed = Date.now();
+      await admin.query("delete from ex_flood_holder");
+      await until("the held rows once free", heldWait + 15_000, async () => (await count(admin, "ex_flood")) === 0);
+      t.diagnostic(`the held rows went ${Date.now() - freed} ms after they were freed`);
+    } finally {
+      for (const table of ["ex_flood", "ex_flood_others"]) await admin.query(`select kyber.expiry('${table}', null)`);
+      await admin.query("drop table ex_flood_holder, ex_flood, ex_flood_others, ex_flood_presence");
+    }
   });
 
   test("a deadlock between the sweeper and a client's statement ends the sweeper's delete, not the statement", async () => {

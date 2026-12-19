@@ -3,14 +3,14 @@ use crate::feed::{ChangeFeedHandle, FeedMode};
 use crate::pgwire::{
     handle_pg_client, PG_CANCEL_REQUEST_BYTES, PG_PROTOCOL_V3_BYTES, PG_SSL_REQUEST_BYTES,
 };
-use crate::pool::ExecutorPool;
+use crate::pool::{ExecutorPool, Refusals};
 use crate::protocol::{
-    parse_client_frame, read_raw_frame, write_raw_frame, ClientFrame, ErrorReply, ServerFrame,
-    SubscribeReq, SyncedReply, WelcomeReply, MSG_ERROR,
+    parse_client_frame, read_raw_frame, read_raw_frame_max, write_raw_frame, ClientFrame, ErrorReply, ProtocolError,
+    ServerFrame, SubscribeReq, SyncedReply, WelcomeReply, MSG_ERROR,
 };
 use crate::state::{CoordinatorState, InitStatus, QueryKey, SubscribePlan, SubscribeSnapshot};
 use bytes::BytesMut;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,7 +31,16 @@ pub async fn serve(
     feed: ChangeFeedHandle,
 ) -> std::io::Result<()> {
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        // A failed accept is the connection's, or a passing shortage (EMFILE once clients hold every descriptor):
+        // the proxy goes on serving the clients it has, rather than ending for all of them.
+        let stream = match listener.accept().await {
+            Ok((stream, _peer)) => stream,
+            Err(e) => {
+                eprintln!("[kyber-proxy] accept failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let _ = stream.set_nodelay(true);
         let auth = Arc::clone(&auth);
         let state = Arc::clone(&state);
@@ -40,6 +49,29 @@ pub async fn serve(
         tokio::spawn(async move {
             accept_and_dispatch(stream, auth, state, pool, feed).await;
         });
+    }
+}
+
+/// How long a connection has to sign in, as Postgres's own authentication_timeout defaults to: one that has not is
+/// closed, so that connections that never sign in cannot hold the proxy's sockets and descriptors.
+const SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The most a client may send before it has signed in: a HELLO, a startup message or a password.
+pub(crate) const MAX_SIGN_IN_FRAME: usize = 64 * 1024;
+
+/// When a connection's time to sign in is up: taken once, as it is accepted, and every step of its sign-in ends by it,
+/// so that a client gains no time by taking the steps slowly.
+#[derive(Clone, Copy)]
+pub(crate) struct SignInBy(tokio::time::Instant);
+
+impl SignInBy {
+    fn accepted_now() -> Self {
+        Self(tokio::time::Instant::now() + SIGN_IN_TIMEOUT)
+    }
+
+    /// `step`, or None once the time to sign in is up.
+    pub(crate) async fn within<T>(self, step: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::time::timeout_at(self.0, step).await.ok()
     }
 }
 
@@ -53,8 +85,9 @@ async fn accept_and_dispatch(
     // Read the first 4 bytes (length header in both PG v3 and Kyber binary push).
     // Note: binary MSG_STATS is only 5 bytes total (len=1 + opcode 0x04), so we MUST
     // check `first_len < 8` before reading bytes 4..8 to never stall a 5-byte frame!
+    let by = SignInBy::accepted_now();
     let mut len_be = [0u8; 4];
-    if stream.read_exact(&mut len_be).await.is_err() {
+    if !matches!(by.within(stream.read_exact(&mut len_be)).await, Some(Ok(_))) {
         return;
     }
     let first_len = u32::from_be_bytes(len_be);
@@ -62,12 +95,12 @@ async fn accept_and_dispatch(
     if first_len < 8 {
         let mut initial = BytesMut::with_capacity(4096);
         initial.extend_from_slice(&len_be);
-        handle_binary_client(stream, initial, auth, state, pool, feed).await;
+        handle_binary_client(stream, initial, by, auth, state, pool, feed).await;
         return;
     }
 
     let mut proto_be = [0u8; 4];
-    if stream.read_exact(&mut proto_be).await.is_err() {
+    if !matches!(by.within(stream.read_exact(&mut proto_be)).await, Some(Ok(_))) {
         return;
     }
 
@@ -77,18 +110,18 @@ async fn accept_and_dispatch(
             return;
         }
         let mut next_hdr = [0u8; 8];
-        if stream.read_exact(&mut next_hdr).await.is_err() {
+        if !matches!(by.within(stream.read_exact(&mut next_hdr)).await, Some(Ok(_))) {
             return;
         }
         let next_len = u32::from_be_bytes([next_hdr[0], next_hdr[1], next_hdr[2], next_hdr[3]]);
         if next_hdr[4..8] == PG_PROTOCOL_V3_BYTES {
-            handle_pg_client(stream, next_len, auth, state, pool).await;
+            handle_pg_client(stream, next_len, by, auth, state, pool).await;
         }
         return;
     }
 
     if proto_be == PG_PROTOCOL_V3_BYTES {
-        handle_pg_client(stream, first_len, auth, state, pool).await;
+        handle_pg_client(stream, first_len, by, auth, state, pool).await;
         return;
     }
 
@@ -101,30 +134,57 @@ async fn accept_and_dispatch(
     let mut initial = BytesMut::with_capacity(4096);
     initial.extend_from_slice(&len_be);
     initial.extend_from_slice(&proto_be);
-    handle_binary_client(stream, initial, auth, state, pool, feed).await;
+    handle_binary_client(stream, initial, by, auth, state, pool, feed).await;
 }
 
-struct ClientContext {
+pub(crate) struct ClientContext {
     tx: mpsc::Sender<ServerFrame>,
     subs: Mutex<HashSet<u64>>,
     closed: AtomicBool,
     disconnected: Notify,
     /// The Postgres user the client signed in as.
     user: String,
+    /// Whose rights a subscription's check reads (`check_rights`). A binary client's are its login's, which names the
+    /// role each watch runs as and must be able to SET ROLE to it, as a session of the login calling kyber.subscribe
+    /// would. A Postgres-wire client's are its session's role's, which the session got to as Postgres allowed and
+    /// watches as itself.
+    rights_of_role: bool,
+    /// Why the proxy ended the session, for its last word to the client.
+    ended: Mutex<Option<String>>,
 }
 
 impl ClientContext {
     fn new(tx: mpsc::Sender<ServerFrame>, user: String) -> Arc<Self> {
+        Self::with_rights(tx, user, false)
+    }
+
+    pub(crate) fn with_rights(tx: mpsc::Sender<ServerFrame>, user: String, rights_of_role: bool) -> Arc<Self> {
         Arc::new(Self {
             tx,
             subs: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
             disconnected: Notify::new(),
             user,
+            rights_of_role,
+            ended: Mutex::new(None),
         })
     }
 
-    fn register_sub(&self, sub_id: u64) -> bool {
+    /// Who the check reads a subscription's rights as, for one that runs as `role`.
+    fn caller<'a>(&'a self, role: &'a str) -> &'a str {
+        if self.rights_of_role {
+            role
+        } else {
+            &self.user
+        }
+    }
+
+    /// Why the proxy ended the session, once it has.
+    pub(crate) fn ended(&self) -> Option<String> {
+        self.ended.lock().unwrap().clone()
+    }
+
+    pub(crate) fn register_sub(&self, sub_id: u64) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
@@ -140,7 +200,7 @@ impl ClientContext {
         self.subs.lock().unwrap().remove(&sub_id)
     }
 
-    async fn disconnected(&self) {
+    pub(crate) async fn disconnected(&self) {
         // Subscribe before checking the flag so a disconnect cannot slip
         // between the check and the wait.
         let wake = self.disconnected.notified();
@@ -154,6 +214,46 @@ impl ClientContext {
         self.disconnected.notify_waiters();
         let mut g = self.subs.lock().unwrap();
         g.drain().collect()
+    }
+}
+
+/// A signed-in client's hold on the proxy: counted among its clients, and among those whose rights it checks
+/// (`check_rights`), with its subscriptions, until its session ends, however it ends. Dropped as a session's task
+/// ends, or unwinds from a panic, it releases them: a session that died holding a subscription would leave its query
+/// rerunning, and its watch locks held, for nobody.
+pub(crate) struct ClientHold {
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+    /// The client's subscriptions, which its context holds; weakly, since the context's sender keeps its writer open.
+    ctx: std::sync::Weak<ClientContext>,
+}
+
+impl ClientHold {
+    pub(crate) fn new(state: &Arc<CoordinatorState>, pool: &ExecutorPool, ctx: &Arc<ClientContext>) -> Self {
+        state.stats.clients.fetch_add(1, Ordering::Relaxed);
+        state.signed_in.lock().unwrap().push(Arc::downgrade(ctx));
+        Self {
+            state: Arc::clone(state),
+            pool: pool.clone(),
+            ctx: Arc::downgrade(ctx),
+        }
+    }
+
+    /// Releases every subscription held: once, however often it is called.
+    pub(crate) fn release(&mut self) {
+        let ids: Vec<u64> = self.ctx.upgrade().map(|ctx| ctx.close_and_drain()).unwrap_or_default();
+        for sub_id in ids {
+            if let Some(qid) = self.state.unsubscribe(sub_id) {
+                self.pool.unregister(qid);
+            }
+        }
+    }
+}
+
+impl Drop for ClientHold {
+    fn drop(&mut self) {
+        self.release();
+        self.state.stats.clients.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -172,6 +272,7 @@ async fn refuse_binary<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, message
 async fn handle_binary_client(
     stream: TcpStream,
     mut read_buf: BytesMut,
+    by: SignInBy,
     auth: Arc<Auth>,
     state: Arc<CoordinatorState>,
     pool: ExecutorPool,
@@ -181,10 +282,17 @@ async fn handle_binary_client(
 
     // The sign-in, before anything else is read or answered: Postgres checks the password, on a connection
     // as the client that is closed once it has.
-    let user = match read_raw_frame(&mut reader, &mut read_buf).await {
+    let first = by.within(read_raw_frame_max(&mut reader, &mut read_buf, MAX_SIGN_IN_FRAME)).await;
+    let Some(first) = first else {
+        refuse_binary(&mut writer, "kyber-proxy closes a connection that has not signed in within 60 seconds").await;
+        return;
+    };
+    let user = match first {
         Ok(Some((msg_type, payload))) => match parse_client_frame(msg_type, &payload) {
             Ok(ClientFrame::Hello(hello)) => {
-                match auth.sign_in(&hello.user, hello.password.as_deref()).await {
+                match by.within(auth.sign_in(&hello.user, hello.password.as_deref())).await.unwrap_or_else(|| {
+                    Err(SignInError::Refused { code: "57014".to_string(), message: "Postgres did not sign the client in within 60 seconds".to_string() })
+                }) {
                     Ok(client) => {
                         drop(client);
                         hello.user
@@ -209,6 +317,10 @@ async fn handle_binary_client(
                 return;
             }
         },
+        Err(e @ ProtocolError::FrameTooLarge(_)) => {
+            refuse_binary(&mut writer, &format!("before it signs in, {e}")).await;
+            return;
+        }
         _ => return,
     };
 
@@ -225,11 +337,10 @@ async fn binary_session(
     pool: ExecutorPool,
     feed: ChangeFeedHandle,
 ) {
-    state.stats.clients.fetch_add(1, Ordering::Relaxed);
-
     let (out_tx, mut out_rx) = mpsc::channel::<ServerFrame>(CLIENT_OUTBOUND_CAPACITY);
     let _ = out_tx.try_send(ServerFrame::Welcome(WelcomeReply { user: user.clone() }));
     let ctx = ClientContext::new(out_tx.clone(), user);
+    let mut hold = ClientHold::new(&state, &pool, &ctx);
 
     // Dedicated writer task coalescing queued frames into a single BytesMut buffer per flush.
     let writer_handle = tokio::spawn(async move {
@@ -252,7 +363,13 @@ async fn binary_session(
     });
 
     loop {
-        match read_raw_frame(&mut reader, &mut read_buf).await {
+        // A client the rights check ended (`check_rights`) has been told why, and its connection closes.
+        let read = tokio::select! {
+            biased;
+            _ = ctx.disconnected() => break,
+            read = read_raw_frame(&mut reader, &mut read_buf) => read,
+        };
+        match read {
             Ok(Some((msg_type, payload))) => match parse_client_frame(msg_type, &payload) {
                 Ok(frame) => {
                     dispatch_client_frame(frame, &ctx, &state, &pool, &feed);
@@ -271,17 +388,12 @@ async fn binary_session(
     }
 
     // Clean up every subscription owned by this client.
-    let owned_subs = ctx.close_and_drain();
-    for sub_id in owned_subs {
-        if let Some(qid) = state.unsubscribe(sub_id) {
-            pool.unregister(qid);
-        }
-    }
+    hold.release();
 
     drop(out_tx);
     drop(ctx);
     let _ = writer_handle.await;
-    state.stats.clients.fetch_sub(1, Ordering::Relaxed);
+    drop(hold);
 }
 
 fn dispatch_client_frame(
@@ -429,33 +541,39 @@ async fn handle_subscribe(
     state: Arc<CoordinatorState>,
     pool: ExecutorPool,
 ) {
-    // A watch runs as the user that signed in, or as a role that user could SET ROLE to.
-    let as_role = match req.as_role.filter(|r| !r.is_empty()) {
-        None => ctx.user.clone(),
-        Some(role) if role == ctx.user => role,
-        Some(role) => {
-            let refusal = match pool.can_set_role(ctx.user.clone(), role.clone()).await {
-                Ok(true) => None,
-                Ok(false) => Some(format!(
-                    "permission denied to watch as role \"{role}\": \"{}\" cannot SET ROLE to it",
-                    ctx.user
-                )),
-                Err(message) => Some(message),
-            };
-            if let Some(message) = refusal {
-                let _ = ctx
-                    .tx
-                    .send(ServerFrame::Error(ErrorReply {
-                        req_id: Some(req.req_id),
-                        sub_id: None,
-                        message,
-                    }))
-                    .await;
-                return;
-            }
-            role
-        }
+    // A watch runs as the user that signed in, or as a role that user could SET ROLE to, and only for a user that
+    // may start live queries at all: what kyber.subscribe holds a session of that user to.
+    let as_role = req
+        .as_role
+        .clone()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| ctx.user.clone());
+    let refusal = match pool.may_watch(ctx.user.clone(), ctx.caller(&as_role).to_string(), as_role.clone()).await {
+        Ok(refusal) => refusal,
+        Err(message) => Some(message),
     };
+    if let Some(message) = refusal {
+        let _ = ctx
+            .tx
+            .send(ServerFrame::Error(ErrorReply {
+                req_id: Some(req.req_id),
+                sub_id: None,
+                message,
+            }))
+            .await;
+        return;
+    }
+    subscribe_as(req, as_role, ctx, state, pool).await;
+}
+
+/// A subscription the client may make, as `as_role`.
+async fn subscribe_as(
+    req: SubscribeReq,
+    as_role: String,
+    ctx: Arc<ClientContext>,
+    state: Arc<CoordinatorState>,
+    pool: ExecutorPool,
+) {
     let key = QueryKey {
         sql: req.sql,
         params: req.params,
@@ -555,6 +673,113 @@ async fn handle_sync(
         .await;
 }
 
+/// How often the proxy checks again that every signed-in client may still have what it holds.
+const RIGHTS_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Checks every signed-in client's rights again, each `RIGHTS_CHECK_EVERY`, for as long as the proxy runs. Postgres ends no session
+/// when a role loses a membership, EXECUTE on kyber.subscribe or its login, but its next statement is refused, and
+/// kyber's worker ends a live query whose subscriber lost the right to it on its next pass. A client of the proxy has
+/// no statement to refuse and no backend of its own an administrator could end, so the proxy ends what it may no
+/// longer have: a subscription, with the reason, or the whole client, where its login may no longer sign in.
+pub fn spawn_rights_check(state: Arc<CoordinatorState>, pool: ExecutorPool) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RIGHTS_CHECK_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            check_rights(&state, &pool).await;
+        }
+    })
+}
+
+/// A signed-in client and what it holds: each subscription with the role it runs as.
+pub(crate) struct Holding {
+    ctx: Arc<ClientContext>,
+    subs: Vec<(u64, String)>,
+}
+
+fn holdings(state: &CoordinatorState) -> Vec<Holding> {
+    let clients: Vec<Arc<ClientContext>> = {
+        let mut g = state.signed_in.lock().unwrap();
+        g.retain(|c| c.upgrade().is_some_and(|c| !c.closed.load(Ordering::Acquire)));
+        g.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    clients
+        .into_iter()
+        .map(|ctx| {
+            let ids: Vec<u64> = ctx.subs.lock().unwrap().iter().copied().collect();
+            let roles = state.sub_roles(&ids);
+            // A subscription the state no longer holds has nothing left to take.
+            let subs = ids.into_iter().zip(roles).filter_map(|(id, role)| Some((id, role?))).collect();
+            Holding { ctx, subs }
+        })
+        .collect()
+}
+
+/// One check of every signed-in client, in one query for all their distinct logins and (caller, role) pairs, against
+/// the rule a subscription is held to as it starts (`ExecutorPool::may_watch`).
+pub(crate) async fn check_rights(state: &Arc<CoordinatorState>, pool: &ExecutorPool) {
+    let held = holdings(state);
+    if held.is_empty() {
+        return;
+    }
+    let logins: BTreeSet<String> = held.iter().map(|h| h.ctx.user.clone()).collect();
+    let pairs: BTreeSet<(String, String)> = held
+        .iter()
+        .flat_map(|h| h.subs.iter().map(move |(_, role)| (h.ctx.caller(role).to_string(), role.clone())))
+        .collect();
+    match pool.rights(logins.into_iter().collect(), pairs.into_iter().collect()).await {
+        Ok(refusals) => apply_refusals(state, pool, &held, &refusals),
+        // A check that could not be made takes nothing away: the next one asks again, and a run that cannot reach
+        // Postgres fails by itself.
+        Err(message) => eprintln!("[kyber-proxy] checking clients' rights failed: {message}"),
+    }
+}
+
+pub(crate) fn apply_refusals(state: &Arc<CoordinatorState>, pool: &ExecutorPool, held: &[Holding], refusals: &Refusals) {
+    for h in held {
+        if let Some(why) = refusals.logins.get(&h.ctx.user) {
+            end_client(state, pool, &h.ctx, why);
+            continue;
+        }
+        for (sub_id, role) in &h.subs {
+            if let Some(why) = refusals.pairs.get(&(h.ctx.caller(role).to_string(), role.clone())) {
+                // A subscription the client let go meanwhile is not its to hear of.
+                if h.ctx.remove_sub(*sub_id) {
+                    revoke_sub(state, pool, &h.ctx.tx, *sub_id, why);
+                }
+            }
+        }
+    }
+}
+
+/// A subscription its client may no longer have: no delta reaches it after this, and the client hears why.
+fn revoke_sub(state: &CoordinatorState, pool: &ExecutorPool, tx: &mpsc::Sender<ServerFrame>, sub_id: u64, why: &str) {
+    if let Some(qid) = state.unsubscribe(sub_id) {
+        pool.unregister(qid);
+    }
+    queue_frame(tx, ServerFrame::Error(ErrorReply { req_id: None, sub_id: Some(sub_id), message: why.to_string() }));
+}
+
+/// A client whose login may no longer sign in: each subscription hears why, then the client, and its session ends.
+fn end_client(state: &CoordinatorState, pool: &ExecutorPool, ctx: &ClientContext, why: &str) {
+    *ctx.ended.lock().unwrap() = Some(why.to_string());
+    for sub_id in ctx.close_and_drain() {
+        revoke_sub(state, pool, &ctx.tx, sub_id, why);
+    }
+    queue_frame(&ctx.tx, ServerFrame::Error(ErrorReply { req_id: None, sub_id: None, message: why.to_string() }));
+}
+
+/// Queues a frame for a client without waiting: one whose queue is full takes it once it has room.
+fn queue_frame(tx: &mpsc::Sender<ServerFrame>, frame: ServerFrame) {
+    if let Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) = tx.try_send(frame) {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(frame).await;
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,15 +794,18 @@ mod tests {
     const UNREACHABLE: &str = "postgres://postgres@127.0.0.1:1/postgres";
 
     fn start_pool(state: &Arc<CoordinatorState>, rerun_rx: mpsc::UnboundedReceiver<i64>) -> ExecutorPool {
-        // No PG jobs will be issued in these tests, so lazy workers never dial PG.
-        ExecutorPool::start(
+        // No PG jobs will be issued in these tests, so lazy workers never dial PG: the gate a client passes to watch
+        // is answered here, not by Postgres.
+        let mut pool = ExecutorPool::start(
             UNREACHABLE.to_string(),
             1,
             5000,
             Arc::clone(state),
             ChangeFeedHandle::new_ring(),
             rerun_rx,
-        )
+        );
+        pool.trusting = true;
+        pool
     }
 
     async fn serve_unreachable() -> (std::net::SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
@@ -629,6 +857,43 @@ mod tests {
             .unwrap();
         assert!(expect_refusal(&mut client).await.contains("could not sign in"));
 
+        // Nothing larger than a sign-in needs is read before one: a frame that says it is larger is refused unread.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(&((MAX_SIGN_IN_FRAME + 2) as u32).to_be_bytes()).await.unwrap();
+        client.write_all(&[MSG_HELLO, b'{', b'"', b'u']).await.unwrap();
+        assert!(expect_refusal(&mut client).await.contains("before it signs in"));
+
+        server_task.abort();
+    }
+
+    /// On a clock that moves on by itself whenever every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_in_has_one_deadline_however_slowly_its_client_takes_the_steps() {
+        let (addr, server_task) = serve_unreachable().await;
+        let startup = [&64u32.to_be_bytes()[..], &PG_PROTOCOL_V3_BYTES].concat();
+        let cases = [
+            // An SSLRequest in two halves, a startup message's header, and some of its body.
+            (vec![8u32.to_be_bytes().to_vec(), PG_SSL_REQUEST_BYTES.to_vec(), startup, b"user\0".to_vec()], ""),
+            // A HELLO's length, its first bytes, and some of the rest.
+            (vec![64u32.to_be_bytes().to_vec(), vec![MSG_HELLO, b'{', b'"', b'u'], b"ser".to_vec()], "within 60 seconds"),
+        ];
+        for (steps, answer) in cases {
+            let accepted = tokio::time::Instant::now();
+            let (mut reader, mut writer) = TcpStream::connect(addr).await.unwrap().into_split();
+            let sending = tokio::spawn(async move {
+                for step in steps {
+                    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+                    let _ = writer.write_all(&step).await;
+                }
+                std::future::pending::<()>().await;
+            });
+            let mut said = Vec::new();
+            let _ = reader.read_to_end(&mut said).await;
+            let took = accepted.elapsed().as_secs();
+            assert!((60..75).contains(&took), "closed after {took} s");
+            assert!(String::from_utf8_lossy(&said).contains(answer));
+            sending.abort();
+        }
         server_task.abort();
     }
 
@@ -722,7 +987,7 @@ mod tests {
             settings: vec![],
             as_role: None,
         };
-        let mut subscribe = std::pin::pin!(handle_subscribe(req.clone(), ctx.clone(), state.clone(), pool.clone()));
+        let mut subscribe = std::pin::pin!(subscribe_as(req.clone(), "postgres".into(), ctx.clone(), state.clone(), pool.clone()));
         // Force the queue's async send to yield despite having room. A rerun
         // uses try_send, so it can make progress in this gap.
         while tokio::task::coop::has_budget_remaining() {
@@ -748,7 +1013,7 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(1);
             tx.try_send(ServerFrame::Stats(state.snapshot_stats())).unwrap();
             let ctx = ClientContext::new(tx, "postgres".into());
-            let mut pending = std::pin::pin!(handle_subscribe(req.clone(), ctx.clone(), state.clone(), pool.clone()));
+            let mut pending = std::pin::pin!(subscribe_as(req.clone(), "postgres".into(), ctx.clone(), state.clone(), pool.clone()));
             std::future::poll_fn(|cx| {
                 assert!(pending.as_mut().poll(cx).is_pending());
                 std::task::Poll::Ready(())
@@ -777,6 +1042,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A session that ends any way, a panic included, releases what it held: its subscriptions and its place among the
+    /// proxy's clients.
+    #[tokio::test]
+    async fn a_session_that_panics_releases_its_subscriptions() {
+        let (rerun_tx, rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        let pool = start_pool(&state, rerun_rx);
+        let key = QueryKey { sql: "SELECT 1".into(), params: vec![], settings: vec![], as_role: Some("postgres".into()) };
+        let (tx, _rx) = mpsc::channel(4);
+        let SubscribePlan::RunInitial { query_id } = state.begin_subscribe(key, tx.clone()) else { panic!("expected a new query") };
+        let snap = state.finish_initial_subscribe(query_id, Ok(WatchExecResult::default()), tx.clone()).unwrap();
+        let ctx = ClientContext::new(tx, "postgres".into());
+        assert!(ctx.register_sub(snap.sub_id));
+        let (s2, p2, c2) = (Arc::clone(&state), pool.clone(), Arc::clone(&ctx));
+        let session = tokio::spawn(async move {
+            let _hold = ClientHold::new(&s2, &p2, &c2);
+            panic!("a session's handler panicked");
+        });
+        assert!(session.await.unwrap_err().is_panic());
+        let stats = state.snapshot_stats();
+        assert_eq!((stats.subscriptions, stats.queries, stats.clients), (0, 0, 0));
+    }
+
+    /// A subscription of `ctx`'s to a new query that runs as `role`.
+    fn hold_as(state: &Arc<CoordinatorState>, ctx: &Arc<ClientContext>, sql: &str, role: &str) -> u64 {
+        let key = QueryKey { sql: sql.into(), params: vec![], settings: vec![], as_role: Some(role.into()) };
+        let SubscribePlan::RunInitial { query_id } = state.begin_subscribe(key, ctx.tx.clone()) else { panic!("expected a new query") };
+        let snap = state.finish_initial_subscribe(query_id, Ok(WatchExecResult::default()), ctx.tx.clone()).unwrap();
+        assert!(ctx.register_sub(snap.sub_id));
+        snap.sub_id
+    }
+
+    /// What the check took from each client: the subscriptions Postgres refused, each told why, and the whole client
+    /// whose login it refused. A binary client's rights are its login's, a Postgres-wire client's its role's.
+    #[tokio::test]
+    async fn the_rights_check_takes_what_postgres_refuses_and_nothing_else() {
+        let (rerun_tx, rerun_rx) = mpsc::unbounded_channel();
+        let state = CoordinatorState::new(rerun_tx);
+        let pool = start_pool(&state, rerun_rx);
+        let (alice_tx, mut alice_rx) = mpsc::channel(16);
+        let alice = ClientContext::new(alice_tx, "alice".into());
+        let _alice_hold = ClientHold::new(&state, &pool, &alice);
+        let as_reader = hold_as(&state, &alice, "SELECT 1", "reader");
+        let as_alice = hold_as(&state, &alice, "SELECT 2", "alice");
+        let (pg_tx, mut pg_rx) = mpsc::channel(16);
+        let pg = ClientContext::with_rights(pg_tx, "bob".into(), true);
+        let _pg_hold = ClientHold::new(&state, &pool, &pg);
+        let pg_as_reader = hold_as(&state, &pg, "SELECT 3", "reader");
+        let (carol_tx, mut carol_rx) = mpsc::channel(16);
+        let carol = ClientContext::new(carol_tx, "carol".into());
+        let _carol_hold = ClientHold::new(&state, &pool, &carol);
+        let carols = hold_as(&state, &carol, "SELECT 4", "carol");
+
+        let held = holdings(&state);
+        let mut pairs: Vec<(String, String)> = held
+            .iter()
+            .flat_map(|h| h.subs.iter().map(move |(_, role)| (h.ctx.caller(role).to_string(), role.clone())))
+            .collect();
+        pairs.sort();
+        // The Postgres-wire client's watch as reader is asked of reader, the binary client's of alice.
+        assert_eq!(
+            pairs,
+            [("alice", "alice"), ("alice", "reader"), ("carol", "carol"), ("reader", "reader")].map(|(c, r)| (c.to_string(), r.to_string()))
+        );
+        let mut refusals = Refusals::default();
+        refusals.pairs.insert(("alice".into(), "reader".into()), "alice cannot SET ROLE to reader".into());
+        refusals.logins.insert("carol".into(), "carol may not log in".into());
+        apply_refusals(&state, &pool, &held, &refusals);
+
+        let Ok(ServerFrame::Error(e)) = alice_rx.try_recv() else { panic!("alice hears nothing") };
+        assert_eq!((e.sub_id, e.message.as_str()), (Some(as_reader), "alice cannot SET ROLE to reader"));
+        assert!(alice_rx.try_recv().is_err(), "alice hears of nothing else");
+        assert_eq!(alice.subs.lock().unwrap().iter().copied().collect::<Vec<_>>(), [as_alice], "and keeps its own");
+        assert!(!alice.closed.load(Ordering::Acquire));
+        assert!(pg_rx.try_recv().is_err(), "reader may still watch as itself");
+        assert_eq!(pg.subs.lock().unwrap().iter().copied().collect::<Vec<_>>(), [pg_as_reader]);
+        let Ok(ServerFrame::Error(e)) = carol_rx.try_recv() else { panic!("carol's subscription hears nothing") };
+        assert_eq!((e.sub_id, e.message.as_str()), (Some(carols), "carol may not log in"));
+        let Ok(ServerFrame::Error(e)) = carol_rx.try_recv() else { panic!("carol hears nothing") };
+        assert_eq!((e.sub_id, e.message.as_str()), (None, "carol may not log in"));
+        assert!(carol.closed.load(Ordering::Acquire), "carol's session ends");
+        assert_eq!(carol.ended().as_deref(), Some("carol may not log in"));
+        assert_eq!(state.snapshot_stats().subscriptions, 2, "alice's own and the Postgres-wire client's remain");
+        // A client that has ended is checked no more.
+        assert_eq!(holdings(&state).len(), 2);
     }
 
     #[tokio::test]
@@ -903,16 +1255,14 @@ mod tests {
         let (server, mut pg) = socket_pair().await;
         let login = PgLogin {
             user: "postgres".to_string(),
-            password: None,
-            startup_params: std::collections::HashMap::new(),
             custom_gucs: std::collections::HashSet::new(),
             passthrough: None,
+            lost: false,
         };
         let session = tokio::spawn(pg_session(
             server,
             BytesMut::new(),
             login,
-            Arc::new(Auth::unreachable()),
             Arc::clone(&state),
             pool,
         ));

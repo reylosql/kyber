@@ -439,6 +439,21 @@ describe("live queries", { skip }, () => {
     }
   });
 
+  test("a function refused by name is refused as an operator, which any role may make of it, in the statement and in a function's body", async () => {
+    await sql.query("drop operator if exists #~# (none, float8)");
+    await sql.query("create operator #~# (rightarg = float8, function = pg_sleep)");
+    await sql.query("drop operator if exists #~~# (none, text)");
+    await sql.query("create operator #~~# (rightarg = text, function = current_setting)");
+    await sql.query(`create or replace function ${t}_slept() returns int language plpgsql as $$ begin perform #~# 0; return 1; end $$`);
+    for (const [text, reason] of [
+      [`select id from ${t}_todos where (#~# 0) is not null`, /pg_sleep\(\)/],
+      [`select id, #~~# 'application_name' as name from ${t}_todos`, /setting application_name/],
+      [`select ${t}_slept() as v from ${t}_todos`, /pg_sleep\(\)/],
+    ] as const) {
+      await assert.rejects(sql.watch(text), (e) => e instanceof LiveError && reason.test(e.message), text);
+    }
+  });
+
   test("a query that writes, inside a function or through nextval(), fails, and writes nothing", async () => {
     await sql.query(`drop table if exists ${t}_log cascade`);
     await sql.query(`create table ${t}_log (id int primary key, note text not null)`);
@@ -1004,7 +1019,7 @@ describe("one rerun per shared query", { skip }, () => {
       // Half with the worker still running, half with it ended: neither leaves a slot behind.
       if (i % 2 === 0) {
         await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-        for (let t = 0; t < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; t++) await sleep(50);
+        for (let t = 0; t < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; t++) await sleep(50);
       }
       await dropWithWorker(admin, name);
       assert.equal((await admin.query(`select 1 from pg_replication_slots where slot_name like 'kyber_worker_%' and database = '${name}'`)).length, 0);

@@ -104,11 +104,14 @@ async function main() {
 
   const logical = new Postgres(logicalUrl, { max: 20 });
   const gear2 = new Postgres(gear2Url, { max: 20 });
+  // The ring's watches are a kyber-proxy instance's, whose session registers first, as kyber-proxy's do.
+  const watcher = new Postgres(gear2Url, { max: 1 });
 
   try {
     await logical.query(`create extension kyber`);
     await gear2.query(`create extension kyber`);
-    await gear2.query(`select kyber.core_enable(true)`);
+    await watcher.query(`select kyber.watch_register('two-gear-bench')`);
+    await watcher.query(`select kyber.core_enable(true)`);
 
     // ------------------------------------------------------------------
     // Benchmark 1: Update WAL bytes on 1 KB rows (logical + FULL vs replica)
@@ -211,12 +214,12 @@ async function main() {
     await gear2.query(`analyze b4_big`);
 
     const [g1Count] = await gear2.query<{ n: string }>(`select count(*)::text as n from b4_big where bucket = 0`);
-    await gear2.query(`select kyber.watch_clear()`);
-    const [g2ExecRow] = await gear2.query<{ s: string }>(
+    await watcher.query(`select kyber.watch_clear()`);
+    const [g2ExecRow] = await watcher.query<{ s: string }>(
       `select kyber.watch_exec(4001, 'select id, pad from b4_big where bucket = 0') as s`,
     );
     const g2Exec = JSON.parse(g2ExecRow!.s) as { locks: number; rows: unknown[] };
-    await gear2.query(`select kyber.watch_clear()`);
+    await watcher.query(`select kyber.watch_clear()`);
     results["b4_gear1_row_keys"] = Number(g1Count!.n);
     results["b4_gear1_est_bytes"] = Number(g1Count!.n) * 48;
     results["b4_gear2_watch_locks"] = g2Exec.locks;
@@ -321,19 +324,19 @@ async function main() {
     await gear2.query(`create table b8_feed (id int primary key, body text)`);
     await gear2.query(`insert into b8_feed select g, 'p' || g from generate_series(1, 1000) g`);
     await gear2.query(`analyze b8_feed`);
-    await gear2.query(`select kyber.watch_clear()`);
-    await gear2.query(`select kyber.watch_exec(8001, 'select id, body from b8_feed order by id desc limit 20')`);
+    await watcher.query(`select kyber.watch_clear()`);
+    await watcher.query(`select kyber.watch_exec(8001, 'select id, body from b8_feed order by id desc limit 20')`);
     const [b8Info] = await gear2.query<{ s: string }>(`select kyber.core_info() as s`);
     const b8Pos0 = (JSON.parse(b8Info!.s) as { write_pos: number }).write_pos;
     for (let i = 1; i <= 50; i++) {
       await gear2.query(`update b8_feed set body = 'hist-g2' where id = $1`, [i]);
     }
-    const b8Poll = await gear2.query<{ hit_ids: string[] }>(
+    const b8Poll = await watcher.query<{ hit_ids: string[] }>(
       `select hit_ids::text[] from kyber.ring_poll($1, 0)`,
       [b8Pos0],
     );
     const g2FalseWakeups = b8Poll.filter((r) => (r.hit_ids ?? []).includes("8001")).length;
-    await gear2.query(`select kyber.watch_clear()`);
+    await watcher.query(`select kyber.watch_clear()`);
     results["b8_historical_writes"] = 50;
     results["b8_gear2_ssi_false_wakeups"] = g2FalseWakeups;
 
@@ -379,6 +382,8 @@ async function main() {
       "8",
       "--recycle-after",
       "5000",
+      // The bench's cluster lets its superuser in with no password.
+      "--allow-passwordless",
     ], { stdio: ["ignore", "pipe", "pipe"] });
     await waitForProxy(PROXY_PORT);
 
@@ -449,6 +454,7 @@ async function main() {
     }
     await logical.end().catch(() => {});
     await gear2.end().catch(() => {});
+    await watcher.end().catch(() => {});
     stopCluster("logical");
     stopCluster("gear2");
     fs.rmSync(WORK_DIR, { recursive: true, force: true });

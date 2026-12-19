@@ -19,7 +19,7 @@ describe("delivery in shared memory", { skip }, () => {
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delivery' and backend_type = 'kyber worker'");
-    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delivery' and active")).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delivery'")).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, "kyber_test_delivery");
   };
   /** Rewrites one row with a value 100 KB long, its edit about that long too. */

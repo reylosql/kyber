@@ -28,7 +28,7 @@ function database(name: string, settings: Record<string, string | number>) {
   const server = async () => JSON.parse(((await (replica?.worker ?? sql).query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
-    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}' and active`)).length > 0; i++) await sleep(50);
+    for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
     await dropWithWorker(admin, name);
   };
   const create = async () => {
@@ -796,6 +796,38 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     await other.sync();
     await sameAsRun(other.data, sql, ends, "after a vacuum");
     await other.close();
+    assert.equal((await server()).delta_mismatches, 0);
+  }));
+
+  test("a value an update moves out of line, and back, is read as it is now", () => steady(async () => {
+    // The log holds a changed value whole, and a pointer for one left alone. A row on the commit ring is as it is stored, with a pointer for either.
+    const t = await table("full", ", body text");
+    await sql.query(`alter table ${t} alter column body set storage external`);
+    await sql.query(`update ${t} set body = 'short'`);
+    const texts = [
+      `select sum(length(body)) as bytes from ${t}`,
+      `select count(*) as long from ${t} where length(body) > 100`,
+      `select room, sum(length(body)) as bytes, count(*) filter (where length(body) > 100) as long from ${t} group by room order by room`,
+      `select a.ok, sum(length(b.body)) as bytes from ${t} a join ${t} b on b.id = a.id where a.id < 100 group by a.ok order by a.ok`,
+    ];
+    const lives = (await Promise.all(texts.map((text) => sql.watch(text)))) as Live[];
+    for (const write of [
+      `update ${t} set n = 1 where id = 3`,
+      `update ${t} set body = repeat('x', 5000) where id = 3`,
+      `update ${t} set n = 2 where id = 3`,
+      `update ${t} set body = repeat('y', 7000) where id = 3`,
+      `update ${t} set room = 4, body = repeat('z', 6000) where id in (23, 43)`,
+      `update ${t} set body = 'short' where id = 3`,
+      `insert into ${t} values (7001, 3, 'u1', 1, 1, 1, true, repeat('b', 5000))`,
+      `delete from ${t} where id in (23, 7001)`,
+    ]) {
+      await sql.query(write);
+      for (const [i, live] of lives.entries()) {
+        await live.sync();
+        await sameAsRun(live.data, sql, texts[i]!, `${texts[i]!}, after ${write}`);
+      }
+    }
+    for (const live of lives) await live.close();
     assert.equal((await server()).delta_mismatches, 0);
   }));
 

@@ -1,6 +1,6 @@
 use crate::feed::{ChangeFeedHandle, FeedMode};
 use crate::state::{CoordinatorState, CoreInfo, QueryKey, WatchExecResult};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,11 +19,20 @@ enum PriorityJob {
     CoreInfo {
         reply: oneshot::Sender<Result<CoreInfo, String>>,
     },
-    CanSetRole {
-        user: String,
-        role: String,
-        reply: oneshot::Sender<Result<bool, String>>,
+    Rights {
+        logins: Vec<String>,
+        pairs: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<Refusals, String>>,
     },
+}
+
+/// What Postgres refuses of what clients hold through the proxy, each with its reason: the logins that may no longer
+/// sign in, and the (caller, role) pairs where the caller may no longer start a live query as the role. Anything not
+/// named here is allowed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Refusals {
+    pub logins: HashMap<String, String>,
+    pub pairs: HashMap<(String, String), String>,
 }
 
 enum Work {
@@ -98,6 +107,9 @@ impl WorkQueue {
 pub struct ExecutorPool {
     queue: Arc<WorkQueue>,
     feed: ChangeFeedHandle,
+    /// For tests whose Postgres nobody answers: every client may watch as every role.
+    #[cfg(test)]
+    pub(crate) trusting: bool,
 }
 
 impl ExecutorPool {
@@ -133,7 +145,12 @@ impl ExecutorPool {
             });
         }
 
-        Self { queue, feed }
+        Self {
+            queue,
+            feed,
+            #[cfg(test)]
+            trusting: false,
+        }
     }
 
     pub async fn watch_exec(
@@ -166,16 +183,30 @@ impl ExecutorPool {
             .map_err(|_| "executor worker dropped reply".to_string())?
     }
 
-    /// Whether `user` could `SET ROLE` to `role` in its own session: the roles a client may watch as.
-    pub async fn can_set_role(&self, user: String, role: String) -> Result<bool, String> {
+    /// What Postgres refuses of these logins and (caller, role) pairs, in one query (`run_rights`): the one rule a
+    /// subscription is held to as it starts (`may_watch`) and for as long as it lasts (`server::check_rights`).
+    pub async fn rights(&self, logins: Vec<String>, pairs: Vec<(String, String)>) -> Result<Refusals, String> {
+        #[cfg(test)]
+        if self.trusting {
+            return Ok(Refusals::default());
+        }
         let (tx, rx) = oneshot::channel();
-        self.queue.push_priority(PriorityJob::CanSetRole {
-            user,
-            role,
+        self.queue.push_priority(PriorityJob::Rights {
+            logins,
+            pairs,
             reply: tx,
         });
         rx.await
             .map_err(|_| "executor worker dropped reply".to_string())?
+    }
+
+    /// Whether a client signed in as `login` may start a live query that runs as `role`, with `caller`'s rights: the
+    /// login may still sign in, and `caller` holds what kyber.subscribe holds a session of it to, EXECUTE on
+    /// kyber.subscribe and a role it could `SET ROLE` to. None where it may, else the refusal.
+    pub async fn may_watch(&self, login: String, caller: String, role: String) -> Result<Option<String>, String> {
+        let pair = (caller, role);
+        let mut refusals = self.rights(vec![login.clone()], vec![pair.clone()]).await?;
+        Ok(refusals.logins.remove(&login).or_else(|| refusals.pairs.remove(&pair)))
     }
 }
 
@@ -222,17 +253,54 @@ async fn run_watch_exec(
         .map_err(|e| ExecError::Json(format!("invalid JSON from kyber.watch_exec: {e}")))
 }
 
-async fn run_can_set_role(client: &Client, user: &str, role: &str) -> Result<bool, ExecError> {
-    // SET ROLE takes a membership with the SET option from Postgres 16, and any membership before.
-    let row = client
-        .query_one(
-            "SELECT pg_has_role($1::text::name, $2::text::name, \
-             CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END)",
-            &[&user, &role],
-        )
+/// The function whose EXECUTE says who may start a live query (the extension's install script).
+const SUBSCRIBE_FUNCTION: &str = "kyber.subscribe(bigint, text, text[], text[], regrole)";
+
+/// Each login's standing (whether it exists, may log in, and its VALID UNTIL has not passed), and each pair's: whether
+/// both roles exist, the caller may execute kyber.subscribe, and it could SET ROLE to the role (Postgres 16 takes a
+/// membership with the SET option, any membership before).
+const RIGHTS_SQL: &str = "\
+SELECT 0, u.n, CASE WHEN r.oid IS NULL THEN 'gone' WHEN NOT r.rolcanlogin THEN 'nologin' \
+  WHEN r.rolvaliduntil IS NOT NULL AND r.rolvaliduntil < pg_catalog.now() THEN 'expired' END \
+FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS u(name, n) LEFT JOIN pg_catalog.pg_roles r ON r.rolname = u.name \
+UNION ALL \
+SELECT 1, u.n, CASE WHEN c.oid IS NULL THEN 'caller gone' WHEN r.oid IS NULL THEN 'gone' \
+  WHEN NOT pg_catalog.has_function_privilege(c.oid, $4::text, 'EXECUTE') THEN 'execute' \
+  WHEN NOT pg_catalog.pg_has_role(c.oid, r.oid, CASE WHEN pg_catalog.current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END) THEN 'set' END \
+FROM ROWS FROM (pg_catalog.unnest($2::text[]), pg_catalog.unnest($3::text[])) WITH ORDINALITY AS u(caller, role, n) \
+  LEFT JOIN pg_catalog.pg_roles c ON c.rolname = u.caller LEFT JOIN pg_catalog.pg_roles r ON r.rolname = u.role";
+
+async fn run_rights(client: &Client, logins: &[String], pairs: &[(String, String)]) -> Result<Refusals, ExecError> {
+    let callers: Vec<&str> = pairs.iter().map(|(c, _)| c.as_str()).collect();
+    let roles: Vec<&str> = pairs.iter().map(|(_, r)| r.as_str()).collect();
+    let rows = client
+        .query(RIGHTS_SQL, &[&logins, &callers, &roles, &SUBSCRIBE_FUNCTION])
         .await
         .map_err(ExecError::Pg)?;
-    Ok(row.get(0))
+    let mut refusals = Refusals::default();
+    for row in rows {
+        let (which, n, why): (i32, i64, Option<String>) = (row.get(0), row.get(1), row.get(2));
+        let (Some(why), Ok(i)) = (why, usize::try_from(n - 1)) else { continue };
+        if which == 0 {
+            let Some(login) = logins.get(i) else { continue };
+            let message = match why.as_str() {
+                "gone" => format!("the role \"{login}\" this client signed in as no longer exists"),
+                "nologin" => format!("role \"{login}\" is not permitted to log in"),
+                _ => format!("role \"{login}\" may no longer sign in: its VALID UNTIL has passed"),
+            };
+            refusals.logins.insert(login.clone(), message);
+        } else {
+            let Some((caller, role)) = pairs.get(i) else { continue };
+            let message = match why.as_str() {
+                "caller gone" => format!("role \"{caller}\" does not exist"),
+                "gone" => format!("role \"{role}\" does not exist"),
+                "execute" => format!("permission denied to start a live query: \"{caller}\" may not execute {SUBSCRIBE_FUNCTION}"),
+                _ => format!("permission denied to watch as role \"{role}\": \"{caller}\" cannot SET ROLE to it"),
+            };
+            refusals.pairs.insert((caller.clone(), role.clone()), message);
+        }
+    }
+    Ok(refusals)
 }
 
 async fn run_core_info(client: &Client) -> Result<CoreInfo, ExecError> {
@@ -255,6 +323,7 @@ async fn ensure_connected<'a>(
     worker_id: usize,
     pg_url: &str,
     mode: FeedMode,
+    instance: &str,
     conn: &'a mut Option<Client>,
     runs_on_conn: &mut u64,
 ) -> &'a Client {
@@ -268,6 +337,11 @@ async fn ensure_connected<'a>(
                         // If running --mode logical against a Gear 2 patched server,
                         // force watch_exec into logical mode (best-effort; ignored if non-SU).
                         let _ = c.simple_query("SET kyber.core_mode = 'logical'").await;
+                    } else if let Err(e) = register(&c, instance).await {
+                        // The ring's WatchLocks are this proxy's sessions' alone, and a session must say it is one.
+                        eprintln!("[kyber-proxy] worker {worker_id} {e}");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
                     }
                     *conn = Some(c);
                     break;
@@ -280,6 +354,19 @@ async fn ensure_connected<'a>(
         }
     }
     conn.as_ref().unwrap()
+}
+
+/// Registers a session as one of this proxy's (`kyber.watch_register`), whose WatchLocks no other proxy's touch.
+pub(crate) async fn register(client: &Client, instance: &str) -> Result<(), String> {
+    match client.query_one("SELECT kyber.watch_register($1::text)", &[&instance]).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_FUNCTION) => Err(
+            "kyber.watch_register() is missing: the kyber extension in this database is older than kyber-proxy, \
+             which needs 0.3.0 or later (ALTER EXTENSION kyber UPDATE)"
+                .to_string(),
+        ),
+        Err(e) => Err(format!("kyber.watch_register() failed: {}", format_pg_err(&e))),
+    }
 }
 
 fn maybe_recycle(
@@ -316,6 +403,7 @@ async fn worker_loop(
     let mut conn: Option<Client> = None;
     let mut runs_on_conn: u64 = 0;
     let mode = feed.mode();
+    let instance = state.instance().to_string();
 
     while let Some(work) = queue.pop().await {
         match work {
@@ -329,6 +417,7 @@ async fn worker_loop(
                         worker_id,
                         &pg_url,
                         mode,
+                        &instance,
                         &mut conn,
                         &mut runs_on_conn,
                     )
@@ -342,6 +431,7 @@ async fn worker_loop(
                                 worker_id,
                                 &pg_url,
                                 mode,
+                                &instance,
                                 &mut conn,
                                 &mut runs_on_conn,
                             )
@@ -373,7 +463,7 @@ async fn worker_loop(
                     continue;
                 }
                 let client =
-                    ensure_connected(worker_id, &pg_url, mode, &mut conn, &mut runs_on_conn).await;
+                    ensure_connected(worker_id, &pg_url, mode, &instance, &mut conn, &mut runs_on_conn).await;
                 if let Err(e) = client
                     .execute("SELECT kyber.watch_unregister($1::bigint)", &[&query_id])
                     .await
@@ -388,17 +478,18 @@ async fn worker_loop(
                     }
                 }
             }
-            Work::Priority(PriorityJob::CanSetRole { user, role, reply }) => {
+            Work::Priority(PriorityJob::Rights { logins, pairs, reply }) => {
                 let res = {
                     let client = ensure_connected(
                         worker_id,
                         &pg_url,
                         mode,
+                        &instance,
                         &mut conn,
                         &mut runs_on_conn,
                     )
                     .await;
-                    match run_can_set_role(client, &user, &role).await {
+                    match run_rights(client, &logins, &pairs).await {
                         Ok(ok) => Ok(ok),
                         Err(ExecError::Pg(_)) if client.is_closed() => {
                             conn = None;
@@ -407,11 +498,12 @@ async fn worker_loop(
                                 worker_id,
                                 &pg_url,
                                 mode,
+                                &instance,
                                 &mut conn,
                                 &mut runs_on_conn,
                             )
                             .await;
-                            run_can_set_role(client, &user, &role)
+                            run_rights(client, &logins, &pairs)
                                 .await
                                 .map_err(format_exec_err)
                         }
@@ -426,6 +518,7 @@ async fn worker_loop(
                         worker_id,
                         &pg_url,
                         mode,
+                        &instance,
                         &mut conn,
                         &mut runs_on_conn,
                     )
@@ -439,6 +532,7 @@ async fn worker_loop(
                                 worker_id,
                                 &pg_url,
                                 mode,
+                                &instance,
                                 &mut conn,
                                 &mut runs_on_conn,
                             )
@@ -461,6 +555,7 @@ async fn worker_loop(
                         worker_id,
                         &pg_url,
                         mode,
+                        &instance,
                         &mut conn,
                         &mut runs_on_conn,
                     )
@@ -474,6 +569,7 @@ async fn worker_loop(
                                 worker_id,
                                 &pg_url,
                                 mode,
+                                &instance,
                                 &mut conn,
                                 &mut runs_on_conn,
                             )

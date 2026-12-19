@@ -5,6 +5,7 @@ Per-user RLS (`sql.as()`), room fan-out caches, read replicas, standby workers, 
 ## Contents
 
 - [Per-user data, identities, and RLS](#per-user-data-identities-and-rls)
+- [Fast RLS policies](#fast-rls-policies)
 - [Fan-out and delivery coordination](#fan-out-and-delivery-coordination)
 - [Read replicas and standby live queries](#read-replicas-and-standby-live-queries)
 - [Production settings](#production-settings)
@@ -56,10 +57,47 @@ CREATE POLICY own_todos ON todos
 Isolation and scaling rules for `sql.as()`:
 
 - **Role requirements:** The pool's login role must be able to `SET ROLE` to `role`, `role` must not own the table or hold `BYPASSRLS`, and `role` is matched case-sensitively (`"Admin"` is not `admin`). Do not enable `FORCE ROW LEVEL SECURITY` on tables that also use `kyber.expiry()`. Under a role lock-down, `EXECUTE` on `kyber.*` belongs to the pool's login role for subscribing, while any `as` role writing to tables with `DEFAULT kyber.connection_id()` or write policies calling it also needs `GRANT EXECUTE ON FUNCTION kyber.connection_id() TO <role>`.
-- **Pooled reset and poolers:** Each identity statement runs in an implicit transaction and resets role, settings, cursors, temp tables, and advisory locks before returning the connection. Identity clients use pipelined lanes (up to half of `max` connections, minimum 1; keep `max >= 4`) and cannot run through a transaction-mode pooler like PgBouncer (ordinary queries behind a transaction pooler need `prepare: false`). Raw `BEGIN`/`COMMIT`/`ROLLBACK`, `COPY`, and wire-encoding settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`) are refused; use `user.begin()`.
+- **Pooled reset, restrictions, and poolers:** Each identity statement runs in an implicit transaction and resets role, settings, cursors, temp tables, and advisory locks before returning the connection. Identity clients use pipelined lanes (up to half of `max` connections, minimum 1; keep `max >= 4`) and cannot run through a transaction-mode pooler like PgBouncer (ordinary queries behind a transaction pooler need `prepare: false`). Raw `BEGIN`/`COMMIT`/`ROLLBACK`, `COPY`, wire-encoding settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`), and `standard_conforming_strings` are refused (use `user.begin()`), and `largeObject`, `listen`, and `subscribe` are omitted. A live query runs as the identity of the `sql` that built it, so `user.watch(query)` refuses a query created on a different `sql`.
 - **Sharing vs scale:** Identical `(SQL, params, role, settings)` tuples share one rerun, so strip volatile JWT fields (`iat`, `exp`, `jti`) from `settings` to share watches across a user's tabs. Per-user identities cost ~18 µs of worker CPU per matching write on analyzed tables, fitting private views and small teams; for a room with tens of thousands of viewers, verify membership at join and watch once under a shared role.
 - **Revoking access mid-watch:** A live watch keeps its `settings` until closed. To cut off a revoked user immediately, back the policy with an indexed membership table (`EXISTS (SELECT 1 FROM memberships ...)` so deleting the membership empties the watch) or abort the watch's `AbortSignal` on session expiry.
 - **Session settings:** Running `SET` on a pooled connection never reaches a live query. Put persistent settings in `postgres(url, { connection })`, `sql.as({ settings })`, `ALTER ROLE ... SET`, or `ALTER DATABASE ... SET`.
+
+## Fast RLS policies
+
+When Kyber can read every condition in a policy, a write reaches only the live queries whose rows could change; otherwise every write wakes every live query on the table, costing the worker a check or rerun per subscriber. Compare a table column against a subscriber value or a readable sub-select wrapped in `(select ...)` (without `(select ...)`, a query also calling a PL/pgSQL function can lose the fast path):
+
+```sql
+-- fast: column compared with the subscriber's value
+CREATE POLICY own_rows ON todos
+  USING (user_id = (SELECT auth.uid()));
+
+CREATE POLICY org_rows ON projects
+  USING (org_id = (SELECT auth.jwt() -> 'app_metadata' ->> 'org'));
+
+-- fast: sub-select on a table the role can read (up to 64 values per subscriber)
+CREATE POLICY team_rows ON messages
+  USING (
+    team_id IN (
+      SELECT team_id FROM members WHERE user_id = (SELECT auth.uid())
+    )
+  );
+```
+
+Past 64 values from a membership sub-select, every write to the table reaches that query. Every write also wakes a query when its policy or query uses:
+
+- **Functions on row columns:** Passing a row column to a function, such as `private.is_member(team_id)`.
+- **Column-free checks:** Predicates that name no column of the table, such as `(SELECT private.has_good_role())`.
+- **Admin-or-owner branches:** A claim check joined to an owner check with `OR`, or split across two permissive policies.
+- **Security-barrier views and `SECURITY DEFINER` functions:** A `security_barrier` view owned by another role or a `SECURITY DEFINER` function, unless the subscriber can read every row of the tables they read. Plain views owned by another role stay fast and report `txids` because Postgres does not hide filtered rows there; set `security_barrier` on the view or put the condition in an RLS policy to keep them private.
+
+Measured with 1,000 users each watching a channel's latest 20 messages at 10 writes/s:
+
+| Policy | Median delivery | p99 delivery | Worker CPU per write |
+| --- | --- | --- | --- |
+| Sub-select (`channel_id IN (SELECT ...)`) | **1.3 ms** | **2.8 ms** | **2.5 ms** |
+| Function (`is_member(channel_id)`) | 11.6 ms | 37 ms | 13 ms |
+
+Queries reading rows their role cannot all see (under RLS, another role's security-barrier view, or a `SECURITY DEFINER` function) always return empty `txids` and send nothing for commits that leave their result unchanged, while `awaitTxId()` and `sync()` still work.
 
 ## Fan-out and delivery coordination
 
@@ -218,13 +256,13 @@ Change `kyber.*` GUCs as a superuser via `ALTER SYSTEM SET ...` plus `SELECT pg_
 | Setting | Default | Guidance |
 | --- | --- | --- |
 | `kyber.rerun_timeout` | `10s` | Lower to what the slowest legitimate live query needs; one worker runs queries serially per database |
-| `kyber.max_worker_memory` | 1/16 of machine or cgroup RAM (min 16 MB) | Per-database worker cap; lower when several databases run live queries on one host |
+| `kyber.max_worker_memory` | 1/16 of machine or cgroup RAM (min 16 MB) | Per-database worker cap; at the cap, lighter roles evict the heaviest role's largest queries before new subscriptions are refused. Lower when several databases run live queries on one host |
 | `kyber.max_result_rows`, `kyber.max_result_bytes` | `100,000` rows, `8 MB` | Keep bounded; page large feeds with `LIMIT` |
 | `kyber.delivery_memory` | `64 MB` | Server-wide shared memory for unread batches; slow clients past 25% evict and resync |
 | `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query; prevents one hot query from starving others |
 | `kyber.rerun_lock_timeout` | `50 ms` | Keeps reruns from queueing behind migrations (`ALTER TABLE`) |
-| `max_worker_processes`, `max_replication_slots` | Postgres defaults | Reserve 1 worker and 1 slot per active database, plus 1 flusher (loss windows) and 1 launcher plus 1 sweeper/db (expiry or coalesced writes) |
-| `max_slot_wal_keep_size` | `-1` (unlimited) | Always set a cap so a stalled worker drops its slot instead of filling the disk |
+| `max_worker_processes`, `max_replication_slots` | Postgres defaults | Reserve 1 worker and 1 slot per active database, plus 1 flusher (loss windows), 1 launcher plus 1 sweeper/db (expiry or coalesced writes), and up to 1 `kyber delete` worker/db while a slow row is deleted |
+| `max_slot_wal_keep_size` | `-1` (unlimited) | Set a cap so Postgres drops the slot at the next checkpoint (even during a stuck run); the worker releases its slot between decodes so `pg_replication_slots` shows it inactive most of the time (except Postgres 16, where it stays active and waits for stuck runs) |
 
 ## Access control and role limits
 
@@ -240,7 +278,7 @@ ALTER ROLE app SET kyber.rerun_timeout = '5s';
 ALTER ROLE app SET kyber.rerun_max_share = 5;
 ```
 
-Revoking a role's grant terminates its active live queries on the next worker pass. Both `pg_dump`/`pg_restore` and `ALTER EXTENSION kyber UPDATE` preserve grants, while `DROP EXTENSION kyber` followed by `CREATE EXTENSION kyber` restores `PUBLIC` execute, so reapply the lock-down in the same migration.
+Revoking a role's grant terminates its active live queries (including subscriptions started in open transactions) on the next worker pass. Both `pg_dump`/`pg_restore` and `ALTER EXTENSION kyber UPDATE` preserve grants, while `DROP EXTENSION kyber` followed by `CREATE EXTENSION kyber` restores `PUBLIC` execute, so reapply the lock-down in the same migration.
 
 ## Preloading
 
@@ -248,12 +286,12 @@ Live queries work without `shared_preload_libraries = 'kyber'`, but preloading (
 
 - Loss windows (`kyber.loss_window()`), coalesced writes, expiry (`kyber.expiry()`), and `sql.openConnection()`.
 - Row-level matching and non-blocking async commits for `kyber.track()` unlogged tables.
-- Instant `DROP DATABASE` while live queries are active (without preload, run `ALTER DATABASE db ALLOW_CONNECTIONS false` first).
+- Instant `DROP DATABASE` while live queries are active (without preload, `WITH (FORCE)` ends the worker unless it is decoding, except on Postgres 16 where it is always refused; run `ALTER DATABASE db ALLOW_CONNECTIONS false` first to stop it reliably).
 - Zero cross-database worker wakeups (~12 µs/commit), sub-millisecond wakeups on Postgres 14–15 or `max_wal_senders = 0`, and flushing `synchronous_commit = off` commits on the worker's next pass.
 
 ## Monitoring with `kyber.server()`
 
-Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)`:
+Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)` (counters require `pg_read_all_stats` privileges; other roles get JSON without counts and no error):
 
 | Field | Healthy state | Action when elevated |
 | --- | --- | --- |
@@ -292,4 +330,4 @@ diagnostics.subscribe("kybersql:live", (msg) => {
 });
 ```
 
-On Postgres 18+ (OpenSSL 3.5+) with `ssl_groups = 'X25519MLKEM768:X25519:prime256v1'` and Node 22.20 or 24.5+, `kybersql` negotiates hybrid ML-KEM automatically. Pass `{ ssl: { ecdhCurve: "X25519MLKEM768" } }` to require it.
+On Postgres 18+ (OpenSSL 3.5+) with `ssl_groups = 'X25519MLKEM768:X25519:prime256v1'` and Node 22.20 or 24.5+, `kybersql` negotiates hybrid ML-KEM automatically. Pass `{ ssl: { ecdhCurve: "X25519MLKEM768" } }` to require it. Setting `channel_binding=require` in the URL keeps live queries on the Postgres wire protocol and skips the HTTPS path.

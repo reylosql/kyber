@@ -140,7 +140,7 @@ Server edits and client events apply sequentially within each batch. Moving one 
 
 - **Server-side matching.** Postgres matches rows by full row content, so updating a row in place arrives over `kyber.next()` as a remove (`["r", i]`) followed by an add (`["a", i, row]`).
 - **Client-side `key` option (`kybersql`).** When watching plain SQL in `kybersql`, pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })` so in-place updates emit `changed` (with `previous`, `oldIndex`, and `newIndex`). Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
-- **Transaction IDs and total order.** Every body and event includes `txids` (`pg_current_xact_id()::text`). End a watched `ORDER BY` with a unique column to fix every row's index: rows that tie arrive in the order a run returns them.
+- **Transaction IDs and total order.** Every body and event includes `txids` (`pg_current_xact_id()::text`). Queries reading rows their role cannot all see (under row-level security, another role's `security_barrier` view, or a `SECURITY DEFINER` function) always return empty `txids` and send nothing for unchanged commits, while `awaitTxId()` and `sync()` still work. End a watched `ORDER BY` with a unique column to fix every row's index, since tied rows arrive in run order.
 
 ## Handle, batches, and options
 

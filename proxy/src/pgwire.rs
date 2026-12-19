@@ -1,8 +1,8 @@
 use crate::auth::{Auth, PgSessionConn, SignInError};
 use crate::diff::{ColumnDef, Row};
 use crate::pool::ExecutorPool;
-use crate::protocol::{normalize_watch_sql, ServerFrame};
-use crate::server::subscribe_canonical;
+use crate::protocol::{after_watch_keyword, normalize_watch_sql, ServerFrame};
+use crate::server::{subscribe_canonical, ClientContext, ClientHold, SignInBy, MAX_SIGN_IN_FRAME};
 use crate::state::{CoordinatorState, QueryKey};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::collections::{HashMap, HashSet};
@@ -24,15 +24,16 @@ const MAX_PG_PACKET_LEN: usize = 64 * 1024 * 1024;
 const MAX_STARTUP_LEN: usize = 65536;
 const PG_SUB_CHANNEL_CAP: usize = 512;
 
-/// A client signed in over the Postgres wire: its user, the password it gave (to sign in again if its
-/// connection drops), its startup runtime parameters, and its passthrough connection (with live
-/// `ReadyForQuery` transaction status tracking), which runs everything it sends but `WATCH`.
+/// A client signed in over the Postgres wire: its user, and its passthrough
+/// connection (with live `ReadyForQuery` transaction status tracking), which runs everything it sends but `WATCH`.
+/// That connection is the client's session: once it is lost, so is everything the client set on it (a role, settings,
+/// an open transaction), and the client's connection ends with it rather than going on in another session.
 pub(crate) struct PgLogin {
     pub user: String,
-    pub password: Option<String>,
-    pub startup_params: HashMap<String, String>,
     pub custom_gucs: HashSet<String>,
     pub passthrough: Option<PgSessionConn>,
+    /// Its passthrough connection was lost: the session ends once the client has been told.
+    pub lost: bool,
 }
 
 impl PgLogin {
@@ -56,31 +57,38 @@ impl PgLogin {
     }
 }
 
+// Run on the client's own session, under its search_path: every name a role could shadow there with one of its own
+// is qualified with pg_catalog, operators included, so the answer is Postgres's own. current_user and coalesce are
+// grammar, not names a schema holds. Of kyber's own settings only a deadline is read: the proxy ends no live query at
+// one, so kyber.watch_exec refuses it, rather than have it delivered past.
 const SESSION_WATCH_CONTEXT_SQL: &str = "\
-SELECT current_user::text, \
+SELECT current_user::pg_catalog.text, \
        coalesce(\
-         (SELECT array_agg(v ORDER BY ord) \
+         (SELECT pg_catalog.array_agg(v ORDER BY ord) \
           FROM (\
-            SELECT name, setting, row_number() OVER (ORDER BY name) AS rn \
+            SELECT name, setting, pg_catalog.row_number() OVER (ORDER BY name) AS rn \
             FROM (\
               SELECT name, setting \
-              FROM pg_settings \
-              WHERE source IN ('session', 'client', 'user', 'database user') \
-                AND context = 'user' \
-                AND name NOT IN (\
+              FROM pg_catalog.pg_settings \
+              WHERE source OPERATOR(pg_catalog.=) ANY (ARRAY['session', 'client', 'user', 'database user']::pg_catalog.text[]) \
+                AND context OPERATOR(pg_catalog.=) 'user' \
+                AND name OPERATOR(pg_catalog.<>) ALL (ARRAY[\
                   'role', 'session_authorization', 'client_encoding', \
                   'transaction_timeout', 'exit_on_error', 'application_name', \
                   'transaction_isolation', 'transaction_read_only', 'transaction_deferrable'\
-                ) \
-                AND name NOT LIKE 'kyber.%' \
+                ]::pg_catalog.text[]) \
+                AND name OPERATOR(pg_catalog.!~~) 'kyber.%' \
               UNION \
-              SELECT n AS name, current_setting(n, true) AS setting \
-              FROM unnest($1::text[]) AS u(n) \
-              WHERE current_setting(n, true) IS NOT NULL\
+              SELECT n AS name, pg_catalog.current_setting(n, true) AS setting \
+              FROM pg_catalog.unnest($1::pg_catalog.text[]) AS u(n) \
+              WHERE pg_catalog.current_setting(n, true) IS NOT NULL \
+              UNION \
+              SELECT 'kyber.expires_at'::pg_catalog.text, pg_catalog.current_setting('kyber.expires_at', true) \
+              WHERE pg_catalog.current_setting('kyber.expires_at', true) OPERATOR(pg_catalog.<>) ''\
             ) combined\
           ) s, \
-          LATERAL (VALUES (s.rn * 2 - 1, s.name), (s.rn * 2, s.setting)) AS t(ord, v)), \
-         ARRAY[]::text[]\
+          LATERAL (VALUES (s.rn OPERATOR(pg_catalog.*) 2 OPERATOR(pg_catalog.-) 1, s.name), (s.rn OPERATOR(pg_catalog.*) 2, s.setting)) AS t(ord, v)), \
+         ARRAY[]::pg_catalog.text[]\
        )";
 
 fn is_valid_custom_guc_name(name: &str) -> bool {
@@ -251,9 +259,10 @@ pub(crate) fn extract_custom_guc_names_from_sql(sql: &str) -> Vec<String> {
 ///   deltas as PG `NoticeResponse` (`'N'`) messages (`KYBER_DELTA <json>`)
 /// - Runs all other SQL (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `SHOW`, DDL, etc.) on the client's own
 ///   connection
-pub async fn handle_pg_client(
+pub(crate) async fn handle_pg_client(
     mut stream: TcpStream,
     startup_len: u32,
+    by: SignInBy,
     auth: Arc<Auth>,
     state: Arc<CoordinatorState>,
     pool: ExecutorPool,
@@ -264,7 +273,7 @@ pub async fn handle_pg_client(
     }
 
     let mut startup_body = vec![0u8; total_len - 8];
-    if stream.read_exact(&mut startup_body).await.is_err() {
+    if !matches!(by.within(stream.read_exact(&mut startup_body)).await, Some(Ok(_))) {
         return;
     }
 
@@ -286,13 +295,13 @@ pub async fn handle_pg_client(
 
     let custom_gucs = extract_custom_guc_names_from_startup(&params);
     let mut read_buf = BytesMut::with_capacity(4096);
-    let login = match auth.sign_in_pg(&user, None, &params).await {
+    let timed_out = || SignInError::Refused { code: "57014".to_string(), message: "kyber-proxy closes a connection that has not signed in within 60 seconds".to_string() };
+    let login = match by.within(auth.sign_in_pg(&user, None, &params)).await.unwrap_or_else(|| Err(timed_out())) {
         Ok(conn) => PgLogin {
             user,
-            password: None,
-            startup_params: params,
             custom_gucs,
             passthrough: Some(conn),
+            lost: false,
         },
         Err(SignInError::NeedsPassword) => {
             let mut ask = BytesMut::with_capacity(16);
@@ -300,7 +309,7 @@ pub async fn handle_pg_client(
             if stream.write_all(&ask).await.is_err() || stream.flush().await.is_err() {
                 return;
             }
-            let password = match read_pg_message(&mut stream, &mut read_buf).await {
+            let password = match by.within(read_pg_message_max(&mut stream, &mut read_buf, MAX_SIGN_IN_FRAME)).await.unwrap_or(Ok(None)) {
                 Ok(Some((b'p', body))) => {
                     let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
                     match std::str::from_utf8(&body[..end]) {
@@ -313,13 +322,12 @@ pub async fn handle_pg_client(
                 }
                 _ => return,
             };
-            match auth.sign_in_pg(&user, Some(&password), &params).await {
+            match by.within(auth.sign_in_pg(&user, Some(&password), &params)).await.unwrap_or_else(|| Err(timed_out())) {
                 Ok(conn) => PgLogin {
                     user,
-                    password: Some(password),
-                    startup_params: params,
                     custom_gucs,
                     passthrough: Some(conn),
+                    lost: false,
                 },
                 Err(SignInError::NeedsPassword) => {
                     refuse_pg(&mut stream, "28P01", "password authentication failed").await;
@@ -337,7 +345,7 @@ pub async fn handle_pg_client(
         }
     };
 
-    pg_session(stream, read_buf, login, auth, state, pool).await;
+    pg_session(stream, read_buf, login, state, pool).await;
 }
 
 /// A startup the proxy refuses: one FATAL error, and the connection closes, as Postgres's own refusals do.
@@ -354,7 +362,6 @@ pub(crate) async fn pg_session(
     mut stream: TcpStream,
     mut read_buf: BytesMut,
     mut login: PgLogin,
-    auth: Arc<Auth>,
     state: Arc<CoordinatorState>,
     pool: ExecutorPool,
 ) {
@@ -394,15 +401,34 @@ pub(crate) async fn pg_session(
         return;
     }
 
-    state.stats.clients.fetch_add(1, Ordering::Relaxed);
-
     let (mut reader, mut writer) = stream.into_split();
     let (sub_tx, mut sub_rx) = mpsc::channel::<ServerFrame>(PG_SUB_CHANNEL_CAP);
-    let mut active_subs: HashSet<u64> = HashSet::new();
+    // Its subscriptions, released as the session ends, however it ends, and checked again while they last with the
+    // rights of the role each WATCH ran as, the session's own.
+    let ctx = ClientContext::with_rights(sub_tx.clone(), login.user.clone(), true);
+    let mut hold = ClientHold::new(&state, &pool, &ctx);
     let mut out_buf = BytesMut::with_capacity(4096);
 
     loop {
         tokio::select! {
+            biased;
+            _ = ctx.disconnected() => {
+                // The rights check ended the session (`check_rights`): what it queued, then why, as Postgres ends a
+                // session it refuses.
+                out_buf.clear();
+                while let Ok(frame) = sub_rx.try_recv() {
+                    if let ServerFrame::Error(err) = frame {
+                        if err.sub_id.is_some() {
+                            encode_notice_response(&mut out_buf, &format!("KYBER_ERROR {}", err.message));
+                        }
+                    }
+                }
+                let why = ctx.ended().unwrap_or_else(|| "kyber-proxy ended this session".to_string());
+                encode_diag_response(&mut out_buf, b'E', "FATAL", "28000", &why);
+                let _ = writer.write_all(&out_buf).await;
+                let _ = writer.flush().await;
+                break;
+            }
             msg_res = read_pg_message(&mut reader, &mut read_buf) => {
                 match msg_res {
                     Ok(Some((msg_type, body))) => {
@@ -438,7 +464,17 @@ pub(crate) async fn pg_session(
                                     encode_ready_for_query(&mut out_buf, login.tx_status());
                                 } else if is_watch_query(stripped) {
                                     let watch_sql = normalize_watch_sql(stripped);
-                                    match read_session_watch_context(&auth, &mut login).await {
+                                    // As kyber.subscribe holds this session to (EXECUTE on it, for the role the session is now), and its login
+                                    // may still sign in.
+                                    let context = match read_session_watch_context(&mut login).await {
+                                        Ok((as_role, settings)) => match pool.may_watch(login.user.clone(), as_role.clone(), as_role.clone()).await {
+                                            Ok(None) => Ok((as_role, settings)),
+                                            Ok(Some(refusal)) => Err(("42501".to_string(), refusal)),
+                                            Err(message) => Err(("XX000".to_string(), message)),
+                                        },
+                                        Err(e) => Err(e),
+                                    };
+                                    match context {
                                         Ok((as_role, settings)) => {
                                             let key = QueryKey {
                                                 sql: watch_sql,
@@ -448,7 +484,12 @@ pub(crate) async fn pg_session(
                                             };
                                             match subscribe_canonical(key, sub_tx.clone(), &state, &pool).await {
                                                 Ok(snap) => {
-                                                    active_subs.insert(snap.sub_id);
+                                                    // Ended by the rights check meanwhile, the session holds nothing more.
+                                                    if !ctx.register_sub(snap.sub_id) {
+                                                        if let Some(qid) = state.unsubscribe(snap.sub_id) {
+                                                            pool.unregister(qid);
+                                                        }
+                                                    }
                                                     encode_row_description(&mut out_buf, &snap.cols);
                                                     for row in snap.rows.iter() {
                                                         encode_data_row(&mut out_buf, row);
@@ -473,16 +514,18 @@ pub(crate) async fn pg_session(
                                 } else {
                                     // Passthrough standard SQL to Postgres.
                                     login.note_custom_gucs_from_sql(sql);
-                                    run_passthrough_simple_query(
-                                        &auth,
-                                        &mut login,
-                                        sql,
-                                        &mut out_buf,
-                                    )
-                                    .await;
+                                    run_passthrough_simple_query(&mut login, sql, &mut out_buf).await;
                                     encode_ready_for_query(&mut out_buf, login.tx_status());
                                 }
 
+                                if login.lost {
+                                    // As Postgres ends a session whose backend is gone: one FATAL, and the connection closes.
+                                    out_buf.clear();
+                                    encode_diag_response(&mut out_buf, b'E', "FATAL", "08006", LOST_SESSION);
+                                    let _ = writer.write_all(&out_buf).await;
+                                    let _ = writer.flush().await;
+                                    break;
+                                }
                                 if writer.write_all(&out_buf).await.is_err()
                                     || writer.flush().await.is_err()
                                 {
@@ -564,192 +607,73 @@ pub(crate) async fn pg_session(
     }
 
     // Clean up all active WATCH subscriptions owned by this PG client.
-    for sub_id in active_subs {
-        if let Some(qid) = state.unsubscribe(sub_id) {
-            pool.unregister(qid);
-        }
-    }
+    hold.release();
     let _ = writer.shutdown().await;
-    state.stats.clients.fetch_sub(1, Ordering::Relaxed);
 }
 
 fn is_watch_query(sql: &str) -> bool {
-    sql.len() >= 6
-        && sql[..5].eq_ignore_ascii_case("WATCH")
-        && sql.as_bytes()[5].is_ascii_whitespace()
+    after_watch_keyword(sql).is_some()
 }
 
-/// The client's own connection again, signed in as before with its startup parameters.
-async fn connect_passthrough(auth: &Auth, login: &PgLogin) -> Result<PgSessionConn, String> {
-    auth.sign_in_pg(&login.user, login.password.as_deref(), &login.startup_params)
-        .await
-        .map_err(|e| match e {
-            SignInError::NeedsPassword => "passthrough connect failed: Postgres asks for a password".to_string(),
-            SignInError::Refused { message, .. } => format!("passthrough connect failed: {message}"),
-        })
+/// What a client is told when its passthrough connection is gone: its session, and what it set there, went with it.
+const LOST_SESSION: &str = "kyber-proxy lost this client's connection to Postgres, and with it the session's role, settings and any open transaction: connect again";
+
+/// Whether the client's passthrough connection is gone, marking the session lost if so.
+fn passthrough_lost(login: &mut PgLogin) -> bool {
+    if login.passthrough.as_ref().map(|c| c.client.is_closed()).unwrap_or(true) {
+        login.lost = true;
+    }
+    login.lost
 }
 
 /// Read the active role (`current_user`, honoring `SET ROLE`/`RESET ROLE`/`SET SESSION AUTHORIZATION`)
 /// and non-default session/client/user GUCs (`search_path`, `app.*`, `TimeZone`, `DateStyle`, etc.)
 /// from the client's passthrough Postgres session so `WATCH` runs with identical security and formatting.
-async fn read_session_watch_context(
-    auth: &Auth,
-    login: &mut PgLogin,
-) -> Result<(String, Vec<String>), (String, String)> {
-    let Some(ref conn) = login.passthrough else {
+async fn read_session_watch_context(login: &mut PgLogin) -> Result<(String, Vec<String>), (String, String)> {
+    if login.passthrough.is_none() {
         return Ok((login.user.clone(), Vec::new()));
-    };
-    if conn.client.is_closed() {
-        login.passthrough = None;
-        match connect_passthrough(auth, login).await {
-            Ok(c) => login.passthrough = Some(c),
-            Err(msg) => return Err(("08006".to_string(), msg)),
-        }
+    }
+    if passthrough_lost(login) {
+        return Err(("08006".to_string(), LOST_SESSION.to_string()));
     }
     let mut custom_names: Vec<String> = login.custom_gucs.iter().cloned().collect();
     custom_names.sort();
-    let first = login
+    let res = login
         .passthrough
         .as_ref()
         .unwrap()
         .client
         .query_one(SESSION_WATCH_CONTEXT_SQL, &[&custom_names])
         .await;
-    let row = match first {
-        Ok(r) => r,
-        Err(_)
-            if login
-                .passthrough
-                .as_ref()
-                .map(|c| c.client.is_closed())
-                .unwrap_or(true) =>
-        {
-            login.passthrough = None;
-            match connect_passthrough(auth, login).await {
-                Ok(c) => {
-                    login.passthrough = Some(c);
-                    login
-                        .passthrough
-                        .as_ref()
-                        .unwrap()
-                        .client
-                        .query_one(SESSION_WATCH_CONTEXT_SQL, &[&custom_names])
-                        .await
-                        .map_err(|e| {
-                            if let Some(db) = e.as_db_error() {
-                                (db.code().code().to_string(), db.message().to_string())
-                            } else {
-                                ("XX000".to_string(), e.to_string())
-                            }
-                        })?
-                }
-                Err(msg) => return Err(("08006".to_string(), msg)),
-            }
-        }
-        Err(e) => {
-            if let Some(db) = e.as_db_error() {
-                return Err((db.code().code().to_string(), db.message().to_string()));
-            }
-            return Err(("XX000".to_string(), e.to_string()));
-        }
-    };
-    let current_user: String = row.get(0);
-    let settings: Vec<String> = row.get(1);
-    Ok((current_user, settings))
+    match res {
+        Ok(row) => Ok((row.get(0), row.get(1))),
+        Err(_) if passthrough_lost(login) => Err(("08006".to_string(), LOST_SESSION.to_string())),
+        Err(e) => Err(match e.as_db_error() {
+            Some(db) => (db.code().code().to_string(), db.message().to_string()),
+            None => ("XX000".to_string(), e.to_string()),
+        }),
+    }
 }
 
-async fn run_passthrough_simple_query(
-    auth: &Auth,
-    login: &mut PgLogin,
-    sql: &str,
-    out_buf: &mut BytesMut,
-) {
-    if login
-        .passthrough
-        .as_ref()
-        .map(|c| c.client.is_closed())
-        .unwrap_or(true)
-    {
-        match connect_passthrough(auth, login).await {
-            Ok(c) => login.passthrough = Some(c),
-            Err(msg) => {
-                encode_error_response(out_buf, "08006", &msg);
-                return;
-            }
-        }
+/// Runs a statement on the client's passthrough connection. One that connection was lost under is not run again
+/// anywhere: it may have run already, and a new session would not hold what the client set on the old one.
+async fn run_passthrough_simple_query(login: &mut PgLogin, sql: &str, out_buf: &mut BytesMut) {
+    if passthrough_lost(login) {
+        return;
     }
-
-    let seq_before = login
+    let conn = login.passthrough.as_ref().unwrap();
+    let seq_before = conn.ready_seq.load(Ordering::Acquire);
+    let res = conn.client.simple_query(sql).await;
+    if res.is_err() && passthrough_lost(login) {
+        return;
+    }
+    login
         .passthrough
         .as_ref()
         .unwrap()
-        .ready_seq
-        .load(Ordering::Acquire);
-    let first_try = login
-        .passthrough
-        .as_ref()
-        .unwrap()
-        .client
-        .simple_query(sql)
+        .wait_ready_after(seq_before)
         .await;
-    let messages = match first_try {
-        Ok(msgs) => {
-            login
-                .passthrough
-                .as_ref()
-                .unwrap()
-                .wait_ready_after(seq_before)
-                .await;
-            Ok(msgs)
-        }
-        Err(_)
-            if login
-                .passthrough
-                .as_ref()
-                .map(|c| c.client.is_closed())
-                .unwrap_or(true) =>
-        {
-            login.passthrough = None;
-            match connect_passthrough(auth, login).await {
-                Ok(c) => {
-                    login.passthrough = Some(c);
-                    let seq2 = login
-                        .passthrough
-                        .as_ref()
-                        .unwrap()
-                        .ready_seq
-                        .load(Ordering::Acquire);
-                    let res = login
-                        .passthrough
-                        .as_ref()
-                        .unwrap()
-                        .client
-                        .simple_query(sql)
-                        .await;
-                    login
-                        .passthrough
-                        .as_ref()
-                        .unwrap()
-                        .wait_ready_after(seq2)
-                        .await;
-                    res
-                }
-                Err(msg) => {
-                    encode_error_response(out_buf, "08006", &msg);
-                    return;
-                }
-            }
-        }
-        Err(e) => {
-            login
-                .passthrough
-                .as_ref()
-                .unwrap()
-                .wait_ready_after(seq_before)
-                .await;
-            Err(e)
-        }
-    };
+    let messages = res;
 
     match messages {
         Ok(msgs) => {
@@ -838,11 +762,20 @@ pub async fn read_pg_message<R: AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
 ) -> Result<Option<(u8, Bytes)>, std::io::Error> {
+    read_pg_message_max(reader, buf, MAX_PG_PACKET_LEN).await
+}
+
+/// `read_pg_message`, refusing a message longer than `max` before reading it.
+pub async fn read_pg_message_max<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max: usize,
+) -> Result<Option<(u8, Bytes)>, std::io::Error> {
     loop {
         if buf.len() >= 5 {
             let msg_type = buf[0];
             let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-            if len < 4 || len > MAX_PG_PACKET_LEN {
+            if len < 4 || len > max {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("invalid pg message length {len}"),

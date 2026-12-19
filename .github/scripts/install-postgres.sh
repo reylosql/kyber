@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Postgres from PGDG's apt repository, on a GitHub-hosted Ubuntu runner, with what building an extension against it takes.
 #
-#   .github/scripts/install-postgres.sh <major>
+#   .github/scripts/install-postgres.sh <major> [another package…]
 #
 # Each major takes the newest minor release of its line, so a new minor release is tested the day it reaches PGDG. A major still in testing comes from PGDG's component of its own, where apt takes its newest candidate.
 set -euo pipefail
 major="${1:?a Postgres major version}"
+shift
 . /etc/os-release
 # A try that was stopped part way can leave dpkg mid-install, which apt refuses to go on from.
 sudo dpkg --configure -a > /dev/null 2>&1 || true
@@ -17,7 +18,7 @@ echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] h
 sudo install -d /etc/postgresql-common
 echo "create_main_cluster = false" | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
 "$(dirname "$0")/apt-update.sh"
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends "postgresql-$major" "postgresql-client-$major" libpq-dev gdb > /dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Acquire::Retries=5 --no-install-recommends "postgresql-$major" "postgresql-client-$major" libpq-dev gdb "$@" > /dev/null
 # The headers and PGXS, without the clang and LLVM the package asks for to build bitcode, which the build turns off (with_llvm=no): they are a minute of every job.
 cd "$(mktemp -d)"
 apt-get download -qq -o Acquire::Retries=5 "postgresql-server-dev-$major"
