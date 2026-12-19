@@ -21,7 +21,7 @@ nub run dev
 On startup, the server creates four tables:
 
 - `strokes` — one row per finished stroke.
-- `cursors` — one unlogged row per visitor, holding their cursor and active stroke.
+- `draw_frames` — one tracked unlogged row per Draw server, holding the latest batch of pen movements.
 - `events` — a rolling log of visitor actions (newest 5,000 rows kept).
 - `blocks` — visitors whose drawing is dropped.
 
@@ -52,7 +52,7 @@ Run it alongside the page:
 nub run tail
 ```
 
-To clear the canvas for every visitor, delete all strokes using the database URL (which visitors do not have):
+To clear the canvas for everyone, run this with the database URL:
 
 ```sh
 nub run clear
@@ -70,7 +70,7 @@ Nobody else sees anything they draw, even after a reload, since the block covers
 
 | File | What it does |
 | --- | --- |
-| `server.ts` | Flushes visitor cursors to `cursors` and finished strokes to `strokes` in one statement every 50 ms. Watches both tables with live queries and writes every commit to a feed that pages read. |
+| `server.ts` | Writes new movements, finished strokes and the event log in one statement. Watches `draw_frames`, `strokes` and `blocks` and sends updates in live files and over SSE. |
 | `src/canvas.ts` | Renders incoming events onto a `<canvas>` and streams this visitor's own pointer samples. |
 | `src/main.ts` | Page UI: color palette, stroke widths, peer cursors, and <kbd>D</kbd> to draw. |
 | `src/world.ts` | Shared validation rules for bounds, colors, and stroke widths. |
@@ -81,9 +81,10 @@ Key implementation details:
 - **Moving around.** With `roam: true`, two fingers, the wheel or a held <kbd>Space</kbd> pan the canvas, and a pinch zooms. Arrows at the edge point to visitors out of view.
 - **A feed in files.** Pages read live updates from `/api/demo/live/<n>.bin`, ten seconds each, as the server writes them. Every page gets the same bytes, so a CDN can send one copy to many viewers. New visitors start from `/api/demo/start/<n>.bin`, the 60 seconds of strokes before that file.
 - **Fading strokes.** Strokes fade out after 60 seconds and are deleted a few seconds later.
-- **Smooth cursor playback.** Each `cursors` commit carries the pointer's last 300 ms of samples and their client timestamps. Other browsers play strokes back on that clock, slightly behind real time, so lines animate smoothly.
-- **Busy canvases.** Pages see up to 64 hovering cursors, plus everyone drawing. Past 50 moving visitors, pages send less often. Each sample keeps its timestamp, so playback stays smooth.
-- **Unlogged cursor state.** The `cursors` table is unlogged to skip WAL writes; `kyber.track` lets live queries watch it anyway.
+- **Smooth cursor playback.** Each position keeps the time the visitor's browser sampled it. A position can move the cursor and leave ink at once. Other browsers play both back on that clock, slightly behind real time.
+- **Busy canvases.** Pages see up to 64 hovering cursors, plus everyone drawing. When more visitors move at once, pages send larger batches less often.
+- **One frame at a time.** Every 50 ms, the server checks whether its last frame has come back through the live query. Only then does it replace its row in `draw_frames` with the movements that arrived since. The table is unlogged; `kyber.track` lets live queries watch it anyway.
+- **Finished strokes.** A second live query brings back the strokes finished by earlier servers, including one still running during an upgrade. Clearing the canvas changes the frame generation and deletes the strokes together so a pending frame can't paint over the clear.
 
 To deploy, build the frontend and bundled server, then run the server under a restarting supervisor:
 

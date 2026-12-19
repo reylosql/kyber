@@ -4,11 +4,14 @@ description: Build 60 Hz multiplayer cursors and presence on Postgres using trac
 ---
 
 
-The shared canvas at [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) runs every live cursor and stroke through Postgres with no separate pub/sub store. For a minimal socket-bound presence starter using `kyber.track()` and `kyber.connections`, see [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence).
+This recipe shows the earlier rolling one-row-per-visitor approach for live cursors and presence in Postgres, with no separate pub/sub store:
+
+- **Draw:** [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) started with this pattern. The current [Draw server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts) updates one `draw_frames` row per server instead and waits for its live query to return each frame before replacing it.
+- **Minimal presence:** [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence) is a socket-bound starter using `kyber.track()` and `kyber.connections`.
 
 ## Unlogged cursor table
 
-Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table (adapted from [draw's server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts), with `t` widened to `double precision` for sub-millisecond timestamps):
+Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table:
 
 ```sql
 CREATE UNLOGGED TABLE cursors (
@@ -206,9 +209,9 @@ canvas.addEventListener("pointermove", (e) => {
 });
 ```
 
-Keep intermediate motion intact across coalesced commits:
+To keep recent positions when a live query delivers several commits together:
 
-- **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail` so intermediate points survive commit coalescing.
+- **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail`. A pause longer than the trail can still drop earlier positions.
 - **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`) as relative `dt` offsets from the frame's `t`, and broadcast removed cursors.
 - **Browser reconnects:** Skip local echoes (`client === myClientId`) and serve a cached `/replay` with `?since=<lastId>` catch-up on reconnect.
 
@@ -220,7 +223,7 @@ Each viewer plays peer cursors on the sender's sampled clock slightly behind rea
 - **Bounded pace and curve:** Advance playback smoothly behind the sender's clock (snapping on the first frame or after a hidden tab, and skipping idle rest gaps) at most 12% faster or slower than real time, easing near the newest point instead of stopping. Evaluate positions along a cubic Hermite curve.
 - **Synced ink:** Render each peer's active stroke only up to the playback cursor's time, placing the cursor position as the stroke tip so drawn ink ends under the cursor. Sweep peers unseen for a few seconds so restarts or crashes never leave ghost cursors behind.
 
-Measured on production (`draw.kybersql.com`) before and after moving from per-batch HTTP POSTs with naive interpolation to the WebSocket, rolling trail, and adaptive cubic playback design:
+The earlier version of [Draw](https://draw.kybersql.com) with one row per visitor, before and after switching from HTTP POSTs and simple interpolation to a WebSocket, rolling trails and adaptive cubic playback:
 
 | Metric | Before | After |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Presence, live cursors, and multiplayer drawing
 
-Reference architecture for smooth 60 Hz cursors and shared drawing through Postgres, adapted from [draw.kybersql.com](https://draw.kybersql.com).
+This recipe comes from an earlier version of [Draw](https://draw.kybersql.com), with one row per visitor. The [server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts) now writes one `draw_frames` row and waits for its live query to return that frame before replacing it.
 
 ## Contents
 
@@ -16,19 +16,19 @@ Reference architecture for smooth 60 Hz cursors and shared drawing through Postg
 
 ## Architecture
 
-The reference implementation is [`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw), running live at [draw.kybersql.com](https://draw.kybersql.com). Each browser sends its pointer events upstream over a single WebSocket. On a 30–50 ms timer (50 ms in `draw`), the server upserts all active visitors into Postgres in one statement, and two shared live queries (`cursors` and `strokes`) fan each commit out over SSE or WebSockets.
+Each browser sends pointer events over one WebSocket. Every 30–50 ms the server upserts the visitors who moved in one statement. Two shared live queries on `cursors` and `strokes` send changes to viewers over SSE or WebSockets.
 
 Smooth 60 Hz cursor playback through Postgres relies on:
 
 1. **One upstream WebSocket:** Pointer batches go out about once per frame (16 ms) with HTTP POST fallback while disconnected.
 2. **Client-sampled timestamps:** Every sample carries `performance.timeOrigin + e.timeStamp` end to end.
-3. **A rolling ~300 ms `trail` column:** Each row carries recent positions so coalesced commits never drop intermediate points.
+3. **A rolling ~300 ms `trail` column:** A row carries recent positions across a short burst of commits.
 4. **One batched upsert every 30–50 ms:** Dirty visitors write together into a tracked unlogged table (`kyber.track`).
 5. **Adaptive delayed playback:** Viewers follow each peer on a cubic Hermite curve at ±12% max pace adjustment, with active ink tied to the same cursor clock.
 
 ## Schema and tracked unlogged table
 
-Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table. The schema below is adapted from [draw's server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts), with `t` widened to `double precision` to preserve sub-millisecond timestamps:
+Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table. Use `double precision` for sub-millisecond timestamps:
 
 ```sql
 CREATE UNLOGGED TABLE IF NOT EXISTS cursors (
@@ -127,14 +127,18 @@ canvas.addEventListener("pointermove", (e) => {
 });
 ```
 
-On the server, keep the last ~300 ms of `[x, y, t]` samples (capped at 120) per visitor and write that array into `cursors.trail` on each flush. Because a live query delivers the newest row of a burst of commits, carrying the last 300 ms ensures viewers never lose intermediate positions when commits coalesce. When broadcasting from the live query, track the newest relayed `t` per visitor, slice only unseen samples (`t > lastRelayed`), and encode each point's time as a relative offset `dt` from the frame's `t` (`Math.round((at - t) * 10) / 10`) to trim wire bytes.
+A live query can deliver just the latest row after a burst of commits. The viewer gets the positions still in that row, not any that fell out of the window.
+
+- On each flush, write the visitor's last ~300 ms of `[x, y, t]` samples to `cursors.trail`, up to 120 samples.
+- Keep the last timestamp relayed for each visitor and forward only newer samples (`t > lastRelayed`).
+- Send each time as an offset from the frame's timestamp: `Math.round((at - t) * 10) / 10`.
 
 ## Batched server flush
 
 Flush every dirty visitor and every newly finished stroke in one SQL statement on a 30–50 ms timer (`setInterval` guarded by a `flushing` flag), and relay each commit as it lands rather than adding a second relay timer. Keep dirty visitors in a `Map` keyed by `client` so each visitor appears at most once per statement (duplicate keys fail `ON CONFLICT (client) DO UPDATE` with Postgres `ERROR 21000`), catch errors so a transient failure does not crash the timer, and return early when nothing changed:
 
 ```ts
-const FLUSH_EVERY_MS = 50; // draw's choice: 20 Hz; use 30 ms for ~16 ms lower lag at ~40% more commits/bytes
+const FLUSH_EVERY_MS = 50; // 20 writes per second
 const TRAIL_MS = 300;
 const dirtyCursors = new Map<string, CursorWrite>();
 
@@ -223,7 +227,7 @@ try {
 }
 ```
 
-Server and browser wiring details from the draw app:
+For the per-visitor table:
 
 - **Stroke handoff:** Give each stroke a monotonic `no` (`Math.max(lastNo + 1, Date.now() * 1000)`). Track how many points of each `no` have gone out so `cursors` emits live increments, `strokes` emits remaining tail points plus `drag_ended`, and duplicates (`no <= ended.get(client)`) are ignored. Hold quick strokes that end before a flush in `cursors` for one flush before moving them to `strokes`, so live queries observe both start and finish.
 - **Initial replay and reconnect:** Serve a cached JSON replay (`/replay`, carrying `{ now, lastId, events }`) on load, then stream from `/stream?since=<lastId>` so reconnecting tabs catch up without gaps.
@@ -266,7 +270,7 @@ peer.s = Math.min(peer.s, newest); // never advance past the newest sample
 
 ## Production measurements
 
-Measured on production (`draw.kybersql.com` behind Cloudflare's tunnel), comparing per-batch HTTP POSTs with naive interpolation against the WebSocket, rolling trail, and adaptive cubic playback design:
+The earlier version of [Draw](https://draw.kybersql.com) with one row per visitor, before and after switching from HTTP POSTs and simple interpolation to a WebSocket, rolling trails and adaptive cubic playback:
 
 | Metric | Before | After |
 | --- | --- | --- |
@@ -286,4 +290,4 @@ Batched per-tick writes into Postgres hold up to ~10,000 updated rows at 20 Hz (
 
 Past ~10,000 active rows at 20 Hz, Postgres write throughput saturates before Kyber's worker. Keep per-frame coordinates in the room server's memory past that threshold and flush periodic checkpoints to Postgres for lobbies, replays, and scoreboards.
 
-For idle cursor cleanup, either prune stale rows on a timer (as draw does every 5 s with a 10 s cursor TTL), register `kyber.expiry('cursors', 'expires_at')`, or bind presence rows to `kyber.connections` via `sql.openConnection()` (covered in `references/ephemeral-state.md`).
+For idle cursor cleanup, either prune stale rows on a timer (for example, every 5 s with a 10 s cursor TTL), register `kyber.expiry('cursors', 'expires_at')`, or bind presence rows to `kyber.connections` via `sql.openConnection()` (covered in `references/ephemeral-state.md`).
