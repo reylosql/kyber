@@ -336,6 +336,42 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await live.close();
   });
 
+  faultsTest("past the bound, a role's membership granted once the rows it hid are gone shows no state the database never had", { timeout: 60_000 }, async () => {
+    // Any role can change its own row, and send a query to the bound; only an admin of a role can change who is in it.
+    await setUp([...notes, "revoke kyber_moved_team from kyber_moved_reader", "create policy own on notes using (owner = 'ada' or pg_has_role('kyber_moved_team', 'member'))"]);
+    // With its body, which each wake changes: every run shown is a delivery.
+    const query = "select id, owner, body from notes order by id";
+    const seen: string[] = [];
+    const had = new Set([await read(query, [])]);
+    let delivered = 0;
+    const live = await reader.watch<Row>(query, [], { onValue: (rows) => void (seen.push(JSON.stringify(rows)), delivered++) });
+    const before = delivered;
+    let stop = 0;
+    try {
+      const runs = await everyTime(
+        gate.batch,
+        () => sql.query(wake),
+        async () => {
+          if (++stop <= 3) await anyChange();
+          else if (stop === 4) {
+            for (const each of [gone, ["grant kyber_moved_team to kyber_moved_reader"]]) {
+              await commit(each);
+              had.add(await read(query, []));
+            }
+          }
+        },
+        () => delivered > before,
+      );
+      assert.ok(runs >= 4, `delivered after ${runs} runs`);
+      await live.sync();
+      for (const state of seen) assert.ok(had.has(state), `delivered ${state}, where the database had only ${[...had].join(" then ")}`);
+      assert.equal(JSON.stringify(live.data), await read(query, []));
+    } finally {
+      await live.close();
+      await sql.query("revoke kyber_moved_team from kyber_moved_reader");
+    }
+  });
+
   faultsTest("a query whose every run meets a change holds no other back", { timeout: 60_000 }, async () => {
     await setUp([...notes, owned, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
     let delivered = 0;
@@ -482,14 +518,44 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await live.close();
   });
 
-  test("a function a query calls, replaced with no pause, holds it back for a few runs at most", { timeout: 60_000 }, async () => {
+  test("a function a query calls, replaced with no pause, holds back that query alone, until it stops", { timeout: 60_000 }, async () => {
     // One function a session: two that replaced one function at once would wait on each other's row.
     const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
-    await setUp([...notes, ...[0, 1, 2, 3].map(readable), "create policy own on notes using (readable_0(owner) and readable_1(owner) and readable_2(owner) and readable_3(owner))"]);
+    await setUp([...notes, ...[0, 1, 2, 3].map(readable), "create policy own on notes using (readable_0(owner) and readable_1(owner) and readable_2(owner) and readable_3(owner))", "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    const seen: string[] = [];
+    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    const other = await sql.watch<Row>("select n from elsewhere", []);
+    const had = new Set([await read(all, [])]);
+    const { stop } = await storm(4, readable);
+    try {
+      // Past the bound, a run is still held to the functions it calls: their owner can hold it back, as by making them slow, and nobody else.
+      for (let i = 0; i < 10; i++) {
+        const x = await sql.transaction(async (tx) => {
+          await tx.query(wake);
+          await tx.query("update elsewhere set n = n + 1");
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await other.awaitTxId(x, { timeout: 1000 });
+        had.add(await read(all, []));
+      }
+    } finally {
+      await stop();
+    }
+    await shows(live);
+    await live.sync();
+    for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
+    assert.equal(JSON.stringify(live.data), await read(all, []));
+    await live.close();
+    await other.close();
+  });
+
+  test("DDL that locks a table a query reads, with no pause, holds it back for a run at most", { timeout: 60_000 }, async () => {
+    await setUp([...notes, owned]);
     const seen: string[] = [];
     const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
     const had = new Set([await read(all, [])]);
-    const { stop } = await storm(4, readable);
+    // Each takes the table's lock and sends its message: committed between a batch's snapshot and the run's own lock, it would send the run back each time, and the run put back locks the table before the next snapshot.
+    const { stop } = await storm(2, (session, n) => `alter table notes alter column body set default '${session}.${n}'`);
     try {
       for (let i = 0; i < 10; i++) {
         await shows(live);
@@ -502,6 +568,33 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
     assert.equal(JSON.stringify(live.data), await read(all, []));
     await live.close();
+  });
+
+  test("a failure in a batch whose transaction a run's function gave an xid still ends its query, and the worker goes on", { timeout: 60_000 }, async () => {
+    // pg_current_xact_id() in a PL/pgSQL expression runs with no plan of its own: it gives the batch's transaction an xid, which no snapshot of the batch's shows. The loop leaves time for commits with later xids to end.
+    await setUp([
+      ...notes,
+      "create function with_xid(who text) returns boolean stable language plpgsql as $$ begin if pg_current_xact_id() is null then return false; end if; for i in 1..200000 loop end loop; return who is not null; end $$",
+      "create table elsewhere (id int primary key, n int)",
+      "insert into elsewhere values (1, 0)",
+    ]);
+    const watched = await sql.watch<Row>("select id, body from notes order by id", []);
+    const failing = await sql.watch<Row>("select id, 1 / (length(body) - 8) as n from notes where with_xid(owner) order by id", []);
+    let error: unknown;
+    const ended = (async () => {
+      for await (const _ of failing.batches());
+    })().catch((e: unknown) => void (error = e));
+    const { stop } = await storm(2, () => "update elsewhere set n = n + 1");
+    try {
+      // 'note 1' and two characters: its length less eight is zero.
+      await sql.query("update notes set body = 'note 1..' where id = 1");
+      await Promise.race([ended, sleep(5000)]);
+      assert.match(String(error), /division by zero/);
+      await shows(watched);
+    } finally {
+      await stop();
+    }
+    await watched.close();
   });
 
   describe("on the delta path", () => {

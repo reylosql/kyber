@@ -302,6 +302,7 @@ static bool cap_may_set = false;	/* a plan called what could set a setting or th
 static bool cap_hidden = false; /* a plan read rows its role may not see all of (note_hidden) */
 static List *cap_types = NIL;	/* every type looked into for the relations of its composite types: see type_relations */
 static int	cap_type_relations = 0;	/* how many of cap_depends are those */
+static List *cap_typed = NIL;	/* those of them, which no plan locks */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
@@ -338,6 +339,7 @@ typedef struct KyberCaptureFrame
 	bool		cap_hidden;
 	List	   *cap_types;
 	int			cap_type_relations;
+	List	   *cap_typed;
 	List	   *cap_watches;
 	char	   *cap_refused;
 	StringInfo	key_buf;
@@ -5690,6 +5692,7 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 		if (!over)
 		{
 			cap_depends = lappend_oid(cap_depends, relid);
+			cap_typed = lappend_oid(cap_typed, relid);
 			cap_type_relations++;
 		}
 	}
@@ -5945,6 +5948,7 @@ kyber_capture_push(void)
 	saved_cap.cap_hidden = cap_hidden;
 	saved_cap.cap_types = cap_types;
 	saved_cap.cap_type_relations = cap_type_relations;
+	saved_cap.cap_typed = cap_typed;
 	saved_cap.cap_watches = cap_watches;
 	saved_cap.cap_refused = cap_refused;
 	saved_cap.key_buf = key_buf;
@@ -5971,6 +5975,7 @@ kyber_capture_push(void)
 	cap_hidden = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
+	cap_typed = NIL;
 	cap_watches = NIL;
 	cap_refused = NULL;
 	cap_sources = NIL;
@@ -6037,6 +6042,7 @@ kyber_capture_pop(void)
 	cap_hidden = saved_cap.cap_hidden;
 	cap_types = saved_cap.cap_types;
 	cap_type_relations = saved_cap.cap_type_relations;
+	cap_typed = saved_cap.cap_typed;
 	cap_watches = saved_cap.cap_watches;
 	cap_refused = saved_cap.cap_refused;
 	key_buf = saved_cap.key_buf;
@@ -6068,6 +6074,23 @@ kyber_capture_depends(MemoryContext cxt, bool *complete)
 	return depends;
 }
 
+/*
+ * Of kyber_capture_depends's relations so far, those a plan named, copied into `cxt`: each is locked before its plan's executor starts, and stays locked to the end of the run. A relation only a value's type named is locked by nothing.
+ */
+List *
+kyber_capture_locked(MemoryContext cxt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	List	   *locked = NIL;
+	ListCell   *lc;
+
+	foreach(lc, cap_depends)
+		if (!list_member_oid(cap_typed, lfirst_oid(lc)))
+			locked = lappend_oid(locked, lfirst_oid(lc));
+	MemoryContextSwitchTo(old);
+	return locked;
+}
+
 /* What kyber_capture_depends says of its relations: whether they are every one the plans named, and whether a plan called a function with a body of its own, past which a table's shape can be depended on unseen. */
 void
 kyber_capture_depends_shape(bool *held, bool *bodies)
@@ -6093,6 +6116,7 @@ kyber_capture_reset(void)
 	cap_hidden = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
+	cap_typed = NIL;
 	cap_watches = NIL;
 	cap_refused = NULL;
 	cap_sources = NIL;

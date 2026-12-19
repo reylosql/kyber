@@ -317,8 +317,8 @@ _PG_init(void)
 							"Lets a test see what an error leaves at every step of one. Never in a release build.",
 							&kyber_extend_faults, 0, 0, 2, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.gates",
-							"For tests: the first of the advisory locks a session holds to hold the worker at a point of a batch (0 for none).",
-							NULL,
+							"A build for tests only: the first of the advisory locks the worker takes and lets go of at points of a batch, 0 for none.",
+							"Lets a test hold the worker at a point of a batch and commit there, whatever the machine's pace. Never in a release build.",
 							&kyber_gates, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.check_pause",
 							"A build for tests only: how long, in ms, a check of a result the delta path built waits before its run.",

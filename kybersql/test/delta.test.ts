@@ -2999,8 +2999,10 @@ describe("the delta path", { skip }, () => {
       { joined: "delta_tr_p", ddl: ["truncate delta_tr_p_lo"], after: 20, probed: false },
       { joined: "delta_tr_p", ddl: ["truncate delta_tr_p"], after: 0, probed: false },
       { joined: "delta_tr_p", ddl: ["alter table delta_tr_p alter column y type int using y"], after: 40, probed: false },
-      // A function names no relation: what it changes, the probe may read.
-      { joined: "delta_tr_c", ddl: ["create function delta_tr_f() returns int language sql immutable as 'select 1'"], after: 40, probed: false },
+      // A schema names no relation: what it changes, the probe may read.
+      { joined: "delta_tr_c", ddl: ["drop schema if exists delta_tr_s", "create schema delta_tr_s"], after: 40, probed: false },
+      // A function the probe's statement does not call: it reads nothing the function changes.
+      { joined: "delta_tr_c", ddl: ["drop function if exists delta_tr_f()", "create function delta_tr_f() returns int language sql immutable as 'select 1'"], after: 40, probed: true },
       // An ANALYZE that moves a table's statistics, as autovacuum's does: a table the probe does not read.
       { joined: "delta_tr_c", ddl: ["insert into delta_tr_other values (1)", "analyze delta_tr_other"], after: 40, probed: true },
     ];
