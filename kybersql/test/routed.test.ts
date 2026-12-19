@@ -5,14 +5,83 @@
 // kyber.live out before it forwards them, as a routing server does.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe, test, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
 import postgres from "../src/index.ts";
+import { LiveManager } from "../src/live.ts";
+import { fakeServer } from "./fake-link.ts";
 import { Postgres } from "./reference/index.ts";
 import { liveSkip, proxy } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
+
+/** Hold or fail a primary read independently of the standby's deliveries. */
+function split(t: TestContext, position: () => Promise<string>) {
+  const primary = fakeServer({ position });
+  const standby = fakeServer({ standby: true });
+  const manager = new LiveManager(primary.link, standby.link);
+  t.after(async () => {
+    await manager.end();
+    standby.close();
+  });
+  const watch = (text: string) => manager.subscribe({ text, params: [], decode: (rows) => rows }, {});
+  return { standby, watch };
+}
+
+test("subscriptions made again share a fresh primary position, but a later watch cannot join a read in flight", { timeout: 5000 }, async (t) => {
+  let reads = 0;
+  let release!: (lsn: string) => void;
+  const { standby, watch } = split(t, async () => {
+    if (++reads === 1) return "1/100";
+    if (reads === 2) return new Promise<string>((resolve) => (release = resolve));
+    return "0/300";
+  });
+  const fences = () => standby.subscribed.map(({ query, after }) => [query, after]);
+  const body = JSON.stringify({ cols: [["v", 25]], rows: [["one"]], n: 1 });
+  const both = Promise.all([watch("select a from t"), watch("select b from t")]);
+  await standby.reading();
+  standby.page([["1", "1", body], ["2", "2", body]]);
+  const [, b] = await both;
+  assert.deepEqual(fences(), [["select a from t", "1/100"], ["select b from t", "1/100"]]);
+
+  // One publication makes both repair. Close one and open a third while their read is held.
+  await standby.reading();
+  standby.page([["3", "1", '{"lost":true,"continues":true}'], ["4", "2", '{"lost":true}']]);
+  await setImmediate();
+  assert.equal(reads, 2);
+  await b.close();
+  const later = watch("select c from t");
+  await setImmediate();
+  assert.equal(reads, 3);
+  release("0/200");
+  await setImmediate();
+  assert.deepEqual(fences().slice(2), [["select c from t", "0/300"], ["select a from t", "0/200"]]);
+  standby.page([["5", "3", body], ["6", "4", body]]);
+  await later;
+});
+
+test("a primary position read that exhausts its deadline ends the resync without sending the old fence", { timeout: 5000 }, async (t) => {
+  let reads = 0;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { standby, watch } = split(t, async () => {
+    if (++reads === 1) return "1/100";
+    now += 120_000;
+    throw Object.assign(new Error("primary unavailable"), { code: "ECONNRESET" });
+  });
+  const opening = watch("select 1");
+  await standby.reading();
+  standby.page([["1", "1", JSON.stringify({ cols: [["v", 23]], rows: [["1"]], n: 1 })]]);
+  const live = await opening;
+  const next = live.batches()[Symbol.asyncIterator]().next();
+  await standby.reading();
+  standby.page([["2", "0", '{"epoch":0}']]);
+  await assert.rejects(next, { code: "ECONNRESET" });
+  assert.equal(reads, 2);
+  assert.equal(standby.subscribed.length, 1);
+});
 
 describe("a server that routes live queries", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });

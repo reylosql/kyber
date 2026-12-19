@@ -1,13 +1,21 @@
 // Topologies, on clusters this file makes and deletes: a primary that never loads kyber with a physical standby that runs it, and a preloaded server to crash. Runs with KYBER_TEST_BIN, a Postgres install's bin directory with kyber installed, and KYBER_TEST_PORT, the first of four free ports.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import { appendFileSync, cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { createServer as http, type ServerResponse } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
+import tls from "node:tls";
+import postgres from "../src/index.ts";
+import { HTTPS_ROUTE } from "../src/https.ts";
+import { parseLsn } from "../src/replicas.ts";
+import { certificates } from "./fake-server.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { faultsTest, probationBuilt, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
+import { faultsTest, probationBuilt, proxy, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -1360,6 +1368,109 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await live.close();
     await sql.end();
   });
+});
+
+test("after a restore to an earlier WAL position, both a wire listener and one falling back from HTTPS resubscribe", {
+  skip: skip || (version < 16 && "live queries on a standby need Postgres 16"), timeout: 120_000,
+}, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "kyber-restore-"));
+  const primary = join(root, "primary");
+  const restored = join(root, "restored");
+  const standby = join(root, "standby");
+  const restoredStandby = join(root, "restored-standby");
+  t.after(() => {
+    for (const dir of [restoredStandby, restored, standby, primary]) {
+      try {
+        stop(dir, "immediate");
+      } catch {}
+    }
+    if (!process.env.KYBER_TEST_KEEP) rmSync(root, { recursive: true, force: true });
+  });
+  const psql = (...commands: string[]) => run("psql", "-XAt", "-h", "/tmp", "-p", String(base), "-U", "postgres", "-d", "postgres", ...commands.flatMap((q) => ["-c", q])).trim();
+  const backup = (dir: string, ...args: string[]) => run("pg_basebackup", "-h", "/tmp", "-p", String(base), "-U", "postgres", "-D", dir, "-X", "stream", "-c", "fast", ...args);
+  initdb(primary);
+  conf(primary, "hot_standby_feedback = on");
+  start(primary, base);
+  psql("create extension kyber", "create table t (v int primary key)", "insert into t values (1)");
+  backup(restored);
+  // Leave several whole segments between the two histories, even after making the restored standby.
+  for (let i = 0; i < 4; i++) psql("update t set v = 2", "select pg_switch_wal()");
+  backup(standby, "-R");
+  start(standby, base + 1);
+  const host = await proxy(urlOf(base), true, false, urlOf(base + 1));
+  t.after(() => host.close());
+
+  // The endpoint supplies only the first result. Its primary reads and the entire fallback go to Postgres.
+  const certs = certificates();
+  t.after(certs.cleanup);
+  const original = tls.getCACertificates();
+  tls.setDefaultCACertificates([certs.ca]);
+  t.after(() => tls.setDefaultCACertificates(original));
+  let response: ServerResponse | undefined;
+  let high: bigint | undefined;
+  const web = http((req, res) => {
+    let opening = "";
+    req.setEncoding("utf8");
+    req.on("error", () => {});
+    req.on("data", (chunk: string) => {
+      if (response) return;
+      opening += chunk;
+      if (!opening.includes("\n")) return;
+      high = parseLsn(Object.fromEntries(JSON.parse(opening).startup)["kyber.subscribe_after"]);
+      response = res;
+      res.setHeader("content-type", "application/x-ndjson");
+      const body = JSON.stringify({ cols: [["v", 23]], rows: [["2"]], n: 1 });
+      res.write(JSON.stringify({ subscription: ["7", "1", "0"], TimeZone: "UTC", DateStyle: "ISO, MDY", rows: [["1", "7", body]] }) + "\n");
+    });
+  });
+  const gateway = tls.createServer({ ...certs.ip, ALPNProtocols: ["postgresql"] }, (socket) => {
+    socket.on("error", () => socket.destroy());
+    if (socket.alpnProtocol !== "postgresql") return void web.emit("connection", socket);
+    const upstream = connect(Number(new URL(host.url).port), "127.0.0.1");
+    upstream.on("error", () => socket.destroy());
+    socket.on("close", () => upstream.destroy());
+    socket.pipe(upstream).pipe(socket);
+  });
+  t.after(() => {
+    web.closeAllConnections();
+    gateway.close();
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const url = new URL(urlOf((gateway.address() as { port: number }).port));
+  url.password = "test";
+  url.searchParams.set("sslmode", "require");
+  url.searchParams.set("options", HTTPS_ROUTE);
+  const tcp = new Postgres(host.url, { max: 2 });
+  const sql = postgres(url.href);
+  try {
+    const wire = new Reader(await tcp.watch<{ v: number }>("select v from t"));
+    const https = new Reader(await sql.unsafe<{ v: number }[]>("select v from t").watch());
+    const readers = [wire, https];
+    for (const reader of readers) assert.deepEqual((await reader.next()).value, [{ v: 2 }]);
+    assert.ok(response && high !== undefined, "the first HTTPS request carried the primary's position");
+
+    stop(standby);
+    stop(primary);
+    start(restored, base);
+    backup(restoredStandby, "-R");
+    start(restoredStandby, base + 1);
+    const low = parseLsn(psql("select kyber.position()"));
+    assert.ok(low !== undefined && low < high, "the restored primary is behind the old fence");
+    response.end();
+
+    // A stale fence can mean a refusal or a wait while WAL keeps coming. Only the restored row counts.
+    for (const reader of readers) {
+      const batch = await reader.next(30_000);
+      assert.ok(batch.resynced);
+      assert.deepEqual(batch.value, [{ v: 1 }]);
+    }
+    psql("update t set v = 3");
+    for (const reader of readers) assert.deepEqual((await reader.next()).value, [{ v: 3 }]);
+  } finally {
+    await sql.end({ timeout: 0 });
+    await tcp.end();
+  }
 });
 
 describe("a standby that follows a timeline switch", { skip: skip || (version < 16 && "live queries on a standby need Postgres 16") }, () => {

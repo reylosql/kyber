@@ -1064,7 +1064,7 @@ class Subscription<T> {
   status: LiveStatus = "connecting";
   started = false;
   closed = false;
-  /** Whether its first kyber.subscribe has been sent: a handle that comes after waits for a result as new as itself. */
+  /** Whether its first kyber.subscribe or its primary position has been asked for: a handle that comes after must catch up. */
   sent = false;
   state: State<T> | undefined;
   /** Whether the next result is one made again: delivered as a resync. */
@@ -1084,7 +1084,7 @@ class Subscription<T> {
   readonly joining = new Set<LiveHandle<T>>();
   /** Catches its result up for the handles joining it. */
   catching: Promise<void> | undefined;
-  /** On a standby, where the primary was when it was asked for, which its first result follows (kyber.subscribe_after). */
+  /** On a standby, where the primary was when this subscription was asked for (kyber.subscribe_after). */
   after: string | undefined;
   /** The handles it delivers to, by their `key`. */
   readonly groups = new Map<unknown, Group>();
@@ -1252,6 +1252,7 @@ export class LiveManager {
   #waiters = new Set<() => void>();
   #starting: Promise<Server> | undefined;
   #server: Server | undefined;
+  #queuedPosition: Promise<bigint> | undefined;
 
   #opening: PgClient | undefined;
   #ended = false;
@@ -1521,7 +1522,14 @@ export class LiveManager {
    * client made just before or a table it had just made among them.
    */
   async #after(sub: Subscription<any>): Promise<string> {
-    return formatLsn(await this.#persist(sub, () => this.#position(), Date.now() + NUDGE_MS));
+    sub.sent = true;
+    // A worker restart can replace every subscription at once. Share a read only until it starts:
+    // a watch opened while it is in flight might have a later commit to see.
+    const position = () => this.#queuedPosition ??= Promise.resolve().then(() => {
+      this.#queuedPosition = undefined;
+      return this.#position();
+    });
+    return formatLsn(await this.#persist(sub, position, Date.now() + NUDGE_MS));
   }
 
   /**
@@ -1621,6 +1629,7 @@ export class LiveManager {
           (sub, run, txids, resynced, read, fast) => this.#receive(sub, run, txids, resynced, read, fast),
           (install) => this.#publish(install),
           () => this.#wake(),
+          (sub) => this.#after(sub),
           this.#elsewhere && !this.#onMain ? nudge : undefined,
         );
         if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
@@ -2484,6 +2493,7 @@ class Server {
   #applying: Promise<void> = Promise.resolve();
   /** The kyber.subscribe calls whose reply has not been read yet. */
   readonly #making = new Set<Promise<void>>();
+  readonly #subscribeAfter: (sub: Subscription<any>) => Promise<string>;
   /** On a standby: asks the primary to log what a new worker's slot waits for. */
   readonly #nudge: (() => Promise<unknown>) | undefined;
   #nudging = false;
@@ -2508,6 +2518,7 @@ class Server {
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast?: boolean) => void,
     publish: (install: () => void) => void,
     wake: () => void,
+    subscribeAfter: (sub: Subscription<any>) => Promise<string>,
     nudge?: () => Promise<unknown>,
   ) {
     this.#link = link;
@@ -2516,6 +2527,7 @@ class Server {
     this.#stream = stream;
     this.#reported = stream ? { TimeZone: stream.first.TimeZone, DateStyle: stream.first.DateStyle } : conn.parameters;
     this.#routed = routed;
+    this.#subscribeAfter = subscribeAfter;
     this.#nudge = nudge;
     this.#fail = fail;
     this.#deliver = deliver;
@@ -2998,6 +3010,18 @@ class Server {
   }
 
   async #subscribe(sub: Subscription<any>): Promise<void> {
+    if (sub.closed) return;
+    // A restored primary may never reach the old position. Ask it again, outside the wire
+    // retry below: the position read has its own retry deadline.
+    if (sub.resync && sub.after !== undefined) {
+      try {
+        sub.after = await this.#subscribeAfter(sub);
+      } catch (e) {
+        if (!sub.closed) this.#fail(sub, e);
+        return;
+      }
+      if (sub.closed) return;
+    }
     this.#stopped = false;
     faults.channel?.(this.channel);
     void this.#nudgePrimary();
@@ -3005,6 +3029,7 @@ class Server {
       // A worker that predates kyber.expires_at would take it for a setting of the query's and deliver past it: such a live query is refused, before anything is delivered.
       if (sub.expiresAt !== undefined) {
         this.expires ??= faults.unexpiring ? false : await execute(this.#link.sql, EXPIRES, [], true).then((r) => r.rows[0]?.[0] === "t");
+        if (sub.closed) return;
         if (!this.expires) return this.#fail(sub, new LiveError("This server's kyber extension predates expiresAt (kyber.expires_at), so it would deliver past the deadline: update the extension"));
       }
       // The worker runs under a session's settings: this client's, and its zone and DateStyle, as the server reports them, so that their text is what a query here returns; an identity's, from db.as(), over them.

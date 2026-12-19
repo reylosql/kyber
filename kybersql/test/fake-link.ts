@@ -1,9 +1,9 @@
 // A postgres.js client for live queries with no server behind it, for what the client does with the
 // worker's bodies alone: the differential test of the delivery path and its benchmark
 // (bench/delivery.ts). kyber.subscribe answers with the next id, under one epoch and lease; the
-// listener's kyber.next waits for the page the caller hands it, one page a read; every other
-// statement returns no rows. What it is asked is kept, so a caller sees a repair as the
-// kyber.unsubscribe and kyber.subscribe it sends.
+// listener's kyber.next waits for the page the caller hands it, one page a read; the caller can
+// supply a primary's kyber.position() for the standby tests. What it is asked is kept, so a
+// caller sees a repair as the kyber.unsubscribe and kyber.subscribe it sends.
 import type { Link, PgClient, PgHandle, PgQuery } from "../src/client.ts";
 import { Digest } from "../src/digest.ts";
 
@@ -22,8 +22,8 @@ export interface FakeServer {
   readonly link: Link;
   /** The epoch kyber.subscribe answers with. */
   readonly epoch: string;
-  /** Each kyber.subscribe: the id it was given, its statement and its parameters. */
-  readonly subscribed: { id: string; query: string; params: string | null }[];
+  /** Each kyber.subscribe: the id it was given, its statement, parameters and kyber.subscribe_after. */
+  readonly subscribed: { id: string; query: string; params: string | null; after: string | undefined }[];
   /** The ids kyber.unsubscribe was called with, in order. */
   readonly unsubscribed: string[];
   /** The `after` of each read of the listener's, in order. */
@@ -38,7 +38,7 @@ export interface FakeServer {
   close(): void;
 }
 
-export function fakeServer(options: { epoch?: string; firstId?: number } = {}): FakeServer {
+export function fakeServer(options: { epoch?: string; firstId?: number; standby?: boolean; position?: () => Promise<string> } = {}): FakeServer {
   const epoch = options.epoch ?? "7";
   let nextId = options.firstId ?? 1;
   const subscribed: FakeServer["subscribed"] = [];
@@ -49,9 +49,11 @@ export function fakeServer(options: { epoch?: string; firstId?: number } = {}): 
   let closed = false;
 
   const answer = (text: string, args: unknown[]): Promise<unknown> => {
+    if (options.position && text.includes("kyber.position()")) return options.position().then((p) => rowsOf([[p]], ["position"]));
+    if (options.standby && text.includes("kyber.server()")) return Promise.resolve(rowsOf([["{}"]], ["server"]));
     if (text.includes("kyber.subscribe(")) {
       const id = String(nextId++);
-      subscribed.push({ id, query: args[1] as string, params: args[2] as string | null });
+      subscribed.push({ id, query: args[1] as string, params: args[2] as string | null, after: args[5] as string | undefined });
       return Promise.resolve(rowsOf([[id, epoch, "1"]], ["id", "epoch", "lease"]));
     }
     if (text.includes("kyber.unsubscribe(")) {
@@ -90,7 +92,7 @@ export function fakeServer(options: { epoch?: string; firstId?: number } = {}): 
       reserve: async () => ({ ...handle(), release() {} }),
       begin: async (_mode, fn) => fn(handle()),
       end: async () => {},
-      parameters: { TimeZone: "UTC", DateStyle: "ISO, MDY", in_hot_standby: "off" },
+      parameters: { TimeZone: "UTC", DateStyle: "ISO, MDY", in_hot_standby: options.standby ? "on" : "off" },
       stats: { waiting: 0 },
     };
   };
