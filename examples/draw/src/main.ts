@@ -123,7 +123,7 @@ function renderPeers() {
       const x = Math.min(width - EDGE.x, Math.max(EDGE.x, p.x));
       const y = Math.min(height - EDGE.bottom, Math.max(top, p.y));
       el.style.setProperty('--c', swatchStops(p.color, false)[0]);
-      el.style.setProperty('--turn', `${Math.atan2(p.y - y, p.x - x)}rad`);
+      (el.firstElementChild as SVGElement).style.transform = `rotate(${Math.atan2(p.y - y, p.x - x)}rad)`;
       el.style.transform = `translate(${x}px, ${y}px)`;
       continue;
     }
