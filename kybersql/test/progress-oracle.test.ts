@@ -73,7 +73,8 @@ describe("awaitTxId's oracle", { skip }, () => {
   async function attempt(options: Options): Promise<Outcome> {
     await admin.query(`alter database ${name} set kyber.rerun_max_share = ${options.share ?? 100}`);
     await restart();
-    const sql = new Postgres(db, { max: options.writers + 6, connection: { lock_timeout: "5s" } });
+    // A lock held up by kyber fails the case at 5 s (`held` below); one held by a slow commit of the case's own waits, as long as an await does.
+    const sql = new Postgres(db, { max: options.writers + 6, connection: { lock_timeout: "30s" } });
     const violations: string[] = [];
     let awaits = 0;
     let fallbacks = 0;
@@ -114,6 +115,23 @@ describe("awaitTxId's oracle", { skip }, () => {
         while (options.restarts && !stop) {
           await sleep(700);
           await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
+        }
+      })().catch(fail);
+      // A session of this case that has waited 5 s for a lock fails it, unless what holds the lock is a session of the
+      // case's own waiting on the disk (its commit's WAL flush) or on its client: kyber's worker, a parallel worker, or a
+      // session waiting in kyber's code would hold up the DDL, and every write queued behind it, that long. A holder
+      // waiting for a lock itself is a place in a queue, and the wait for that lock is judged on its own. On a runner
+      // whose flushes stalled, an ALTER TABLE's commit held its lock past a lock_timeout of 5 s, and failed the case.
+      const held = (async () => {
+        while (!stop) {
+          const holders = await admin.query(`select w.pid as waiter, w.mode, b.pid as holder, b.backend_type, b.wait_event_type, b.wait_event, left(b.query, 100) as query
+            from pg_locks w, unnest(pg_blocking_pids(w.pid)) h(pid), pg_stat_activity b
+            where b.pid = h.pid and not w.granted and w.waitstart < clock_timestamp() - interval '5 s'
+              and w.database = (select oid from pg_database where datname = '${name}')
+              and b.wait_event_type is distinct from 'Lock'
+              and not (b.backend_type = 'client backend' and (b.wait_event_type in ('IO', 'Client') or (b.wait_event_type = 'LWLock' and b.wait_event like 'WAL%')))`);
+          if (holders.length > 0) throw new Error(`a lock was held 5 s while a session of the case waited for it: ${JSON.stringify(holders)}`);
+          await sleep(250);
         }
       })().catch(fail);
       const [{ prepared }] = (await sql.query<{ prepared: number }>("select current_setting('max_prepared_transactions')::int as prepared")) as [{ prepared: number }];
@@ -222,6 +240,7 @@ describe("awaitTxId's oracle", { skip }, () => {
       stop = true;
       await ddl;
       await restarts;
+      await held;
       if (failures.length > 0) throw failures[0];
       await shared.close();
       return { violations, awaits, proved: awaits - fallbacks };
