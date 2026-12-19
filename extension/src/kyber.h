@@ -168,6 +168,7 @@ extern void kyber_capture_push(void);
 extern void kyber_capture_pop(void);
 extern List *kyber_capture_depends(MemoryContext cxt, bool *complete);
 extern List *kyber_capture_functions(MemoryContext cxt);
+extern List *kyber_capture_watch_list(MemoryContext cxt);
 extern void kyber_capture_depends_shape(bool *held, bool *bodies);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);

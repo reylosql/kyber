@@ -388,6 +388,7 @@ typedef struct PlanVerdict
 	Oid		   *types;			/* the types of the plan's values that are not Postgres's own: see made_type */
 	int			ntypes;
 	uint64		epoch;			/* verdict_epoch as it was worked out */
+	uint64		watched_in;		/* the capture (generation) its watches last went into: see note_plan_watches */
 } PlanVerdict;
 
 static HTAB *plan_verdicts = NULL;
@@ -4971,9 +4972,6 @@ plan_verdict(PlannedStmt *stmt)
 		{
 			MemoryContextCallback *cb;
 
-			/* A keyed probe's plan may come here with no capture: what it watches is what the statement's run registered. */
-			if (cap_cxt)
-				note_plan_watches(stmt);
 			/* The entry goes with the plan's memory: asked for first, so that an entry is never left without it. */
 			cb = MemoryContextAllocZero(GetMemoryChunkContext(stmt), sizeof(MemoryContextCallback));
 			v = hash_search(plan_verdicts, &stmt, HASH_ENTER, &found);
@@ -4984,6 +4982,7 @@ plan_verdict(PlannedStmt *stmt)
 			v->nrtable = list_length(stmt->rtable);
 			v->nrelations = list_length(stmt->relationOids);
 			v->len = stmt->stmt_len;
+			v->watched_in = 0;
 			cb->func = forget_verdict;
 			cb->arg = stmt;
 			MemoryContextRegisterResetCallback(GetMemoryChunkContext(stmt), cb);
@@ -5006,6 +5005,12 @@ plan_verdict(PlannedStmt *stmt)
 		v->types = kept_types;
 		v->ntypes = ntypes;
 		v->epoch = epoch;
+	}
+	/* Into every capture that runs it, once, and not only the one that worked it out: a run past its bound is held to its own watches (kyber_capture_watch_list). A keyed probe's plan may come here with no capture: what it watches is what the statement's run registered. */
+	if (cap_cxt && v->watched_in != generation)
+	{
+		note_plan_watches(stmt);
+		v->watched_in = generation;
 	}
 	return v;
 }
@@ -6079,6 +6084,17 @@ kyber_capture_depends(MemoryContext cxt, bool *complete)
 	MemoryContextSwitchTo(old);
 	*complete = list_length(cap_depends) - cap_type_relations < MAX_DEPENDENCIES && !cap_calls_bodies;
 	return depends;
+}
+
+/* The catalog entries this run's plans depended on so far that no plan names (note_watch), a cache's id and then a hash value in turn, copied into `cxt`. */
+List *
+kyber_capture_watch_list(MemoryContext cxt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	List	   *watches = list_copy(cap_watches);
+
+	MemoryContextSwitchTo(old);
+	return watches;
 }
 
 /* The functions this run's plans named so far (note_depends), by their PROCOID hash values, copied into `cxt`. A function a PL/pgSQL expression calls, which no plan runs, is not among them. */

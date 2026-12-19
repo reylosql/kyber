@@ -487,13 +487,15 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
       },
     };
   };
-  /** Commits a change to a row of the query's, and waits at most a second for the query to show it. */
+  /** How long a commit may take to show while a storm goes on: decoding it and sweeping for it slow the worker for every query, the unmodified worker's too, and on a loaded machine past a second. A query held back for as long as the storm goes on waits for all of it. */
+  const STORM_WAIT_MS = 5000;
+  /** Commits a change to a row of the query's, and waits for the query to show it. */
   const shows = async (live: { awaitTxId(x: string, options: { timeout: number }): Promise<unknown> }) => {
     const x = await sql.transaction(async (tx) => {
       await tx.query(wake);
       return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
     });
-    await live.awaitTxId(x, { timeout: 1000 });
+    await live.awaitTxId(x, { timeout: STORM_WAIT_MS });
   };
 
   test("DDL that reaches no query, with no pause, holds none back", { timeout: 60_000 }, async () => {
@@ -535,7 +537,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
           await tx.query("update elsewhere set n = n + 1");
           return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
         });
-        await other.awaitTxId(x, { timeout: 1000 });
+        await other.awaitTxId(x, { timeout: STORM_WAIT_MS });
         had.add(await read(all, []));
       }
     } finally {
@@ -576,8 +578,8 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     const seen: string[] = [];
     const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
     const had = new Set([await read(all, [])]);
-    // TEMP is all a role needs for a function of its own.
-    const { stop } = await storm(4, (session, n) => `create or replace function pg_temp.scratch_${session}() returns int language sql as 'select ${n}'`);
+    // TEMP is all a role needs for a function of its own. Two sessions bring a message in every batch, which is all it takes to hold a query back for good; more can outrun decoding itself, the unmodified worker's too.
+    const { stop } = await storm(2, (session, n) => `create or replace function pg_temp.scratch_${session}() returns int language sql as 'select ${n}'`);
     try {
       for (let i = 0; i < 10; i++) {
         await shows(live);
@@ -589,6 +591,56 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await live.sync();
     for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
     assert.equal(JSON.stringify(live.data), await read(all, []));
+    await live.close();
+  });
+
+  test("a type another query watches, written with no pause, holds back for a few runs at most a query that never watched it", { timeout: 60_000 }, async () => {
+    // A domain a plan coerces to is watched for as long as the worker lives, and its owner can write its row with no pause, as by granting on it: past the bound, a run is held to its own plans' watches alone. One domain a session: two that granted on one at once would wait on each other's row.
+    await setUp([...notes, owned, ...[0, 1].flatMap((session) => [`create domain amount_${session} as int`, `grant usage on domain amount_${session} to kyber_moved_reader`])]);
+    const watching = await reader.watch("select 1::amount_0 as a, 1::amount_1 as b", []);
+    const seen: string[] = [];
+    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    const had = new Set([await read(all, [])]);
+    const { stop } = await storm(2, (session) => `grant usage on domain amount_${session} to public`);
+    try {
+      for (let i = 0; i < 10; i++) {
+        await shows(live);
+        had.add(await read(all, []));
+      }
+    } finally {
+      await stop();
+    }
+    await live.sync();
+    for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
+    assert.equal(JSON.stringify(live.data), await read(all, []));
+    await live.close();
+    await watching.close();
+  });
+
+  test("a query that reads more relations than its read set lists, under temporary tables any role makes with no pause, holds back for a few runs at most", { timeout: 60_000 }, async () => {
+    // 300 partitions and their parent: past the bound, a run whose list was cut off is held to the relations it holds locked, which no other session's temporary table is.
+    const text = "select count(*)::int as n, sum(v)::int as v from parts";
+    await setUp([
+      "create table parts (id int, v int) partition by list (id)",
+      "do $$ begin for i in 1..300 loop execute format('create table parts_%s partition of parts for values in (%s)', i, i); end loop; end $$",
+      "insert into parts select g, 0 from generate_series(1, 300) g",
+      "grant select on parts to kyber_moved_reader",
+    ]);
+    const live = await reader.watch<Row>(text, []);
+    const { stop } = await storm(2, () => "create temp table scratch (id int) on commit drop");
+    try {
+      for (let i = 0; i < 10; i++) {
+        const x = await sql.transaction(async (tx) => {
+          await tx.query("update parts set v = v + 1 where id = 1");
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await live.awaitTxId(x, { timeout: STORM_WAIT_MS });
+      }
+    } finally {
+      await stop();
+    }
+    await live.sync();
+    assert.equal(JSON.stringify(live.data), await read(text, []));
     await live.close();
   });
 
@@ -612,13 +664,23 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
           while ((await sql.query("select 1 from pg_locks where relation = 'notes'::regclass and not granted and mode = 'AccessExclusiveLock'")).length === 0) await sleep(5);
         },
       );
+      // The next batch's lock on the table times out, and the worker holds cancels off again: one that comes while it waits at its next gate waits for a run.
+      const worker = async () => (await admin.query<{ pid: number }>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`))[0]?.pid;
+      const pid = await worker();
+      await meanwhile(
+        gate.batch,
+        async () => {},
+        async () => void (await admin.query("select pg_cancel_backend($1)", [pid])),
+      );
       for (let i = 0; i < 3; i++) {
         const x = await sql.transaction(async (tx) => {
           await tx.query("update elsewhere set n = n + 1");
           return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
         });
-        await other.awaitTxId(x, { timeout: 1000 });
+        // Well within the migration's three seconds, which it would wait for all of.
+        await other.awaitTxId(x, { timeout: 2000 });
       }
+      assert.equal(await worker(), pid, "the worker went on");
       await held;
       await live.sync();
       assert.equal(JSON.stringify(live.data), await read(all, []));
