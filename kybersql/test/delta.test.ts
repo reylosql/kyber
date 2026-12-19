@@ -2789,8 +2789,8 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  // A check whose run an invalidation of what it read met proves nothing either way, and its query runs instead: a run the invalidation cost, which the worker counts so, as it does a probe's or another run's. One of a table it never read leaves the check standing, and so does another database's row, which every CREATE, DROP and ALTER DATABASE on the server writes, and every VACUUM that moves a database's frozen xid.
-  faultsTest("a check an invalidation of its own table meets sends its query to a run, counted as one an invalidation cost, and one of another table or another database's row costs nothing, which a build with -DKYBER_FAULTS pauses a check to show", { timeout: 60_000 }, async (t) => {
+  // A check whose run an invalidation of what it read met proves nothing either way, and comes again at a later snapshot: a run the invalidation cost, which the worker counts so, as it does a probe's or another run's. One of a table it never read leaves the check standing, and so does another database's row, which every CREATE, DROP and ALTER DATABASE on the server writes, and every VACUUM that moves a database's frozen xid.
+  faultsTest("a check an invalidation of its own table meets comes again, counted as one an invalidation cost, and one of another table or another database's row costs nothing, which a build with -DKYBER_FAULTS pauses a check to show", { timeout: 60_000 }, async (t) => {
     const tab = await table();
     const other = await table();
     const elsewhere = "kyber_test_delta_other";
@@ -2830,7 +2830,7 @@ describe("the delta path", { skip }, () => {
       assert.deepEqual(await checked("checked", () => sql.query(`analyze ${other}`)), { reruns: 0, revalidations: 0 }, "another table's statistics moving left the check standing");
       // From a session of another database, so that the check has no commit here to give way to.
       assert.deepEqual(await checked("checked beside another database", () => admin.query(`alter database ${elsewhere} connection limit 5`)), { reruns: 0, revalidations: 0 }, "another database's row moving left it standing too");
-      assert.deepEqual(await checked("checked again", () => sql.query(`analyze ${tab}`)), { reruns: 1, revalidations: 1 }, "its own table's sent the query to a run, which the worker counted as one an invalidation cost");
+      assert.deepEqual(await checked("checked again", () => sql.query(`analyze ${tab}`)), { reruns: 0, revalidations: 1 }, "its own table's sent the check round again at a later snapshot, which the worker counted as one an invalidation cost");
       await live.close();
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.check_pause");

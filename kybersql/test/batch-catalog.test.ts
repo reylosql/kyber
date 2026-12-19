@@ -528,7 +528,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     const had = new Set([await read(all, [])]);
     const { stop } = await storm(4, readable);
     try {
-      // Past the bound, a run is still held to the functions it calls: their owner can hold it back, as by making them slow, and nobody else.
+      // Past the bound, a run is still held to the functions its plans name: their owner can hold it back, as by making them slow, and nobody else.
       for (let i = 0; i < 10; i++) {
         const x = await sql.transaction(async (tx) => {
           await tx.query(wake);
@@ -568,6 +568,67 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
     assert.equal(JSON.stringify(live.data), await read(all, []));
     await live.close();
+  });
+
+  test("a query whose policy calls a function of its own, under functions any role makes with no pause, holds back for a few runs at most", { timeout: 60_000 }, async () => {
+    // Its statement calls a function no list of calls says (a PL/pgSQL body), so every function's message reaches it: past the bound, only those of the functions its plans name do.
+    await setUp([...notes, "create function readable(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$", "create policy own on notes using (readable(owner))"]);
+    const seen: string[] = [];
+    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    const had = new Set([await read(all, [])]);
+    // TEMP is all a role needs for a function of its own.
+    const { stop } = await storm(4, (session, n) => `create or replace function pg_temp.scratch_${session}() returns int language sql as 'select ${n}'`);
+    try {
+      for (let i = 0; i < 10; i++) {
+        await shows(live);
+        had.add(await read(all, []));
+      }
+    } finally {
+      await stop();
+    }
+    await live.sync();
+    for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
+    assert.equal(JSON.stringify(live.data), await read(all, []));
+    await live.close();
+  });
+
+  faultsTest("a migration that holds the table of a query put back holds no other query back", { timeout: 60_000 }, async () => {
+    // A lock's own timeout, as a server has it: the lock the next batch takes before its snapshot waits no longer than a run's would.
+    await setUp([...notes, owned, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    await admin.query(`alter database ${name} set kyber.rerun_lock_timeout = 50`);
+    await restartWorker(admin, name);
+    const migration = new Postgres(db, { max: 1 });
+    try {
+      const live = await reader.watch<Row>(all, []);
+      const other = await sql.watch<Row>("select n from elsewhere", []);
+      let held: Promise<unknown> = Promise.resolve();
+      // The run comes to nothing, and the migration, queued behind its lock, takes the table as soon as it lets go.
+      await meanwhile(
+        gate.started,
+        () => sql.query(wake),
+        async () => {
+          await anyChange();
+          held = later(migration.transaction(async (tx) => void (await tx.query("lock table notes in access exclusive mode"), await sleep(3000))));
+          while ((await sql.query("select 1 from pg_locks where relation = 'notes'::regclass and not granted and mode = 'AccessExclusiveLock'")).length === 0) await sleep(5);
+        },
+      );
+      for (let i = 0; i < 3; i++) {
+        const x = await sql.transaction(async (tx) => {
+          await tx.query("update elsewhere set n = n + 1");
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await other.awaitTxId(x, { timeout: 1000 });
+      }
+      await held;
+      await live.sync();
+      assert.equal(JSON.stringify(live.data), await read(all, []));
+      await live.close();
+      await other.close();
+    } finally {
+      await migration.end();
+      await admin.query(`alter database ${name} set kyber.rerun_lock_timeout = 0`);
+      await restartWorker(admin, name);
+    }
   });
 
   test("a failure in a batch whose transaction a run's function gave an xid still ends its query, and the worker goes on", { timeout: 60_000 }, async () => {

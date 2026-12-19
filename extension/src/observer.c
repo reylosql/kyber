@@ -302,7 +302,7 @@ static bool cap_may_set = false;	/* a plan called what could set a setting or th
 static bool cap_hidden = false; /* a plan read rows its role may not see all of (note_hidden) */
 static List *cap_types = NIL;	/* every type looked into for the relations of its composite types: see type_relations */
 static int	cap_type_relations = 0;	/* how many of cap_depends are those */
-static List *cap_typed = NIL;	/* those of them, which no plan locks */
+static List *cap_fns = NIL;	/* the functions the plans named, by their PROCOID hash values (a plan's invalItems) */
 static List *cap_watches = NIL;	/* catalog entries they depended on: a cache's id, then a hash value, in turn */
 static char *cap_refused = NULL;
 static StringInfo key_buf = NULL;
@@ -339,7 +339,7 @@ typedef struct KyberCaptureFrame
 	bool		cap_hidden;
 	List	   *cap_types;
 	int			cap_type_relations;
-	List	   *cap_typed;
+	List	   *cap_fns;
 	List	   *cap_watches;
 	char	   *cap_refused;
 	StringInfo	key_buf;
@@ -5653,6 +5653,14 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 	bool		over;
 	int			i;
 
+	/* Every function the plan calls or inlined that is not Postgres's own, which its plan cache would plan again for. */
+	foreach(lc, stmt->invalItems)
+	{
+		PlanInvalItem *item = lfirst(lc);
+
+		if (item->cacheId == PROCOID)
+			cap_fns = list_append_unique_int(cap_fns, (int) item->hashValue);
+	}
 	foreach(lc, stmt->relationOids)
 	{
 		Oid			relid = lfirst_oid(lc);
@@ -5692,7 +5700,6 @@ note_depends(PlannedStmt *stmt, ParamListInfo params)
 		if (!over)
 		{
 			cap_depends = lappend_oid(cap_depends, relid);
-			cap_typed = lappend_oid(cap_typed, relid);
 			cap_type_relations++;
 		}
 	}
@@ -5948,7 +5955,7 @@ kyber_capture_push(void)
 	saved_cap.cap_hidden = cap_hidden;
 	saved_cap.cap_types = cap_types;
 	saved_cap.cap_type_relations = cap_type_relations;
-	saved_cap.cap_typed = cap_typed;
+	saved_cap.cap_fns = cap_fns;
 	saved_cap.cap_watches = cap_watches;
 	saved_cap.cap_refused = cap_refused;
 	saved_cap.key_buf = key_buf;
@@ -5975,7 +5982,7 @@ kyber_capture_push(void)
 	cap_hidden = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
-	cap_typed = NIL;
+	cap_fns = NIL;
 	cap_watches = NIL;
 	cap_refused = NULL;
 	cap_sources = NIL;
@@ -6042,7 +6049,7 @@ kyber_capture_pop(void)
 	cap_hidden = saved_cap.cap_hidden;
 	cap_types = saved_cap.cap_types;
 	cap_type_relations = saved_cap.cap_type_relations;
-	cap_typed = saved_cap.cap_typed;
+	cap_fns = saved_cap.cap_fns;
 	cap_watches = saved_cap.cap_watches;
 	cap_refused = saved_cap.cap_refused;
 	key_buf = saved_cap.key_buf;
@@ -6074,21 +6081,15 @@ kyber_capture_depends(MemoryContext cxt, bool *complete)
 	return depends;
 }
 
-/*
- * Of kyber_capture_depends's relations so far, those a plan named, copied into `cxt`: each is locked before its plan's executor starts, and stays locked to the end of the run. A relation only a value's type named is locked by nothing.
- */
+/* The functions this run's plans named so far (note_depends), by their PROCOID hash values, copied into `cxt`. A function a PL/pgSQL expression calls, which no plan runs, is not among them. */
 List *
-kyber_capture_locked(MemoryContext cxt)
+kyber_capture_functions(MemoryContext cxt)
 {
 	MemoryContext old = MemoryContextSwitchTo(cxt);
-	List	   *locked = NIL;
-	ListCell   *lc;
+	List	   *fns = list_copy(cap_fns);
 
-	foreach(lc, cap_depends)
-		if (!list_member_oid(cap_typed, lfirst_oid(lc)))
-			locked = lappend_oid(locked, lfirst_oid(lc));
 	MemoryContextSwitchTo(old);
-	return locked;
+	return fns;
 }
 
 /* What kyber_capture_depends says of its relations: whether they are every one the plans named, and whether a plan called a function with a body of its own, past which a table's shape can be depended on unseen. */
@@ -6116,7 +6117,7 @@ kyber_capture_reset(void)
 	cap_hidden = false;
 	cap_types = NIL;
 	cap_type_relations = 0;
-	cap_typed = NIL;
+	cap_fns = NIL;
 	cap_watches = NIL;
 	cap_refused = NULL;
 	cap_sources = NIL;

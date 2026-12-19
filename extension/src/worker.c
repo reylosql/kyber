@@ -78,8 +78,10 @@
 #endif
 #include "access/subtrans.h"
 #include "access/transam.h"
+#include "catalog/catalog.h"
 #include "catalog/dependency.h"
 #include "catalog/index.h"
+#include "catalog/pg_auth_members.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_db_role_setting.h"
@@ -157,6 +159,7 @@
 #include "utils/catcache.h"
 #include "utils/datum.h"
 #include "utils/datetime.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/guc_tables.h"
@@ -2807,8 +2810,9 @@ typedef struct LiveQuery
 	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	int			outrun;			/* the runs in a row that came to nothing, the catalog having moved since their batch's snapshot (run_outrun) */
-	Oid		   *outrun_rels;	/* the relations the last of them read, in its memory, which the next batch locks before its snapshot (lock_before_snapshot) */
+	Oid		   *outrun_rels;	/* the relations the last of them held locked, in its memory, which the next batch locks before its snapshot (lock_before_snapshot) */
 	int			noutrun_rels;
+	int			reset_outruns;	/* of them, those past the bound in a row that only a reset, or a full ring, held back (run_outrun) */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
 	bool		unseeded;		/* its last run kept no seed, an invalidation having met it: its next run stands for a change the path would have worked out */
@@ -4730,9 +4734,9 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 			messages_seen = SharedInvalidMessageCounter;
 		return;
 	}
-	/* A relation's name, a type and a function say which they are, and whoever asks what they can change looks for them in what the runs watched or what it calls (message_names). Hash value 0 is every row of the cache's: a reset. */
+	/* A relation's name, a type, a function and a role say which they are, and whoever asks what they can change looks for them in what the runs watched or what it calls (message_names). Hash value 0 is every row of the cache's: a reset. */
 	count_invalidation(hashvalue == 0 ? NAMES_RESET :
-					   cacheid == RELNAMENSP || cacheid == TYPEOID || cacheid == PROCOID || cacheid == AGGFNOID || cacheid == LANGOID ? (int64) watch_key(cacheid, hashvalue) :
+					   cacheid == RELNAMENSP || cacheid == TYPEOID || cacheid == PROCOID || cacheid == AGGFNOID || cacheid == LANGOID || cacheid == AUTHOID ? (int64) watch_key(cacheid, hashvalue) :
 					   cacheid == AUTHMEMROLEMEM ? NAMES_MEMBERS : NAMES_ANYTHING, SharedInvalidMessageCounter == replays_at);
 	catalog_moved = true;
 	if (!queued)
@@ -8994,9 +8998,38 @@ check_look_disarm(void)
 	QueryCancelPending = false;
 }
 
-/* The invalidations counted once the executor of the run under way had started, its plan made and its tables locked; 0 before. And those tables, which its locks keep as they are from then to its end (kyber_capture_locked). */
+/* The invalidations counted once the executor of the run under way had started, its plan made and its tables locked; 0 before. And the relations it read that this transaction held locked by then (locked_by_me), which those locks keep as they are from then to its end. */
 static uint64 run_started_at = 0;
 static List *run_locked = NIL;
+
+/* Whether this transaction holds `rel` locked for reading: by a plan, which locks what its range table names and nothing else a plan lists (a regclass constant, a value's row type), or by lock_before_snapshot. */
+static bool
+locked_by_me(Oid rel)
+{
+	LOCKTAG		tag;
+
+	SET_LOCKTAG_RELATION(tag, IsSharedRelation(rel) ? InvalidOid : MyDatabaseId, rel);
+#if PG_VERSION_NUM >= 170000
+	return LockHeldByMe(&tag, AccessShareLock, true);
+#else
+	return LockHeldByMe(&tag, AccessShareLock);
+#endif
+}
+
+/* Those of `rels` this transaction holds locked (locked_by_me), in `cxt`. */
+static List *
+held_of(List *rels, MemoryContext cxt)
+{
+	MemoryContext old = MemoryContextSwitchTo(cxt);
+	List	   *held = NIL;
+	ListCell   *lc;
+
+	foreach(lc, rels)
+		if (locked_by_me(lfirst_oid(lc)))
+			held = lappend_oid(held, lfirst_oid(lc));
+	MemoryContextSwitchTo(old);
+	return held;
+}
 
 /* The runs of a query that may come to nothing in a row for the catalog moving under them, before one is held to its executor's start alone (run_outrun). */
 #define OUTRUN_MAX 3
@@ -9011,8 +9044,15 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 
 	AcceptInvalidationMessages();
 	run_started_at = invalidations;
-	list_free(run_locked);
-	run_locked = kyber_capture_locked(worker_cxt);
+	{
+		bool		complete;
+		List	   *read = kyber_capture_depends(CurrentMemoryContext, &complete);
+		List	   *held = held_of(read, worker_cxt);
+
+		list_free(run_locked);
+		run_locked = held;
+		list_free(read);
+	}
 #ifdef KYBER_FAULTS
 	if (d->of != NULL)
 		fault_gate(GATE_STARTED);
@@ -9513,9 +9553,11 @@ static uint64 caught_up_snapshot = 0;
  */
 static uint64 batch_invalidations = 0;
 
-/* The relations the next batch locks before its snapshot (lock_before_snapshot), in the worker's memory; no more than PRELOCK_MAX. */
+/* The relations the next batch locks before its snapshot (lock_before_snapshot), in the worker's memory; no more than PRELOCK_MAX. Those it took, held until the queries that led it (the first batch_lead) have had their turns (release_pre_locks). */
 #define PRELOCK_MAX 64
 static List *batch_locks = NIL;
+static List *batch_locked = NIL;
+static int	batch_lead = 0;
 static void lock_before_snapshot(void);
 
 /*
@@ -9667,6 +9709,9 @@ message_names(uint64 c, bool parse, Calls *calls)
 		return NAMES_ANYTHING;
 	if (what <= (int64) PG_UINT32_MAX)
 		return what;
+	/* A role's row reaches every query: its memberships and attributes are read under every role that is a member of it. */
+	if (cacheid == AUTHOID)
+		return NAMES_ANYTHING;
 	if (cacheid == PROCOID || cacheid == AGGFNOID || cacheid == LANGOID)
 		return parse || calls_reach(calls, cacheid, (uint32) key) ? NAMES_ANYTHING : NAMES_NOTHING;
 	if (parse && cacheid == TYPEOID)
@@ -9779,40 +9824,116 @@ run_invalidated(uint64 from, uint64 upto, List *depends, bool complete, Calls *c
 }
 
 /*
- * Whether a run past the bound (run_outrun) came to nothing: a message counted since `from` that names what it depended on (`depends` and their storage, a function `calls` reaches, a type or a name a run watched), as message_names reads it. A message that names anything at all it lets go: a role's own row, a schema, an operator, a setting, which past the bound are read as they are when the run reads them, over the batch's rows, as a statement in a repeatable read transaction reads them over its snapshot's. Any role may send one, so it is how a run comes to the bound at all. Two kinds of anything it does not let go: a reset, which stands for the messages it lost, and a role's membership, which only an admin of the role can change.
- *
- * Nor does it let go of a message on a relation it read, but for one counted after its executor started on a relation its plan locked before that (run_locked): those locks keep the relation from any change to what it reads from then to the end of the run, and a relation a function's statement reads is locked only once that statement starts. Those the ring no longer holds count.
+ * The roles `role` is a member of, as `snap` shows its memberships (NULL for as they are now): every one it reaches (is_member_of_role), then those it reaches through memberships it inherits from (has_privs_of_role), each sorted. A run reads its role's memberships through those two, in its permissions, a policy's TO and pg_has_role(), so where both are the same at the batch's snapshot and now, a message on a role's membership changed nothing the run read. Below 16, whether a role inherits is its own row's (rolinherit), whose message is another role's row (bound_moved).
  */
-static bool
-bound_moved(uint64 from, List *depends, Calls *calls)
+static List *
+member_closure(Oid role, Snapshot snap)
+{
+	Relation	rel = table_open(AuthMemRelationId, AccessShareLock);
+	List	   *all = list_make1_oid(role);
+	List	   *inherited = list_make1_oid(role);
+	int			i;
+
+	for (i = 0; i < list_length(all); i++)
+	{
+		Oid			member = list_nth_oid(all, i);
+		bool		inherits = list_member_oid(inherited, member);
+		ScanKeyData key;
+		SysScanDesc scan;
+		HeapTuple	tup;
+
+		ScanKeyInit(&key, Anum_pg_auth_members_member, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(member));
+		scan = systable_beginscan(rel, AuthMemMemRoleIndexId, true, snap, 1, &key);
+		while (HeapTupleIsValid(tup = systable_getnext(scan)))
+		{
+			Form_pg_auth_members m = (Form_pg_auth_members) GETSTRUCT(tup);
+
+			all = list_append_unique_oid(all, m->roleid);
+#if PG_VERSION_NUM >= 160000
+			if (inherits && m->inherit_option)
+#else
+			if (inherits)
+#endif
+				inherited = list_append_unique_oid(inherited, m->roleid);
+		}
+		systable_endscan(scan);
+	}
+	table_close(rel, AccessShareLock);
+	list_sort(all, list_oid_cmp);
+	list_sort(inherited, list_oid_cmp);
+	return list_concat(lappend_oid(all, InvalidOid), inherited);
+}
+
+/* What held a run past the bound back (bound_moved): nothing, a message on what it depended on, or only messages it lost, to a reset or a full ring. */
+typedef enum BoundMoved
+{
+	BOUND_STILL,
+	BOUND_MOVED,
+	BOUND_LOST,
+} BoundMoved;
+
+/*
+ * Whether a run past the bound (run_outrun) came to nothing: a message counted since `from` that names what it depended on. That is a relation it read (`depends` and their storage, or any relation where `held` says the capture cut them off), a function one of its plans named (`fns`, the hash values of their invalItems), a type or a name a run watched, its own role's row, or a membership of `role`'s that differs between the batch's snapshot `snap` and now (member_closure; any membership's message, with no snapshot). Everything else it lets go: another role's row, a schema, an operator, a setting, a function no plan of its named (one a PL/pgSQL expression calls, or a new one), which past the bound are read as they are when the run reads them, over the batch's rows, as a statement in a repeatable read transaction reads them over its snapshot's. Any role can send those, so they are how a run comes to the bound.
+ *
+ * A message counted after its executor started, on a relation this transaction held locked by then (run_locked), it lets go too: that lock keeps the relation from any change to what the run reads from then to its end. A relation a function's statement reads is locked only once that statement starts, and one a plan lists without locking it (a regclass constant) never is.
+ *
+ * Messages it lost, to a reset of its caches or to a ring that no longer holds them, could have named anything, and it says so apart (BOUND_LOST): the worker reads the queue only as it takes a lock, so a long run under DDL that never pauses, in any database, loses some every time.
+ */
+static BoundMoved
+bound_moved(uint64 from, List *depends, bool held, List *fns, Oid role, Snapshot snap)
 {
 	List	   *rels;
 	List	   *locked;
+	uint32		own = GetSysCacheHashValue1(AUTHOID, ObjectIdGetDatum(role));
 	uint64		c;
 	bool		moved = false;
+	bool		lost = false;
+	bool		members = false;
 
 	if (invalidations <= from)
-		return false;
+		return BOUND_STILL;
 	if (invalidations - from >= NAMED_RING)
-		return true;
+		return BOUND_LOST;
 	rels = with_storage(list_copy(depends));
 	locked = with_storage(list_copy(run_locked));
 	for (c = from + 1; c <= invalidations && !moved; c++)
 	{
 		int64		what = named[c % NAMED_RING];
+		uint64		key = (uint64) what;
+		int			cacheid = (int) (key >> 32) - 1;
 
 		if (named_replayed[c % NAMED_RING])
 			continue;
-		if (what == NAMES_RESET || what == NAMES_MEMBERS)
-			moved = true;
+		if (what == NAMES_RESET)
+			lost = true;
+		else if (what == NAMES_MEMBERS)
+			members = true;
 		else if (what > NAMES_NOTHING && what <= (int64) PG_UINT32_MAX)
-			moved = list_member_oid(rels, (Oid) what) && (c <= run_started_at || !list_member_oid(locked, (Oid) what));
-		else if (what > (int64) PG_UINT32_MAX)
-			moved = message_names(c, false, calls) == NAMES_ANYTHING;
+			moved = (!held || list_member_oid(rels, (Oid) what)) && (c <= run_started_at || !list_member_oid(locked, (Oid) what));
+		else if (what > (int64) PG_UINT32_MAX && cacheid == PROCOID)
+			moved = list_member_int(fns, (int) (uint32) key);
+		else if (what > (int64) PG_UINT32_MAX && cacheid == AUTHOID)
+			moved = (uint32) key == own;
+		else if (what > (int64) PG_UINT32_MAX && (cacheid == TYPEOID || cacheid == RELNAMENSP))
+			moved = hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL;
 	}
 	list_free(rels);
 	list_free(locked);
-	return moved;
+	if (!moved && members)
+	{
+		if (snap == NULL)
+			moved = true;
+		else
+		{
+			List	   *then = member_closure(role, snap);
+			List	   *now = member_closure(role, NULL);
+
+			moved = !equal(then, now);
+			list_free(then);
+			list_free(now);
+		}
+	}
+	return moved ? BOUND_MOVED : lost ? BOUND_LOST : BOUND_STILL;
 }
 
 #if PG_VERSION_NUM >= 160000
@@ -9883,51 +10004,85 @@ await_commit_messages(void)
 	}
 }
 
-/* A run of q came to nothing, having read `depends`: the next batch locks those before its snapshot (lock_before_snapshot), and that run leads it. */
-static void
-put_back(LiveQuery *q, List *depends)
+/*
+ * Whether a run of q past the bound came to nothing, as bound_moved found. One held back only by messages it lost, OUTRUN_MAX times in a row, lets them go too, as it lets go of messages that name anything at all: they are lost while DDL keeps coming faster than its run reads the queue. Shown, the next run is held to everything again.
+ */
+static bool
+past_bound(LiveQuery *q, BoundMoved moved)
 {
+	if (moved == BOUND_LOST && q->reset_outruns < OUTRUN_MAX)
+	{
+		q->reset_outruns++;
+		return true;
+	}
+	q->reset_outruns = 0;
+	if (moved == BOUND_MOVED)
+		return true;
+	q->outrun = OUTRUN_MAX - 1;
+	return false;
+}
+
+/* A run of q came to nothing, holding `locked` (locked_by_me) as it ended: the next batch, which it leads, locks those before its snapshot (lock_before_snapshot). */
+static void
+put_back(LiveQuery *q, List *locked)
+{
+	Oid		   *rels = NULL;
+	int			n = 0;
 	ListCell   *lc;
 
 	q->outrun = Min(q->outrun + 1, OUTRUN_MAX);
-	if (depends == NIL)
-		return;
+	if (locked != NIL)
+	{
+		rels = MemoryContextAlloc(q->cxt, sizeof(Oid) * list_length(locked));
+		foreach(lc, locked)
+			rels[n++] = lfirst_oid(lc);
+	}
 	if (q->outrun_rels != NULL)
 		pfree(q->outrun_rels);
-	q->outrun_rels = MemoryContextAlloc(q->cxt, sizeof(Oid) * list_length(depends));
-	q->noutrun_rels = 0;
-	foreach(lc, depends)
-		q->outrun_rels[q->noutrun_rels++] = lfirst_oid(lc);
+	q->outrun_rels = rels;
+	q->noutrun_rels = n;
 }
 
 /*
  * Whether a run of q came to nothing, the catalog having moved since the batch's snapshot under something it depended on (`calls` among it). It is asked once the run has read its last row and before anything is kept of it, and takes in the messages first, since nothing else does after a function it called read its own body.
  *
- * The run comes again in the next batch, which it leads, with the relations it read locked before that batch's snapshot, as a statement locks them before it takes its own: a change that waits for those locks then either shows in the snapshot or waits for the batch. Changes that take no such lock, and keep coming faster than a query runs, would still hold it back for as long as they come. So after OUTRUN_MAX runs in a row a run is held only to the messages that name what it depended on (bound_moved), and lets go of those that name anything at all, which any role can send. The run after one shown so is held to everything again: changes that keep coming cost a query every other run, and once they stop, nothing.
+ * The run comes again in the next batch, which it leads, with the relations it held locked locked before that batch's snapshot, as a statement locks what it reads before it takes its own: a change that waits for those locks then either shows in the snapshot or waits for the batch. Changes that take no such lock, and keep coming faster than a query runs, would still hold it back for as long as they come. So after OUTRUN_MAX runs in a row a run is held only to the messages that name what it depended on (bound_moved), and lets go of those that name anything at all, which any role can send. The run after one shown so is held to everything again: changes that keep coming cost a query every other run, and once they stop, nothing.
  */
 static bool
 run_outrun(LiveQuery *q, Calls *calls, List *depends, bool complete)
 {
+	List	   *locked;
+
 	AcceptInvalidationMessages();
 	if (!run_invalidated(batch_invalidations, UNTIL_NOW, depends, complete, calls))
 	{
 		q->outrun = 0;
 		return false;
 	}
-	if (q->outrun >= OUTRUN_MAX && !bound_moved(batch_invalidations, depends, calls))
+	if (q->outrun >= OUTRUN_MAX)
 	{
-		q->outrun = OUTRUN_MAX - 1;
-		return false;
+		bool		held;
+		bool		bodies;
+		List	   *fns = kyber_capture_functions(CurrentMemoryContext);
+		BoundMoved	moved;
+
+		kyber_capture_depends_shape(&held, &bodies);
+		moved = bound_moved(batch_invalidations, depends, held, fns, q->role, batch_snapshot);
+		list_free(fns);
+		if (!past_bound(q, moved))
+			return false;
 	}
-	put_back(q, depends);
+	locked = held_of(depends, CurrentMemoryContext);
+	put_back(q, locked);
+	list_free(locked);
 	return true;
 }
 
 /*
- * The same of a run that failed, in a batch whose snapshot was taken at the count `from`, having read `depends` (NIL before its executor started). Its error can be as much a thing the database never had: a new policy's cast, over the rows from before it. A failure ends the live query, so it is held to more than a result is: to a message on any relation, type or function, since a run that failed does not say all it depended on, and to the commits whose messages are still to come. Waiting for those can only bring more messages, so one the count has already moved under waits for none. Past the bound it is held as a result is (bound_moved), to the functions its kept plan calls, and one that failed before its executor started read no rows: its error is the catalog's as it is, which any statement meets.
+ * The same of a run that failed, in a batch whose snapshot was taken at the count `from`, having read `depends` (NIL before its executor started), as its capture said (`held`, `fns`), holding `locked`. Its error can be as much a thing the database never had: a new policy's cast, over the rows from before it. A failure ends the live query, so it is held to more than a result is: to a message on any relation, type or function, since a run that failed does not say all it depended on, and to the commits whose messages are still to come. Waiting for those can only bring more messages, so one the count has already moved under waits for none. Past the bound it is held as a result is (bound_moved), and one that failed before its executor started read no rows: its error is the catalog's as it is, which any statement meets.
  */
 static bool
-failure_outrun(LiveQuery *q, uint64 from, List *depends)
+failure_outrun(LiveQuery *q, uint64 from, List *depends, bool held, List *fns, List *locked)
 {
 	bool		bound = q->outrun >= OUTRUN_MAX;
 
@@ -9938,17 +10093,11 @@ failure_outrun(LiveQuery *q, uint64 from, List *depends)
 	{
 		await_commit_messages();
 		AcceptInvalidationMessages();
-		if (bound)
-		{
-			Calls		calls = calls_of_kept(q->kept);
-
-			if (!bound_moved(from, depends, &calls))
-				return false;
-		}
-		else if (invalidated_since(from, UNTIL_NOW, true, NULL) == SINCE_NOTHING)
+		/* A standby's error took the batch's snapshot with it, and memberships are held to every message. */
+		if (bound ? !past_bound(q, bound_moved(from, depends, held, fns, q->role, in_recovery ? NULL : batch_snapshot)) : invalidated_since(from, UNTIL_NOW, true, NULL) == SINCE_NOTHING)
 			return false;
 	}
-	put_back(q, depends);
+	put_back(q, locked);
 	return true;
 }
 
@@ -10163,6 +10312,9 @@ batch_end(MemoryContext batch)
 #if HAVE_KYBER_CORE
 	batch_open = false;
 #endif
+	/* The transaction's end lets go of them. */
+	list_free(batch_locked);
+	batch_locked = NIL;
 	if (in_recovery)
 	{
 		PG_TRY();
@@ -10261,49 +10413,101 @@ static int	rerun_lock_timeout = 0;
 static TimestampTz lock_wary_until = 0;
 
 /*
- * Locks what the runs put back read (put_back), before the batch's snapshot, as a statement locks what it reads before it takes its own: a change that waits for one of those locks, as a policy's, a rewrite's or a TRUNCATE's does, then either shows in the snapshot or waits for the batch, and cannot come between the two and send that run back again. Lock-taking DDL that never pauses would otherwise hold its queries back for as long as it goes on, under a bound that holds them to their relations. Each lock waits as a run's own would (kyber.rerun_lock_timeout), or not at all while reruns are wary of locks (rerun_blocked), and is held to the batch's end. Whatever it cannot take it goes without, and the run takes that lock itself, as it always does: no result depends on these.
+ * Locks the relations the runs put back held (put_back), before the batch's snapshot, as a statement locks what it reads before it takes its own: a change that waits for one of those locks, as a policy's, a rewrite's or a TRUNCATE's does, then either shows in the snapshot or waits for these locks, and cannot come between the two and send those runs back again. Lock-taking DDL that never pauses would otherwise hold its queries back for as long as it goes on, past their bound too, which holds them to their relations. Each is a lock that run's own plan took, never one a plan only named (a regclass constant), which no subscriber could take itself.
+ *
+ * All of them together wait no longer than one run's lock would (kyber.rerun_lock_timeout, or kyber.rerun_timeout where that is 0), with cancels let through for the waits alone: the worker holds them off everywhere else, and a lock's timeout comes as one. None waits while reruns are wary of locks (rerun_blocked). Whatever it cannot take it goes without, and each run takes its locks itself, as it always does: no result depends on these. They are let go once the queries that led the batch have had their turns (release_pre_locks).
  */
 static void
 lock_before_snapshot(void)
 {
 	MemoryContext cxt = CurrentMemoryContext;
 	ResourceOwner owner = CurrentResourceOwner;
+	uint32		interrupts = InterruptHoldoffCount;
+	uint32		cancels = QueryCancelHoldoffCount;
 	int			was = LockTimeout;
+	TimestampTz now = GetCurrentTimestamp();
+	bool		wary = now < lock_wary_until;
+	int			bound = kyber_rerun_lock_timeout > 0 ? kyber_rerun_lock_timeout : kyber_rerun_timeout;
+	TimestampTz until = bound > 0 ? TimestampTzPlusMilliseconds(now, bound) : 0;
+	List	   *volatile taken = NIL;
 	ListCell   *lc;
 
 	if (batch_locks == NIL)
 		return;
-	if (GetCurrentTimestamp() < lock_wary_until)
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(cxt);
+	PG_TRY();
 	{
 		foreach(lc, batch_locks)
-			(void) ConditionalLockRelationOid(lfirst_oid(lc), AccessShareLock);
-	}
-	else
-	{
-		BeginInternalSubTransaction(NULL);
-		MemoryContextSwitchTo(cxt);
-		PG_TRY();
 		{
-			if (kyber_rerun_lock_timeout > 0)
-				LockTimeout = kyber_rerun_lock_timeout;
-			foreach(lc, batch_locks)
-				LockRelationOid(lfirst_oid(lc), AccessShareLock);
-			LockTimeout = was;
-			ReleaseCurrentSubTransaction();
+			Oid			rel = lfirst_oid(lc);
+			long		left = until != 0 ? TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until) : 0;
+			MemoryContext old;
+
+			if (wary || (until != 0 && left <= 0))
+			{
+				if (!ConditionalLockRelationOid(rel, AccessShareLock))
+					continue;
+			}
+			else
+			{
+				LockTimeout = until != 0 ? (int) left : was;
+				allow_cancel();
+				LockRelationOid(rel, AccessShareLock);
+				hold_cancel();
+				LockTimeout = was;
+			}
+			old = MemoryContextSwitchTo(worker_cxt);
+			taken = lappend_oid(taken, rel);
+			MemoryContextSwitchTo(old);
 		}
-		PG_CATCH();
-		{
-			LockTimeout = was;
-			MemoryContextSwitchTo(cxt);
-			FlushErrorState();
-			RollbackAndReleaseCurrentSubTransaction();
-		}
-		PG_END_TRY();
+		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(cxt);
 		CurrentResourceOwner = owner;
 	}
+	PG_CATCH();
+	{
+		ErrorData  *e;
+
+		/* The error zeroed both, a cancel it let through among them: outside a run, the worker holds cancels off. */
+		InterruptHoldoffCount = interrupts;
+		QueryCancelHoldoffCount = cancels;
+		QueryCancelPending = false;
+		LockTimeout = was;
+		MemoryContextSwitchTo(cxt);
+		e = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(cxt);
+		CurrentResourceOwner = owner;
+		list_free(taken);
+		taken = NIL;
+		/* A migration's lock: the runs look first for a while, as after a run that met one (finish_run), and so does this. */
+		if (e->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE)
+			lock_wary_until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LOCK_WARY_MS);
+		FreeErrorData(e);
+	}
+	PG_END_TRY();
+	/* A wait its timeout ended leaves the timeout's indicator set, and a run's cancel would then be read as a lock's (met_lock_timeout). */
+	(void) get_timeout_indicator(LOCK_TIMEOUT, true);
+	batch_locked = taken;
 	list_free(batch_locks);
 	batch_locks = NIL;
+}
+
+/* Lets go of what lock_before_snapshot took, once the queries that led the batch have had their turns: each run after them takes and lets go of its own locks, as it always has. */
+static void
+release_pre_locks(void)
+{
+	ResourceOwner owner = CurrentResourceOwner;
+	ListCell   *lc;
+
+	CurrentResourceOwner = TopTransactionResourceOwner;
+	foreach(lc, batch_locked)
+		UnlockRelationOid(lfirst_oid(lc), AccessShareLock);
+	CurrentResourceOwner = owner;
+	list_free(batch_locked);
+	batch_locked = NIL;
 }
 
 /* A query that took no notice of its limit or broke the worker: it ended this worker, and the next refuses it, with those that ended the workers before (remember_refused). */
@@ -12244,6 +12448,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 	uint64		stamp = batch_invalidations;
 	volatile bool outrun = false;
 	List	   *volatile read = NIL;
+	List	   *volatile read_fns = NIL;
+	List	   *volatile read_locked = NIL;
+	volatile bool read_held = true;
 
 	run_started_at = 0;
 	list_free(run_locked);
@@ -12595,12 +12802,18 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		FlushErrorState();
 		describe_cancel(*error);
 		disarm_rerun_limits();
-		/* What a failure after its executor started read, which holds it at its last turns (failure_outrun). */
+		/* What a failure after its executor started read, and the locks it held, which hold it at its last turns (failure_outrun). */
 		if (run_started_at != 0 && !outrun)
 		{
 			bool		complete;
+			bool		held;
+			bool		bodies;
 
 			read = kyber_capture_depends(old, &complete);
+			kyber_capture_depends_shape(&held, &bodies);
+			read_held = held;
+			read_fns = kyber_capture_functions(old);
+			read_locked = held_of(read, old);
 		}
 		kyber_capture_reset();
 		leave_role();
@@ -12621,13 +12834,15 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		/* Canceled or blocked, it is not run again now: the kept plan is not in doubt, and it has had its time. */
 		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || is_recovery_conflict(*error))
 			*redo = false;
-		else if (outrun || failure_outrun(q, stamp, read))
+		else if (outrun || failure_outrun(q, stamp, read, read_held, read_fns, read_locked))
 		{
 			*redo = false;
 			FreeErrorData(*error);
 			*error = NULL;
 		}
 		list_free(read);
+		list_free(read_fns);
+		list_free(read_locked);
 	}
 	PG_END_TRY();
 	return result;
@@ -15595,9 +15810,10 @@ delta_check(LiveQuery *q, MemoryContext batch)
 		check_gave_way(q);
 		return;
 	}
-	/* It came to nothing, the catalog having moved since the batch's snapshot (run_attempt): no check, so it is owed again. */
+	/* It came to nothing, the catalog having moved since the batch's snapshot (run_attempt): no check, so it is owed again, a run the invalidation cost. */
 	if (result == NULL && error == NULL)
 	{
+		delta_revalidations++;
 		check_gave_way(q);
 		return;
 	}
@@ -16283,10 +16499,12 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	int			gone = 0;		/* of them, those whose content the run no longer returns */
 
 	/*
-	 * It came to nothing, the catalog having moved since the batch's snapshot (run_attempt). That is no failure, and no rerun: the query waits for the next batch, which it leads, and its subscribers see nothing until then. Nor is its time charged to its share, which would hold it back from that batch: OUTRUN_MAX bounds what it can take.
+	 * It came to nothing, the catalog having moved since the batch's snapshot (run_attempt). That is no failure, and no rerun: the query waits for the next batch, which it leads, and its subscribers see nothing until then. Nor is its time charged to its share, which would hold it back from that batch, until it has come to the bound: past it, what still holds it back is something it depends on that keeps changing, for as long as that goes on, and its runs are charged as any other's are.
 	 */
 	if (result == NULL && error == NULL)
 	{
+		if (q->outrun >= OUTRUN_MAX)
+			charge_rerun(q, elapsed_us / 1000.0, charged_us / 1000.0);
 		give_back_turn(q, &turn);
 		return;
 	}
@@ -20027,7 +20245,8 @@ run_batch(void)
 	dirty = outrun;
 	if (dirty == NIL)
 		return false;
-	/* The relations the runs put back read, which lead the batch: locked before its snapshot. */
+	/* The relations the runs put back held, which lead the batch: locked before its snapshot. */
+	batch_lead = 0;
 	if (!in_recovery)
 	{
 		MemoryContext old = MemoryContextSwitchTo(worker_cxt);
@@ -20039,6 +20258,7 @@ run_batch(void)
 
 			if (q->outrun == 0)
 				break;
+			batch_lead++;
 			for (i = 0; i < q->noutrun_rels && list_length(batch_locks) < PRELOCK_MAX; i++)
 				batch_locks = list_append_unique_oid(batch_locks, q->outrun_rels[i]);
 		}
@@ -20305,6 +20525,9 @@ again:
 		LiveQuery	   *q = lfirst(lc);
 		int			n;
 
+		/* The queries that led the batch, put back, have had their turns. */
+		if (batch_locked != NIL && foreach_current_index(lc) >= batch_lead)
+			release_pre_locks();
 		/* It ran in its family's turn. */
 		if (q->last_batch == batch_number || q->dead)
 			continue;

@@ -167,7 +167,7 @@ extern void kyber_capture_resume(bool prev, int saved_starts);
 extern void kyber_capture_push(void);
 extern void kyber_capture_pop(void);
 extern List *kyber_capture_depends(MemoryContext cxt, bool *complete);
-extern List *kyber_capture_locked(MemoryContext cxt);
+extern List *kyber_capture_functions(MemoryContext cxt);
 extern void kyber_capture_depends_shape(bool *held, bool *bodies);
 extern void kyber_capture_reset(void);
 extern void kyber_capture_next_run(void);
