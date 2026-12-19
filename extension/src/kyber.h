@@ -126,6 +126,7 @@ extern int kyber_extend_faults;
 extern int kyber_check_pause;
 /* How long the settle step waits between the two things it asks of a transaction, from kyber.settle_pause, so that a test can commit the transaction in between. */
 extern int kyber_settle_pause;
+extern int kyber_gates;
 /* How long a family probe's pass waits once it has read its rows, from kyber.family_pause, so that a test sees a pass as long as a slow server's. */
 extern int kyber_family_pause;
 /* How long the worker stops at the end of each run alone, counted as time the machine kept it from the CPU, from kyber.preempt_pause, so that a test sees what the share charges such a run. */

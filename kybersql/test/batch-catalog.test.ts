@@ -1,0 +1,471 @@
+// A batch reads its rows as of one snapshot, and Postgres reads the catalog as it is now. So what a run works out holds only while nothing it depends on in the catalog has changed since that snapshot. Each test stops the worker at one point of a batch (kyber.gates), commits there, and holds every state delivered to the states the database had.
+import assert from "node:assert/strict";
+import { after, before, describe, test } from "node:test";
+import { Postgres } from "./reference/index.ts";
+import { dropWithWorker, faultsTest, later, liveSkip, restartWorker, sleep } from "./helpers.ts";
+
+const url = process.env.KYBER_TEST_PG;
+const skip = await liveSkip(url);
+
+/** The first of the worker's gates (worker.c, fault_gate), and its places: a batch about to take its first turn and a run whose executor has started. */
+const GATES = 9100;
+const gate = { batch: GATES, started: GATES + 1 } as const;
+type Row = Record<string, unknown>;
+
+/** What a query is asked of, what wakes it, and what commits while its run is stopped, each a transaction. */
+type Change = { name: string; setup: string[]; query: string; wake: string; commits: string[][]; undo?: string[]; only?: string };
+
+const notes = [
+  "create table notes (id int primary key, owner text not null, body text not null)",
+  "insert into notes select g, case when g <= 3 then 'ada' else 'secret' end, 'note ' || g from generate_series(1, 6) g",
+  "grant select on notes to kyber_moved_reader",
+  "alter table notes enable row level security",
+];
+const owned = "create policy own on notes using (owner = 'ada')";
+const all = "select id, owner from notes order by id";
+const wake = "update notes set body = body || '.' where id = 1";
+const gone = ["delete from notes where owner = 'secret'"];
+
+/** Each ends in a state whose rows, read under the catalog the next commit leaves, are ones nobody could ever read; or whose one commit changes both. */
+const changes: Change[] = [
+  { name: "a policy opened once the rows it hid are gone", setup: [...notes, owned], query: all, wake, commits: [gone, ["alter policy own on notes using (true)"]] },
+  { name: "a policy changed with the rows it is about", setup: [...notes, owned], query: all, wake, commits: [["update notes set owner = 'eve' where owner = 'ada'", "alter policy own on notes using (owner = 'eve')"]] },
+  { name: "row security turned off", setup: [...notes, owned], query: all, wake, commits: [gone, ["alter table notes disable row level security"]] },
+  {
+    name: "row security turned on",
+    setup: [...notes, owned, "alter table notes disable row level security", "update notes set owner = 'bob'"],
+    query: all,
+    wake,
+    commits: [["update notes set owner = 'ada' where id > 1", "alter table notes enable row level security"]],
+  },
+  {
+    name: "a function the policy calls replaced",
+    setup: [...notes, "create function readable(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$", "create policy own on notes using (readable(owner))"],
+    query: all,
+    wake,
+    commits: [gone, ["create or replace function readable(who text) returns boolean stable language plpgsql as $$ begin return true; end $$"]],
+  },
+  {
+    name: "a function the policy inlines replaced",
+    setup: [...notes, "create function readable(who text) returns boolean stable language sql as $$ select who = 'ada' $$", "create policy own on notes using (readable(owner))"],
+    query: all,
+    wake,
+    commits: [gone, ["create or replace function readable(who text) returns boolean stable language sql as $$ select true $$"]],
+  },
+  {
+    name: "a role's membership granted",
+    setup: [...notes, "revoke kyber_moved_team from kyber_moved_reader", "create policy own on notes using (owner = 'ada' or pg_has_role('kyber_moved_team', 'member'))"],
+    query: all,
+    wake,
+    commits: [gone, ["grant kyber_moved_team to kyber_moved_reader"]],
+    undo: ["revoke kyber_moved_team from kyber_moved_reader"],
+  },
+  {
+    name: "the table granted",
+    setup: [...notes, "revoke select on notes from kyber_moved_reader"],
+    query: all,
+    wake,
+    commits: [gone, ["create policy own on notes using (true)", "grant select on notes to kyber_moved_reader"]],
+    // A held query had the grant, and its loss is an error the database had.
+    only: "a first run",
+  },
+  {
+    name: "a view replaced",
+    setup: [...notes, "create policy every_row on notes using (true)", "create view shown as select id, owner from notes where owner = 'ada'", "grant select on shown to kyber_moved_reader"],
+    query: "select id, owner from shown order by id",
+    wake,
+    commits: [gone, ["create or replace view shown as select id, owner from notes"]],
+  },
+  { name: "a table emptied and filled again", setup: [...notes, owned], query: all, wake, commits: [["truncate notes", "insert into notes values (7, 'ada', 'new')"]] },
+  { name: "a table rewritten", setup: [...notes, owned], query: all, wake, commits: [["alter table notes alter column id type int using id + 10"]] },
+  {
+    name: "a partition attached once another's rows are gone",
+    setup: [
+      "create table notes (id int, owner text not null, body text not null) partition by list (id)",
+      "create table notes_1 partition of notes for values in (1, 2, 3)",
+      "create table notes_4 (id int, owner text not null, body text not null)",
+      "insert into notes_1 select g, 'ada', '' from generate_series(1, 3) g",
+      "insert into notes_4 values (4, 'ada', '')",
+      "grant select on notes to kyber_moved_reader",
+    ],
+    query: all,
+    wake,
+    commits: [["delete from notes where id > 1"], ["alter table notes attach partition notes_4 for values in (4)"]],
+  },
+];
+
+describe("a batch's snapshot and the catalog", { skip }, () => {
+  const name = "kyber_test_moved";
+  const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
+  const admin = new Postgres(url!, { max: 1 });
+  const sql = new Postgres(db, { max: 6 });
+  /** The sessions that hold the gates, one at a time: an advisory lock is its session's. */
+  const keepers = [0, 1].map(() => new Postgres(db, { max: 1 }));
+  const reader = sql.as({ role: "kyber_moved_reader" });
+  const server = async () => JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s) as Record<string, number>;
+  const commit = (statements: string[]) => sql.transaction(async (tx) => void (await Promise.all(statements.map((s) => tx.query(s)))));
+
+  before(async () => {
+    if (!url) return;
+    await dropWithWorker(admin, name);
+    await admin.query(`create database ${name} template template0`);
+    // Every turn a run, but for the tests that turn the path on; nothing put off by its share, and no limit for a run stopped at a gate to meet.
+    for (const each of [`kyber.gates = ${GATES}`, "kyber.delta_path = off", "kyber.rerun_max_share = 100", "kyber.rerun_timeout = 0", "kyber.rerun_lock_timeout = 0"]) await admin.query(`alter database ${name} set ${each}`);
+    for (const role of ["kyber_moved_reader", "kyber_moved_team"]) await admin.query(`do $$ begin create role ${role} nologin; exception when duplicate_object then null; end $$`);
+    await sql.query("create extension kyber");
+  });
+  after(async () => {
+    try {
+      await Promise.all(keepers.map((k) => k.end()));
+      await sql.end();
+      await dropWithWorker(admin, name);
+    } finally {
+      await admin.end();
+    }
+  });
+
+  const setUp = async (statements: string[]) => {
+    await sql.query("drop schema if exists public cascade");
+    await sql.query("create schema public");
+    await sql.query("grant usage on schema public to public");
+    for (const s of statements) await sql.query(s);
+  };
+  const hold = (at: number, by = 0) => keepers[by]!.query("select pg_advisory_lock($1::bigint)", [at]);
+  const release = (at: number, by = 0) => keepers[by]!.query("select pg_advisory_unlock($1::bigint)", [at]);
+  /** Whether the worker waits at a gate held. */
+  const waiting = async (at: number) =>
+    (await admin.query(`select 1 from pg_locks l join pg_stat_activity a using (pid) where l.locktype = 'advisory' and not l.granted and l.objid = ${at} and a.datname = '${name}' and a.backend_type = 'kyber worker'`)).length > 0;
+  const stopped = async (at: number) => {
+    for (let i = 0; i < 3000; i++) {
+      if (await waiting(at)) return;
+      await sleep(5);
+    }
+    assert.fail(`the worker never came to gate ${at}`);
+  };
+  /** Stops the worker at a gate on its way to what `start` sets off, commits there, and lets it go. */
+  const meanwhile = async <T>(at: number, start: () => Promise<T>, commits: () => Promise<void>): Promise<T> => {
+    await hold(at);
+    let started: Promise<T>;
+    try {
+      started = later(start());
+      await stopped(at);
+      await commits();
+    } finally {
+      await release(at);
+    }
+    return await started;
+  };
+  /** Stops the worker at every gate it comes to from `start` on, and commits at each, until `over`. Returns how many there were. The next hold waits in line behind the worker before this one is let go, so the worker passes no gate unseen. */
+  const everyTime = async (at: number, start: () => Promise<unknown>, commits: () => Promise<unknown>, over: () => boolean): Promise<number> => {
+    let by = 0;
+    let stops = 0;
+    await hold(at, by);
+    try {
+      const started = later(start());
+      for (; stops < 20; stops++) {
+        while (!over() && !(await waiting(at))) await sleep(5);
+        if (over()) break;
+        await commits();
+        const next = later(hold(at, 1 - by));
+        for (let i = 0; i < 1000 && (await admin.query(`select 1 from pg_locks where locktype = 'advisory' and not granted and objid = ${at} and mode = 'ExclusiveLock'`)).length === 0; i++) await sleep(1);
+        await release(at, by);
+        by = 1 - by;
+        await next;
+      }
+      await started;
+    } finally {
+      await release(at, by);
+    }
+    return stops;
+  };
+  /** What a query of the reader's returns now: each state the database has had, as JSON. */
+  const read = async (text: string, params: unknown[]) => JSON.stringify(await reader.query<Row>(text, params));
+
+  const ways = ["a held query", "a first run", "a family of three", "queries on the delta path"] as const;
+  const neverHad = (way: (typeof ways)[number]) => {
+    for (const c of changes.filter((each) => (each.only ?? way) === way))
+      faultsTest(`${way}: no state the database never had, with ${c.name} after the batch's snapshot`, { timeout: 60_000 }, async () => {
+        await setUp(c.setup);
+        const asked: [string, unknown[]][] =
+          way === "a family of three"
+            ? // Queries that differ only in a parameter run as one family; the parameter keeps every row.
+              [0, -1, -2].map((least) => [c.query.replace(" order by", " where id > $1 order by"), [least]])
+            : way === "queries on the delta path"
+              ? [[c.query, []], [c.query.replace("id, owner", "owner, count(*)::int as n").replace("order by id", "group by owner order by owner"), []], [`${c.query} limit 2`, []]]
+              : [[c.query, []]];
+        const had = asked.map(() => new Set<string>());
+        const note = async () => void (await Promise.all(asked.map(async ([text, params], i) => had[i]!.add(await read(text, params).catch((e: unknown) => String(e))))));
+        const seen = asked.map((): string[] => []);
+        const open = () =>
+          Promise.all(
+            asked.map(async ([text, params], i) => {
+              const l = await reader.watch<Row>(text, params, { onValue: (rows) => void seen[i]!.push(JSON.stringify(rows)) });
+              seen[i]!.push(JSON.stringify(l.data));
+              return l;
+            }),
+          );
+        const commits = async () => {
+          for (const each of c.commits) {
+            await commit(each);
+            await note();
+          }
+        };
+        await note();
+        let live: Awaited<ReturnType<typeof open>>;
+        if (way === "a first run") live = await meanwhile(gate.batch, open, commits);
+        else {
+          live = await open();
+          // The plan cache settles on the plan a family runs after five runs of it.
+          for (let i = 0; way === "a family of three" && i < 6; i++) {
+            await sql.query(c.wake);
+            await Promise.all(live.map((l) => l.sync()));
+          }
+          const { families } = await server();
+          if (way === "a family of three") assert.ok(families! > 0, "the three run as one");
+          await meanwhile(gate.batch, () => sql.query(c.wake), commits);
+          await Promise.all(live.map((l) => l.sync()));
+        }
+        for (const [i, l] of live.entries()) {
+          await l.sync();
+          const now = await read(...asked[i]!);
+          for (const state of [...seen[i]!, JSON.stringify(l.data)]) assert.ok(had[i]!.has(state), `delivered ${state}, where the database had only ${[...had[i]!].join(" then ")}`);
+          assert.equal(JSON.stringify(l.data), now);
+          await l.close();
+        }
+        for (const s of c.undo ?? []) await sql.query(s);
+      });
+  };
+  for (const way of ways) if (way !== "queries on the delta path") neverHad(way);
+
+  const unrelated = () => sql.query("create or replace function unrelated() returns int language sql as 'select 1'");
+
+  /** Commits that change the rows with what reads them, each of which makes a run of the new catalog over the old rows raise what no query ever would. */
+  const raising = [
+    {
+      name: "a policy's cast",
+      setup: [...notes, "create policy every_row on notes using (true)"],
+      query: "select id, body from notes order by id",
+      commit: ["update notes set body = id::text", "alter policy every_row on notes using (body::int > 0)"],
+    },
+    {
+      // No run has watched the domain yet: a run that failed names nothing it depended on.
+      name: "a domain's check",
+      setup: [...notes, "create policy every_row on notes using (true)", "create domain short as text"],
+      query: "select id, body::short as body from notes order by id",
+      commit: ["update notes set body = 'n' || id", "alter domain short add check (length(value) = 2)"],
+    },
+  ];
+  for (const c of raising)
+    for (const way of ["a first run", "a held query", "a query just delivered under the bound"] as const)
+      faultsTest(`${way} that fails on ${c.name}, only for a commit after its batch's snapshot, ends no live query`, { timeout: 60_000 }, async () => {
+        await setUp(c.setup);
+        let delivered = 0;
+        const open = () => reader.watch<Row>(c.query, [], { onValue: () => void delivered++ });
+        const live = way === "a first run" ? await meanwhile(gate.batch, open, () => commit(c.commit)) : await open();
+        if (way === "a query just delivered under the bound") {
+          const before = delivered;
+          await everyTime(gate.started, () => sql.query(wake), unrelated, () => delivered > before);
+        }
+        if (way !== "a first run") await meanwhile(gate.batch, () => sql.query(wake), () => commit(c.commit));
+        await live.sync();
+        assert.equal(JSON.stringify(live.data), await read(c.query, []));
+        await live.close();
+      });
+
+  faultsTest("a failure of a query's own ends it, with the catalog changing at every run", { timeout: 60_000 }, async () => {
+    await setUp([...notes, "create policy every_row on notes using (true)"]);
+    const live = await reader.watch<Row>("select id, 1 / (length(body) - 8) as n from notes order by id", []).catch((e: unknown) => e as Error);
+    assert.ok(!(live instanceof Error));
+    let error: unknown;
+    const ended = (async () => {
+      for await (const _ of live.batches());
+    })().catch((e: unknown) => void (error = e));
+    // 'note 1' and two characters: its length less eight is zero, at every snapshot from here on.
+    const runs = await everyTime(
+      gate.started,
+      () => sql.query("update notes set body = 'note 1..' where id = 1"),
+      unrelated,
+      () => error !== undefined,
+    );
+    await ended;
+    assert.match(String(error), /division by zero/);
+    assert.equal(runs, 4, "a failure the catalog moved under is tried again three times, and then stands");
+  });
+
+  faultsTest("a function its policy calls, replaced once its run has started, shows no row it never showed", { timeout: 60_000 }, async () => {
+    // Its body reads a table, whose lock takes in the messages that came: the row after the first is asked of the new body.
+    const readable = (then: string) => `create or replace function readable(who text) returns boolean stable language plpgsql as $$ begin perform from lookup; return ${then}; end $$`;
+    const c = { setup: [...notes, "create table lookup (id int)", "grant select on lookup to public", readable("who = 'ada'"), "create policy own on notes using (readable(owner))"], commits: [gone, [readable("true")]] };
+    await setUp(c.setup);
+    const seen: string[] = [];
+    const had = new Set([await read(all, [])]);
+    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    await meanwhile(
+      gate.started,
+      () => sql.query(wake),
+      async () => {
+        for (const each of c.commits) {
+          await commit(each);
+          had.add(await read(all, []));
+        }
+      },
+    );
+    await live.sync();
+    for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
+    assert.equal(JSON.stringify(live.data), await read(all, []));
+    await live.close();
+  });
+
+  faultsTest("a change to the catalog at every run holds a query back for three runs, and no more", { timeout: 60_000 }, async () => {
+    await setUp([...notes, owned]);
+    let delivered = 0;
+    const live = await reader.watch<Row>("select id, body from notes order by id", [], { onValue: () => void delivered++ });
+    await live.sync();
+    const before = delivered;
+    // A message that names no relation: as far as the worker can tell, anything changed.
+    const runs = await everyTime(
+      gate.started,
+      () => sql.query(wake),
+      unrelated,
+      () => delivered > before,
+    );
+    assert.equal(runs, 4, "three runs came to nothing, and the fourth was shown");
+    await live.sync();
+    assert.equal(JSON.stringify(live.data), await read("select id, body from notes order by id", []));
+    await live.close();
+  });
+
+  faultsTest("a query whose every run meets a change holds no other back", { timeout: 60_000 }, async () => {
+    await setUp([...notes, owned, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    let delivered = 0;
+    const hot = await reader.watch<Row>("select id, body from notes order by id", []);
+    const other = await sql.watch<Row>("select n from elsewhere", [], { onValue: () => void delivered++ });
+    const before = delivered;
+    const runs = await everyTime(
+      gate.started,
+      () => commit([wake, "update elsewhere set n = 1"]),
+      async () => {
+        await sql.query(wake);
+        await unrelated();
+      },
+      () => delivered > before,
+    );
+    assert.ok(runs <= 8, `the other query was shown its commit only after ${runs} runs`);
+    await Promise.all([hot.sync(), other.sync()]);
+    assert.equal(other.data[0]!.n, 1);
+    await hot.close();
+    await other.close();
+  });
+
+  faultsTest("a run put back keeps its commits and its place: awaitTxId() and sync() wait for the run that shows them", { timeout: 60_000 }, async () => {
+    const readable = (then: string) => `create or replace function readable(who text) returns boolean stable language sql as $$ select ${then} $$`;
+    await setUp([...notes, readable("who = 'ada'"), "create policy own on notes using (readable(owner))", "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    const query = "select id, owner, body from notes order by id";
+    const live = await reader.watch<Row>(query, []);
+    const other = await sql.watch<Row>("select n from elsewhere", []);
+    const x = await meanwhile(
+      gate.batch,
+      () =>
+        sql.transaction(async (tx) => {
+          await tx.query(wake);
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        }),
+      async () => void (await unrelated()),
+    );
+    await live.awaitTxId(x);
+    assert.equal(live.data[0]!.body, "note 1.");
+
+    // The worker is in a batch of the other query's when a function the policy calls is replaced and a client asks for a position past it. Its next pass owes every query a run for that, and answers the client once they have had it: this query's run, put back, is still owed.
+    await hold(gate.batch, 0);
+    await sql.query("update elsewhere set n = 1");
+    await stopped(gate.batch);
+    await sql.query(readable("true"));
+    const synced = live.sync();
+    await sleep(100);
+    await sql.query("update elsewhere set n = 2");
+    const next = later(hold(gate.batch, 1));
+    for (let i = 0; i < 1000 && (await admin.query(`select 1 from pg_locks where locktype = 'advisory' and not granted and objid = ${gate.batch} and mode = 'ExclusiveLock'`)).length === 0; i++) await sleep(1);
+    await release(gate.batch, 0);
+    await next;
+    await stopped(gate.batch);
+    await unrelated();
+    await release(gate.batch, 1);
+    await synced;
+    assert.equal(JSON.stringify(live.data), await read(query, []));
+    await live.close();
+    await other.close();
+  });
+
+  test("a query slower than the time between two temporary tables still delivers", { timeout: 60_000 }, async () => {
+    await setUp([...notes, owned]);
+    const live = await reader.watch<{ n: string }>("select max(body) || count(g) as n from notes, generate_series(1, 40000) g", []);
+    let over = false;
+    let made = 0;
+    const others = Promise.all(
+      [1, 2].map(async () => {
+        while (!over) {
+          await sql.transaction(async (tx) => void (await tx.query("create temp table scratch (id int, mood text) on commit drop")));
+          made++;
+        }
+      }),
+    );
+    try {
+      for (let i = 0; i < 10; i++) {
+        const x = await sql.transaction(async (tx) => {
+          await tx.query("update notes set body = body || 'x' where id = 3");
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await live.awaitTxId(x, { timeout: 5000 });
+      }
+    } finally {
+      over = true;
+      await others;
+    }
+    assert.ok(made > 10);
+    await live.sync();
+    assert.equal(JSON.stringify(live.data), await read("select max(body) || count(g) as n from notes, generate_series(1, 40000) g", []));
+    await live.close();
+  });
+
+  describe("on the delta path", () => {
+    const settings = ["kyber.delta_path = on", "kyber.delta_check_seconds = 1", "kyber.delta_scrub_share = 0"];
+    before(async () => {
+      for (const each of settings) await admin.query(`alter database ${name} set ${each}`);
+      await restartWorker(admin, name);
+    });
+    neverHad("queries on the delta path");
+
+    faultsTest("a check that meets a change to the catalog finds no fault with the path", { timeout: 60_000 }, async () => {
+      const readable = (then: string) => `create or replace function readable(who text) returns boolean stable language sql as $$ select ${then} $$`;
+      await setUp([...notes, readable("who = 'ada'"), "create policy own on notes using (readable(owner))"]);
+      const seen: string[] = [];
+      const had = new Set([await read(all, [])]);
+      const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+      const was = await server();
+      await sql.query("update notes set owner = owner where id = 2");
+      await live.sync();
+      assert.ok((await server()).deltas! > was.deltas!, "the query took its change on the path");
+      // The check of that change is the next turn there is. No commit's rows say what comes meanwhile, so a check that read it would lay the difference to the path.
+      await meanwhile(
+        gate.batch,
+        async () => {},
+        async () => {
+          await commit([readable("true")]);
+          had.add(await read(all, []));
+        },
+      );
+      await live.sync();
+      const now = await server();
+      assert.equal(now.delta_mismatches, was.delta_mismatches);
+      for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
+      assert.equal(JSON.stringify(live.data), await read(all, []));
+      // A statement found wrong is off the path until the server restarts.
+      await sql.query("update notes set owner = 'eve' where id = 2");
+      await live.sync();
+      await sql.query("update notes set owner = 'ada' where id = 2");
+      await live.sync();
+      assert.ok((await server()).deltas! > now.deltas!);
+      await live.close();
+    });
+  });
+});

@@ -114,6 +114,8 @@ int			kyber_check_pause = 0;
 int			kyber_settle_pause = 0;
 /* How long, in ms, a family probe's pass waits once it has read its rows: a pass as long as a slow server's, made certain. */
 int			kyber_family_pause = 0;
+/* The first of the advisory locks the worker takes and lets go of where a test may hold it (fault_gate in worker.c); 0 for none. */
+int			kyber_gates = 0;
 /* How long, in ms, the worker stops at the end of each run alone, counted as time the machine kept it from the CPU: a machine short of cores, made certain. */
 int			kyber_preempt_pause = 0;
 /* How long, in ms, a statement rests off the delta path before its queries come back to be weighed again, in place of ten minutes; 0 for those. */
@@ -314,6 +316,10 @@ _PG_init(void)
 							"A build for tests only: 1 or 2 for what a probe adds to its query's read set to fail at its first allocating call, the next addition at its second, and so on, until one has gone through; at 1 for want of memory, at 2 by a lock's timeout.",
 							"Lets a test see what an error leaves at every step of one. Never in a release build.",
 							&kyber_extend_faults, 0, 0, 2, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.gates",
+							"For tests: the first of the advisory locks a session holds to hold the worker at a point of a batch (0 for none).",
+							NULL,
+							&kyber_gates, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.check_pause",
 							"A build for tests only: how long, in ms, a check of a result the delta path built waits before its run.",
 							"Lets a test commit something the check's run then takes in, as a busy server can. Never in a release build.",
