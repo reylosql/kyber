@@ -479,14 +479,15 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
       }
     });
     while (made < 100) await sleep(5);
-    const from = made;
     return {
-      /** Ends it, and fails a test it did not go on through. */
+      /** Ends it, and fails a test it did not go on through: one more commit has to land once the test is done. A count of commits during the test said nothing of that, since a short test on a server whose commits wait for a ring makes few. */
       stop: async () => {
+        const at = made;
+        for (let waited = 0; made === at && waited < STORM_WAIT_MS; waited += 5) await sleep(5);
         over = true;
         await Promise.all(running);
         await Promise.all(clients.map((c) => c.end()));
-        assert.ok(made - from > 10, "the storm went on");
+        assert.ok(made > at, "the storm went on to the end of the test");
       },
     };
   };
