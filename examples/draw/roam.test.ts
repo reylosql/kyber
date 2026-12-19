@@ -38,7 +38,7 @@ async function page(roam: boolean, framed = false) {
       drawImage: (image: Image) => layers.push(image),
       clearRect: () => { layers.length = 0; },
     }, { get: (o, key) => key === 'canvas' ? el : Reflect.get(o, key) ?? (() => {}) });
-    const el: EventTarget & Image = Object.assign(new EventTarget(), {
+    const el: EventTarget & Image & { getContext(): unknown } = Object.assign(new EventTarget(), {
       layers, ownerDocument: { createElement: make }, getContext: () => ctx,
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }), setPointerCapture: () => {}, style: {}, width: 800, height: 600,
     });
@@ -60,7 +60,7 @@ async function page(roam: boolean, framed = false) {
   const fire = (type: string, data: object) => canvas.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), data));
   const finger = (type: string, pointerId: number, clientX: number, clientY: number) => fire(type, { pointerType: 'touch', button: 0, pointerId, clientX, clientY });
   const wheel = (data: object) => fire('wheel', { deltaX: 0, deltaY: 0, deltaMode: 0, clientX: 400, clientY: 300, ctrlKey: false, metaKey: false, ...data });
-  return { board, sent, finger, wheel, frame, receive, ctx: canvas.getContext() as unknown as CanvasRenderingContext2D };
+  return { board, sent, finger, wheel, frame, receive, ctx: canvas.getContext() as CanvasRenderingContext2D };
 }
 const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`);
 
