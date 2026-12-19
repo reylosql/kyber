@@ -4519,9 +4519,9 @@ static MemoryContext row_cxt = NULL;
 static uint64 invalidations = 1;
 
 /*
- * What each of the last invalidations named, by the count it brought `invalidations` to: a relation by its OID, a type or a relation's name by its watch_key, past any OID, or anything at all (a relcache reset, a function, role or other catalog row, a setting). A probe and a run give way to what came since their batch's snapshot only where it can change what they read, so that a table they do not read, analyzed or vacuumed, costs them nothing (message_names).
+ * What each of the last invalidations named, by the count it brought `invalidations` to: a relation by its OID, a type, a relation's name, a function, an aggregate or a language by its watch_key, past any OID, or anything at all (a relcache reset, a role or other catalog row, a setting). A probe and a run give way to what came since their batch's snapshot only where it can change what they read, so that a table they do not read, analyzed or vacuumed, or a function they do not call, costs them nothing (message_names). The ring holds a second of a storm of DDL, since one it no longer holds counts as anything.
  */
-#define NAMED_RING 1024
+#define NAMED_RING 8192
 #define NAMES_NOTHING ((int64) 0)
 #define NAMES_ANYTHING ((int64) -1)
 static int64 named[NAMED_RING];
@@ -4722,8 +4722,8 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 			messages_seen = SharedInvalidMessageCounter;
 		return;
 	}
-	/* A relation's name and a type say which they are, and whoever asks what they can change looks for them in what the runs watched (message_names). */
-	count_invalidation((cacheid == RELNAMENSP || cacheid == TYPEOID) && hashvalue != 0 ? (int64) watch_key(cacheid, hashvalue) : NAMES_ANYTHING, SharedInvalidMessageCounter == replays_at);
+	/* A relation's name, a type and a function say which they are, and whoever asks what they can change looks for them in what the runs watched or what it calls (message_names). */
+	count_invalidation((cacheid == RELNAMENSP || cacheid == TYPEOID || cacheid == PROCOID || cacheid == AGGFNOID || cacheid == LANGOID) && hashvalue != 0 ? (int64) watch_key(cacheid, hashvalue) : NAMES_ANYTHING, SharedInvalidMessageCounter == replays_at);
 	catalog_moved = true;
 	if (!queued)
 		return;
@@ -8990,8 +8990,6 @@ static uint64 run_started_at = 0;
 /* The runs of a query that may come to nothing in a row for the catalog moving under them, before one is held to its executor's start alone (run_outrun). */
 #define OUTRUN_MAX 3
 
-static void await_commit_messages(void);
-
 static void
 rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 {
@@ -9000,9 +8998,6 @@ rows_startup(DestReceiver *self, int operation, TupleDesc desc)
 	LiveResult *r = palloc0(sizeof(LiveResult));
 	int			i;
 
-	/* Held to this point alone, a run counts what its plan read of a commit whose messages are still to come. */
-	if (d->of != NULL && d->of->outrun >= OUTRUN_MAX)
-		await_commit_messages();
 	AcceptInvalidationMessages();
 	run_started_at = invalidations;
 #ifdef KYBER_FAULTS
@@ -9505,9 +9500,6 @@ static uint64 caught_up_snapshot = 0;
  */
 static uint64 batch_invalidations = 0;
 
-/* Something read in this batch met such a message. What is left of it would too, and waits for the next (run_batch). */
-static bool batch_outrun = false;
-
 /*
  * `rels` with every relation whose storage a TRUNCATE or a rewrite of one of them can swap under the batch's snapshot: each one's indexes and TOAST and, for a partition, its ancestors.
  */
@@ -9565,21 +9557,99 @@ probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
 }
 
 /*
+ * What a reader's statement calls, which says whether a function's message reaches it, by the rule a sweep reaches kept plans by (functions_reach): one for a function it calls does, and any does once it can reach code no list of functions says. A kept plan's are its last fresh parse's (note_calls), which the plan cache's parse with the same types is; a fresh parse's are found from its plan when a function's message first asks. Neither: every function's message reaches it.
+ *
+ * A function of the same name as one it calls, made since, does not: a kept plan calls what its parse found, and a fresh parse that found the new one calls it.
+ */
+typedef struct Calls
+{
+	SPIPlanPtr	plan;			/* whose parse is still to be asked */
+	bool		known;
+	int			n;
+	Oid		   *fns;
+} Calls;
+
+static Calls
+calls_of_plan(SPIPlanPtr plan)
+{
+	Calls		c = {plan, false, 0, NULL};
+
+	return c;
+}
+
+static Calls
+calls_of_kept(KeptPlan *k)
+{
+	Calls		c = {NULL, false, 0, NULL};
+
+	if (k != NULL && k->calls_known)
+	{
+		c.known = true;
+		c.n = k->ncalls;
+		c.fns = k->calls;
+	}
+	return c;
+}
+
+/* Whether a message on the function, aggregate or language whose hash in `cacheid` is `hash` reaches a reader that calls `c`. */
+static bool
+calls_reach(Calls *c, int cacheid, uint32 hash)
+{
+	int			i;
+
+	if (c == NULL)
+		return true;
+	if (c->plan != NULL)
+	{
+		List	   *queries = NIL;
+		List	   *fns;
+		bool		open;
+		ListCell   *lc;
+
+		foreach(lc, SPI_plan_get_plan_sources(c->plan))
+			queries = list_concat(queries, ((CachedPlanSource *) lfirst(lc))->query_list);
+		fns = kyber_query_calls(queries, &open);
+		c->plan = NULL;
+		c->known = !open;
+		if (!open && fns != NIL)
+		{
+			c->fns = palloc(sizeof(Oid) * list_length(fns));
+			foreach(lc, fns)
+				c->fns[c->n++] = lfirst_oid(lc);
+		}
+		list_free(fns);
+		list_free(queries);
+	}
+	if (!c->known)
+		return true;
+	/* Every function a known one calls is Postgres's own, in C. */
+	if (cacheid == LANGOID)
+		return false;
+	for (i = 0; i < c->n; i++)
+		if (GetSysCacheHashValue1(cacheid, ObjectIdGetDatum(c->fns[i])) == hash)
+			return true;
+	return false;
+}
+
+/*
  * What the message that brought the count to `c` can change: a relation, by its OID, NAMES_NOTHING or NAMES_ANYTHING.
  *
- * Of what a probe or a run read, a message decoding replays says nothing: the queue brings the same one once the commit shows, and before that nothing reads what it changed. Nor does a type's or a relation's name, where no run depends on it: every CREATE TEMP TABLE writes one of each, and a run says what it depends on before it is asked about (kyber_capture_watches). What a fresh parse would make of the statement (`parse`) is another question. A type that no run watched can be one the statement's names find first, so any type counts, and a replay as its message does.
+ * Of what a probe or a run read, a message decoding replays says nothing: the queue brings the same one once the commit shows, and before that nothing reads what it changed. Nor does a type's or a relation's name, where no run depends on it: every CREATE TEMP TABLE writes one of each, and a run says what it depends on before it is asked about (kyber_capture_watches). Nor a function's, where the reader does not call it (`calls`, NULL for every function). What a fresh parse would make of the statement (`parse`) is another question. A type that no run watched, or a function the statement did not call, can be one its names find first, so any type and any function counts, and a replay as its message does.
  */
 static int64
-message_names(uint64 c, bool parse)
+message_names(uint64 c, bool parse, Calls *calls)
 {
 	int64		what = named[c % NAMED_RING];
 	uint64		key = (uint64) what;
+	int			cacheid = (int) (key >> 32);
 
 	if (!parse && named_replayed[c % NAMED_RING])
 		return NAMES_NOTHING;
 	if (what <= (int64) PG_UINT32_MAX)
 		return what;
-	if (parse && (key >> 32) == TYPEOID)
+	if (cacheid == PROCOID || cacheid == AGGFNOID || cacheid == LANGOID)
+		return parse || calls_reach(calls, cacheid, (uint32) key) ? NAMES_ANYTHING : NAMES_NOTHING;
+	if (parse && cacheid == TYPEOID)
 		return NAMES_ANYTHING;
 	return hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL ? NAMES_ANYTHING : NAMES_NOTHING;
 }
@@ -9598,7 +9668,7 @@ typedef enum InvalidatedSince
 } InvalidatedSince;
 
 static InvalidatedSince
-invalidated_since(uint64 from, uint64 upto, bool parse)
+invalidated_since(uint64 from, uint64 upto, bool parse, Calls *calls)
 {
 	uint64		c;
 	bool		names_one = false;
@@ -9610,7 +9680,7 @@ invalidated_since(uint64 from, uint64 upto, bool parse)
 		return SINCE_ANYTHING;
 	for (c = from + 1; c <= upto; c++)
 	{
-		int64		what = message_names(c, parse);
+		int64		what = message_names(c, parse, calls);
 
 		if (what == NAMES_ANYTHING)
 			return SINCE_ANYTHING;
@@ -9621,7 +9691,7 @@ invalidated_since(uint64 from, uint64 upto, bool parse)
 
 /* Whether an invalidation counted since `from`, up to `upto`, names one of `rels`, or anything: finding `rels` can take in more. */
 static bool
-invalidated_any_of(uint64 from, uint64 upto, List *rels, bool parse)
+invalidated_any_of(uint64 from, uint64 upto, List *rels, bool parse, Calls *calls)
 {
 	uint64		c;
 
@@ -9629,7 +9699,7 @@ invalidated_any_of(uint64 from, uint64 upto, List *rels, bool parse)
 		return true;
 	for (c = from + 1; c <= Min(upto, invalidations); c++)
 	{
-		int64		what = message_names(c, parse);
+		int64		what = message_names(c, parse, calls);
 
 		if (what == NAMES_ANYTHING || (what > 0 && list_member_oid(rels, (Oid) what)))
 			return true;
@@ -9638,43 +9708,40 @@ invalidated_any_of(uint64 from, uint64 upto, List *rels, bool parse)
 }
 
 /*
- * Whether an invalidation since the batch's snapshot can change what the probe of `stmt` reads: one that names a relation it reads, or any relation once `nested` (a function's own executor ran under it, reading what no plan names), or one that names none. `*rels` keeps its relations once a message that names one asks for them. Those the ring no longer holds count.
+ * Whether an invalidation since the batch's snapshot can change what the probe of `stmt`, of the kept plan k, reads: one that names a relation it reads, or any relation once `nested` (a function's own executor ran under it, reading what no plan names), a function its statement calls (calls_of_kept), or one that names none. `*rels` keeps its relations once a message that names one asks for them. Those the ring no longer holds count.
  */
 static bool
-probe_invalidated(PlannedStmt *stmt, const Oid *ptypes, int nptypes, bool nested, List **rels)
+probe_invalidated(KeptPlan *k, PlannedStmt *stmt, const Oid *ptypes, int nptypes, bool nested, List **rels)
 {
+	Calls		calls = calls_of_kept(k);
+
 	AcceptInvalidationMessages();
-	switch (invalidated_since(batch_invalidations, UNTIL_NOW, false))
+	switch (invalidated_since(batch_invalidations, UNTIL_NOW, false, &calls))
 	{
 		case SINCE_NOTHING:
 			return false;
 		case SINCE_ANYTHING:
-			batch_outrun = true;
 			return true;
 		case SINCE_RELATIONS:
 			break;
 	}
-	if (!nested)
-	{
-		if (*rels == NIL)
-			*rels = probe_relations(stmt, ptypes, nptypes);
-		if (!invalidated_any_of(batch_invalidations, UNTIL_NOW, *rels, false))
-			return false;
-	}
-	batch_outrun = true;
-	return true;
+	if (nested)
+		return true;
+	if (*rels == NIL)
+		*rels = probe_relations(stmt, ptypes, nptypes);
+	return invalidated_any_of(batch_invalidations, UNTIL_NOW, *rels, false, &calls);
 }
 
 /*
  * Whether an invalidation counted since `from`, up to `upto`, can change what a run returned, from what it depended on (LiveResult's depends: every relation its plans named, a function's own plans among them, and its values' composite types): one that names one of those or their storage (with_storage), any relation once they are not all of them, or one that names none. An autovacuum of a table the run did not read, or of a catalog, costs it nothing, as it costs a probe nothing.
  */
 static bool
-run_invalidated(uint64 from, uint64 upto, List *depends, bool complete)
+run_invalidated(uint64 from, uint64 upto, List *depends, bool complete, Calls *calls)
 {
 	List	   *rels;
 	bool		moved;
 
-	switch (invalidated_since(from, upto, false))
+	switch (invalidated_since(from, upto, false, calls))
 	{
 		case SINCE_NOTHING:
 			return false;
@@ -9686,7 +9753,33 @@ run_invalidated(uint64 from, uint64 upto, List *depends, bool complete)
 	if (!complete)
 		return true;
 	rels = with_storage(list_copy(depends));
-	moved = invalidated_any_of(from, upto, rels, false);
+	moved = invalidated_any_of(from, upto, rels, false, calls);
+	list_free(rels);
+	return moved;
+}
+
+/*
+ * Whether a message counted since `from`, up to `upto`, names one of `depends` or their storage: of what a run read, what its own locks keep from changing from its parse to its end, and whose messages come before a lock on it is granted. Those the ring no longer holds count.
+ */
+static bool
+relations_moved(uint64 from, uint64 upto, List *depends)
+{
+	List	   *rels;
+	uint64		c;
+	bool		moved = false;
+
+	upto = Min(upto, invalidations);
+	if (upto <= from)
+		return false;
+	if (invalidations - from >= NAMED_RING)
+		return true;
+	rels = with_storage(list_copy(depends));
+	for (c = from + 1; c <= upto && !moved; c++)
+	{
+		int64		what = named[c % NAMED_RING];
+
+		moved = !named_replayed[c % NAMED_RING] && what > 0 && what <= (int64) PG_UINT32_MAX && list_member_oid(rels, (Oid) what);
+	}
 	list_free(rels);
 	return moved;
 }
@@ -9760,38 +9853,41 @@ await_commit_messages(void)
 }
 
 /*
- * Whether a run of q came to nothing, the catalog having moved since the batch's snapshot under something it depended on. It is asked once the run has read its last row and before anything is kept of it, and takes in the messages first, since nothing else does after a function it called read its own body.
+ * Whether a run of q came to nothing, the catalog having moved since the batch's snapshot under something it depended on (`calls` among it). It is asked once the run has read its last row and before anything is kept of it, and takes in the messages first, since nothing else does after a function it called read its own body.
  *
- * The run comes again in the next batch. Changes that keep coming faster than a query runs would hold it back for as long as they come, so after OUTRUN_MAX runs in a row only those from before its executor started count (run_started_at): its plan is made by then and its tables locked, and what it returns is what Postgres returns to any statement that a change meets there.
+ * The run comes again in the next batch, which it leads. Changes that keep coming faster than a query runs would hold it back for as long as they come. So after OUTRUN_MAX runs in a row a run is held only to the relations it read, up to its executor's start (run_started_at): its plan is made by then, and its locks keep them as they are. The run after one shown so is held to everything again: changes that keep coming cost a query every other run, and once they stop, nothing. What else it reads of the catalog it reads as it is then, over the batch's rows: a function's body, a role's memberships, a type, as a statement in a repeatable read transaction reads them over its snapshot's. A statement plans before it takes its snapshot, so a SQL function its plan inlined, replaced since the batch's snapshot, is one no statement shows over those rows; that takes three runs in a row that met a change, and then one of that function.
  */
 static bool
-run_outrun(LiveQuery *q, List *depends, bool complete)
+run_outrun(LiveQuery *q, Calls *calls, List *depends, bool complete)
 {
 	AcceptInvalidationMessages();
-	if (!run_invalidated(batch_invalidations, UNTIL_NOW, depends, complete) ||
-		(q->outrun >= OUTRUN_MAX && !run_invalidated(batch_invalidations, run_started_at, depends, complete)))
+	if (!run_invalidated(batch_invalidations, UNTIL_NOW, depends, complete, calls))
 	{
 		q->outrun = 0;
 		return false;
 	}
+	if (q->outrun >= OUTRUN_MAX && !relations_moved(batch_invalidations, run_started_at, depends))
+	{
+		q->outrun = OUTRUN_MAX - 1;
+		return false;
+	}
 	q->outrun = Min(q->outrun + 1, OUTRUN_MAX);
-	batch_outrun = true;
 	return true;
 }
 
 /*
- * The same of a run that failed, in a batch whose snapshot was taken at the count `from`. Its error can be as much a thing the database never had: a new policy's cast, over the rows from before it. A failure ends the live query, so it is held to more than a result is: to a message on any relation or type, since a run that failed does not say what it depended on, and to the commits whose messages are still to come.
+ * The same of a run that failed, in a batch whose snapshot was taken at the count `from`, having read `depends` (NIL before its executor started). Its error can be as much a thing the database never had: a new policy's cast, over the rows from before it. A failure ends the live query, so it is held to more than a result is: to a message on any relation, type or function, since a run that failed does not say all it depended on, and to the commits whose messages are still to come. Held to its executor's start alone (run_outrun), it is held to the relations it read, and one that failed before it started read no rows: its error is the catalog's as it is, which any statement meets.
  */
 static bool
-failure_outrun(LiveQuery *q, uint64 from)
+failure_outrun(LiveQuery *q, uint64 from, List *depends)
 {
 	await_commit_messages();
 	AcceptInvalidationMessages();
-	if (invalidated_since(from, q->outrun >= OUTRUN_MAX && run_started_at != 0 ? run_started_at : UNTIL_NOW, true) == SINCE_NOTHING)
+	if (invalidated_since(from, UNTIL_NOW, true, NULL) == SINCE_NOTHING)
+		return false;
+	if (q->outrun >= OUTRUN_MAX && (run_started_at == 0 || !relations_moved(from, run_started_at, depends)))
 		return false;
 	q->outrun = Min(q->outrun + 1, OUTRUN_MAX);
-	/* On a standby the error has begun the batch again, at another snapshot. */
-	batch_outrun = !in_recovery;
 	return true;
 }
 
@@ -9810,7 +9906,7 @@ kept_verified(KeptPlan *k)
 		return false;
 	if (k->verified == now)
 		return true;
-	switch (invalidated_since(k->verified, UNTIL_NOW, true))
+	switch (invalidated_since(k->verified, UNTIL_NOW, true, NULL))
 	{
 		case SINCE_ANYTHING:
 			return false;
@@ -9834,7 +9930,7 @@ kept_verified(KeptPlan *k)
 		list_free(types);
 		moved |= over;
 	}
-	moved = moved || invalidated_any_of(k->verified, UNTIL_NOW, rels, true) || invalidations != now;
+	moved = moved || invalidated_any_of(k->verified, UNTIL_NOW, rels, true, NULL) || invalidations != now;
 	list_free(rels);
 	if (moved)
 		return false;
@@ -9856,7 +9952,7 @@ refusal_holds(KeptPlan *k, SPIPlanPtr plan)
 		return false;
 	sources = SPI_plan_get_plan_sources(plan);
 	/* A plan the plan cache is to analyze again took in a message since, or had its caches emptied: classified again, it costs one call. */
-	if (invalidated_since(k->refused, UNTIL_NOW, true) != SINCE_NOTHING || list_length(sources) != 1 || !((CachedPlanSource *) linitial(sources))->is_valid)
+	if (invalidated_since(k->refused, UNTIL_NOW, true, NULL) != SINCE_NOTHING || list_length(sources) != 1 || !((CachedPlanSource *) linitial(sources))->is_valid)
 	{
 		k->refused = 0;
 		return false;
@@ -9929,7 +10025,6 @@ batch_begin(MemoryContext batch)
 #endif
 	/* Before the snapshot, with nothing between: whatever commits after it sends its messages later still. */
 	batch_invalidations = invalidations;
-	batch_outrun = false;
 	batch_snapshot = GetTransactionSnapshot();
 	if (!in_recovery)
 		batch_insert_end = GetXLogInsertRecPtr();
@@ -10991,6 +11086,7 @@ static void
 delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp, DeltaPlan *seeded)
 {
 	KeptPlan   *k = q->kept;
+	Calls		calls = calls_of_plan(plan);
 	bool		own;
 	bool		own_same;
 
@@ -11000,7 +11096,7 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 		delta_revalidations++;
 		q->unseeded = false;
 	}
-	if (k == NULL || seeded == NULL || run_invalidated(stamp, UNTIL_NOW, result->depends, result->depends_complete))
+	if (k == NULL || seeded == NULL || run_invalidated(stamp, UNTIL_NOW, result->depends, result->depends_complete, &calls))
 	{
 		q->unseeded = k != NULL && seeded != NULL;
 		result->keys = NULL;
@@ -12038,6 +12134,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 	int			level = 0;
 	uint64		stamp = batch_invalidations;
 	volatile bool outrun = false;
+	List	   *volatile read = NIL;
 
 	run_started_at = 0;
 	*redo = false;
@@ -12285,8 +12382,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				{
 					bool		complete;
 					List	   *depends = kyber_capture_depends(CurrentMemoryContext, &complete);
+					Calls		calls = kept ? calls_of_kept(q->kept) : calls_of_plan(plan);
 
-					outrun = run_outrun(q, depends, complete);
+					outrun = run_outrun(q, &calls, depends, complete);
 					list_free(depends);
 					if (outrun)
 						elog(ERROR, "kyber: the catalog moved since the batch's snapshot");
@@ -12347,7 +12445,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			keep_types(q, ntypes, types, plan);
 			keep_relations(q->kept, plan);
 			/* This parse inferred the kept plan's types, with nothing since that could change them: the kept plan needs no parse of its own to say so. */
-			if (invalidated_since(seen, UNTIL_NOW, true) != SINCE_ANYTHING && !run_invalidated(seen, UNTIL_NOW, result->depends, result->depends_complete))
+			if (invalidated_since(seen, UNTIL_NOW, true, NULL) != SINCE_ANYTHING && !run_invalidated(seen, UNTIL_NOW, result->depends, result->depends_complete, NULL))
 			{
 				q->kept->verified = invalidations;
 				q->kept->plan_mode = plan_cache_mode;
@@ -12386,6 +12484,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		FlushErrorState();
 		describe_cancel(*error);
 		disarm_rerun_limits();
+		/* What a failure after its executor started read, which holds it at its last turns (failure_outrun). */
+		if (run_started_at != 0 && !outrun)
+		{
+			bool		complete;
+
+			read = kyber_capture_depends(old, &complete);
+		}
 		kyber_capture_reset();
 		leave_role();
 		if (in_recovery)
@@ -12405,12 +12510,13 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		/* Canceled or blocked, it is not run again now: the kept plan is not in doubt, and it has had its time. */
 		if ((*error)->sqlerrcode == ERRCODE_QUERY_CANCELED || (*error)->sqlerrcode == ERRCODE_LOCK_NOT_AVAILABLE || is_recovery_conflict(*error))
 			*redo = false;
-		else if (outrun || failure_outrun(q, stamp))
+		else if (outrun || failure_outrun(q, stamp, read))
 		{
 			*redo = false;
 			FreeErrorData(*error);
 			*error = NULL;
 		}
+		list_free(read);
 	}
 	PG_END_TRY();
 	return result;
@@ -15343,6 +15449,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	LiveResult *result;
 	uint64		before;
 	bool		may_yield = check_can_yield(q);	/* as it starts: the pause below stands for the time it reads */
+	Calls		calls = calls_of_kept(q->kept);
 
 	before = q->delta->check_from != 0 ? q->delta->check_from : batch_invalidations;
 #ifdef KYBER_FAULTS
@@ -15372,7 +15479,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 		check_gave_way(q);
 		return;
 	}
-	if (may_yield && result != NULL && check_should_yield() && !run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete))
+	if (may_yield && result != NULL && check_should_yield() && !run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete, &calls))
 	{
 		check_gave_way(q);
 		return;
@@ -15526,6 +15633,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	DeltaQuery *d = q->delta;
 	bool		by_scrub = d->scrub_turn;
 	bool		moved;
+	Calls		calls = calls_of_kept(q->kept);
 
 	d->check = false;
 	d->check_from = 0;
@@ -15545,7 +15653,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 		dlist_push_tail(&scrub_rounds, &d->rounds_node);
 	}
 	/* It fails, or what it depended on moved under it (run_invalidated): the query's own run says what is true now. One an invalidation met is a run the invalidation cost, as a probe's is. */
-	moved = result != NULL ? run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete) : invalidations != before;
+	moved = result != NULL ? run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete, &calls) : invalidations != before;
 	if (result == NULL || moved)
 	{
 		if (moved)
@@ -16652,7 +16760,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			kyber_groups_reset(q->delta->groups);
 		return;
 	}
-	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, UNTIL_NOW, result->depends, result->depends_complete) : invalidations != seen) || k->delta != p || q->result == NULL)
+	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, UNTIL_NOW, result->depends, result->depends_complete, NULL) : invalidations != seen) || k->delta != p || q->result == NULL)
 	{
 		if (q->delta != NULL)
 			kyber_groups_reset(q->delta->groups);
@@ -16882,6 +16990,7 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		bool		verified;
 		RowsDest	dest;
 		instr_time	family_started;
+		Calls		calls;
 
 		enter_role(first->role, &save_user, &save_sec);
 		apply_settings(first->role, first->nsettings, first->settings);
@@ -17017,7 +17126,8 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 					kyber_capture_watches(add_catalog_watch);
 				dest.result->depends = kyber_capture_depends(results, &dest.result->depends_complete);
 				kyber_capture_depends_shape(&dest.result->depends_held, &dest.result->calls_bodies);
-				if (run_outrun(q, dest.result->depends, dest.result->depends_complete))
+				calls = calls_of_kept(k);
+				if (run_outrun(q, &calls, dest.result->depends, dest.result->depends_complete))
 				{
 					*end = FAMILY_OUTRUN;
 					elog(ERROR, "kyber: the catalog moved since the batch's snapshot");
@@ -17906,7 +18016,7 @@ probe_family(KeptPlan *k, LiveQuery *q, List *members, Snapshot snap, RowsDest *
 		starts = kyber_capture_starts();
 		if (capture)
 			kyber_capture_resume(was_capturing, saved_starts);
-		if (probe_invalidated(stmt, q->ptypes, q->nptypes, starts > 0, rels))
+		if (probe_invalidated(k, stmt, q->ptypes, q->nptypes, starts > 0, rels))
 		{
 			probe_met_invalidation = true;
 			elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
@@ -18178,7 +18288,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			DirectFunctionCall1(pg_sleep, Float8GetDatum(kyber_standby_pause / 1000.0));
 #endif
 		/* Its locks held, before it reads: whatever reaches it since the batch's snapshot, a TRUNCATE's or a rewrite's among them, sends it to a run. That covers the types verified and the plan revalidated since, which only such a message can make stale. */
-		if (probe_invalidated(stmt, q->ptypes, q->nptypes, false, &rels))
+		if (probe_invalidated(k, stmt, q->ptypes, q->nptypes, false, &rels))
 		{
 			probe_met_invalidation = true;
 			elog(ERROR, "kyber: a relation the probe reads, or the catalog, changed since the batch's snapshot, perhaps by a TRUNCATE it does not show");
@@ -18544,7 +18654,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						FreeQueryDesc(iqd);
 						MemoryContextSwitchTo(cxt);
 						check_rerun_limit();
-						if (probe_invalidated(stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
+						if (probe_invalidated(k, stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
 						{
 							kyber_capture_pop();
 							probe_met_invalidation = true;
@@ -18742,7 +18852,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 							elog(ERROR, "kyber: a planted fault inside a secondary probe");
 						}
 #endif
-						if (probe_invalidated(sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
+						if (probe_invalidated(k, sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
 						{
 							ExecutorFinish(sqd);
 							ExecutorEnd(sqd);
@@ -18781,7 +18891,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 							if (sqd->estate->es_processed > (uint64) sdest.max_keys)
 								sdest.overflow = true;
 							check_rerun_limit();
-							if (probe_invalidated(sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
+							if (probe_invalidated(k, sstmt, q->ptypes, q->nptypes, kyber_capture_starts() > 1, &rels))
 							{
 								ExecutorFinish(sqd);
 								ExecutorEnd(sqd);
@@ -19175,7 +19285,7 @@ probe_reserve:
 					probes++;
 				}
 				check_rerun_limit();
-				if (probe_invalidated(stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 0, &rels))
+				if (probe_invalidated(k, stmt, q->ptypes, q->nptypes, kyber_capture_starts() > 0, &rels))
 				{
 					probe_met_invalidation = true;
 					elog(ERROR, "kyber: an invalidation that reaches the probe arrived during it");
@@ -20061,12 +20171,6 @@ again:
 		LiveQuery	   *q = lfirst(lc);
 		int			n;
 
-		/* Whatever is left would meet what moved in the catalog since the batch's snapshot too: all of it waits for the next batch, whose snapshot shows that. The first has its run whatever came, which counts how often that has been. */
-		if (batch_outrun || (runs > 0 && invalidated_since(batch_invalidations, UNTIL_NOW, false) == SINCE_ANYTHING))
-		{
-			stopped = true;
-			break;
-		}
 		/* It ran in its family's turn. */
 		if (q->last_batch == batch_number || q->dead)
 			continue;
@@ -20209,8 +20313,7 @@ again:
 				probed = probe_prepare(q->kept, q, snap, batch);
 				snap = batch_snapshot;
 			}
-			/* Put off behind a lock, or given way to a run, which waits for the next batch, the catalog having moved. */
-			if (!probed || (batch_outrun && q->delta->outcome == NULL))
+			if (!probed)
 				continue;
 			if (q->delta->outcome != NULL && q->delta->outcome->snapshot_number != snapshot_number)
 			{
@@ -20264,13 +20367,13 @@ again:
 		if (check_turn(q))
 		{
 			int			done = 0;
+			FamilyEnd	end = FAMILY_RAN;
 
 			/* What the batch delivered goes out first: a check sends nothing, and its clients need not wait for it. */
 			wake_clients();
 			n = check_family_of(q, members, KYBER_BATCH_MAX_QUERIES - runs + 1, now);
 			if (n >= 2)
 			{
-				FamilyEnd	end;
 				ErrorData  *error = NULL;
 				TimestampTz stopped_started = 0;
 				uint64		before = batch_invalidations;
@@ -20301,7 +20404,7 @@ again:
 				}
 				/* One that met its limit, or failed, is checked again alone in its turn; those after it stay dirty, in their places. */
 			}
-			if (done == 0 && !batch_outrun)
+			if (done == 0 && end != FAMILY_OUTRUN)
 			{
 				clear_dirty(q);
 				q->pending = InvalidXLogRecPtr;
@@ -20376,7 +20479,7 @@ again:
 				runs++;
 			}
 			/* A family that stopped short: those after it stay dirty, in their places, each coming up in its turn. */
-			if (q->last_batch == batch_number || batch_outrun)
+			if (q->last_batch == batch_number || end == FAMILY_OUTRUN)
 				continue;
 			MemoryContextReset(run);
 			MemoryContextSwitchTo(run);

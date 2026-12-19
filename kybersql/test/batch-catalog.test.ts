@@ -237,7 +237,8 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
   };
   for (const way of ways) if (way !== "queries on the delta path") neverHad(way);
 
-  const unrelated = () => sql.query("create or replace function unrelated() returns int language sql as 'select 1'");
+  /** A change no run can tie to what it read: a role's row, which as far as the worker can tell reaches every query. A function's reaches only the queries that call it. */
+  const anyChange = () => sql.query("alter role kyber_moved_team connection limit 7");
 
   /** Commits that change the rows with what reads them, each of which makes a run of the new catalog over the old rows raise what no query ever would. */
   const raising = [
@@ -264,7 +265,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
         const live = way === "a first run" ? await meanwhile(gate.batch, open, () => commit(c.commit)) : await open();
         if (way === "a query just delivered under the bound") {
           const before = delivered;
-          await everyTime(gate.started, () => sql.query(wake), unrelated, () => delivered > before);
+          await everyTime(gate.started, () => sql.query(wake), anyChange, () => delivered > before);
         }
         if (way !== "a first run") await meanwhile(gate.batch, () => sql.query(wake), () => commit(c.commit));
         await live.sync();
@@ -284,7 +285,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     const runs = await everyTime(
       gate.started,
       () => sql.query("update notes set body = 'note 1..' where id = 1"),
-      unrelated,
+      anyChange,
       () => error !== undefined,
     );
     await ended;
@@ -326,7 +327,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     const runs = await everyTime(
       gate.started,
       () => sql.query(wake),
-      unrelated,
+      anyChange,
       () => delivered > before,
     );
     assert.equal(runs, 4, "three runs came to nothing, and the fourth was shown");
@@ -346,7 +347,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
       () => commit([wake, "update elsewhere set n = 1"]),
       async () => {
         await sql.query(wake);
-        await unrelated();
+        await anyChange();
       },
       () => delivered > before,
     );
@@ -370,7 +371,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
           await tx.query(wake);
           return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
         }),
-      async () => void (await unrelated()),
+      async () => void (await anyChange()),
     );
     await live.awaitTxId(x);
     assert.equal(live.data[0]!.body, "note 1.");
@@ -388,7 +389,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await release(gate.batch, 0);
     await next;
     await stopped(gate.batch);
-    await unrelated();
+    await anyChange();
     await release(gate.batch, 1);
     await synced;
     assert.equal(JSON.stringify(live.data), await read(query, []));
@@ -424,6 +425,82 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     assert.ok(made > 10);
     await live.sync();
     assert.equal(JSON.stringify(live.data), await read("select max(body) || count(g) as n from notes, generate_series(1, 40000) g", []));
+    await live.close();
+  });
+
+  /** Sessions of their own, each committing the statement `each` says for its n-th turn, with no pause, from once a hundred have committed until `stop`. */
+  const storm = async (sessions: number, each: (session: number, n: number) => string) => {
+    const clients = [...Array(sessions).keys()].map(() => new Postgres(db, { max: 1 }));
+    let over = false;
+    let made = 0;
+    const running = clients.map(async (c, session) => {
+      for (let n = 0; !over; n++) {
+        await c.query(each(session, n));
+        made++;
+      }
+    });
+    while (made < 100) await sleep(5);
+    const from = made;
+    return {
+      /** Ends it, and fails a test it did not go on through. */
+      stop: async () => {
+        over = true;
+        await Promise.all(running);
+        await Promise.all(clients.map((c) => c.end()));
+        assert.ok(made - from > 10, "the storm went on");
+      },
+    };
+  };
+  /** Commits a change to a row of the query's, and waits at most a second for the query to show it. */
+  const shows = async (live: { awaitTxId(x: string, options: { timeout: number }): Promise<unknown> }) => {
+    const x = await sql.transaction(async (tx) => {
+      await tx.query(wake);
+      return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+    });
+    await live.awaitTxId(x, { timeout: 1000 });
+  };
+
+  test("DDL that reaches no query, with no pause, holds none back", { timeout: 60_000 }, async () => {
+    await setUp([...notes, owned]);
+    const live = await reader.watch<Row>(all, []);
+    const { stop } = await storm(6, (session, n) =>
+      session < 4
+        ? `create or replace function unrelated_${session}() returns int language sql as 'select ${n}'`
+        : "create temp table scratch (id int, mood text) on commit drop",
+    );
+    try {
+      for (let i = 0; i < 10; i++) await shows(live);
+      // A failure waits out no more than a result does.
+      const asked = Date.now();
+      await assert.rejects(reader.watch("select id, mood from notes", []), /mood/);
+      assert.ok(Date.now() - asked < 1000, `the failure came after ${Date.now() - asked} ms`);
+    } finally {
+      await stop();
+    }
+    await live.sync();
+    assert.equal(JSON.stringify(live.data), await read(all, []));
+    await live.close();
+  });
+
+  test("a function a query calls, replaced with no pause, holds it back for a few runs at most", { timeout: 60_000 }, async () => {
+    // One function a session: two that replaced one function at once would wait on each other's row.
+    const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
+    await setUp([...notes, ...[0, 1, 2, 3].map(readable), "create policy own on notes using (readable_0(owner) and readable_1(owner) and readable_2(owner) and readable_3(owner))"]);
+    const seen: string[] = [];
+    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    const had = new Set([await read(all, [])]);
+    const { stop } = await storm(4, readable);
+    try {
+      for (let i = 0; i < 10; i++) {
+        await shows(live);
+        had.add(await read(all, []));
+      }
+    } finally {
+      await stop();
+    }
+    await live.sync();
+    for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
+    assert.equal(JSON.stringify(live.data), await read(all, []));
     await live.close();
   });
 
