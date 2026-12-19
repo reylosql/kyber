@@ -1,14 +1,15 @@
-// The functions of one schema as KyberAPI (serve.ts) exposes them, read from the catalog:
-// each one's arguments by name and type, what its result is, and whether it only reads, which is
-// whether it can be called live. And their TypeScript declarations, which the browser client
-// (browser.ts) takes as its type parameter.
+// The functions of one schema as KyberAPI (serve.ts) exposes them: each one's arguments by name and
+// type, what its result is, and whether it only reads, which is whether it can be called live, read
+// from the catalog. And their TypeScript declarations, which the browser client (browser.ts) takes as
+// its type parameter, from Reylo's analysis of the statement each call runs: which columns can be
+// null, how many rows come back and the shape of the JSON a function builds, a SQL function's body
+// read as the query it is.
+import { analyze, type TypeDefs } from "reylo";
 import type { Sql } from "./compat.ts";
 
 export interface Column {
   name: string;
   type: number;
-  /** A table's column declared NOT NULL; a view's, a composite type's and a function's columns can always be null. */
-  notNull: boolean;
 }
 
 export interface PgType {
@@ -41,16 +42,22 @@ export interface Arg {
  */
 export type ResultKind = "rows" | "values" | "row" | "value";
 
+/** What Reylo found of a call's statement: a parameter for each argument, in order, and its result. */
+export interface Described {
+  params: TypeDefs.Param[];
+  result: TypeDefs.TableType;
+  /** The named types the `ref`s of `params` and `result` point to. */
+  types: Record<string, TypeDefs.Type>;
+}
+
 export interface Fn {
   name: string;
   args: Arg[];
   kind: ResultKind;
-  /** The result's type: the row type for `rows` and `row`, the value's for `values` and `value`. */
-  type: number;
-  columns: Column[] | null;
   /** STABLE or IMMUTABLE, so a live call can rerun it as often as commits ask. */
   live: boolean;
   comment: string | null;
+  described: Described;
 }
 
 export interface Catalog {
@@ -63,7 +70,8 @@ export interface Catalog {
 
 const RECORD = 2249;
 
-export async function readCatalog(sql: Sql, schema: string): Promise<Catalog> {
+/** The functions of `schema`, read over `sql` and each call's statement analyzed by Reylo at `url`, the same database. */
+export async function readCatalog(sql: Sql, url: string, schema: string): Promise<Catalog> {
   const rows = await sql.unsafe<
     { name: string; set: boolean; volatility: string; result: number; argnames: string[]; argmodes: string[]; argtypes: number[]; ndefaults: number; comment: string | null }[]
   >(
@@ -79,14 +87,14 @@ export async function readCatalog(sql: Sql, schema: string): Promise<Catalog> {
   const refused: string[] = [];
   const counts = new Map<string, number>();
   for (const r of rows) counts.set(r.name, (counts.get(r.name) ?? 0) + 1);
-  const found: { r: (typeof rows)[number]; inputs: Arg[]; outputs: Column[] }[] = [];
+  const found: { r: (typeof rows)[number]; inputs: Arg[]; outputs: number }[] = [];
   for (const r of rows) {
     if (counts.get(r.name)! > 1) {
       if (!refused.some((x) => x.startsWith(`${r.name}:`))) refused.push(`${r.name}: overloaded, and a call names its arguments, not their types`);
       continue;
     }
     const inputs: Arg[] = [];
-    const outputs: Column[] = [];
+    let outputs = 0;
     let why: string | null = null;
     r.argtypes.forEach((type, i) => {
       const mode = r.argmodes[i] ?? "i";
@@ -96,7 +104,7 @@ export async function readCatalog(sql: Sql, schema: string): Promise<Catalog> {
         if (!name) why = "an argument with no name";
         inputs.push({ name, type, optional: false });
       }
-      if (mode === "o" || mode === "b" || mode === "t") outputs.push({ name, type, notNull: false });
+      if (mode === "o" || mode === "b" || mode === "t") outputs++;
     });
     if (why) {
       refused.push(`${r.name}: ${why}, and a call names its arguments`);
@@ -105,20 +113,41 @@ export async function readCatalog(sql: Sql, schema: string): Promise<Catalog> {
     inputs.forEach((a, i) => (a.optional = i >= inputs.length - r.ndefaults));
     found.push({ r, inputs, outputs });
   }
-  const types = await readTypes(sql, [...new Set(found.flatMap(({ r, inputs, outputs }) => [r.result, ...inputs.map((a) => a.type), ...outputs.map((c) => c.type)]))]);
+  const types = await readTypes(sql, [...new Set(found.flatMap(({ r, inputs }) => [r.result, ...inputs.map((a) => a.type)]))]);
   const functions = new Map<string, Fn>();
   for (const { r, inputs, outputs } of found) {
-    const result = types.get(r.result);
-    // Two OUT columns or more make the result a record; one makes it that column's type.
-    const columns = r.result === RECORD && outputs.length > 1 ? outputs : result?.typtype === "c" ? result.columns : null;
+    // Two OUT columns or more make the result a record of them; one makes it that column's type.
+    const columns = (r.result === RECORD && outputs > 1) || types.get(r.result)?.typtype === "c";
     if (r.result === RECORD && !columns) {
       refused.push(`${r.name}: returns a record with no column list`);
       continue;
     }
     const kind: ResultKind = columns ? (r.set ? "rows" : "row") : r.set ? "values" : "value";
-    functions.set(r.name, { name: r.name, args: inputs, kind, type: r.result, columns, live: r.volatility !== "v", comment: r.comment });
+    const fn = { name: r.name, args: inputs, kind, live: r.volatility !== "v", comment: r.comment };
+    // Every argument, each a parameter Reylo names by its place, cast to its type as a call casts it.
+    const d = await analyze({ sql: callText(schema, fn, inputs, (a, i) => `:a${i}::${types.get(a.type)!.name}`), url });
+    if (d.diagnostics.length > 0) {
+      refused.push(`${r.name}: ${d.diagnostics.map((x) => x.message).join("; ")}`);
+      continue;
+    }
+    const params = inputs.map((_, i) => d.params.find((p) => p.name === `a${i}`)!);
+    functions.set(r.name, { ...fn, described: { params, result: d.result, types: d.types ?? {} } });
   }
   return { schema, functions, types, refused };
+}
+
+/**
+ * The statement a call runs: the function's arguments by name, each as `value` writes it, so the
+ * statement names the function as written and Postgres can inline a SQL function's body into it.
+ * A set of rows and a row are read as their columns, a value as `v`.
+ */
+export function callText(schema: string, fn: Pick<Fn, "name" | "kind">, args: Arg[], value: (a: Arg, i: number) => string): string {
+  const call = `${ident(schema)}.${ident(fn.name)}(${args.map((a, i) => `${ident(a.name)} => ${value(a, i)}`).join(", ")})`;
+  return { rows: `select * from ${call}`, row: `select * from ${call}`, values: `select v from ${call} as f(v)`, value: `select ${call} as v` }[fn.kind];
+}
+
+function ident(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
 }
 
 /** The types named, and every type they name in turn: elements, bases, columns. */
@@ -130,9 +159,8 @@ async function readTypes(sql: Sql, oids: number[]): Promise<Map<number, PgType>>
       `select t.oid, format_type(t.oid, null) as name, t.typtype::text as typtype, t.typcategory::text as category, t.typelem as elem, t.typbasetype as base,
          case when t.typtype = 'e' then array(select e.enumlabel::text from pg_enum e where e.enumtypid = t.oid order by e.enumsortorder) end as labels,
          case when t.typrelid <> 0 then (
-           select coalesce(json_agg(json_build_object('name', a.attname, 'type', a.atttypid::int8, 'notNull', a.attnotnull and c.relkind in ('r', 'p')) order by a.attnum), '[]')
-           from pg_attribute a join pg_class c on c.oid = a.attrelid
-           where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped) end as columns
+           select coalesce(json_agg(json_build_object('name', a.attname, 'type', a.atttypid::int8) order by a.attnum), '[]')
+           from pg_attribute a where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped) end as columns
        from pg_type t where t.oid = any($1::oid[])`,
       [next],
     );
@@ -154,58 +182,196 @@ export function declarations(c: Catalog): string {
   ];
   for (const fn of c.functions.values()) {
     if (fn.comment) out.push(`  /** ${fn.comment.replace(/\*\//g, "*\\/").split("\n").join("\n   * ")} */`);
-    const args = fn.args.map((a) => `${key(a.name)}${a.optional ? "?" : ""}: ${tsType(c.types, a.type)}`).join("; ");
-    out.push(`  ${key(fn.name)}: { args: { ${args}${args ? " " : ""}}; result: ${resultType(c.types, fn)}; live: ${fn.live} };`);
+    const ts = new Wire(fn.described.types);
+    const args = fn.args.map((a, i) => `${key(a.name)}${a.optional ? "?" : ""}: ${ts.slot(fn.described.params[i]!, true)}`).join("; ");
+    out.push(`  ${key(fn.name)}: { args: { ${args}${args ? " " : ""}}; result: ${resultType(ts, fn)}; live: ${fn.live} };`);
   }
   out.push("}", "");
   return out.join("\n");
 }
 
-function resultType(types: Map<number, PgType>, fn: Fn): string {
+/** What a call answers, as `shape` (serve.ts) makes it of the statement's rows. */
+function resultType(ts: Wire, fn: Fn): string {
+  const { cardinality, columns } = fn.described.result;
+  const row = () => `{ ${columns.map((c) => `${key(c.name)}: ${ts.slot(c, false)}`).join("; ")} }`;
   switch (fn.kind) {
     case "rows":
-      return `${rowType(types, fn.columns!)}[]`;
+      return `${row()}[]`;
     case "row":
-      return `${rowType(types, fn.columns!)} | null`;
+      return cardinality === "one" ? row() : union([row(), "null"]);
     case "values":
-      return `(${tsType(types, fn.type)} | null)[]`;
-    case "value": {
-      const t = tsType(types, fn.type);
-      return t === "null" ? t : `${t} | null`;
+      return array(ts.slot(columns[0]!, false));
+    case "value":
+      return cardinality === "one" ? ts.slot(columns[0]!, false) : union([ts.slot(columns[0]!, false), "null"]);
+  }
+}
+
+/**
+ * Reylo's types as TypeScript for the JSON KyberAPI writes: what postgres.js reads of each value
+ * (serve.ts), with int8, numeric and bytea as their text, and every type it leaves as text, a
+ * composite's among them, as a string. A composite a call passes is an object of its fields, which
+ * `encode` (serve.ts) writes.
+ */
+class Wire {
+  private readonly named: Record<string, TypeDefs.Type>;
+  private readonly open = new Set<string>();
+  constructor(named: Record<string, TypeDefs.Type>) {
+    this.named = named;
+  }
+
+  slot(s: TypeDefs.Slot, input: boolean): string {
+    const t = this.type(s.type, input);
+    return s.nullable && t !== "unknown" ? union([t, "null"]) : t;
+  }
+
+  private type(t: TypeDefs.Type, input: boolean): string {
+    switch (t.kind) {
+      case "boolean":
+        return "boolean";
+      case "integer":
+        return (t.bits ?? 64) <= 32 ? "number" : "string";
+      case "float":
+        return "number";
+      case "enum":
+        return union(t.values.map((v) => this.literal(t.type, v.value, input)));
+      case "literal":
+        return this.literal(t.type, t.value, input);
+      case "array":
+        // postgres.js reads an array type (`_int4`, `public._mood`) as an array, and a bit string, which Reylo holds as booleans, as its text.
+        return t.label === undefined || /(^|\.)_[^.]*$/.test(t.label) ? array(this.slot(t.element, input)) : "string";
+      case "struct":
+        if (!input) return "string";
+        return `{ ${t.fields.flatMap((f) => ("name" in f ? [`${key(f.name)}${f.optional ? "?" : ""}: ${this.slot(f, input)}`] : [])).join("; ")} }`;
+      case "json":
+        return t.schema ? fromSchema(t.schema) : "Json";
+      case "union":
+        return union(t.members.map((m) => this.type(m, input)));
+      case "intersection":
+        return t.members.map((m) => paren(this.type(m, input))).join(" & ");
+      case "ref": {
+        const name = t.ref.slice("#/types/".length);
+        const to = this.named[name];
+        if (!to || this.open.has(name)) return "unknown";
+        this.open.add(name);
+        try {
+          return this.type(to, input);
+        } finally {
+          this.open.delete(name);
+        }
+      }
+      case "opaque":
+        // A function that returns void answers null.
+        return t.label === "void" ? "null" : "string";
+      case "null":
+        return "null";
+      case "never":
+        return "never";
+      case "unknown":
+        return "unknown";
+      default:
+        return "string";
     }
   }
-}
 
-function rowType(types: Map<number, PgType>, columns: Column[]): string {
-  return `{ ${columns.map((c) => `${key(c.name)}: ${tsType(types, c.type)}${c.notNull ? "" : " | null"}`).join("; ")} }`;
-}
-
-/** The type of a value as the server writes it in JSON: int8, numeric, dates and bytea as their text. */
-function tsType(types: Map<number, PgType>, oid: number): string {
-  switch (oid) {
-    case 16:
-      return "boolean";
-    case 21:
-    case 23:
-    case 26:
-    case 700:
-    case 701:
-      return "number";
-    case 114:
-    case 3802:
-      return "Json";
-    case 2278:
-      return "null";
-    case RECORD:
-      return "unknown";
+  /** One value of `type`, which a string, a boolean or a number JSON writes as it is can be in full; any other is its type. */
+  private literal(type: TypeDefs.Type, value: string, input: boolean): string {
+    const base = this.type(type, input);
+    if (type.kind === "string") return JSON.stringify(value);
+    if (base === "boolean" && (value === "true" || value === "false")) return value;
+    if (base === "number" && type.kind === "integer") return value;
+    return base;
   }
-  const t = types.get(oid);
-  if (!t) return "unknown";
-  if (t.typtype === "d") return tsType(types, t.base);
-  if (t.typtype === "e") return t.labels!.map((l) => JSON.stringify(l)).join(" | ") || "never";
-  if (t.category === "A") return `(${tsType(types, t.elem)} | null)[]`;
-  if (t.typtype === "c") return rowType(types, t.columns!);
-  return "string";
+}
+
+/** A JSON Schema, of JSON a function built, as TypeScript: what Reylo states of a `json` or `jsonb` it returns. */
+function fromSchema(schema: unknown): string {
+  if (schema === false) return "never";
+  if (typeof schema !== "object" || schema === null) return "Json";
+  const s = schema as Record<string, unknown>;
+  if ("const" in s) return JSON.stringify(s.const);
+  if (Array.isArray(s.enum)) return union(s.enum.map((v) => JSON.stringify(v)));
+  if (Array.isArray(s.anyOf)) return union(s.anyOf.map(fromSchema));
+  if (Array.isArray(s.oneOf)) return union(s.oneOf.map(fromSchema));
+  if (Array.isArray(s.allOf)) return s.allOf.map((x) => paren(fromSchema(x))).join(" & ");
+  if (s.type === undefined) return "Json";
+  return union((Array.isArray(s.type) ? s.type : [s.type]).map((type) => {
+    switch (type) {
+      case "null":
+        return "null";
+      case "boolean":
+        return "boolean";
+      case "integer":
+      case "number":
+        return "number";
+      case "string":
+        return "string";
+      case "array":
+        return arraySchema(s);
+      case "object":
+        return objectSchema(s);
+      default:
+        return "Json";
+    }
+  }));
+}
+
+function arraySchema(s: Record<string, unknown>): string {
+  const prefix = Array.isArray(s.prefixItems) ? s.prefixItems : [];
+  if (prefix.length === 0) return s.items === false ? "[]" : array(s.items === undefined ? "Json" : fromSchema(s.items));
+  const min = typeof s.minItems === "number" ? s.minItems : 0;
+  const elements = prefix.map((x, i) => `${fromSchema(x)}${i >= min ? "?" : ""}`);
+  if (s.items !== false) elements.push(`...${array(s.items === undefined ? "Json" : fromSchema(s.items))}`);
+  return `[${elements.join(", ")}]`;
+}
+
+function objectSchema(s: Record<string, unknown>): string {
+  const properties = (typeof s.properties === "object" && s.properties) || {};
+  const required = new Set(Array.isArray(s.required) ? (s.required as string[]) : []);
+  const fields = Object.entries(properties).map(([k, v]) => `${key(k)}${required.has(k) ? "" : "?"}: ${fromSchema(v)}`);
+  const extra = [...Object.values((typeof s.patternProperties === "object" && s.patternProperties) || {}), ...(s.additionalProperties === false ? [] : [s.additionalProperties ?? true])];
+  const object = `{ ${fields.join("; ")}${fields.length ? " " : ""}}`;
+  if (extra.length === 0) return object;
+  const rest = `{ [key: string]: ${union(extra.map((x) => (x === true ? "Json" : fromSchema(x))))} }`;
+  // An intersection, since an index signature in the same object would have to hold each field's type, `undefined` of an optional one too.
+  return fields.length > 0 ? `${object} & ${rest}` : rest;
+}
+
+/** The members of a union, each once, a union among them taken apart; any JSON at all where one is. */
+function union(members: string[]): string {
+  const unique = [...new Set(members.flatMap((m) => split(m, "|")))];
+  return unique.length === 0 ? "never" : unique.includes("Json") ? "Json" : unique.join(" | ");
+}
+
+function array(element: string): string {
+  return `${paren(element)}[]`;
+}
+
+/** `t`, in parentheses where an operator outside any brackets would bind wrongly beside `[]` or `&`. */
+function paren(t: string): string {
+  return split(t, "|").length > 1 || split(t, "&").length > 1 ? `(${t})` : t;
+}
+
+/** `t` cut at each ` op ` outside brackets and strings. */
+function split(t: string, op: "|" | "&"): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let start = 0;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i]!;
+    if (quoted) {
+      if (c === "\\") i++;
+      else if (c === '"') quoted = false;
+    } else if (c === '"') quoted = true;
+    else if ("{[(".includes(c)) depth++;
+    else if ("}])".includes(c)) depth--;
+    else if (depth === 0 && c === op && t[i - 1] === " " && t[i + 1] === " ") {
+      parts.push(t.slice(start, i - 1));
+      start = i + 2;
+    }
+  }
+  parts.push(t.slice(start));
+  return parts;
 }
 
 function key(name: string): string {

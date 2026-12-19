@@ -1,12 +1,14 @@
 // KyberAPI and its browser client, end to end: calls as the caller's role and claims,
 // statuses a function chooses, live calls over a streamed response, tokens, uploads and types.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { ApiError, connect, type Live } from "../src/browser.ts";
 import postgres, { type Sql } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
@@ -21,13 +23,13 @@ const SECRET = "a secret of the test's own, long enough for HS256";
 type Todo = { id: string; owner: string; org: number; title: string; done: boolean; attachment: string | null };
 type Api = {
   my_todos: { args: {}; result: Todo[]; live: true };
-  org_todos: { args: { org: number }; result: { id: string | null; title: string | null; done: boolean | null }[]; live: true };
-  add_todo: { args: { org: number; title: string; attachment?: string }; result: Todo | null; live: false };
+  org_todos: { args: { org: number }; result: { id: string; title: string; done: boolean }[]; live: true };
+  add_todo: { args: { org: number; title: string; attachment?: string }; result: { [K in keyof Todo]: Todo[K] | null }; live: false };
   join_org: { args: { org: number }; result: null; live: false };
   leave_org: { args: { org: number }; result: null; live: false };
-  todo_count: { args: {}; result: string | null; live: true };
+  todo_count: { args: {}; result: string; live: true };
   whoami: { args: {}; result: string | null; live: true };
-  titles: { args: {}; result: (string | null)[]; live: true };
+  titles: { args: {}; result: string[]; live: true };
 };
 
 function sign(claims: Record<string, unknown>, secret = SECRET, alg = "HS256"): string {
@@ -406,13 +408,85 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
   test("the server serves its functions' types, and reads them again on NOTIFY", async () => {
     const types = await (await fetch(`${base}/api.d.ts`)).text();
     assert.ok(types.includes("  /** The caller's todos. */\n  my_todos: { args: { }; result: { id: string; owner: string; org: number; title: string; done: boolean; attachment: string | null }[]; live: true };"), types);
-    assert.ok(types.includes("org_todos: { args: { org: number }; result: { id: string | null; title: string | null; done: boolean | null }[]; live: true };"), types);
-    assert.ok(types.includes("add_todo: { args: { org: number; title: string; attachment?: string }; result: { id: string; owner: string; org: number; title: string; done: boolean; attachment: string | null } | null; live: false };"), types);
-    assert.ok(types.includes("titles: { args: { }; result: (string | null)[]; live: true };"), types);
+    // A SQL function's body is read as the query it is: its columns and its count are not null.
+    assert.ok(types.includes("org_todos: { args: { org: number }; result: { id: string; title: string; done: boolean }[]; live: true };"), types);
+    assert.ok(types.includes("todo_count: { args: { }; result: string; live: true };"), types);
+    assert.ok(types.includes("titles: { args: { }; result: string[]; live: true };"), types);
+    // A PL/pgSQL body is not read, and may return NULL, which a call answers as a row of nulls.
+    assert.ok(types.includes("add_todo: { args: { org: number; title: string; attachment?: string }; result: { id: string | null; owner: string | null; org: number | null; title: string | null; done: boolean | null; attachment: string | null }; live: false };"), types);
     assert.ok(!types.includes("echo"), "an overloaded function is not served");
     await db.unsafe("create function api.hello() returns text language sql immutable return 'hi'; grant execute on function api.hello() to kyber_serve_user");
     await db.unsafe("notify kyber_serve, 'reload'");
     await until("the reload", () => server.catalog.functions.has("hello"));
     assert.equal(await (await post("hello", {}, tokenOf("ada"))).json(), "hi");
+  });
+
+  test("every value a call answers is one its declared type holds, of each kind of Postgres type", async () => {
+    await db.unsafe(`
+      create type api.mood as enum ('sad', 'ok');
+      create type api.place as (street text, n int);
+      create domain api.positive as int check (value > 0);
+      create function api.kinds() returns table (
+        b boolean, i2 int2, i4 int4, i8 int8, o oid, f4 real, f8 float8, num numeric(6, 2), t text, ch char(2), u uuid, by bytea,
+        d date, tm time, ts timestamp, tz timestamptz, iv interval, ttz timetz,
+        mood api.mood, moods api.mood[], place api.place, places api.place[], pos api.positive, positives api.positive[],
+        r int4range, mr int4multirange, ints int[], i8s int8[], nums numeric[], texts text[],
+        pt point, bx box, ip inet, x xml, vb varbit, m money, tsv tsvector, i2v int2vector,
+        js json, jb jsonb, jbs jsonb[], nothing text
+      ) language sql stable begin atomic
+        select true, 1::int2, 2, 3::int8, 4::oid, 1.5::real, 2.5::float8, 3.25, 'text', 'ab', '00000000-0000-0000-0000-000000000001'::uuid, '\\x0102'::bytea,
+          '2026-01-02'::date, '03:04:05.678'::time, '2026-01-02 03:04:05.678'::timestamp, '2026-01-02 03:04:05.678+00'::timestamptz, '1 day 2 hours'::interval, '03:04:05+01'::timetz,
+          'ok'::api.mood, array['sad', null]::api.mood[], row('main', 1)::api.place, array[row('side', 2)::api.place, null], 5::api.positive, array[6, null]::api.positive[],
+          int4range(1, 3), '{[1,2), [5,6)}'::int4multirange, array[1, null], array[7::int8], array[1.5], array['a', null],
+          point(1, 2), box(point(0, 0), point(1, 1)), '10.0.0.1'::inet, '<a/>'::xml, B'101', 1.5::money, 'a b'::tsvector, '1 2'::int2vector,
+          '{"a": [1, "b", null]}'::json, '{"a": {"b": true}}'::jsonb, array['{"c": 1}'::jsonb, null], null::text;
+      end;
+      create function api.doc(n int) returns jsonb language sql stable begin atomic
+        select jsonb_build_object('n', n, 'big', 9007199254740993::int8, 'num', 1.5, 'tags', jsonb_build_array('a', 1), 'none', null::text,
+          'nested', jsonb_build_object('ok', true), 'list', (select jsonb_agg(jsonb_build_object('i', i) order by i) from generate_series(1, 2) i));
+      end;
+      create function api.moods() returns setof api.mood language sql stable begin atomic select unnest(enum_range(null::api.mood)); end;
+      create function api.pair(out a int, out b text) language sql stable begin atomic select 1, 'x'; end;
+      create function api.nowhere() returns api.place language sql stable begin atomic select null::api.place; end;
+      create function api.none() returns setof int language sql stable begin atomic select 1 where false; end;
+      create function api.take(p api.place, big int8, doc jsonb, ints int[], mood api.mood) returns table (p api.place, big int8, doc jsonb, ints int[], mood api.mood)
+        language sql stable begin atomic select take.p, take.big, take.doc, take.ints, take.mood; end;
+      create function api.first(x anyelement, out a int, out b int) language sql immutable as 'select 1, 2';
+      grant execute on all functions in schema api to kyber_serve_user;
+    `);
+    await db.unsafe("notify kyber_serve, 'reload'");
+    await until("the reload", () => server.catalog.functions.has("take"));
+    assert.ok(server.catalog.refused.some((r) => r.startsWith("first: could not determine polymorphic type")), "a function whose call has no type is refused, with Postgres's reason");
+    const types = await (await fetch(`${base}/api.d.ts`)).text();
+    assert.ok(types.includes("moods: { args: { }; result: (\"sad\" | \"ok\")[]; live: true };"), types);
+    assert.ok(types.includes("pair: { args: { }; result: { a: number; b: string }; live: true };"), types);
+    // The JSON a function builds, by its shape.
+    assert.ok(types.includes("tags: [string, number]; none: string | null; nested: { ok: boolean }; list: { i: number }[] | null }; live: true };"), types);
+
+    const args: Record<string, Record<string, unknown>> = {
+      kinds: {}, doc: { n: 1 }, moods: {}, pair: {}, nowhere: {}, none: {}, join_org: { org: 9 },
+      take: { p: { street: "x", n: null }, big: "9007199254740993", doc: { any: ["json"] }, ints: [1, null], mood: "sad" },
+    };
+    const lines = ['import type { Api } from "./api.ts";'];
+    for (const [name, a] of Object.entries(args)) {
+      const res = await post(name, a, tokenOf("ada"));
+      assert.equal(res.status, 200, `${name}: ${await res.clone().text()}`);
+      lines.push(`export const ${name}_args: Api["${name}"]["args"] = ${JSON.stringify(a)};`, `export const ${name}: Api["${name}"]["result"] = ${await res.text()};`);
+    }
+    const dir = mkdtempSync(join(tmpdir(), "kyber-serve-types-"));
+    try {
+      writeFileSync(join(dir, "api.ts"), types);
+      writeFileSync(join(dir, "check.ts"), `${lines.join("\n")}\n`);
+      const options = { strict: true, noUncheckedIndexedAccess: true, exactOptionalPropertyTypes: true, noEmit: true, allowImportingTsExtensions: true, module: "preserve", target: "esnext", types: [] };
+      writeFileSync(join(dir, "tsconfig.json"), JSON.stringify({ compilerOptions: options, files: ["check.ts"] }));
+      const tsc = fileURLToPath(new URL("../node_modules/.bin/tsc", import.meta.url));
+      try {
+        execFileSync(tsc, ["-p", dir], { encoding: "utf8" });
+      } catch (e) {
+        assert.fail(`${(e as { stdout: string }).stdout}\n${lines.join("\n")}`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

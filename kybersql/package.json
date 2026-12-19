@@ -79,6 +79,7 @@
     "drizzle-orm": "0.45.4",
     "kysely": "0.29.9",
     "kysely-postgres-js": "5.1.0",
+    "reylo": "0.12.0",
     "typescript": "^7.1.0-dev.20260918.1"
   },
   "devEngines": {

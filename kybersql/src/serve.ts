@@ -24,7 +24,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { type Catalog, declarations, type Fn, type PgType, readCatalog } from "./catalog.ts";
+import { type Catalog, callText, declarations, type Fn, type PgType, readCatalog } from "./catalog.ts";
 import { exact, postgres, type Sql } from "./compat.ts";
 import { type Authenticator, authenticators, type Caller, Invalid, type SessionEvent, Unavailable } from "./auth.ts";
 
@@ -85,7 +85,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
   let catalog: Catalog;
   try {
     auth = authenticators(options.auth, options.anon === undefined ? "anon" : options.anon, sql);
-    catalog = await readCatalog(sql, schema);
+    catalog = await readCatalog(sql, options.url, schema);
   } catch (e) {
     await auth?.close();
     await sql.end();
@@ -94,7 +94,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
   const authenticated = auth;
   let types = declarations(catalog);
   const reload = async () => {
-    catalog = await readCatalog(sql, schema);
+    catalog = await readCatalog(sql, options.url, schema);
     types = declarations(catalog);
   };
   const listening = await sql.listen("kyber_serve", (payload) => {
@@ -387,25 +387,16 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
 
 // ---------------------------------------------------------------------------------------------
 
-/**
- * The call: the function's arguments by name, each a parameter cast to its type, so the statement
- * names the function as written and Postgres can inline a SQL function's body into it.
- */
+/** The call: the statement `callText` (catalog.ts) makes of the arguments it names, each a parameter cast to its type. */
 function statement(c: Catalog, fn: Fn, args: Record<string, unknown>): { text: string; values: (string | null)[] } {
   for (const k of Object.keys(args)) if (!fn.args.some((a) => a.name === k)) throw new HttpError(400, "KY400", `${c.schema}.${fn.name} has no argument ${k}`);
-  const parts: string[] = [];
-  const values: (string | null)[] = [];
-  for (const a of fn.args) {
-    if (!(a.name in args)) {
-      if (a.optional) continue;
-      throw new HttpError(400, "KY400", `${c.schema}.${fn.name} needs its argument ${a.name}`);
-    }
-    values.push(encode(c.types, a.type, args[a.name], a.name));
-    parts.push(`${ident(a.name)} => $${values.length}::${c.types.get(a.type)!.name}`);
-  }
-  const call = `${ident(c.schema)}.${ident(fn.name)}(${parts.join(", ")})`;
-  const text = { rows: `select * from ${call}`, row: `select * from ${call}`, values: `select v from ${call} as f(v)`, value: `select ${call} as v` }[fn.kind];
-  return { text, values };
+  const named = fn.args.filter((a) => {
+    if (a.name in args) return true;
+    if (a.optional) return false;
+    throw new HttpError(400, "KY400", `${c.schema}.${fn.name} needs its argument ${a.name}`);
+  });
+  const values = named.map((a) => encode(c.types, a.type, args[a.name], a.name));
+  return { text: callText(c.schema, fn, named, (a, i) => `$${i + 1}::${c.types.get(a.type)!.name}`), values };
 }
 
 /** A JSON value as the text of a parameter of that type. */
@@ -429,10 +420,6 @@ function encode(types: Map<number, PgType>, oid: number, v: unknown, name: strin
 
 function quote(s: string): string {
   return `"${s.replace(/[\\"]/g, "\\$&")}"`;
-}
-
-function ident(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
 }
 
 /** A result's name for `ok`: the SHA-256 of the JSON it is written as. */

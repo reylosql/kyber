@@ -49,7 +49,7 @@ if (command === "serve") {
     const c = config(target ?? "kyber.json");
     const sql = postgres(c.database, { max: 1, onnotice: () => {} }) as unknown as Sql;
     try {
-      process.stdout.write(declarations(await readCatalog(sql, c.schema ?? "api")));
+      process.stdout.write(declarations(await readCatalog(sql, c.database, c.schema ?? "api")));
     } finally {
       await sql.end();
     }

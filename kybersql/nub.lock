@@ -24,11 +24,58 @@ importers:
       kysely-postgres-js:
         specifier: 5.1.0
         version: 5.1.0(kysely@0.29.9)(postgres@4.1.1)
+      reylo:
+        specifier: 0.12.0
+        version: 0.12.0
       typescript:
         specifier: ^7.1.0-dev.20260918.1
         version: 7.1.0-dev.20261025.1
 
 packages:
+
+  '@reylosql/engine-darwin-arm64@0.12.0':
+    resolution: {integrity: sha512-Kt4zVPIkzmSjjfYqlO39YjbD1T5NBbLEawUJbH1dadxEP8fhzwXLHMD9081aFqNjZY60vGs9v/M3la9h7+nPYQ==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@reylosql/engine-darwin-x64@0.12.0':
+    resolution: {integrity: sha512-cLw9C/01Q0WE34fQ2RRJcTxZjNakhTYGc0tQQx/8DR//TEVkjm7RI27+8zt2DVhEOr9t8VFGN/SNRJlJI7CAnQ==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@reylosql/engine-linux-arm64-musl@0.12.0':
+    resolution: {integrity: sha512-ar0gskcWRHwp15RW50EHmhjgjYK3CiewvSa/J8TMu2eQ1E5MPFvuUPEnFxVvQXo8tVydVp8PolX6u/tn6dM7kQ==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@reylosql/engine-linux-arm64@0.12.0':
+    resolution: {integrity: sha512-N3765OBnvwwb+ZV5UjgSqum2LCpr2XOqPjZmyZKAUBlum1dhw5q+fNWC50EswKd/jNIWepeSvBLIV4NX+Y3vEw==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@reylosql/engine-linux-x64-musl@0.12.0':
+    resolution: {integrity: sha512-kA/Xy8QwfZBOBW/efFTvAvB54Evv5lJTiZfSQtpSQLm01DizWT13a+kA7MAb8llSoxHgWOhzG//Cgq5axt/X6w==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@reylosql/engine-linux-x64@0.12.0':
+    resolution: {integrity: sha512-mSYs/Z8BGrQ3IQz+9chkaMNMBEzyOlV3yWMfqdSv7PfIqoAl2rVglOh16oh8PoZE63oSm0348wthqYfJKliCeA==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@reylosql/engine-win32-arm64@0.12.0':
+    resolution: {integrity: sha512-ajDkvdIOn0GBEeamPSy3bXuzsWUQvm7V71v3Zrmox7hBbOsl7H2+lEYKOY9/N/J6jMQYsQdTW9GCzD4yIUv03g==}
+    cpu: [arm64]
+    os: [win32]
+
+  '@reylosql/engine-win32-x64@0.12.0':
+    resolution: {integrity: sha512-4PT3FkX2tubKZYim5ueLmUkWM25mX/oZT7oucIQy9w9+ClW5ct942T74m62Zt3idmTJG5QgYmwVNEOnnZ7eA7A==}
+    cpu: [x64]
+    os: [win32]
 
   '@types/node@26.6.5':
     resolution: {integrity: sha512-uMzsv9stDdofIZBx4UGh4Z9ZgXnGC9seRDscilBcTHAeOFk67MZg/k9bWVfO+bk4qZmG+l52hRnLwUiH2LnJTg==}
@@ -188,6 +235,19 @@ packages:
     resolution: {integrity: sha512-1kJDojqNZC+iTHHXh6eif0J98LUtyLAePe/qkW1GK35eh2JixlsAiIKq3FGI+xqI+SUGTNodzf7TScVeIIyUug==}
     engines: {node: '>=18'}
 
+  reylo@0.12.0:
+    resolution: {integrity: sha512-m5j0dfx5rCHfRQsSZwMOWJht8UAOkLfHfVdUgzVYMb7saZIV7AkKRkpYCa7V9TXjU9DxjhsN/uLEw0vsWde6eA==}
+    engines: {node: '>=24'}
+    hasBin: true
+    peerDependencies:
+      effect: ^4.1.6
+      slonik: '>=49.12.0'
+    peerDependenciesMeta:
+      effect:
+        optional: true
+      slonik:
+        optional: true
+
   typescript@7.1.0-dev.20261025.1:
     resolution: {integrity: sha512-1u67ixKQjsR3byrtf++84tP4L5LIKKRbprWD6Qpom/KYSzENbnTlO30DQeQU7qxnN8DUH1XEz2gg+LvH1x1lGA==}
     engines: {node: '>=16.20.0'}
@@ -197,6 +257,30 @@ packages:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
 
 snapshots:
+
+  '@reylosql/engine-darwin-arm64@0.12.0':
+    optional: true
+
+  '@reylosql/engine-darwin-x64@0.12.0':
+    optional: true
+
+  '@reylosql/engine-linux-arm64-musl@0.12.0':
+    optional: true
+
+  '@reylosql/engine-linux-arm64@0.12.0':
+    optional: true
+
+  '@reylosql/engine-linux-x64-musl@0.12.0':
+    optional: true
+
+  '@reylosql/engine-linux-x64@0.12.0':
+    optional: true
+
+  '@reylosql/engine-win32-arm64@0.12.0':
+    optional: true
+
+  '@reylosql/engine-win32-x64@0.12.0':
+    optional: true
 
   '@types/node@26.6.5':
     dependencies:
@@ -237,6 +321,17 @@ snapshots:
   kysely@0.29.9: {}
 
   postgres@4.1.1: {}
+
+  reylo@0.12.0:
+    optionalDependencies:
+      '@reylosql/engine-darwin-arm64': 0.12.0
+      '@reylosql/engine-darwin-x64': 0.12.0
+      '@reylosql/engine-linux-arm64': 0.12.0
+      '@reylosql/engine-linux-arm64-musl': 0.12.0
+      '@reylosql/engine-linux-x64': 0.12.0
+      '@reylosql/engine-linux-x64-musl': 0.12.0
+      '@reylosql/engine-win32-arm64': 0.12.0
+      '@reylosql/engine-win32-x64': 0.12.0
 
   typescript@7.1.0-dev.20261025.1:
     optionalDependencies:
