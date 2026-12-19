@@ -59,7 +59,8 @@ describe("events from the worker's edits", { skip }, () => {
     const lost = new Map<number, number>();
     let replacing: number | undefined;
     for (let round = 0; round < 220; round++) {
-      if (round % 9 === 4) {
+      const lose = round % 9 === 4;
+      if (lose) {
         // The next body with edits is lost: the delivery numbers catch it, and the subscription is made again.
         let done = false;
         faults.body = (sub, body) => {
@@ -87,6 +88,9 @@ describe("events from the worker's edits", { skip }, () => {
       const ids = ((await sql.query<{ id: number }>("select id from follow_rows")) as { id: number }[]).map((r) => r.id);
       const pick = () => ids[random(ids.length)]!;
       await sql.transaction(async (tx) => {
+        // Random writes can leave the subscription owed a loss unchanged. Give every statement one new row
+        // on a loss round, beyond the ids the other writes can change or delete.
+        if (lose) await tx.query(`insert into follow_rows values (${next++}, 0, 0, 'row')`);
         for (let k = 1 + random(4); k > 0; k--) {
           const what = random(6);
           if (what === 0 || ids.length < 10) await tx.query(`insert into follow_rows values (${next++}, ${random(13)}, ${random(7)}, 'v${random(5)}')`);
@@ -97,7 +101,7 @@ describe("events from the worker's edits", { skip }, () => {
         }
       });
       for (const h of handles) await h.live.sync();
-      if (round % 9 === 4) {
+      if (lose) {
         // A lost body is found by the next one's number: a row every statement reads sends each subscription one, none of them lost.
         faults.body = undefined;
         await sql.query(`insert into follow_rows values (${next++}, ${random(13)}, ${random(7)}, 'v${random(5)}')`);
