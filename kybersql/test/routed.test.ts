@@ -62,6 +62,70 @@ test("subscriptions made again share a fresh primary position, but a later watch
   await later;
 });
 
+const shortfall = (after: string) => `this standby has replayed the WAL to 0/100, short of ${after}, where the primary was when the live query was asked for, and got no further in 10000 ms`;
+
+test("a refused initial fence is never lowered, even across a restore", { timeout: 5000 }, async (t) => {
+  let reads = 0;
+  const { standby, watch } = split(t, async () => ++reads === 1 ? "1/100" : "0/300");
+  const opening = watch("select 1");
+  await standby.reading();
+  const message = shortfall("1/100");
+  standby.page([["1", "1", JSON.stringify({ code: "55000", error: message })]]);
+  await assert.rejects(opening, { code: "55000", message });
+  assert.equal(reads, 1);
+});
+
+async function repairing(t: TestContext, positions: string[]) {
+  const { standby, watch } = split(t, async () => positions.shift()!);
+  const opening = watch("select 1");
+  await standby.reading();
+  standby.page([["1", "1", JSON.stringify({ cols: [["v", 23]], rows: [["1"]], n: 1 })]]);
+  const live = await opening;
+  await standby.reading();
+  standby.page([["2", "1", '{"lost":true}']]);
+  await standby.reading();
+  return { standby, live };
+}
+
+for (const { cause, message, position, recheck } of [
+  { cause: "replay is paused", message: shortfall("1/200"), position: "1/200", recheck: true },
+  { cause: "the primary is further ahead", message: shortfall("1/200"), position: "2/10", recheck: true },
+  { cause: "another fence was refused", message: shortfall("1/100"), position: "0/300", recheck: false },
+  { cause: "the query failed", message: "cannot read the table", position: "0/300", recheck: false },
+]) {
+  test(`a 55000 during resync is final when ${cause}`, { timeout: 5000 }, async (t) => {
+    const positions = ["1/100", "1/200", position];
+    const { standby, live } = await repairing(t, positions);
+    const next = live.batches()[Symbol.asyncIterator]().next();
+    standby.page([["3", "2", JSON.stringify({ code: "55000", error: message })]]);
+    await assert.rejects(next, { code: "55000", message });
+    assert.deepEqual(positions, recheck ? [] : [position]);
+    assert.deepEqual(standby.subscribed.map((s) => s.after), ["1/100", "1/200"]);
+  });
+}
+
+test("a refused fence gets one retry per resync, even across repeated rewinds", { timeout: 5000 }, async (t) => {
+  const positions = ["1/10", "1/20", "0/F0000000", "0/F0000010", "0/E0000000", "0/D0000000"];
+  const { standby, live } = await repairing(t, positions);
+  const batches = live.batches()[Symbol.asyncIterator]();
+  const next = batches.next();
+  standby.page([["3", "2", JSON.stringify({ code: "55000", error: shortfall("1/20") })]]);
+  await standby.reading();
+  standby.page([["4", "3", JSON.stringify({ cols: [["v", 23]], rows: [["2"]], n: 1 })]]);
+  assert.ok((await next).value.resynced);
+
+  const failure = assert.rejects(batches.next(), { code: "55000", message: shortfall("0/E0000000") });
+  await standby.reading();
+  standby.page([["5", "3", '{"lost":true}']]);
+  await standby.reading();
+  standby.page([["6", "4", JSON.stringify({ code: "55000", error: shortfall("0/F0000010") })]]);
+  await standby.reading();
+  standby.page([["7", "5", JSON.stringify({ code: "55000", error: shortfall("0/E0000000") })]]);
+  await failure;
+  assert.deepEqual(standby.subscribed.map((s) => s.after), ["1/10", "1/20", "0/F0000000", "0/F0000010", "0/E0000000"]);
+  assert.deepEqual(positions, ["0/D0000000"]);
+});
+
 test("a primary position read that exhausts its deadline ends the resync without sending the old fence", { timeout: 5000 }, async (t) => {
   let reads = 0;
   let now = Date.now();

@@ -1450,6 +1450,12 @@ test("after a restore to an earlier WAL position, both a wire listener and one f
     for (const reader of readers) assert.deepEqual((await reader.next()).value, [{ v: 2 }]);
     assert.ok(response && high !== undefined, "the first HTTPS request carried the primary's position");
 
+    // The HTTPS stream breaks before the switch. Its replacement has read the old primary,
+    // but the proxy won't take its wire connection until the restored pair is up.
+    const fallback = new Promise<void>((resolve) => (faults.channel = () => resolve()));
+    response.end();
+    await fallback;
+    faults.channel = undefined;
     stop(standby);
     stop(primary);
     start(restored, base);
@@ -1457,7 +1463,6 @@ test("after a restore to an earlier WAL position, both a wire listener and one f
     start(restoredStandby, base + 1);
     const low = parseLsn(psql("select kyber.position()"));
     assert.ok(low !== undefined && low < high, "the restored primary is behind the old fence");
-    response.end();
 
     // A stale fence can mean a refusal or a wait while WAL keeps coming. Only the restored row counts.
     for (const reader of readers) {

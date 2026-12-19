@@ -1086,6 +1086,8 @@ class Subscription<T> {
   catching: Promise<void> | undefined;
   /** On a standby, where the primary was when this subscription was asked for (kyber.subscribe_after). */
   after: string | undefined;
+  /** Whether this resync has already retried a fence that the primary moved back under. */
+  rewound = false;
   /** The handles it delivers to, by their `key`. */
   readonly groups = new Map<unknown, Group>();
   /** The first decode can start one handle, or every handle if freezing made it safe to share. */
@@ -1157,6 +1159,12 @@ function formatLsn(lsn: bigint): string {
 function parseLsn(text: string): bigint {
   const [hi, lo] = text.split("/");
   return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
+}
+
+/** The position in the worker's replay_refusal. A query itself can also fail with 55000. */
+function refusedAfter(error: LiveError): string | undefined {
+  if (error.code !== "55000") return;
+  return /^this standby has replayed the WAL to [0-9A-F]+\/[0-9A-F]+, short of ([0-9A-F]+\/[0-9A-F]+), /.exec(error.message)?.[1];
 }
 
 /** A key's value as a row's identity: text as it is, anything else as JSON, a bigint marked. */
@@ -2986,8 +2994,8 @@ class Server {
     return bit >= 0n && bit < BigInt(PROOF_BITS) && (this.#mask & (1n << bit)) !== 0n;
   }
 
-  async subscribe(sub: Subscription<any>): Promise<void> {
-    const making = this.#subscribe(sub);
+  async subscribe(sub: Subscription<any>, refusal?: LiveError): Promise<void> {
+    const making = this.#subscribe(sub, refusal);
     this.#making.add(making);
     try {
       await making;
@@ -3009,18 +3017,26 @@ class Server {
     this.#nudging = false;
   }
 
-  async #subscribe(sub: Subscription<any>): Promise<void> {
+  async #subscribe(sub: Subscription<any>, refusal?: LiveError): Promise<void> {
     if (sub.closed) return;
     // A restored primary may never reach the old position. Ask it again, outside the wire
     // retry below: the position read has its own retry deadline.
     if (sub.resync && sub.after !== undefined) {
+      let after: string;
       try {
-        sub.after = await this.#subscribeAfter(sub);
+        after = await this.#subscribeAfter(sub);
       } catch (e) {
         if (!sub.closed) this.#fail(sub, e);
         return;
       }
       if (sub.closed) return;
+      if (refusal) {
+        // The primary may have changed between the read and the subscription. Ordinary
+        // replay lag still ends the query: only a primary behind that fence proves a rewind.
+        if (parseLsn(after) >= parseLsn(sub.after)) return this.#fail(sub, refusal);
+        sub.rewound = true;
+      }
+      sub.after = after;
     }
     this.#stopped = false;
     faults.channel?.(this.channel);
@@ -3391,7 +3407,9 @@ class Server {
     if (typeof body.error === "string") {
       this.#ids.delete(sub);
       this.#byId.delete(id);
-      this.#fail(sub, new LiveError(body.error, { code: typeof body.code === "string" ? body.code : undefined }));
+      const error = new LiveError(body.error, { code: typeof body.code === "string" ? body.code : undefined });
+      if (sub.started && sub.resync && !sub.rewound && sub.after !== undefined && refusedAfter(error) === sub.after) void this.subscribe(sub, error);
+      else this.#fail(sub, error);
       return;
     }
     const txids = (body.txids as string[]) ?? [];
@@ -3469,15 +3487,19 @@ class Server {
     }
     sub.wholeMismatches = 0;
     this.#rows.set(sub, held);
-    if (!sub.started || sub.resync) {
-      sub.named.clear();
-      this.#admitted.set(sub, this.#serial);
-      if (this.#asked) this.#unplaced.delete(sub);
-      else this.#unplaced.add(sub);
-    }
     const resynced = sub.resync;
-    sub.resync = false;
+    if (!sub.started || resynced) this.#admit(sub);
     this.#deliver(sub, { rows: held.rows, fields: held.fields }, txids, resynced, read);
+  }
+
+  /** The first checked result of a subscription, whether new or made again. */
+  #admit(sub: Subscription<any>): void {
+    sub.resync = false;
+    sub.rewound = false;
+    sub.named.clear();
+    this.#admitted.set(sub, this.#serial);
+    if (this.#asked) this.#unplaced.delete(sub);
+    else this.#unplaced.add(sub);
   }
 
   /**
@@ -3521,14 +3543,8 @@ class Server {
     held.digest.hi = xhi;
     held.digest.lo = xlo;
     sub.wholeMismatches = 0;
-    if (!sub.started || sub.resync) {
-      sub.named.clear();
-      this.#admitted.set(sub, this.#serial);
-      if (this.#asked) this.#unplaced.delete(sub);
-      else this.#unplaced.add(sub);
-    }
     const resynced = sub.resync;
-    sub.resync = false;
+    if (!sub.started || resynced) this.#admit(sub);
     this.#deliver(sub, { rows, fields: held.fields }, txids, resynced, read, true);
   }
 
