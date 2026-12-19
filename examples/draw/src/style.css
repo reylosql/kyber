@@ -76,7 +76,7 @@ canvas { display: block; width: 100%; height: 100%; cursor: progress; touch-acti
   border: 0; border-radius: 50%; background: var(--c); color: #fff; box-shadow: 0 1px 4px rgb(0 0 0 / 0.25), 0 0 0 1.5px #fff; touch-action: manipulation;
 }
 .away::after { content: ''; position: absolute; inset: -8px; border-radius: 50%; }
-.away svg { width: 16px; height: 16px; fill: currentColor; transform: rotate(var(--turn)); }
+.away svg { width: 16px; height: 16px; fill: currentColor; }
 /* Strokes pass through the hints, and offscreen visitors' arrows can sit above them. */
 .hint {
   position: absolute; bottom: max(12px, env(safe-area-inset-bottom)); left: max(12px, env(safe-area-inset-left)); z-index: 1;

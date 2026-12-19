@@ -282,6 +282,8 @@ export class Bench {
           look();
         }
       }
+      // A plan cut short after a commit, as the reducer cuts one at the step its failure came up at, still ends with every result held to a run: a wrong state the worker delivers after the client's last look is found all the same, so whether the plan fails never depends on which of the two came first.
+      if (!("sync" in (plan.steps.at(-1) ?? {}))) await sync();
     } catch (e) {
       if (!(e instanceof Found)) throw e;
       // A batch arrives before the worker publishes what it counted, and a sync resolves once it has.

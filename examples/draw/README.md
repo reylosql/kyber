@@ -73,6 +73,8 @@ Nobody else sees anything they draw, even after a reload, since the block covers
 | `server.ts` | Flushes visitor cursors to `cursors` and finished strokes to `strokes` in one statement every 50 ms. Watches both tables with live queries and writes every commit to a feed that pages read. |
 | `src/canvas.ts` | Renders incoming events onto a `<canvas>` and streams this visitor's own pointer samples. |
 | `src/main.ts` | Page UI: color palette, stroke widths, peer cursors, and <kbd>D</kbd> to draw. |
+| `src/paint.ts` | Smooths strokes, paints the watercolor wash and rim and caches their shapes. |
+| `src/paper.ts` | Dries and fades finished strokes in a worker on busy canvases. Browsers without worker support paint them on the main thread. |
 | `src/world.ts` | Shared validation rules for bounds, colors, and stroke widths. |
 
 Key implementation details:

@@ -673,11 +673,12 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const live = await sql.watch<{ id: number; title: string }>("select id, title from items where owner = 4 order by id", [], { key: (r) => r.id });
     await live.sync();
+    const { title } = live.data[0]!;
     await standby.query("select pg_wal_replay_pause()");
     try {
       await sql.query("update items set title = 'while paused' where id = 4");
       await assert.rejects(live.sync({ timeout: 700 }), /did not catch up/);
-      assert.equal(live.data[0]!.title, "item 4");
+      assert.equal(live.data[0]!.title, title);
     } finally {
       await standby.query("select pg_wal_replay_resume()");
     }

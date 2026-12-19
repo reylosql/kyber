@@ -6,10 +6,12 @@
  * Other visitors' pens play back a little behind, on the clock their own pages sampled them by.
  */
 import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, WIDTHS, isWidth, type ColorName, type DrawEventType, type EventData } from './world.ts';
+import { FADE_MS, alphaAt, forgetUnpainted, paintStroke, shapes, type Point, type Stroke } from './paint.ts';
+import type { Refresh } from './paper.ts';
 
 export * from './world.ts';
+export { COLORS, swatchStops } from './paint.ts';
 
-const FADE_MS = 15_000;
 /** A press sends no `drag_moved` until the pointer moves this many screen pixels, so a click stays a dot. */
 const DRAG_AFTER_PX = 4;
 /** The pointer goes out at most this often, about once a frame at 60 Hz, each position with the moment it was sampled. */
@@ -68,22 +70,9 @@ const SHEET = 1.5;
 const SHEET_MS = 1000;
 /** How long one frame may spend shaping strokes again after a zoom, behind the stretched sheet, until all are. */
 const SHAPE_MS = 8;
-
-/** Two stops per pen color, for each theme: a stroke runs from the first to the second. */
-export const COLORS: Array<{ name: ColorName; label: string; dark: [string, string]; light: [string, string] }> = [
-  { name: 'ink', label: 'Ink', dark: ['#d4d4d8', '#ffffff'], light: ['#18181b', '#52525b'] },
-  { name: 'brown', label: 'Brown', dark: ['#a47148', '#d6a679'], light: ['#6b4226', '#8b5a3c'] },
-  { name: 'red', label: 'Red', dark: ['#ef4444', '#fca5a5'], light: ['#dc2626', '#f87171'] },
-  { name: 'orange', label: 'Orange', dark: ['#f97316', '#fdba74'], light: ['#ea580c', '#fb923c'] },
-  { name: 'green', label: 'Green', dark: ['#22c55e', '#86efac'], light: ['#16a34a', '#4ade80'] },
-  { name: 'blue', label: 'Blue', dark: ['#0ea5e9', '#7dd3fc'], light: ['#0284c7', '#38bdf8'] },
-  { name: 'purple', label: 'Purple', dark: ['#9933ff', '#d8b4fe'], light: ['#6d28d9', '#a855f7'] },
-];
-
-export function swatchStops(name: ColorName, dark: boolean): [string, string] {
-  const entry = COLORS.find((c) => c.name === name) ?? COLORS[0]!;
-  return dark ? entry.dark : entry.light;
-}
+/** On a busy canvas, refresh the finished ink separately. The ink under a moving pen still changes every frame. */
+const BUSY_STROKES = 24;
+const REFRESH_MS = 100;
 
 export interface LogRow {
   id: number;
@@ -122,13 +111,6 @@ export interface View {
   home: boolean;
 }
 
-interface Point {
-  x: number;
-  y: number;
-  /** When the drawing page sampled it, on that page's clock, if it said. */
-  t?: number;
-}
-
 /** A position of another visitor's pen, as their page sampled it. */
 interface Sample {
   x: number;
@@ -138,27 +120,16 @@ interface Sample {
   rest?: boolean;
 }
 
-interface Stroke {
-  color: ColorName;
-  width: number;
-  points: Point[];
-  born: number;
-  /** For a stroke another visitor is drawing live: who, so it plays on their pen's clock. */
-  peer?: string;
-  /** Whether its last point has arrived. */
-  ended?: boolean;
-}
-
 /** Another visitor's pen: where it has been lately, and where playback has got. */
 interface Track {
   /** Positions oldest first, on that page's clock, or on the server's until that page has timed one. */
   path: Sample[];
   timed: boolean;
-  /** Each position lately: when it arrived on this page's clock, less when it was sampled on theirs. */
+  /** Possible quickest trips in the last DELAY_MEMORY_MS, quickest first: arrival, then arrival less sample time. */
   trips: Array<[number, number]>;
   /** The quickest of those: the two clocks' difference, plus the quickest trip. */
   offset: number;
-  /** Each position lately: when it arrived, and the time of the one two before it, which playback must not pass. */
+  /** Possible longest waits for playback, longest first: arrival, then arrival less the time two samples back. */
   needs: Array<[number, number]>;
   /** How far behind playback must stay, on top of `offset`, for positions to arrive before it needs them. */
   delay: number;
@@ -266,210 +237,18 @@ const HIDDEN_GRACE_MS = 30_000;
 const SOCKET_EVERY_MS = 16;
 const SEND_EVERY_MS = 50;
 
-function alphaAt(stroke: Stroke, now: number): number {
-  const left = LIFETIME_MS - (now - stroke.born);
-  return left >= FADE_MS ? 1 : Math.max(0, left / FADE_MS) ** 1.4;
+interface Sheet {
+  ctx: CanvasRenderingContext2D;
+  strokes: Set<Stroke>;
+  at: number;
 }
 
-/** Points closer than this to the last one kept are dropped, so a pointer's every sample draws as smoothly as a peer's. */
-const MIN_STEP = 4;
-/** How much colour a stroke's wash lays down, the same all along it: only another stroke over it glazes it darker. */
-const WASH = 0.34;
-/** How much more collects at its rim, as pigment does where a wash dries. */
-const RIM = 0.75;
-
-/** Rounds off a stroke's corners, keeping its ends: two passes of Chaikin's cutting over points at least `MIN_STEP` apart. */
-function smooth(points: Point[]): Point[] {
-  let out: Point[] = [];
-  for (const p of points) {
-    const last = out[out.length - 1];
-    if (!last || Math.hypot(p.x - last.x, p.y - last.y) >= MIN_STEP) out.push(p);
-  }
-  const end = points[points.length - 1];
-  if (end && out[out.length - 1] !== end) {
-    if (out.length > 1) out[out.length - 1] = end;
-    else out.push(end);
-  }
-  for (let pass = 0; pass < 2 && out.length > 2; pass++) {
-    const next: Point[] = [out[0]!];
-    for (let i = 0; i < out.length - 1; i++) {
-      const a = out[i]!;
-      const b = out[i + 1]!;
-      const at = (k: number): Point => ({ x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k });
-      next.push(at(0.25), at(0.75));
-    }
-    next.push(out[out.length - 1]!);
-    out = next;
-  }
-  return out;
-}
-
-type Layers = [CanvasRenderingContext2D, CanvasRenderingContext2D];
-
-/** Where a stroke is shaped when it has no layers of its own: its wash, and its rim. */
-let spare: Layers | undefined;
-
-/** How many of the page's own size in pixels the layers strokes keep may take, together. */
-const KEPT_PAGES = 6;
-
-/**
- * Strokes already shaped, with the layers each was shaped on, so a frame only lays them on the page again: a stroke's
- * shape never changes as it ages, only its alpha. A stroke not painted in a frame is forgotten after it.
- */
-interface Shaped {
-  strokes: Map<Stroke, Kept>;
-  pixels: number;
-  frame: number;
-  /** Whether the page moves around, so strokes are shaped whole, and laid wherever they are now. */
-  roam: boolean;
-  /** Whether a stroke shaped at another zoom is stretched for now, rather than shaped again. */
-  stretch: boolean;
-}
-
-/**
- * A stroke's layers. `x` and `y` are their corner, in device pixels from the canvas's centre at `scale`. `view` is what
- * the page showed, if they hold only the part of the stroke on it.
- */
-interface Kept {
-  key: string;
-  layers: Layers;
-  scale: number;
-  x: number;
-  y: number;
-  view?: string;
-  frame: number;
-}
-
-function forgetUnpainted(shaped: Shaped) {
-  for (const [stroke, kept] of shaped.strokes) {
-    if (kept.frame === shaped.frame) continue;
-    shaped.pixels -= kept.layers[0].canvas.width * kept.layers[0].canvas.height * 2;
-    shaped.strokes.delete(stroke);
-  }
-  shaped.frame++;
-}
-
-function layersOf(ctx: CanvasRenderingContext2D): Layers {
-  return [0, 1].map(() => ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!) as Layers;
-}
-
-/**
- * A stroke as a smooth round watercolour wash: a round-capped, round-joined curve painted into one shape, then laid on
- * the page as an even wash with pigment pooled along its rim (the shape minus a blur of itself, so the rim follows
- * every curve and self-crossing strokes keep one tone inside with no holes). Both are multiplied onto the page, so only
- * strokes that cross each other glaze darker. As it ages it dries paler; `alphaAt` then fades it.
- */
-function paintStroke(ctx: CanvasRenderingContext2D, shaped: Shaped, stroke: Stroke, points: Point[], dark: boolean, age: number, alpha: number) {
-  const dry = Math.min(1, Math.max(0, (age - 2000) / 38_000));
-  const tone = (1 - 0.4 * dry) * alpha;
-  const t = ctx.getTransform();
-  const { width, height } = ctx.canvas;
-  const last = points[points.length - 1]!;
-  const key = `${points.length} ${last.x} ${last.y} ${dark}`;
-  const view = `${t.a} ${t.e} ${t.f} ${width} ${height}`;
-  let kept = shaped.strokes.get(stroke);
-  if (kept?.key === key && (kept.view === undefined ? kept.scale === t.a || shaped.stretch : kept.view === view)) {
-    kept.frame = shaped.frame;
-    const by = t.a / kept.scale;
-    lay(ctx, kept.layers, t.e + kept.x * by, t.f + kept.y * by, by, dark, tone);
-    return;
-  }
-
-  const [color] = swatchStops(stroke.color, dark);
-  const strokeW = Math.max(stroke.width, 6);
-  const half = strokeW / 2;
-  // The stroke's box on the page, in device pixels, with room for the rim's blur: the transform only scales and moves.
-  const soften = Math.max(1.5, half * 0.5);
-  const reach = half + 2 + soften * 2;
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const p of points) {
-    x0 = Math.min(x0, p.x - reach);
-    y0 = Math.min(y0, p.y - reach);
-    x1 = Math.max(x1, p.x + reach);
-    y1 = Math.max(y1, p.y + reach);
-  }
-  let bx = Math.floor(t.a * x0 + t.e);
-  let by = Math.floor(t.d * y0 + t.f);
-  let bw = Math.ceil(t.a * x1 + t.e) - bx;
-  let bh = Math.ceil(t.d * y1 + t.f) - by;
-  if (bx >= width || by >= height || bx + bw <= 0 || by + bh <= 0) {
-    if (kept) kept.frame = shaped.frame;
-    return;
-  }
-  // Only the part on the page, unless the page moves around and the whole of it isn't much bigger.
-  const whole = shaped.roam && bw * bh <= 2 * width * height;
-  if (!whole) {
-    bw = Math.min(width, bx + bw) - Math.max(0, bx);
-    bh = Math.min(height, by + bh) - Math.max(0, by);
-    bx = Math.max(0, bx);
-    by = Math.max(0, by);
-  }
-  const pts = smooth(points);
-  const isDot = pts.length === 1 || (pts.length === 2 && Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y) < MIN_STEP);
-
-  // The stroke's own layers, while the canvas keeps fewer than `KEPT_PAGES` of itself; else the spare pair, shaped every frame.
-  let layers: Layers;
-  if (kept) {
-    shaped.pixels += (bw * bh - kept.layers[0].canvas.width * kept.layers[0].canvas.height) * 2;
-    layers = kept.layers;
-  } else if (shaped.pixels + bw * bh * 2 <= KEPT_PAGES * width * height) {
-    shaped.pixels += bw * bh * 2;
-    layers = layersOf(ctx);
-    kept = { key, layers, scale: t.a, x: 0, y: 0, frame: shaped.frame };
-    shaped.strokes.set(stroke, kept);
-  } else layers = spare ??= layersOf(ctx);
-  if (kept) Object.assign(kept, { key, scale: t.a, x: bx - t.e, y: by - t.f, view: whole ? undefined : view, frame: shaped.frame });
-
-  // Sized to the stroke's box, not the page: a filter works over the whole canvas it reads.
-  const [wash, rim] = layers;
-  for (const l of layers) {
-    if (l.canvas.width !== bw || l.canvas.height !== bh) {
-      l.canvas.width = bw;
-      l.canvas.height = bh;
-    } else {
-      l.setTransform(1, 0, 0, 1, 0, 0);
-      l.clearRect(0, 0, bw, bh);
-    }
-  }
-  wash.setTransform(t.a, 0, 0, t.d, t.e - bx, t.f - by);
-  if (isDot) {
-    const p = pts[0]!;
-    wash.fillStyle = color;
-    wash.beginPath();
-    wash.arc(p.x, p.y, half, 0, Math.PI * 2);
-    wash.fill();
-  } else {
-    wash.strokeStyle = color;
-    wash.lineWidth = strokeW;
-    wash.lineCap = 'round';
-    wash.lineJoin = 'round';
-    wash.beginPath();
-    wash.moveTo(pts[0]!.x, pts[0]!.y);
-    for (let i = 1; i < pts.length; i++) wash.lineTo(pts[i]!.x, pts[i]!.y);
-    wash.stroke();
-  }
-  // The rim: the wash, less a blur of itself, which takes away all but a band along the edge.
-  rim.drawImage(wash.canvas, 0, 0);
-  rim.globalCompositeOperation = 'destination-out';
-  rim.filter = `blur(${soften * t.a}px)`;
-  rim.drawImage(wash.canvas, 0, 0);
-  rim.globalCompositeOperation = 'source-over';
-  rim.filter = 'none';
-  lay(ctx, layers, bx, by, 1, dark, tone);
-}
-
-/** A stroke's wash and rim, `by` times the size they were shaped, multiplied onto the page at `tone`. */
-function lay(ctx: CanvasRenderingContext2D, [wash, rim]: Layers, x: number, y: number, by: number, dark: boolean, tone: number) {
-  const w = wash.canvas.width * by;
-  const h = wash.canvas.height * by;
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.globalCompositeOperation = dark ? 'screen' : 'multiply';
-  ctx.globalAlpha = WASH * tone;
-  ctx.drawImage(wash.canvas, x, y, w, h);
-  ctx.globalAlpha = RIM * tone;
-  ctx.drawImage(rim.canvas, x, y, w, h);
-  ctx.restore();
+/** While the view stands still, keep the finished ink on a sheet. Its worker only needs the strokes added since. */
+interface Background extends Sheet {
+  view: string;
+  added: Stroke[];
+  worker?: Worker;
+  painting: boolean;
 }
 
 /**
@@ -568,7 +347,7 @@ export class SharedCanvas {
   #opts: SharedCanvasOptions;
   #dark: boolean;
   #scene = new Scene();
-  #shaped: Shaped = { strokes: new Map(), pixels: 0, frame: 0, roam: false, stretch: false };
+  #shaped = shapes();
   #clientId = `c_${Math.random().toString(36).slice(2, 10)}`;
   /** Where the canvas's centre is on the page, in CSS pixels, and the zoom. */
   #view = { ox: 0, oy: 0, z: 1 };
@@ -584,7 +363,10 @@ export class SharedCanvas {
   #settle = 0;
   #flight = 0;
   /** While the view moves: its finished strokes painted at once, at this transform, to be laid as one picture. */
-  #sheet?: { ctx: CanvasRenderingContext2D; strokes: Set<Stroke>; a: number; e: number; f: number; at: number };
+  #sheet?: Sheet & { a: number; e: number; f: number };
+  #background?: Background;
+  #canRefresh = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
+    && typeof OffscreenCanvas.prototype.transferToImageBitmap === 'function';
   /** Fingers down, and the two a pinch started from; one that comes up from a pinch draws nothing until all are up. */
   #touches = new Map<number, { x: number; y: number }>();
   #pinching = false;
@@ -779,6 +561,7 @@ export class SharedCanvas {
   }
 
   #disconnect() {
+    this.#forgetSheets();
     this.#session?.abort();
     this.#session = undefined;
     clearTimeout(this.#retry);
@@ -849,6 +632,7 @@ export class SharedCanvas {
 
   /** Paints the 60 s up to where a feed starts. */
   #start(doc: Replay) {
+    this.#forgetSheets();
     this.#scene = new Scene();
     for (const r of doc.events ?? []) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew);
     for (const s of doc.strokes ?? []) this.#scene.add(s.client, s, s.at + this.#skew);
@@ -1108,17 +892,24 @@ export class SharedCanvas {
       if (last && t <= last.t) continue;
       if (last && t - last.t >= PAUSE_MS) p.path.push({ x: last.x, y: last.y, t: t - SET_OFF_MS, rest: true });
       p.path.push({ x, y, t });
-      p.trips.push([arrived, arrived - t]);
+      // A later, quicker trip will outlast every slower one it beats. The longest wait works in reverse.
+      const trip = arrived - t;
+      while (p.trips.length && p.trips.at(-1)![1] >= trip) p.trips.pop();
+      p.trips.push([arrived, trip]);
       // Playback between the two positions before this one needs this one, for the turn it takes at the second.
       const n = p.path.length;
       const before = p.path[n - 2]?.rest ? p.path[n - 2] : p.path[n - 3];
-      if (before) p.needs.push([arrived, arrived - before.t]);
+      if (before) {
+        const need = arrived - before.t;
+        while (p.needs.length && p.needs.at(-1)![1] <= need) p.needs.pop();
+        p.needs.push([arrived, need]);
+      }
     }
     const old = arrived - DELAY_MEMORY_MS;
     while (p.trips.length > 1 && p.trips[0]![0] < old) p.trips.shift();
     while (p.needs.length > 1 && p.needs[0]![0] < old) p.needs.shift();
-    p.offset = Math.min(...p.trips.map(([, d]) => d));
-    p.delay = p.needs.length ? (Math.max(...p.needs.map(([, d]) => d)) - p.offset) * DELAY_SCALE + DELAY_MARGIN_MS : DELAY_START_MS;
+    p.offset = p.trips[0]![1];
+    p.delay = p.needs.length ? (p.needs[0]![1] - p.offset) * DELAY_SCALE + DELAY_MARGIN_MS : DELAY_START_MS;
   }
 
   /**
@@ -1160,6 +951,7 @@ export class SharedCanvas {
   }
 
   setDark(dark: boolean) {
+    if (this.#dark !== dark) this.#forgetSheets();
     this.#dark = dark;
     this.#repaint();
   }
@@ -1235,6 +1027,7 @@ export class SharedCanvas {
         });
         // This page drew its own strokes as it sent them; another visitor's plays on their pen's clock, if it says.
         if (mine && r.type !== 'canvas_cleared') continue;
+        if (r.type === 'canvas_cleared') this.#forgetSheets();
         const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew, r.t);
         if (started && r.client && r.t !== undefined) started.peer = r.client;
       }
@@ -1300,7 +1093,10 @@ export class SharedCanvas {
     this.#play(frame === undefined ? clock() : performance.timeOrigin + frame);
     if (!this.#moving && this.#sheet && this.#sharpen(ctx, now)) this.#sheet = undefined;
     this.#shaped.stretch = this.#moving;
-    const sheet = this.#moving || this.#sheet ? this.#laySheet(ctx, now) : undefined;
+    let sheet: Set<Stroke> | undefined;
+    if (this.#moving || this.#sheet) sheet = this.#laySheet(ctx, now);
+    else if (this.#canRefresh && this.#session && this.#scene.strokes.length >= BUSY_STROKES) sheet = this.#layBackground(ctx, now);
+    if (!sheet || this.#sheet) this.#dropBackground();
     let playing = false;
     for (const s of this.#scene.strokes) {
       if (sheet?.has(s)) continue;
@@ -1313,16 +1109,100 @@ export class SharedCanvas {
       if (shown !== s.points) playing = true;
       else if (s.ended) s.peer = undefined;
       paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
+      // A stroke may finish while a refresh is in flight. Show it now, on top of this picture and the next.
+      const bg = this.#background;
+      if (bg && s.ended && s.peer === undefined) {
+        this.#addTo(bg, s);
+        bg.added.push(s);
+      }
     }
-    // What's on the sheet wasn't painted, and will be again.
-    if (!sheet) forgetUnpainted(this.#shaped);
+    // Keep individual shapes through a pan or zoom until the view settles.
+    if (!this.#sheet) forgetUnpainted(this.#shaped);
     ctx.globalAlpha = 1;
     const empty = this.#scene.strokes.length === 0;
     if (empty !== this.empty) {
       this.empty = empty;
       this.#changed();
     }
-    if (fading || playing || (sheet && !this.#moving)) this.#frame = requestAnimationFrame((frame) => this.#paint(frame));
+    if (fading || playing || (this.#sheet && !this.#moving)) this.#repaint();
+  }
+
+  #forgetSheets() {
+    this.#sheet = undefined;
+    this.#dropBackground();
+  }
+
+  #dropBackground() {
+    this.#background?.worker?.terminate();
+    this.#background = undefined;
+  }
+
+  /** A stroke still playing must stay on top, even if its last point has already arrived. */
+  #addTo(sheet: Sheet, stroke: Stroke) {
+    if (!stroke.ended || stroke.peer !== undefined) return;
+    paintStroke(sheet.ctx, this.#shaped, stroke, stroke.points, this.#dark, sheet.at - stroke.born, alphaAt(stroke, sheet.at));
+    sheet.strokes.add(stroke);
+  }
+
+  /** A complete picture to start with. As it ages, have the worker paint it again, never more than one at a time. */
+  #layBackground(ctx: CanvasRenderingContext2D, now: number): Set<Stroke> {
+    const t = ctx.getTransform();
+    const { width, height } = ctx.canvas;
+    const view = `${t.a} ${t.e} ${t.f} ${width} ${height}`;
+    let bg = this.#background;
+    if (!bg || view !== bg.view) {
+      this.#dropBackground();
+      const onto = ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!;
+      Object.assign(onto.canvas, { width, height });
+      onto.setTransform(t);
+      bg = this.#background = { ctx: onto, strokes: new Set(), at: now, view, added: [], painting: false };
+      for (const s of this.#scene.strokes) this.#addTo(bg, s);
+      bg.added = [...bg.strokes];
+    } else if (!bg.painting && now - bg.at >= REFRESH_MS) {
+      this.#refresh(bg, { width, height, scale: t.a, x: t.e, y: t.f, dark: this.#dark, at: now, strokes: bg.added });
+    }
+    ctx.save();
+    ctx.resetTransform();
+    ctx.drawImage(bg.ctx.canvas, 0, 0);
+    ctx.restore();
+    return bg.strokes;
+  }
+
+  #refresh(bg: Background, picture: Refresh) {
+    const failed = () => {
+      if (this.#background !== bg) return;
+      // The browser may have OffscreenCanvas but not 2D in a worker, or refuse the worker script.
+      this.#canRefresh = false;
+      this.#dropBackground();
+      this.#repaint();
+    };
+    try {
+      const worker = bg.worker ??= new Worker(new URL('./paper.ts', import.meta.url), { type: 'module' });
+      worker.onerror = failed;
+      worker.onmessage = ({ data: image }: MessageEvent<ImageBitmap>) => {
+        try {
+          if (this.#background !== bg) return;
+          const { ctx, strokes } = bg;
+          ctx.save();
+          ctx.resetTransform();
+          ctx.clearRect(0, 0, picture.width, picture.height);
+          ctx.drawImage(image, 0, 0);
+          ctx.restore();
+          for (const s of strokes) if (picture.at - s.born >= LIFETIME_MS) strokes.delete(s);
+          bg.at = Date.now();
+          for (const s of bg.added) this.#addTo(bg, s);
+          bg.painting = false;
+          this.#repaint();
+        } finally {
+          image.close();
+        }
+      };
+      bg.painting = true;
+      worker.postMessage(picture);
+      bg.added = [];
+    } catch {
+      failed();
+    }
   }
 
   /** Shapes the sheet's strokes at the zoom they are shown at now, for up to SHAPE_MS, and says whether all are. */
@@ -1358,11 +1238,7 @@ export class SharedCanvas {
       Object.assign(onto.canvas, { width: w, height: h });
       sheet = this.#sheet = { ctx: onto, strokes: new Set(), a, e: e + Math.round((w - width) / 2), f: f + Math.round((h - height) / 2), at: now };
       onto.setTransform(a, 0, 0, a, sheet.e, sheet.f);
-      for (const s of this.#scene.strokes) {
-        if (!s.ended || s.peer !== undefined) continue;
-        paintStroke(onto, this.#shaped, s, s.points, this.#dark, now - s.born, alphaAt(s, now));
-        sheet.strokes.add(s);
-      }
+      for (const s of this.#scene.strokes) this.#addTo(sheet, s);
       to = at(sheet);
     }
     ctx.save();
