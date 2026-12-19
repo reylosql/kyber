@@ -464,7 +464,9 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await live.close();
   });
 
-  /** Sessions of their own, each committing the statement `each` says for its n-th turn, with no pause, from once a hundred have committed until `stop`. */
+  /**
+   * Sessions of their own, each committing the statement `each` says for its n-th turn, from once a hundred have committed until `stop`. Each waits a millisecond a session after each commit, so that together they commit under a thousand a second wherever a commit costs nothing: on CI's runners, whose fsync costs next to nothing, sessions with no pause at all granted on a domain faster than logical decoding reads it, on the unmodified worker too, and no commit showed for as long as they went on.
+   */
   const storm = async (sessions: number, each: (session: number, n: number) => string) => {
     const clients = [...Array(sessions).keys()].map(() => new Postgres(db, { max: 1 }));
     let over = false;
@@ -473,6 +475,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
       for (let n = 0; !over; n++) {
         await c.query(each(session, n));
         made++;
+        await sleep(sessions);
       }
     });
     while (made < 100) await sleep(5);
@@ -489,6 +492,8 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
   };
   /** How long a commit may take to show while a storm goes on: decoding it and sweeping for it slow the worker for every query, the unmodified worker's too, and on a loaded machine past a second. A query held back for as long as the storm goes on waits for all of it. */
   const STORM_WAIT_MS = 5000;
+  /** A statement's own columns, and a count that takes its run some milliseconds: a storm's next commit comes in every such run, as it comes in every run of a query slower than the pause between them. A run that slipped between two would show whatever the guard under test said. */
+  const slow = (columns: string, rest: string) => `select ${columns}, (select count(*) from generate_series(1, 300000))::int as slow ${rest}`;
   /** Commits a change to a row of the query's, and waits for the query to show it. */
   const shows = async (live: { awaitTxId(x: string, options: { timeout: number }): Promise<unknown> }) => {
     const x = await sql.transaction(async (tx) => {
@@ -498,9 +503,11 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await live.awaitTxId(x, { timeout: STORM_WAIT_MS });
   };
 
-  test("DDL that reaches no query, with no pause, holds none back", { timeout: 60_000 }, async () => {
+  test("DDL that reaches no query, over and over, holds none back", { timeout: 60_000 }, async () => {
     await setUp([...notes, owned]);
-    const live = await reader.watch<Row>(all, []);
+    // Slow enough that the storm's next commit comes in every run: a guard that counted those commits would hold it back for good.
+    const text = slow("id, owner", "from notes order by id");
+    const live = await reader.watch<Row>(text, []);
     const { stop } = await storm(6, (session, n) =>
       session < 4
         ? `create or replace function unrelated_${session}() returns int language sql as 'select ${n}'`
@@ -516,17 +523,17 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
       await stop();
     }
     await live.sync();
-    assert.equal(JSON.stringify(live.data), await read(all, []));
+    assert.equal(JSON.stringify(live.data), await read(text, []));
     await live.close();
   });
 
-  test("a function a query calls, replaced with no pause, holds back that query alone, until it stops", { timeout: 60_000 }, async () => {
+  test("a function a query calls, replaced over and over, holds back that query alone, until it stops", { timeout: 60_000 }, async () => {
     // One function a session: two that replaced one function at once would wait on each other's row.
     const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
     await setUp([...notes, ...[0, 1, 2, 3].map(readable), "create policy own on notes using (readable_0(owner) and readable_1(owner) and readable_2(owner) and readable_3(owner))", "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
     const seen: string[] = [];
     const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
-    const other = await sql.watch<Row>("select n from elsewhere", []);
+    const other = await sql.watch<Row>(slow("n", "from elsewhere"), []);
     const had = new Set([await read(all, [])]);
     const { stop } = await storm(4, readable);
     try {
@@ -551,7 +558,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await other.close();
   });
 
-  test("DDL that locks a table a query reads, with no pause, holds it back for a run at most", { timeout: 60_000 }, async () => {
+  test("DDL that locks a table a query reads, over and over, holds it back for a run at most", { timeout: 60_000 }, async () => {
     await setUp([...notes, owned]);
     const seen: string[] = [];
     const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
@@ -572,52 +579,54 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await live.close();
   });
 
-  test("a query whose policy calls a function of its own, under functions any role makes with no pause, holds back for a few runs at most", { timeout: 60_000 }, async () => {
+  test("a query whose policy calls a function of its own, under functions any role makes over and over, holds back for a few runs at most", { timeout: 60_000 }, async () => {
     // Its statement calls a function no list of calls says (a PL/pgSQL body), so every function's message reaches it: past the bound, only those of the functions its plans name do.
     await setUp([...notes, "create function readable(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$", "create policy own on notes using (readable(owner))"]);
     const seen: string[] = [];
-    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
-    const had = new Set([await read(all, [])]);
-    // TEMP is all a role needs for a function of its own. Two sessions bring a message in every batch, which is all it takes to hold a query back for good; more can outrun decoding itself, the unmodified worker's too.
+    const text = slow("id, owner", "from notes order by id");
+    const live = await reader.watch<Row>(text, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    const had = new Set([await read(text, [])]);
+    // TEMP is all a role needs for a function of its own. Two sessions bring a message in every one of its runs, which is all it takes to hold a query back for good.
     const { stop } = await storm(2, (session, n) => `create or replace function pg_temp.scratch_${session}() returns int language sql as 'select ${n}'`);
     try {
       for (let i = 0; i < 10; i++) {
         await shows(live);
-        had.add(await read(all, []));
+        had.add(await read(text, []));
       }
     } finally {
       await stop();
     }
     await live.sync();
     for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
-    assert.equal(JSON.stringify(live.data), await read(all, []));
+    assert.equal(JSON.stringify(live.data), await read(text, []));
     await live.close();
   });
 
-  test("a type another query watches, written with no pause, holds back for a few runs at most a query that never watched it", { timeout: 60_000 }, async () => {
-    // A domain a plan coerces to is watched for as long as the worker lives, and its owner can write its row with no pause, as by granting on it: past the bound, a run is held to its own plans' watches alone. One domain a session: two that granted on one at once would wait on each other's row.
+  test("a type another query watches, written over and over, holds back for a few runs at most a query that never watched it", { timeout: 60_000 }, async () => {
+    // A domain a plan coerces to is watched for as long as the worker lives, and its owner can write its row over and over, as by granting on it: past the bound, a run is held to its own plans' watches alone. One domain a session: two that granted on one at once would wait on each other's row.
     await setUp([...notes, owned, ...[0, 1].flatMap((session) => [`create domain amount_${session} as int`, `grant usage on domain amount_${session} to kyber_moved_reader`])]);
     const watching = await reader.watch("select 1::amount_0 as a, 1::amount_1 as b", []);
     const seen: string[] = [];
-    const live = await reader.watch<Row>(all, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
-    const had = new Set([await read(all, [])]);
+    const text = slow("id, owner", "from notes order by id");
+    const live = await reader.watch<Row>(text, [], { onValue: (rows) => void seen.push(JSON.stringify(rows)) });
+    const had = new Set([await read(text, [])]);
     const { stop } = await storm(2, (session) => `grant usage on domain amount_${session} to public`);
     try {
       for (let i = 0; i < 10; i++) {
         await shows(live);
-        had.add(await read(all, []));
+        had.add(await read(text, []));
       }
     } finally {
       await stop();
     }
     await live.sync();
     for (const state of seen) assert.ok(had.has(state), `delivered ${state}`);
-    assert.equal(JSON.stringify(live.data), await read(all, []));
+    assert.equal(JSON.stringify(live.data), await read(text, []));
     await live.close();
     await watching.close();
   });
 
-  test("a query that reads more relations than its read set lists, under temporary tables any role makes with no pause, holds back for a few runs at most", { timeout: 60_000 }, async () => {
+  test("a query that reads more relations than its read set lists, under temporary tables any role makes over and over, holds back for a few runs at most", { timeout: 60_000 }, async () => {
     // 300 partitions and their parent: past the bound, a run whose list was cut off is held to the relations it holds locked, which no other session's temporary table is.
     const text = "select count(*)::int as n, sum(v)::int as v from parts";
     await setUp([

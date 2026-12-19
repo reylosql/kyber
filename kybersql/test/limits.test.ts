@@ -353,7 +353,8 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
     await sql.query("create or replace function label() returns int language sql stable as $$ select 1 $$");
     await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 1; end $$");
-    await sql.query("create table if not exists noise (id int primary key, v int)");
+    // No autovacuum: each of its updates to the table's statistics sends a message about the table the query below reads, which sends that query's run of a second back to run again, and the cheap query's sync() waited for that one too.
+    await sql.query("create table if not exists noise (id int primary key, v int) with (autovacuum_enabled = off)");
     await sql.query("insert into noise values (1, 0) on conflict do nothing");
     const one = new Postgres(db, { max: 4, onnotice: () => {} });
     // Commits nothing reads, all the while: the worker decodes past the position a client asks for before it takes in the catalog's messages.
