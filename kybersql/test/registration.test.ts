@@ -81,7 +81,7 @@ test("registration between flush and visibility: answering the second writer lea
       const live = await db.watch<Row>(text);
       step("snapshot");
       if (!ring) step("cut");
-      assert.deepEqual(live.initialData, rows(step("catch up", "register").answer));
+      assert.deepEqual(live.initialData, rows(step("catch up", ...(ring ? ["ask"] : []), "register").answer));
       const reader = new Reader(live);
       await reader.next(); // initial
       const second = await finishB();
@@ -198,7 +198,7 @@ faultsTest("a probe takes one new partner from its snapshot and owes the other a
         step("catch up");
         assert.equal((await at("probe_pause")).batch, snapshot.batch);
       }
-      const registered = step("register");
+      const registered = step(...(ring ? ["ask"] : []), "register");
       t.diagnostic(`${ring ? "ring" : "logical"}: B ${early ? "before" : "after"} catch-up; model read=${registered.read}, pending=${registered.pending}, settle=${registered.settle}`);
       const pair = (data: Row[]) => data.slice(0, 2).map(({ id, v }) => ({ id: id - base, v }));
       // Sample at each acknowledgment, not after a later wait could have hidden a stale answer.

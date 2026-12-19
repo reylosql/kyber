@@ -321,6 +321,17 @@ One pass of the worker reads many frames of the commit ring, and a query's last 
   - Whatever a pass gathers from its frames for later holds each frame's xid and position with it (`RingDdl`), and reaches a query by them (`on_hit`), as decoding reaches one at each commit. What has no room goes to every query, whatever its last run showed (`catalog_changed`).
   - `kybersql/test/server.test.ts` stops a backend between its commit and its frame (`dropper`), for a test of what comes in between.
 
+### Whether a transaction ended, and how
+
+A commit is in the commit log (`TransactionIdDidCommit`) before it leaves the proc array (`TransactionIdIsInProgress`), and no lock holds the two still. Postgres asks the proc array first (the note at the top of `heapam_visibility.c`): a transaction it no longer holds has ended, and the commit log then says how. Asked the other way round, one that commits between the two questions is in neither, as one that rolled back is.
+
+- **Taught by:** the commit ring's settle step asked the commit log first, of every transaction a run's or a probe's snapshot did not show. One that committed between the two was taken for rolled back. Its write had met none of the WatchLocks and nothing waited for its frame, so the query kept its old result, after `sync()` too (the fix that added this rule).
+- **Check:**
+  - Code that takes a transaction in neither for rolled back asks through `xact_committed`, whose order is written once. `kyber.settle_pause` stops it between the two questions, so that a test can commit there.
+  - Code that asks only the commit log says what becomes of a transaction that is not in it yet:
+    - `ring_unframed` settles a transaction only once the log says it committed or aborted. One that is in neither is asked about again at the next pass.
+    - `report_recent` asks about a transaction in a snapshot's list, once `RECENT` (16,384) later commits have pushed it out of those kept. The commit it asks about was decoded, so its record is flushed. To be missed, its commit log entry would have to come after those commits were decoded, where Postgres writes it right after the flush. A synchronous standby's wait comes after the entry. This has not been seen, and is left as it is.
+
 ### A commit's position and its flush
 
 `RecordTransactionCommit` resets `XactLastRecEnd`, and an asynchronous commit shows in snapshots before its record is flushed. A live query shows a commit only once it is flushed, as logical decoding reads only what is.

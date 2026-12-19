@@ -10490,10 +10490,31 @@ settle_top_xid(TransactionId xid)
 	return xid;
 }
 
+/*
+ * Whether a transaction committed, and in *running whether it was in progress just before. The proc array is asked first, as Postgres asks it (heapam_visibility.c): a commit is in the commit log before it leaves the proc array, so a transaction in neither, asked in this order, rolled back. Asked the other way round, one that commits between the two is in neither as well.
+ */
+static bool
+xact_committed(TransactionId xid, bool *running)
+{
+	*running = TransactionIdIsInProgress(xid);
+#ifdef KYBER_FAULTS
+	if (kyber_settle_pause > 0)
+	{
+		char		activity[64];
+
+		/* Which transaction, so that a test commits its own between the two. */
+		snprintf(activity, sizeof(activity), "kyber.settle_pause %u", xid);
+		fault_pause(kyber_settle_pause, activity);
+	}
+#endif
+	return TransactionIdDidCommit(xid);
+}
+
 bool
 kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 after, uint64 complete_from, void (*committed) (TransactionId xid, void *arg), void *arg, bool *rerun)
 {
 	bool		in_progress = false;
+	bool		running;
 	int			xi;
 
 	*rerun = false;
@@ -10509,9 +10530,9 @@ kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 aft
 	{
 		TransactionId cx = settle_top_xid(xip[xi]);
 
-		if (TransactionIdDidCommit(cx))
+		if (xact_committed(cx, &running))
 			committed(cx, arg);
-		else if (TransactionIdIsInProgress(cx))
+		else if (running)
 			in_progress = true;
 	}
 	if (after > xmax)
@@ -10556,9 +10577,9 @@ kyber_settle_unshown(const TransactionId *xip, int nxip, uint64 xmax, uint64 aft
 				if (!TransactionIdIsNormal(cx))
 					continue;
 				top = settle_top_xid(cx);
-				if (TransactionIdDidCommit(top))
+				if (xact_committed(top, &running))
 					committed(top, arg);
-				else if (TransactionIdIsInProgress(top))
+				else if (running)
 					in_progress = true;
 			}
 		}

@@ -11,14 +11,14 @@
  * a caught-up snapshot. These are bounds on the model, not a proof about the C implementation.
  */
 export type Backend = "logical" | "ring";
-export type OmitRule = "recent" | "seen" | "settle" | "keep invisible" | "wait for answer" | "wait for frame";
+export type OmitRule = "recent" | "seen" | "settle" | "keep invisible" | "wait for answer" | "wait for frame" | "progress first";
 export const A = 1;
 export const B = 2;
 const keys = [A, B] as const;
 const both = A | B;
 
 type State = {
-  phase: "before" | "snapshot" | "cut" | "caught" | "live";
+  phase: "before" | "snapshot" | "cut" | "caught" | "asked" | "live";
   // A bit per writer in each set. On the ring, finishing includes publishing the frame.
   written: number;
   flushed: number;
@@ -28,6 +28,8 @@ type State = {
   snapshot: number;
   cut: number;
   watches: number;
+  // The writers out of the proc array when the settle step asked it.
+  asked: number;
   settle: number;
   pending: number;
   named: number;
@@ -37,7 +39,7 @@ type State = {
 
 const start: State = {
   phase: "before", written: 0, flushed: 0, visible: 0, finished: 0, read: 0,
-  snapshot: 0, cut: 0, watches: 0, settle: 0, pending: 0, named: 0, answer: 0, acknowledged: 0,
+  snapshot: 0, cut: 0, watches: 0, asked: 0, settle: 0, pending: 0, named: 0, answer: 0, acknowledged: 0,
 };
 
 type Edge = [string, State];
@@ -50,7 +52,7 @@ function moves(backend: Backend, s: State, omit?: OmitRule): Edge[] {
   for (const k of keys) {
     const id = k === A ? "A" : "B";
     if (!(s.written & k)) {
-      step("write " + id, { written: s.written | k, watches: ring && s.phase === "live" ? s.watches | k : s.watches });
+      step("write " + id, { written: s.written | k, watches: ring && (s.phase === "asked" || s.phase === "live") ? s.watches | k : s.watches });
     } else if (!(s.flushed & k)) {
       step("flush " + id, { flushed: s.flushed | k });
     } else if (!(s.visible & k)) {
@@ -66,15 +68,19 @@ function moves(backend: Backend, s: State, omit?: OmitRule): Edge[] {
   if (ring ? s.phase === "snapshot" && !(s.snapshot & ~s.finished) : s.phase === "cut") {
     step("catch up", { phase: "caught", read: ring ? available : s.cut });
   }
-  if (s.phase === "caught") {
+  // The WatchLocks are in, and kyber_settle_unshown asks the proc array, then the commit log ("register").
+  if (ring && s.phase === "caught") step("ask", { phase: "asked", asked: s.visible });
+  if (s.phase === (ring ? "asked" : "caught")) {
     const missed = s.read & ~s.snapshot;
     if (ring) {
       // ring_seen_after_probe / settle_hit for frames already read. For the rest, a write before
       // registration met no WatchLock: ring_probe_settle / kyber_settle_unshown must cover it.
+      // A commit is in the log before it leaves the proc array. Asked the other way round, one between the two is in neither.
+      const lost = omit === "progress first" ? s.visible & ~s.asked : 0;
       step("register", {
-        phase: "live", answer: s.snapshot,
+        phase: "live", answer: s.snapshot, asked: 0,
         pending: omit === "seen" ? 0 : missed,
-        settle: omit === "settle" ? 0 : s.written & ~s.read,
+        settle: omit === "settle" ? 0 : s.written & ~s.read & ~s.watches & ~lost,
       });
     } else {
       // report_recent in kyber_decoder_set / kyber_decoder_extend. Future decoding matches directly.
