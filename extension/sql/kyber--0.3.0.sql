@@ -179,8 +179,9 @@ COMMENT ON FUNCTION kyber.track(regclass) IS 'Tracks an unlogged table, so that 
 -- holds. A token is random, and only its SHA-256 is kept, which any role may read. pg_dump keeps
 -- the rows, so that a restore can make the rows that reference them; a proxy restored after its
 -- lapse is swept. Making a table that references either needs REFERENCES, which the database's
--- owner has, and may grant: a close runs that table's foreign key and triggers in its own session,
--- and a key with no action keeps the row. The grant names pg_database_owner, not a role, so it
+-- owner has, and may grant, and a column of type uuid or of a domain over it (kyber_check_references):
+-- a close runs that table's foreign key and triggers in its own session, and a key with no action
+-- keeps the row. The grant names pg_database_owner, not a role, so it
 -- holds in a database made from a template with kyber in it, and after a change of owner.
 CREATE TABLE kyber.proxies (
   id uuid PRIMARY KEY DEFAULT pg_catalog.gen_random_uuid(),
@@ -290,6 +291,16 @@ CREATE EVENT TRIGGER kyber_forget_dropped ON sql_drop EXECUTE FUNCTION kyber.for
 CREATE FUNCTION kyber.check_altered() RETURNS event_trigger
   AS 'MODULE_PATHNAME', 'kyber_check_altered' LANGUAGE C;
 CREATE EVENT TRIGGER kyber_check_altered ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION kyber.check_altered();
+
+-- A foreign key onto kyber's tables takes a column of the type it references, or of a domain over
+-- it: Postgres checks each row written to the referencing table by reading kyber's as its owner, and
+-- a cast from any other type would run there, as that owner. kyber holds each key to this as the key
+-- is made, in a session kyber is loaded in, and this trigger loads it before any DDL command runs,
+-- under session_replication_role = replica too.
+CREATE FUNCTION kyber.check_references() RETURNS event_trigger
+  AS 'MODULE_PATHNAME', 'kyber_check_references' LANGUAGE C;
+CREATE EVENT TRIGGER kyber_check_references ON ddl_command_start EXECUTE FUNCTION kyber.check_references();
+ALTER EVENT TRIGGER kyber_check_references ENABLE ALWAYS;
 
 -- A restore writes the four tables pg_dump keeps with COPY, which needs INSERT: on a managed Postgres
 -- the extension is a superuser's, and the role that dumps and restores the database is the app's. A

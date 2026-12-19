@@ -343,6 +343,9 @@ extern void kyber_tick_wait_for_flush(void);
 extern bool kyber_tick_windowed(void);
 extern bool kyber_any_coalesced(void);
 
+/* references.c: a foreign key onto kyber's tables takes a column of the type it references */
+extern void kyber_references_init(void);
+
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);

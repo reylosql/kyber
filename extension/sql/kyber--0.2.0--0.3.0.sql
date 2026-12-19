@@ -38,6 +38,21 @@ BEGIN
   END LOOP;
 END $$;
 
+-- A foreign key onto kyber's tables takes a column of the type it references, or of a domain over
+-- it: Postgres checks each row written to the referencing table by reading kyber's as its owner, and
+-- a cast from any other type would run there, as that owner. 0.2.0 let one in; each is named, and
+-- the update refuses until it is dropped. From here on, kyber holds each key to this as it is made,
+-- in a session kyber is loaded in, and the trigger below loads it before any DDL command runs, under
+-- session_replication_role = replica too.
+CREATE FUNCTION kyber.check_existing_references() RETURNS void
+  AS 'MODULE_PATHNAME', 'kyber_check_existing_references' LANGUAGE C;
+SELECT kyber.check_existing_references();
+DROP FUNCTION kyber.check_existing_references();
+CREATE FUNCTION kyber.check_references() RETURNS event_trigger
+  AS 'MODULE_PATHNAME', 'kyber_check_references' LANGUAGE C;
+CREATE EVENT TRIGGER kyber_check_references ON ddl_command_start EXECUTE FUNCTION kyber.check_references();
+ALTER EVENT TRIGGER kyber_check_references ENABLE ALWAYS;
+
 -- A lapse is told by the clock, not by now(), which is when the caller's transaction began: one begun before a
 -- proxy lapsed finds it lapsed too.
 CREATE OR REPLACE FUNCTION kyber.open_proxy(lapse interval DEFAULT interval '30 seconds') RETURNS text

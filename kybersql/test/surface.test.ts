@@ -243,6 +243,57 @@ describe("the extension's SQL surface", { skip }, () => {
     }
   });
 
+  // A role's own type, an implicit cast from it to uuid, and a check that refuses to run as a superuser: Postgres checks each row written to a table that references kyber.proxies by reading kyber.proxies as its owner, a superuser, with the row's value cast to uuid.
+  const castable = async (owner: Postgres) => {
+    await sql.query(`create schema r authorization ${OWNER}`);
+    await owner.query("create function r.guard() returns boolean language plpgsql as $$ begin if (select rolsuper from pg_roles where rolname = current_user) then raise exception 'ran as %, a superuser', current_user; end if; return true; end $$");
+    await owner.query("create type r.e as enum ('a')");
+    await owner.query("create function r.cast(r.e) returns uuid language plpgsql as $$ begin perform r.guard(); return gen_random_uuid(); end $$");
+    await owner.query("create cast (r.e as uuid) with function r.cast(r.e) as implicit");
+  };
+  const refused = (target: string) => (e: unknown) =>
+    (e as { code?: string }).code === "42804" && new RegExp(`a foreign key onto kyber\\.${target} needs a column of type uuid`).test((e as Error).message);
+
+  test("a foreign key onto kyber.proxies or kyber.connections takes a column of type uuid, or of a domain over uuid: a cast from another type would run as their owner in every row's check", async () => {
+    const owner = client(OWNER);
+    const [{ proxy }] = (await sql.query<{ proxy: string }>("insert into kyber.proxies (token_hash, lapse, expires_at) values (sha256('r-p'), '1 hour', now() + interval '1 hour') returning id::text as proxy")) as [{ proxy: string }];
+    try {
+      await castable(owner);
+      for (const target of ["proxies", "connections"])
+        await assert.rejects(owner.query(`create table r.made (c r.e references kyber.${target} (id))`), refused(target), target);
+      // A domain over the role's type reads as that type.
+      await owner.query("create domain r.over_e as r.e");
+      await assert.rejects(owner.query("create table r.made (c r.over_e references kyber.proxies (id))"), refused("proxies"));
+      // Added to a table with a row, which its owner may no longer read: Postgres would check that row as kyber.proxies's owner as the key is made.
+      await owner.query("create table r.late (c r.e)");
+      await owner.query("insert into r.late values ('a')");
+      await owner.query(`revoke select on r.late from ${OWNER}`);
+      await assert.rejects(owner.query("alter table r.late add foreign key (c) references kyber.proxies (id)"), refused("proxies"));
+      // A key of type uuid whose column takes the role's type: Postgres makes the key again.
+      await owner.query("create table r.retyped (c uuid references kyber.proxies (id))");
+      await assert.rejects(owner.query("alter table r.retyped alter column c type r.e using 'a'"), refused("proxies"));
+      // uuid, and a domain over it whose check is the role's own, which a row's check as the owner never runs: on insert, and as a key made NOT VALID is validated row by row.
+      await owner.query("create domain r.over_uuid as uuid check (r.guard())");
+      await owner.query("create table r.plain (c uuid references kyber.proxies (id))");
+      await owner.query("create table r.domain (c r.over_uuid references kyber.proxies (id))");
+      await owner.query("insert into r.plain values ($1)", [proxy]);
+      await owner.query("insert into r.domain values ($1)", [proxy]);
+      await owner.query("create table r.validated (c r.over_uuid)");
+      await owner.query("insert into r.validated values ($1)", [proxy]);
+      await owner.query("alter table r.validated add constraint validated_c foreign key (c) references kyber.proxies (id) not valid");
+      await owner.query(`revoke select on r.validated from ${OWNER}`);
+      await owner.query("alter table r.validated validate constraint validated_c");
+      // A session that has not loaded kyber, without the preload: the event trigger loads it before the command makes the key.
+      const fresh = client(OWNER);
+      if (!preloaded) assert.deepEqual(await fresh.query("select current_setting('kyber.sweep_interval', true) as loaded"), [{ loaded: null }]);
+      await assert.rejects(fresh.query("create table r.made (c r.e references kyber.connections (id))"), refused("connections"));
+      assert.deepEqual(await sql.query("select count(*)::int as n from pg_constraint where confrelid in ('kyber.proxies'::regclass, 'kyber.connections'::regclass) and conrelid::regclass::text like 'r.%'"), [{ n: 4 }]);
+    } finally {
+      await sql.query("drop schema if exists r cascade");
+      await sql.query("delete from kyber.proxies where token_hash = sha256('r-p')");
+    }
+  });
+
   test("ALTER EXTENSION kyber UPDATE from 0.2.0 takes REFERENCES from PUBLIC, gives it to the database's owner, and keeps a foreign key made before", async (t) => {
     const available = await sql.query("select 1 from pg_available_extension_versions where name = 'kyber' and version = '0.2.0'");
     if (available.length === 0) return t.skip("kyber 0.2.0's script is not installed");
@@ -252,6 +303,7 @@ describe("the extension's SQL surface", { skip }, () => {
       sql.query(`with held as (select classid, objid from pg_depend where refclassid = 'pg_extension'::regclass and refobjid = (select oid from pg_extension where extname = 'kyber') and deptype = 'e')
         select pg_get_functiondef(p.oid) as def, p.proacl::text as acl, obj_description(p.oid, 'pg_proc') as said from held join pg_proc p on classid = 'pg_proc'::regclass and p.oid = objid
         union all select pg_get_triggerdef(t.oid), t.tgenabled::text, null from held join pg_trigger t on classid = 'pg_class'::regclass and t.tgrelid = objid and not t.tgisinternal
+        union all select e.evtname || ' on ' || e.evtevent || coalesce(' ' || e.evttags::text, '') || ' ' || e.evtfoid::regproc::text, e.evtenabled::text, null from held join pg_event_trigger e on classid = 'pg_event_trigger'::regclass and e.oid = objid
         union all select objid::regclass::text || '.' || a.attname || ' ' || format_type(a.atttypid, a.atttypmod), a.attacl::text, c.relacl::text
           from held join pg_class c on classid = 'pg_class'::regclass and c.oid = objid join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
         order by 1`);
@@ -291,6 +343,37 @@ describe("the extension's SQL surface", { skip }, () => {
       assert.deepEqual(await mallory.query("select count(*)::int as n from u_presence"), [{ n: 0 }], "the cascade still runs");
     } finally {
       await mallory.query("drop table if exists u_presence");
+      await sql.query("alter extension kyber update");
+    }
+  });
+
+  test("ALTER EXTENSION kyber UPDATE from 0.2.0 refuses while a foreign key onto kyber's tables has a column of another type than uuid, and names it", async (t) => {
+    const available = await sql.query("select 1 from pg_available_extension_versions where name = 'kyber' and version = '0.2.0'");
+    if (available.length === 0) return t.skip("kyber 0.2.0's script is not installed");
+    await sql.query("drop extension kyber cascade");
+    await sql.query("create extension kyber version '0.2.0'");
+    try {
+      await castable(client(OWNER));
+      // 0.2.0 has no event trigger to load kyber, so a session that has not loaded it makes the key unchecked; preloaded, kyber's check is in every session, and refuses it.
+      const fresh = client(OWNER);
+      if (preloaded) {
+        await assert.rejects(fresh.query("create table r.made (c r.e references kyber.connections (id))"), refused("connections"));
+        return;
+      }
+      await fresh.query("create table r.made (c r.e references kyber.connections (id))");
+      const notices: Record<string, string>[] = [];
+      const updater = new Postgres(at(), { max: 1, onnotice: (n) => notices.push(n) });
+      clients.push(updater);
+      await assert.rejects(updater.query("alter extension kyber update"), (e: unknown) => (e as { code?: string }).code === "42804" && /1 foreign key onto kyber's tables needs a column of the type it references/.test((e as Error).message));
+      assert.ok(
+        notices.some((n) => n.V === "WARNING" && /a foreign key onto kyber\.connections needs a column of type uuid/.test(n.M ?? "") && /"made_c_fkey" on r\.made has column "c" of type r\.e/.test(n.D ?? "")),
+        JSON.stringify(notices),
+      );
+      assert.deepEqual(await sql.query("select extversion from pg_extension where extname = 'kyber'"), [{ extversion: "0.2.0" }]);
+      await sql.query("drop table r.made");
+      await updater.query("alter extension kyber update");
+    } finally {
+      await sql.query("drop schema if exists r cascade");
       await sql.query("alter extension kyber update");
     }
   });

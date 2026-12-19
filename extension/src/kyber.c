@@ -344,6 +344,8 @@ _PG_init(void)
 	/* After the worker: its commit callback, registered last, runs first, so the worker's sees the setting it leaves. */
 	kyber_tick_init();
 	kyber_sweep_init();
+	/* Preloaded or not: a foreign key is made in whatever session runs the DDL. */
+	kyber_references_init();
 	kyber_coalesce_init();
 	/* Last, so that its commit callback runs first: the worker's counts a commit by the setting this one leaves. */
 	kyber_track_init();

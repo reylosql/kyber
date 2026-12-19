@@ -605,6 +605,16 @@ A grant on one of kyber's tables reaches further than the table. `REFERENCES` le
   - An update script that takes a grant back names what the grant left behind: a foreign key made before still cascades.
   - The code a close runs, a referencing table's key and triggers, is of roles the database's owner chose, and the docs say so.
 
+### Foreign keys onto kyber's tables
+
+Postgres checks each row written to a referencing table by reading the referenced table as that table's owner, with the row's value cast to the referenced column's type where the two differ. A cast from a type a role made is that role's function, so a foreign key onto a superuser's table runs it as the superuser, on every row the role writes. A domain over the referenced type needs no cast: Postgres reads it as its base type, and the domain's checks run as a value is written, as its writer.
+
+- **Taught by:** the database's owner made an enum, an implicit cast from it to `uuid`, and a table whose enum column referenced `kyber.proxies (id)`. Each row it inserted ran the cast as the superuser who owned `kyber.proxies`.
+- **Check:**
+  - Every foreign key onto a table of kyber's takes a column of the referenced column's type, or of a domain over it, compared by that type's own equality. `references.c` holds each key to this as Postgres makes it (`OAT_POST_CREATE`), which every way of making one goes through, `ALTER COLUMN TYPE` and a partition's copy of its parent's keys included.
+  - Without the preload, a session loads kyber only when something calls a function of kyber's. A check that must hold in every session is installed in `_PG_init` whether or not kyber is preloaded, and something loads kyber before the command it checks: here the event trigger `kyber_check_references`, at the start of any DDL command, under `session_replication_role = replica` too.
+  - An update from a version that lacked a check runs it over what is there already, and refuses (`kyber.check_existing_references`).
+
 ### Writes applied as their writer
 
 A write held for later and applied as its writer is checked against the writer's privileges and policies only when it is applied. One writer's write must never stand in for another's.
