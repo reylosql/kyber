@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, restartWorker, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -142,84 +142,19 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
-faultsTest("a batch that ends between a commit's queries still brings them to their client together", { skip }, async (t) => {
-  const db = new Postgres(url!, { max: 4 });
-  const [{ name }] = (await db.query<{ name: string }>("select current_database() as name")) as [{ name: string }];
-  try {
-    await db.query("drop table if exists pub_a, pub_b, pub_c");
-    for (const table of ["pub_a", "pub_b", "pub_c"]) {
-      await db.query(`create table ${table}(id integer primary key, n integer)`);
-      await db.query(`insert into ${table} values (1, 0)`);
-    }
-    // Every batch ends after one run, so each of a commit's three queries is in a batch of its own unless they join.
-    // The worker reads the setting as it starts.
-    await db.query(`alter database "${name}" set kyber.batch_faults = 1`);
-    await restartWorker(db, name);
-    const seen: number[][] = [];
-    const handles: LiveQuery<{ n: number }[]>[] = [];
-    const read = () => seen.push(handles.map((h) => h.data[0]!.n));
-    for (const table of ["pub_a", "pub_b", "pub_c"]) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
-    seen.length = 0;
-    for (let i = 1; i <= 20; i++) {
-      const x = await db.transaction(async (tx) => {
-        for (const table of ["pub_a", "pub_b", "pub_c"]) await tx.query(`update ${table} set n = $1 where id = 1`, [i]);
-        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
-      });
-      await Promise.all(handles.map((h) => h.awaitTxId(x)));
-    }
-    assert.equal(seen.length, 60);
-    for (const values of seen) assert.ok(values.every((v) => v === values[0]), `a handler saw ${values.join(", ")}`);
-    await Promise.all(handles.map((h) => h.close()));
-  } finally {
-    await db.query(`alter database "${name}" reset kyber.batch_faults`);
-    await restartWorker(db, name);
-    await db.end();
-  }
-});
-
-faultsTest("a commit the batch's catch-up brought to some of its queries still reaches their client together", { skip, timeout: 120_000 }, async (t) => {
+/** A batch ends after one run, so the other queries reach the client with it only by joining. */
+async function withBatchLimit(settings: string[], run: (db: Postgres) => Promise<void>): Promise<void> {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_together";
   try {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
-    // Each batch stops before its snapshot, so a commit made then reaches its queries through the batch's catch-up, after the batch made its list;
-    // and ends after one run, so the others take their turns in it only by joining. None is put off by its share, which would hold the others back with it.
-    // The worker reads the settings as it starts.
-    for (const each of ["kyber.snapshot_pause = 1000", "kyber.batch_faults = 1", "kyber.delta_path = off", "kyber.rerun_max_share = 100"]) await admin.query(`alter database ${name} set ${each}`);
+    // At the default share a slow first run can put one query off by more than 50 ms, past the time the others wait for it.
+    for (const each of ["kyber.batch_faults = 1", "kyber.rerun_max_share = 100", ...settings]) await admin.query(`alter database ${name} set ${each}`);
     const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
     try {
       await db.query("create extension kyber");
-      const tables = ["tg_x", "tg_a", "tg_b", "tg_c"];
-      for (const table of tables) {
-        await db.query(`create table ${table} (id int primary key, n int not null)`);
-        await db.query(`insert into ${table} values (1, 0)`);
-      }
-      const seen: number[][] = [];
-      const handles: LiveQuery<{ n: number }[]>[] = [];
-      const read = () => seen.push(handles.map((h) => h.data[0]!.n));
-      for (const table of tables) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
-      /** Until the worker stops before a batch's snapshot. */
-      const paused = async () => {
-        for (let i = 0; i < 1000; i++) {
-          const [row] = await admin.query<{ query: string }>(`select query from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
-          if (/^kyber\.snapshot_pause \d+$/.test(row?.query ?? "")) return;
-          await sleep(10);
-        }
-        assert.fail("the worker never stopped before a batch's snapshot");
-      };
-      // A commit to the first table alone: the batch that runs its query stops before its snapshot.
-      await db.query("update tg_x set n = 1 where id = 1");
-      await paused();
-      // One made during that stop, to all four: the snapshot shows it, and only the catch-up brings it to the last three.
-      const x = await db.transaction(async (tx) => {
-        for (const table of tables) await tx.query(`update ${table} set n = 2 where id = 1`);
-        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
-      });
-      await Promise.all(handles.map((h) => h.awaitTxId(x)));
-      assert.deepEqual(handles.map((h) => h.data[0]!.n), [2, 2, 2, 2]);
-      for (const values of seen) assert.ok(!values.includes(2) || values.every((v) => v === 2), `a handler saw ${values.join(", ")}`);
-      await Promise.all(handles.map((h) => h.close()));
+      await run(db);
     } finally {
       await db.end();
     }
@@ -227,6 +162,67 @@ faultsTest("a commit the batch's catch-up brought to some of its queries still r
     await dropWithWorker(admin, name);
     await admin.end();
   }
+}
+
+faultsTest("a batch that ends between a commit's queries still brings them to their client together", { skip }, async () => {
+  await withBatchLimit([], async (db) => {
+    const tables = ["pub_a", "pub_b", "pub_c"];
+    for (const table of tables) {
+      await db.query(`create table ${table}(id integer primary key, n integer)`);
+      await db.query(`insert into ${table} values (1, 0)`);
+    }
+    const seen: number[][] = [];
+    const handles: LiveQuery<{ n: number }[]>[] = [];
+    const read = () => seen.push(handles.map((h) => h.data[0]!.n));
+    for (const table of tables) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
+    seen.length = 0;
+    for (let i = 1; i <= 20; i++) {
+      const x = await db.transaction(async (tx) => {
+        for (const table of tables) await tx.query(`update ${table} set n = $1 where id = 1`, [i]);
+        return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+      });
+      await Promise.all(handles.map((h) => h.awaitTxId(x)));
+    }
+    assert.equal(seen.length, 60);
+    for (const values of seen) assert.ok(values.every((v) => v === values[0]), `a handler saw ${values.join(", ")}`);
+    await Promise.all(handles.map((h) => h.close()));
+  });
+});
+
+faultsTest("a commit the batch's catch-up brought to some of its queries still reaches their client together", { skip, timeout: 120_000 }, async () => {
+  // Each batch stops before its snapshot, so a commit made then reaches its queries through the batch's catch-up, after the batch made its list.
+  await withBatchLimit(["kyber.snapshot_pause = 1000", "kyber.delta_path = off"], async (db) => {
+    const tables = ["tg_x", "tg_a", "tg_b", "tg_c"];
+    for (const table of tables) {
+      await db.query(`create table ${table} (id int primary key, n int not null)`);
+      await db.query(`insert into ${table} values (1, 0)`);
+    }
+    const seen: number[][] = [];
+    const handles: LiveQuery<{ n: number }[]>[] = [];
+    const read = () => seen.push(handles.map((h) => h.data[0]!.n));
+    for (const table of tables) handles.push(await db.watch<{ n: number }>(`select n from ${table} where id = 1`, [], { onValue: read }));
+    /** Until the worker stops before a batch's snapshot. */
+    const paused = async () => {
+      for (let i = 0; i < 1000; i++) {
+        const [row] = await db.query<{ query: string }>(`select query from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker' and wait_event = 'PgSleep'`);
+        if (/^kyber\.snapshot_pause \d+$/.test(row?.query ?? "")) return;
+        await sleep(10);
+      }
+      assert.fail("the worker never stopped before a batch's snapshot");
+    };
+    // A commit to the first table alone: the batch that runs its query stops before its snapshot.
+    await db.query("update tg_x set n = 1 where id = 1");
+    await paused();
+    // One made during that stop, to all four: the snapshot shows it, and only the catch-up brings it to the last three.
+    const x = await db.transaction(async (tx) => {
+      for (const table of tables) await tx.query(`update ${table} set n = 2 where id = 1`);
+      return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+    });
+    await Promise.all(handles.map((h) => h.awaitTxId(x)));
+    assert.deepEqual(handles.map((h) => h.data[0]!.n), [2, 2, 2, 2]);
+    for (const values of seen) assert.ok(!values.includes(2) || values.every((v) => v === 2), `a handler saw ${values.join(", ")}`);
+    await Promise.all(handles.map((h) => h.close()));
+  });
 });
 
 test("a live query with together: false delivers a commit without waiting for a slower one, and shares with none that waits", { skip }, async () => {
