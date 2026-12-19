@@ -558,6 +558,36 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await other.close();
   });
 
+  test("an expensive query whose function is replaced over and over holds back no other query, cheap or expensive", { timeout: 60_000 }, async () => {
+    // Past the bound its plans' functions hold it back at every run, though it leads with its table locked, and this database's kyber.rerun_max_share of 100 puts none of its runs off: leading every batch, it left the cheap query no batch of its own, and the expensive one no turn.
+    const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
+    await setUp([...notes, ...[0, 1].map(readable), "create policy own on notes using (readable_0(owner) and readable_1(owner))", "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    // Well past the 50 ms a batch takes, on any machine.
+    const text = "select id, owner, (select count(*) from generate_series(1, 3000000))::int as slow from notes order by id";
+    const live = await reader.watch<Row>(text, []);
+    const quick = await sql.watch<Row>("select n from elsewhere", []);
+    const other = await sql.watch<Row>(slow("n", "from elsewhere"), []);
+    const { stop } = await storm(2, readable);
+    try {
+      for (let i = 0; i < 10; i++) {
+        const x = await sql.transaction(async (tx) => {
+          await tx.query("update elsewhere set n = n + 1");
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await quick.awaitTxId(x, { timeout: STORM_WAIT_MS });
+        await other.awaitTxId(x, { timeout: STORM_WAIT_MS });
+      }
+    } finally {
+      await stop();
+    }
+    await shows(live);
+    await live.sync();
+    assert.equal(JSON.stringify(live.data), await read(text, []));
+    await live.close();
+    await quick.close();
+    await other.close();
+  });
+
   test("DDL that locks a table a query reads, over and over, holds it back for a run at most", { timeout: 60_000 }, async () => {
     await setUp([...notes, owned]);
     const seen: string[] = [];

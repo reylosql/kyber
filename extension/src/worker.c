@@ -2814,7 +2814,9 @@ typedef struct LiveQuery
 	int			noutrun_rels;
 	int			reset_outruns;	/* of them, those past the bound in a row that only a reset, or a full ring, held back (run_outrun) */
 	int			calm;			/* the runs in a row since it was last put back that nothing came under: OUTRUN_MAX of them take it back to being held to everything (run_outrun) */
-	bool		outran;			/* its last run came to nothing and was put back (put_back), until a run reads its last row again (run_outrun) or ends otherwise (finish_run): a cheap one leads the next batch, its relations locked before the snapshot (run_batch) */
+	bool		outran;			/* its last run came to nothing and was put back (put_back), until a run reads its last row again (run_outrun) or ends otherwise (finish_run): it leads the next batch, its relations locked before the snapshot (run_batch) */
+	bool		outran_locked;	/* and the run put back had every relation it held locked before its batch's snapshot (prelocked): leading again would change nothing, so it takes its turn as any query of its cost does (run_batch) */
+	uint64		prelocked;		/* the batch that locked every relation it held before the snapshot (run_batch) */
 	TimestampTz led_at;			/* when it last led a batch as the expensive query that had waited (run_batch) */
 	bool		outran_bound;	/* its last run was put back past the bound: charged to its share (finish_run), and holding back its own subscriptions alone (query_put_off) */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
@@ -10062,7 +10064,7 @@ past_bound(LiveQuery *q, BoundMoved moved)
 	return moved == BOUND_MOVED;
 }
 
-/* A run of q came to nothing, holding `locked` (locked_by_me) as it ended: the next batch it leads locks those before its snapshot (lock_before_snapshot). */
+/* A run of q came to nothing, holding `locked` (locked_by_me) as it ended: the next batch, which it leads, locks those before its snapshot (lock_before_snapshot). */
 static void
 put_back(LiveQuery *q, List *locked)
 {
@@ -10071,6 +10073,7 @@ put_back(LiveQuery *q, List *locked)
 	ListCell   *lc;
 
 	q->outran = true;
+	q->outran_locked = q->prelocked == batch_number;
 	q->outran_bound = q->outrun >= OUTRUN_MAX;
 	q->outrun = Min(q->outrun + 1, OUTRUN_MAX);
 	q->calm = 0;
@@ -10089,7 +10092,7 @@ put_back(LiveQuery *q, List *locked)
 /*
  * Whether a run of q came to nothing, the catalog having moved since the batch's snapshot under something it depended on (`calls` among it). It is asked once the run has read its last row and before anything is kept of it, and takes in the messages first, since nothing else does after a function it called read its own body.
  *
- * The run comes again in the next batch, which a cheap one leads (run_batch), with the relations it held locked locked before that batch's snapshot, as a statement locks what it reads before it takes its own: a change that waits for those locks then either shows in the snapshot or waits for the batch. Changes that take no such lock, and keep coming faster than a query runs, would still hold it back for as long as they come. So after OUTRUN_MAX such runs a run is held only to the messages that name what it depended on (bound_moved), and lets go of those that name anything at all, which any role can send. It leaves the bound as it came to it: once OUTRUN_MAX runs in a row have met nothing since their snapshots, it is held to everything again. A run that meets nothing is shown either way, as is any. Changes that keep coming cost a query its first OUTRUN_MAX runs, and once they stop, nothing it delivers: its next OUTRUN_MAX runs are alone, and on a fresh plan where it had come to the bound. A run that slips between two of them now and then costs it nothing more. Left at the first such run, a query under a storm that let one of its runs through in three went back to being held to everything each time, and was put back OUTRUN_MAX times again before it could show the next commit.
+ * The run comes again in the next batch, which it leads (run_batch), with the relations it held locked locked before that batch's snapshot, as a statement locks what it reads before it takes its own: a change that waits for those locks then either shows in the snapshot or waits for the batch. Changes that take no such lock, and keep coming faster than a query runs, would still hold it back for as long as they come. So after OUTRUN_MAX such runs a run is held only to the messages that name what it depended on (bound_moved), and lets go of those that name anything at all, which any role can send. It leaves the bound as it came to it: once OUTRUN_MAX runs in a row have met nothing since their snapshots, it is held to everything again. A run that meets nothing is shown either way, as is any. Changes that keep coming cost a query its first OUTRUN_MAX runs, and once they stop, nothing it delivers: its next OUTRUN_MAX runs are alone, and on a fresh plan where it had come to the bound. A run that slips between two of them now and then costs it nothing more. Left at the first such run, a query under a storm that let one of its runs through in three went back to being held to everything each time, and was put back OUTRUN_MAX times again before it could show the next commit.
  */
 static bool
 run_outrun(LiveQuery *q, Calls *calls, List *depends, bool complete)
@@ -16563,18 +16566,12 @@ finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, Str
 	int			gone = 0;		/* of them, those whose content the run no longer returns */
 
 	/*
-	 * It came to nothing, the catalog having moved since the batch's snapshot (run_attempt). That is no failure, and no rerun: the query waits for the next batch, which a cheap one leads, and its subscribers see nothing until then. Nor is its time charged to its share, which would hold it back from that batch, until it has come to the bound: past it, what still holds it back is something it depends on that keeps changing, for as long as that goes on, and its runs are charged as any other's are. Charged or not, it is due from now: an expensive one waits behind the cheap as any expensive query that has run does. A first run, whose cost nothing said before, costs what it took: put back with none, it led the next batch as a first run that had waited. A later one's time says less than its last run's, being a run that failed short of its end, or waited for a lock.
+	 * It came to nothing, the catalog having moved since the batch's snapshot (run_attempt). That is no failure, and no rerun: the query waits for the next batch, which it leads, and its subscribers see nothing until then. Nor is its time charged to its share, which would hold it back from that batch, until it has come to the bound: past it, what still holds it back is something it depends on that keeps changing, for as long as that goes on, and its runs are charged as any other's are.
 	 */
 	if (result == NULL && error == NULL)
 	{
 		if (q->outran_bound)
 			charge_rerun(q, elapsed_us / 1000.0, charged_us / 1000.0);
-		else
-		{
-			if (q->last_ms == 0)
-				q->last_ms = elapsed_us / 1000.0;
-			q->not_before = Max(q->not_before, GetCurrentTimestamp());
-		}
 		give_back_turn(q, &turn);
 		return;
 	}
@@ -20267,9 +20264,9 @@ run_batch(void)
 			continue;
 		}
 		/*
-		 * A cheap one whose last run came to nothing leads, behind only an expensive query whose turn to lead this is (below): the less of the batch comes between its snapshot and that query's run, the less can change the catalog there. An expensive one takes its turn as any expensive query does, behind the cheap, which wait for at most the rerun running when their commit came: led by a run of a second put back, each cheap query of the next batch waited a second more. A query shown since leads nothing, at the bound or not: one at the bound that still led took the whole of every batch on a slower machine, so no other query ran while DDL kept coming.
+		 * One whose last run came to nothing leads, behind only an expensive query whose turn to lead this is (below), with the relations it held locked before the snapshot: the less of the batch comes between its snapshot and that query's run, the less can change the catalog there. An expensive one too, past its bound as well: taking its turn to lead as any expensive query does, every other batch and after a second's wait where a lock had put it off, six slow queries under an ALTER TABLE every 20 ms, past their bound, were put back at nearly every run, and their clients waited for good. But not one whose run was put back though it led with all it held locked: leading again changes nothing, and one put back at every run so, a function it calls replaced over and over, at kyber.rerun_max_share 100, which charges it nothing that puts it off, took the start of every batch, so that no other expensive query ran, and no cheap one when it took 50 ms. A query shown since leads nothing, at the bound or not: one at the bound that still led took the whole of every batch on a slower machine, so no other query ran while DDL kept coming.
 		 */
-		if (q->outran && !turn_expensive(q))
+		if (q->outran && !q->outran_locked)
 			outrun = lappend(outrun, q);
 		else if (turn_expensive(q))
 			expensive = lappend(expensive, q);
@@ -20359,6 +20356,19 @@ run_batch(void)
 	batch_number++;
 	foreach(lc, dirty)
 		((LiveQuery *) lfirst(lc))->listed = batch_number;
+	/* The queries put back that lead it, each with every relation it held now locked (outran_locked). */
+	foreach(lc, dirty)
+	{
+		LiveQuery  *q = lfirst(lc);
+		int			i;
+
+		if (foreach_current_index(lc) >= batch_lead)
+			break;
+		for (i = 0; i < q->noutrun_rels && list_member_oid(batch_locked, q->outrun_rels[i]); i++)
+			;
+		if (q->noutrun_rels > 0 && i == q->noutrun_rels)
+			q->prelocked = batch_number;
+	}
 	/* What each run makes goes when the next begins: a batch holds one result at a time, not all it made. */
 	run = AllocSetContextCreate(batch, "kyber run", ALLOCSET_DEFAULT_SIZES);
 	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
