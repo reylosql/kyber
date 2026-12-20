@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { PlayPauseBtn, useReducedMotion } from './tokens';
+import { PlayPauseBtn, SVG_TEXT_OFFSET, useReducedMotion } from './tokens';
 
 interface MiniRow {
   id: number;
@@ -139,25 +139,25 @@ export function PollingBeat() {
         <svg className="hw-svg" viewBox="0 0 580 120" role="img" aria-label="Polling animation showing repeated full-result fetches when zero rows changed">
           {/* Postgres box */}
           <rect x="20" y="20" width="124" height="80" rx="10" fill="var(--hw-row-bg)" stroke="var(--hw-row-border)" strokeWidth="1.25" />
-          <text x="82" y="54" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="82" y={60 + SVG_TEXT_OFFSET.twoLineTitle} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             Postgres
           </text>
-          <text x="82" y="73" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
+          <text x="82" y={60 + SVG_TEXT_OFFSET.twoLineSub} textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
             0 commits
           </text>
 
           {/* App box */}
           <rect x="436" y="20" width="124" height="80" rx="10" fill="var(--hw-row-bg)" stroke="var(--hw-row-border)" strokeWidth="1.25" />
-          <text x="498" y="54" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="498" y={60 + SVG_TEXT_OFFSET.twoLineTitle} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             App
           </text>
-          <text x="498" y="73" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
+          <text x="498" y={60 + SVG_TEXT_OFFSET.twoLineSub} textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
             every {(ms / 1000).toFixed(1)}s
           </text>
 
           {/* Wire lines */}
-          <line x1="148" y1="45" x2="432" y2="45" stroke="var(--hw-stage-border)" strokeWidth="1.5" strokeDasharray="3 4" />
-          <line x1="148" y1="75" x2="432" y2="75" stroke="var(--hw-stage-border)" strokeWidth="1.5" />
+          <line x1="144" y1="45" x2="436" y2="45" stroke="var(--hw-stage-border)" strokeWidth="1.5" strokeDasharray="3 4" />
+          <line x1="144" y1="75" x2="436" y2="75" stroke="var(--hw-stage-border)" strokeWidth="1.5" />
 
           {/* Outgoing poll dot */}
           {goingLeft && !reduced && (
@@ -248,21 +248,23 @@ export function WatchedSliceBeat() {
                 </button>
               ))}
             </div>
-            {graceRows.map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                className="hw-row-pill"
-                data-dim={event?.id === r.id ? undefined : 'true'}
-                data-flash={event?.id === r.id ? 'commit' : undefined}
-                onClick={() => clickRow(r)}
-              >
-                <span>
-                  #{r.id} {r.owner}
-                </span>
-                <span>{r.done ? 'done' : 'open'}</span>
-              </button>
-            ))}
+            <div className="hw-unbracket">
+              {graceRows.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  className="hw-row-pill"
+                  data-dim={event?.id === r.id ? undefined : 'true'}
+                  data-flash={event?.id === r.id ? 'commit' : undefined}
+                  onClick={() => clickRow(r)}
+                >
+                  <span>
+                    #{r.id} {r.owner}
+                  </span>
+                  <span>{r.done ? 'done' : 'open'}</span>
+                </button>
+              ))}
+            </div>
           </div>
 
           <div
@@ -361,20 +363,22 @@ export function IndexSliceBeat() {
                 </div>
               ))}
             </div>
-            {otherGroup.map((r) => (
-              <div
-                key={r.id}
-                className="hw-row-pill"
-                data-static="true"
-                data-dim={activeRow.id === r.id ? undefined : 'true'}
-                data-flash={activeRow.id === r.id ? 'commit' : undefined}
-              >
-                <span>
-                  #{r.id} {r.owner}
-                </span>
-                <span>{activeRow.id === r.id ? 'commit → skipped' : ''}</span>
-              </div>
-            ))}
+            <div className="hw-unbracket">
+              {otherGroup.map((r) => (
+                <div
+                  key={r.id}
+                  className="hw-row-pill"
+                  data-static="true"
+                  data-dim={activeRow.id === r.id ? undefined : 'true'}
+                  data-flash={activeRow.id === r.id ? 'commit' : undefined}
+                >
+                  <span>
+                    #{r.id} {r.owner}
+                  </span>
+                  <span>{activeRow.id === r.id ? 'commit → skipped' : ''}</span>
+                </div>
+              ))}
+            </div>
           </div>
         ) : (
           <div className="hw-bracket" data-coarse="true">
@@ -459,7 +463,7 @@ export function LimitWatermarkBeat() {
           <span>LIMIT {limit} watermark · priority &lt;= {limit}</span>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
+        <div className="hw-unbracket">
           {below.map((p) => (
             <div
               key={p}
@@ -476,7 +480,7 @@ export function LimitWatermarkBeat() {
 
         <div className="hw-bar">
           <div className="hw-slider-wrap">
-            <span className="hw-slider-lbl">LIMIT {limit}</span>
+            <span className="hw-slider-lbl" data-caps="true">LIMIT {limit}</span>
             <input
               type="range"
               className="hw-range"

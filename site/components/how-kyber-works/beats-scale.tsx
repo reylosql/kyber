@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useReducedMotion } from './tokens';
+import { SVG_TEXT_OFFSET, useReducedMotion } from './tokens';
 
 /** Beat 11: Read-your-writes barrier — Save a row, watch commit 758 cross WAL + shared memory, then open awaitTxId gate. */
 export function ReadYourWritesBeat() {
@@ -39,10 +39,10 @@ export function ReadYourWritesBeat() {
         <svg className="hw-svg" viewBox="0 0 580 124" role="img" aria-label="Read-your-writes animation showing commit dot traveling through WAL and shared memory until it unlocks the awaitTxId gate">
           {/* Writer */}
           <rect x="16" y="26" width="78" height="68" rx="10" fill="var(--hw-row-bg)" stroke="var(--hw-row-border)" strokeWidth="1.25" />
-          <text x="55" y="57" textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="55" y={60 + SVG_TEXT_OFFSET.twoLineCompactTitle} textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             Write
           </text>
-          <text x="55" y="74" textAnchor="middle" fontSize="10" fill="var(--hw-commit)">
+          <text x="55" y={60 + SVG_TEXT_OFFSET.twoLineCompactSub} textAnchor="middle" fontSize="10" fill="var(--hw-commit)">
             xid {txid}
           </text>
 
@@ -79,12 +79,12 @@ export function ReadYourWritesBeat() {
             stroke={stage === 'synced' ? 'var(--hw-edit)' : 'var(--hw-row-border)'}
             strokeWidth="1.5"
           />
-          <text x="503" y="56" textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="503" y={60 + SVG_TEXT_OFFSET.twoLineCompactTitle} textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             App UI
           </text>
           <text
             x="503"
-            y="74"
+            y={60 + SVG_TEXT_OFFSET.twoLineCompactSub}
             textAnchor="middle"
             fontSize="10"
             fill={stage === 'synced' ? 'var(--hw-edit)' : stage === 'inflight' ? 'var(--hw-commit)' : 'var(--color-fd-muted-foreground)'}
@@ -150,10 +150,10 @@ export function SharedFanoutBeat() {
         <svg className="hw-svg" viewBox="0 0 580 156" role="img" aria-label={`One Postgres query execution fanning out to ${viewers} connected viewers`}>
           {/* Single Postgres query node */}
           <rect x="24" y="42" width="128" height="72" rx="10" fill="var(--hw-watch-soft)" stroke="var(--hw-watch)" strokeWidth="1.5" />
-          <text x="88" y="74" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="88" y={78 + SVG_TEXT_OFFSET.twoLineTitle} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             1 query run
           </text>
-          <text x="88" y="92" textAnchor="middle" fontSize="10" fill="var(--hw-watch-fg)">
+          <text x="88" y={78 + SVG_TEXT_OFFSET.twoLineSub} textAnchor="middle" fontSize="10" fill="var(--hw-watch-fg)">
             1 shared edit
           </text>
 
@@ -161,7 +161,7 @@ export function SharedFanoutBeat() {
           {[-42, -21, 0, 21, 42].map((dy, idx) => (
             <line
               key={idx}
-              x1="154"
+              x1="152"
               y1="78"
               x2="322"
               y2={78 + dy}
@@ -174,18 +174,19 @@ export function SharedFanoutBeat() {
           {/* Animated pulse dots traveling out along beams */}
           {!reduced &&
             [-42, -21, 0, 21, 42].map((dy, idx) => {
-              const px = 154 + pulse * 168;
+              const px = 152 + pulse * 170;
               const py = 78 + pulse * dy;
               return <circle key={idx} cx={px} cy={py} r="3.5" fill="var(--hw-edit)" opacity={1 - pulse * 0.25} />;
             })}
 
-          {/* Constellation of viewer dots on the right */}
+          {/* Constellation of viewer dots centered symmetrically in [334, 556] (24px right margin) */}
           {Array.from({ length: shownDots }, (_, i) => {
             const c = i % cols;
             const r = Math.floor(i / cols);
-            const cellW = Math.min(18, 210 / Math.max(1, cols));
+            const cellW = Math.min(18, 216 / Math.max(1, cols));
             const cellH = Math.min(18, 112 / Math.max(1, rows));
-            const cx = 340 + c * cellW + cellW / 2;
+            const gridW = (cols - 1) * cellW;
+            const cx = 445 - gridW / 2 + c * cellW;
             const cy = 78 - ((rows - 1) * cellH) / 2 + r * cellH;
             const lit = pulse > 0.78;
             return (
@@ -202,7 +203,7 @@ export function SharedFanoutBeat() {
 
         <div className="hw-bar">
           <div className="hw-slider-wrap">
-            <span className="hw-slider-lbl">1</span>
+            <span className="hw-slider-lbl" data-fig="true">1</span>
             <input
               type="range"
               className="hw-range"
@@ -244,7 +245,7 @@ export function RlsLensesBeat() {
               stroke={active === 'ada' ? 'var(--hw-watch)' : 'var(--hw-row-border)'}
               strokeWidth="1.5"
             />
-            <text x="78" y="51" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
+            <text x="78" y={47 + SVG_TEXT_OFFSET.oneLineMixed11} textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
               Ada&apos;s row
             </text>
           </g>
@@ -260,17 +261,17 @@ export function RlsLensesBeat() {
               stroke={active === 'grace' ? 'var(--hw-edit)' : 'var(--hw-row-border)'}
               strokeWidth="1.5"
             />
-            <text x="78" y="113" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
+            <text x="78" y={109 + SVG_TEXT_OFFSET.oneLineMixed11} textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
               Grace&apos;s row
             </text>
           </g>
 
           {/* Middle: 1 shared generic plan */}
           <rect x="218" y="34" width="144" height="88" rx="10" fill="var(--hw-row-bg)" stroke="var(--hw-row-border)" strokeWidth="1.5" />
-          <text x="290" y="72" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="290" y={78 + SVG_TEXT_OFFSET.twoLineTitle} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             1 shared plan
           </text>
-          <text x="290" y="90" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
+          <text x="290" y={78 + SVG_TEXT_OFFSET.twoLineSub} textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
             Postgres RLS
           </text>
 
@@ -321,7 +322,7 @@ export function RlsLensesBeat() {
             stroke={active === 'ada' ? 'var(--hw-watch)' : 'var(--hw-row-border)'}
             strokeWidth="1.5"
           />
-          <text x="502" y="51" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
+          <text x="502" y={47 + SVG_TEXT_OFFSET.oneLineMixed11} textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
             {active === 'ada' ? 'Ada · updated' : 'Ada · quiet'}
           </text>
 
@@ -335,7 +336,7 @@ export function RlsLensesBeat() {
             stroke={active === 'grace' ? 'var(--hw-edit)' : 'var(--hw-row-border)'}
             strokeWidth="1.5"
           />
-          <text x="502" y="113" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
+          <text x="502" y={109 + SVG_TEXT_OFFSET.oneLineMixed11} textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--color-fd-headings)">
             {active === 'grace' ? 'Grace · updated' : 'Grace · quiet'}
           </text>
         </svg>
@@ -402,13 +403,13 @@ export function ClockRefusalBeat() {
           {/* Right: Live $1 */}
           <rect x="302" y="12" width="264" height="104" rx="10" fill="var(--hw-watch-soft)" stroke="var(--hw-watch-ring)" strokeWidth="1.25" />
           <rect x="322" y="32" width="42" height="32" rx="7" fill="var(--color-fd-background)" stroke="var(--hw-watch)" strokeWidth="1.5" />
-          <text x="343" y="52" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--hw-watch-fg)">
+          <text x="343" y={48 + SVG_TEXT_OFFSET.oneLineFig12} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--hw-watch-fg)">
             $1
           </text>
-          <line x1="366" y1="48" x2="482" y2="48" stroke="var(--hw-watch-ring)" strokeWidth="1.75" />
+          <line x1="364" y1="48" x2="486" y2="48" stroke="var(--hw-watch-ring)" strokeWidth="1.75" />
           {!reduced && <circle cx={dotX} cy={48} r="5.5" fill="var(--hw-commit)" />}
           <rect x="486" y="32" width="62" height="32" rx="7" fill="var(--hw-watch)" />
-          <text x="517" y="52" textAnchor="middle" fontSize="11" fontWeight="600" fill="#ffffff" className="hw-svg-sans">
+          <text x="517" y={48 + SVG_TEXT_OFFSET.oneLineMixed11} textAnchor="middle" fontSize="11" fontWeight="600" fill="#ffffff" className="hw-svg-sans">
             Live
           </text>
           <text x="434" y="96" textAnchor="middle" fontSize="10.5" fontWeight="600" fill="var(--hw-watch-fg)">

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useReducedMotion } from './tokens';
+import { SVG_TEXT_OFFSET, useReducedMotion } from './tokens';
 
 interface WalDot {
   id: number;
@@ -53,15 +53,15 @@ export function WalBeltBeat() {
         <svg className="hw-svg" viewBox="0 0 580 120" role="img" aria-label="WAL stream carrying committed transactions through a commit gate into the Kyber worker while rolled-back transactions vanish at the gate">
           {/* Postgres tables */}
           <rect x="18" y="24" width="116" height="72" rx="10" fill="var(--hw-row-bg)" stroke="var(--hw-row-border)" strokeWidth="1.25" />
-          <text x="76" y="56" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="76" y={60 + SVG_TEXT_OFFSET.twoLineTitle} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             Postgres
           </text>
-          <text x="76" y="74" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
+          <text x="76" y={60 + SVG_TEXT_OFFSET.twoLineSub} textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">
             writes WAL
           </text>
 
           {/* WAL track */}
-          <line x1="138" y1="60" x2="454" y2="60" stroke="var(--hw-stage-border)" strokeWidth="2" />
+          <line x1="134" y1="60" x2="454" y2="60" stroke="var(--hw-stage-border)" strokeWidth="2" />
 
           {/* Commit gate */}
           <line x1="322" y1="22" x2="322" y2="98" stroke="var(--hw-watch-ring)" strokeWidth="1.5" strokeDasharray="4 4" />
@@ -71,10 +71,10 @@ export function WalBeltBeat() {
 
           {/* Kyber worker */}
           <rect x="454" y="24" width="108" height="72" rx="10" fill="var(--hw-watch-soft)" stroke="var(--hw-watch)" strokeWidth="1.5" />
-          <text x="508" y="56" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
+          <text x="508" y={60 + SVG_TEXT_OFFSET.twoLineTitle} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--color-fd-headings)" className="hw-svg-sans">
             Kyber worker
           </text>
-          <text x="508" y="74" textAnchor="middle" fontSize="10" fill="var(--hw-watch-fg)">
+          <text x="508" y={60 + SVG_TEXT_OFFSET.twoLineSub} textAnchor="middle" fontSize="10" fill="var(--hw-watch-fg)">
             in-process
           </text>
 

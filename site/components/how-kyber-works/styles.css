@@ -94,10 +94,10 @@
   line-height: 1rem;
 }
 
-.hw-nav-links a {
+.hw-nav-links > a {
   display: inline-flex;
   align-items: center;
-  height: 1.875rem;
+  height: 31px;
   padding-top: 1px;
   color: var(--color-fd-muted-foreground);
   text-decoration: none;
@@ -105,12 +105,12 @@
   transition: color 130ms ease;
 }
 
-.hw-nav-links a:hover,
-.hw-nav-links a[aria-current='page'] {
+.hw-nav-links > a:hover,
+.hw-nav-links > a[aria-current='page'] {
   color: var(--color-fd-headings);
 }
 
-.hw-nav-links a[aria-current='page'] {
+.hw-nav-links > a[aria-current='page'] {
   font-weight: 500;
 }
 
@@ -148,13 +148,16 @@
   align-items: center;
   gap: 0.375rem;
   height: 1.875rem;
-  padding: 1px 0.75rem 0 0.625rem;
+  padding: 0 0.75rem 0 0.625rem;
   border: 1px solid var(--color-fd-border);
   border-radius: 999px;
   font-size: 0.75rem;
   font-weight: 500;
   line-height: 1rem;
-  color: var(--color-fd-headings) !important;
+  color: var(--color-fd-headings);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: border-color 130ms ease;
 }
 
 .hw-gh-link:hover {
@@ -164,6 +167,7 @@
 .hw-gh-link svg {
   width: 0.8125rem;
   height: 0.8125rem;
+  /* ink-align: 13px Octocat sits level beside 12px Geist "GitHub" cap band, dark and light. */
   transform: translateY(-0.5px);
 }
 
@@ -259,7 +263,7 @@
   font-size: clamp(1.5rem, 2.6vw, 1.875rem);
   font-weight: 500;
   font-optical-sizing: auto;
-  line-height: 1.22;
+  line-height: 2.25rem;
   letter-spacing: -0.02em;
   color: var(--color-fd-headings);
   scroll-margin-top: 5rem;
@@ -287,11 +291,15 @@
   color: var(--color-fd-headings);
 }
 
-/* ── Color-stable inline shape nouns (Sam Rose style) ── */
+/* ── Color-stable inline shape nouns (Sam Rose style) ──
+   Optical calibration against 16px Geist x-band (xH = 8.54px, center = baseline - 4.27px):
+   - square/circle/outline: 9px tall -> translateY(+0.25px) centers ink at baseline - 4.25px.
+   - rotated diamond: 7px rotated 45deg -> 9.9px diagonal, translateY(-0.75px) + 1.5px inline margin
+     compensates the 1.45px corner overhang so all 4 tokens share ~5px horizontal ink gap. */
 .hw-tok {
   display: inline-flex;
   align-items: baseline;
-  gap: 0.3rem;
+  gap: 0.3125rem;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -299,15 +307,15 @@
 .hw-tok-mark {
   display: inline-block;
   flex: none;
-  vertical-align: middle;
-  transform: translateY(-1px);
+  box-sizing: border-box;
+  transform: translateY(0.25px);
 }
 
 .hw-tok-row { color: var(--color-fd-headings); }
 .hw-tok-row .hw-tok-mark {
-  width: 0.625rem;
-  height: 0.625rem;
-  border-radius: 2.5px;
+  width: 0.5625rem;
+  height: 0.5625rem;
+  border-radius: 2px;
   background: var(--hw-row-mark);
 }
 
@@ -321,19 +329,20 @@
 
 .hw-tok-watch { color: var(--hw-watch-fg); }
 .hw-tok-watch .hw-tok-mark {
-  width: 0.6875rem;
-  height: 0.625rem;
-  border-radius: 2.5px;
+  width: 0.625rem;
+  height: 0.5625rem;
+  border-radius: 2px;
   border: 1.75px solid var(--hw-watch);
   background: var(--hw-watch-soft);
 }
 
 .hw-tok-edit { color: var(--hw-edit); }
 .hw-tok-edit .hw-tok-mark {
-  width: 0.5625rem;
-  height: 0.5625rem;
-  border-radius: 2px;
-  transform: translateY(-1px) rotate(45deg);
+  width: 0.4375rem;
+  height: 0.4375rem;
+  margin-inline: 0.5px;
+  border-radius: 1.5px;
+  transform: translateY(-0.75px) rotate(45deg);
   background: var(--hw-edit);
 }
 
@@ -380,13 +389,15 @@
   color: var(--color-fd-muted-foreground);
 }
 
-/* ── Minimal tactile controls ── */
+/* ── Minimal tactile controls ──
+   Odd-pixel box heights (33px pill, 29px seg) pair with 13px/12.5px Geist cap height (9.25px / 8.88px,
+   half ~4.5px) so Chrome's integer-snapped text baseline centers within +/-0.25px of the button box. */
 .hw-pill-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 0.4375rem;
-  height: 2rem;
+  height: 33px;
   padding: 1px 0.875rem 0;
   border: 1px solid var(--hw-stage-border);
   border-radius: 999px;
@@ -459,7 +470,7 @@
 .hw-seg button {
   display: inline-flex;
   align-items: center;
-  height: 1.75rem;
+  height: 29px;
   padding: 1px 0.8125rem 0;
   border: 0;
   border-radius: 999px;
@@ -500,6 +511,18 @@
   color: var(--color-fd-muted-foreground);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  /* ink-align: lift 12px Geist Mono lowercase x-band onto the 4px track center. */
+  transform: translateY(-0.75px);
+}
+
+.hw-slider-lbl[data-caps='true'] {
+  /* All-caps/figure label ("LIMIT 3") centers on cap-band rather than x-band. */
+  transform: translateY(0.5px);
+}
+
+.hw-slider-lbl[data-fig='true'] {
+  /* Single figure ("1") sits level with the track with zero vertical nudge. */
+  transform: none;
 }
 
 .hw-range {
@@ -541,10 +564,14 @@
   cursor: grab;
 }
 
-/* ── Shared minimalist SVG styling ── */
+/* ── Shared minimalist SVG styling ──
+   Pin max-width to the 580-unit viewBox so desktop SVGs render at exact 1:1 integer pixel height,
+   keeping strokes crisp and preventing subpixel Y drift on controls beneath them. */
 .hw-svg {
   display: block;
   width: 100%;
+  max-width: 580px;
+  margin-inline: auto;
   height: auto;
   user-select: none;
 }
@@ -587,8 +614,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  height: 2rem;
-  padding: 1px 0.6875rem 0;
+  height: 31px;
+  padding: 0 0.6875rem;
   border: 1px solid var(--hw-row-border);
   border-radius: 0.4375rem;
   background: var(--hw-row-bg);
@@ -638,24 +665,27 @@
   border-radius: 999px;
   background: var(--hw-row-border);
   flex: none;
+  /* ink-align: level 7px status dot with lowercase "done"/"open" x-band inside 31px .hw-row-pill. */
+  transform: translateY(1px);
   transition: background-color 160ms, transform 160ms;
 }
 
 .hw-row-dot[data-on='commit'] {
   background: var(--hw-commit);
-  transform: scale(1.25);
+  transform: translateY(1px) scale(1.25);
 }
 
 .hw-row-dot[data-on='edit'] {
   background: var(--hw-edit);
-  transform: scale(1.25);
+  transform: translateY(1px) scale(1.25);
 }
 
 .hw-row-dot[data-on='watch'] {
   background: var(--hw-watch);
 }
 
-/* Bracket frame around watched rows */
+/* Bracket frame around watched rows; sibling .hw-unbracket matches its horizontal inset
+   (7px padding + 1.5px border = 8.5px) so every row aligns on one vertical rail. */
 .hw-bracket {
   position: relative;
   padding: 0.4375rem;
@@ -668,6 +698,13 @@
   transition: border-color 180ms, background-color 180ms;
 }
 
+.hw-unbracket {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding-inline: calc(0.4375rem + 1.5px);
+}
+
 .hw-bracket[data-coarse='true'] {
   border-color: var(--hw-commit);
   background: color-mix(in oklab, var(--hw-commit) 5%, transparent);
@@ -678,7 +715,7 @@
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  margin: 0.25rem 0;
+  margin: 0.5rem 0;
   font: 500 0.6875rem/1rem var(--font-code);
   color: var(--hw-watch-fg);
 }
@@ -688,15 +725,18 @@
   content: '';
   flex: 1;
   border-top: 1.5px dashed var(--hw-watch);
+  transform: translateY(0.5px);
 }
 
-/* 10x10 O(1) vs O(N) dot matrix (Beat 7) & 20x5 delta bars (Beat 9) */
+/* 10x10 O(1) vs O(N) dot matrix (Beat 7) & 20x5 delta bars (Beat 9).
+   Glows stay tighter than cell gaps so active highlights never bleed across neighbors or rules. */
 .hw-qgrid {
   display: grid;
   grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 5px;
-  max-width: 22rem;
+  gap: 6px;
+  max-width: 22.5rem;
   margin: 0 auto;
+  padding: 4px 0;
 }
 
 .hw-qcell {
@@ -715,14 +755,15 @@
 .hw-qcell[data-state='hit'] {
   background: var(--hw-watch);
   border-color: var(--hw-watch);
-  transform: scale(1.12);
-  box-shadow: 0 0 10px color-mix(in oklab, var(--hw-watch) 65%, transparent);
+  transform: scale(1.06);
+  box-shadow: 0 0 5px color-mix(in oklab, var(--hw-watch) 52%, transparent);
 }
 
 .hw-dgrid {
   display: grid;
   grid-template-columns: repeat(20, minmax(0, 1fr));
-  gap: 3px;
+  gap: 4px;
+  padding: 4px 0;
 }
 
 .hw-dcell {
@@ -739,8 +780,8 @@
 
 .hw-dcell[data-state='probe'] {
   background: var(--hw-watch);
-  transform: scaleY(1.35);
-  box-shadow: 0 0 8px color-mix(in oklab, var(--hw-watch) 70%, transparent);
+  transform: scaleY(1.25);
+  box-shadow: 0 0 4px color-mix(in oklab, var(--hw-watch) 52%, transparent);
 }
 
 /* Moving aggregate bars (Beat 10) */
@@ -896,15 +937,21 @@
   justify-content: space-between;
   gap: 1rem;
   font-size: 0.8125rem;
+  line-height: 1.25rem;
   color: var(--color-fd-muted-foreground);
 }
 
 .hw-footer-links {
   display: flex;
+  align-items: center;
   gap: 1.25rem;
 }
 
 .hw-footer a {
+  display: inline-flex;
+  align-items: center;
+  height: 25px;
+  padding-top: 1px;
   color: var(--color-fd-muted-foreground);
   text-decoration: none;
 }
@@ -953,7 +1000,7 @@
     font-size: 0.75rem;
   }
 
-  .hw-nav-links a[aria-current='page'] {
+  .hw-nav-links > a[aria-current='page'] {
     display: none;
   }
 
