@@ -9,7 +9,7 @@ Design notes, refusal edge cases, and benchmark details live in [design.md](http
 <Accordions>
 <Accordion title="Does Kyber work on hosted Postgres providers (RDS, Neon, Supabase, Cloud SQL)?" id="faq-managed">
 
-Kyber runs on any vanilla Postgres 14 to 19, including Docker (`ghcr.io/reylosql/kyber:18`), VMs, bare metal, and Kubernetes. Managed providers such as RDS, Cloud SQL, Neon, Supabase, and PlanetScale restrict third-party C extensions behind allowlists, so support depends on each host adding `kyber`. Upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945), [PlanetScale](https://ps-extensions.io), or [Pigsty](https://github.com/pgsty/pigsty/issues/821), and see [Cloud platforms](/docs/deploy/platforms) for hosts where you can run the container today.
+Kyber runs on any vanilla Postgres 14 to 19, including Docker (`ghcr.io/reylosql/kyber:18`), VMs, bare metal, and Kubernetes. Managed providers such as RDS, Cloud SQL, Neon, Supabase, and PlanetScale restrict third-party C extensions behind allowlists, so support depends on each host adding `kyber`. Upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) or [PlanetScale](https://ps-extensions.io), and see [Cloud platforms](/docs/deploy/platforms) for hosts where you can run the container today.
 
 </Accordion>
 <Accordion title="Why is there no browser client or auth layer?" id="faq-server-only">

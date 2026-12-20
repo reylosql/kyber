@@ -12,7 +12,7 @@ Pick another approach over Kyber when your constraints match one of these cases:
 
 | Situation | Consider |
 | --- | --- |
-| Your managed Postgres provider restricts C extensions (RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) | A hosted feature or external service. Managed providers gate extensions behind allowlists; Kyber runs on any vanilla Postgres 14–19 you control or via Docker (`ghcr.io/reylosql/kyber:18`). You can upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945), [PlanetScale](https://ps-extensions.io), and [Pigsty](https://github.com/pgsty/pigsty/issues/821). |
+| Your managed Postgres provider restricts C extensions (RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) | A hosted feature or external service. Managed providers gate extensions behind allowlists; Kyber runs on any vanilla Postgres 14–19 you control or via Docker (`ghcr.io/reylosql/kyber:18`). You can upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) and [PlanetScale](https://ps-extensions.io). |
 | A few seconds of staleness is acceptable | Polling on a timer, or refetching after your own writes. |
 | You want data synced into a browser store with offline reads or optimistic writes | A local-first sync engine such as [Electric](/docs/compare/electric) or [Zero](/docs/compare/zero). |
 | You want reactivity, auth, and storage bundled in one platform and are not tied to Postgres | [Convex](/docs/compare/convex). |
