@@ -393,7 +393,7 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
 }
 ```
 
-Upgrading from v0.1.x? Remove `kyber.delta_probation` from the server settings and `probation_passes` and `probation_failures` from monitoring. Only test builds expose them in v0.2.0.
+Upgrading monitoring from v0.2.x? Grant `pg_read_all_stats` to dashboard roles so counters stay populated (see the [v0.3.0 release notes](https://github.com/reylosql/kyber/releases/tag/v0.3.0)). From v0.1.x, also remove `kyber.delta_probation` from server settings and `probation_passes` / `probation_failures` from dashboards.
 
 Key fields to monitor:
 
