@@ -1,7 +1,8 @@
 /*
  * Homepage benchmark beat: one card per measurement, Kyber's lead over one competitor as a large figure at
- * its top right, and ranked bars across the card, Kyber purple and every other system gray. Numbers are from benchmarks/README.md
- * (self-hosted systems each on a dedicated VM, the benchmark client on another).
+ * its top right, and ranked bars across the card, Kyber purple and every other system gray. Numbers are from benchmarks/README.md:
+ * Kyber, Neon Realtime, and Convex Cloud come from the hosted TLS sweep (Kyber on a dedicated c3-standard-4 VM,
+ * same hardware as the self-hosted runs); self-hosted Supabase and Convex come from the dedicated two-VM self-hosted sweep.
  */
 
 type Row = {
@@ -29,13 +30,13 @@ type Band = {
 const BANDS: readonly Band[] = [
   {
     id: 'sustained',
-    kpi: '5.2×',
+    kpi: '5.1×',
     kpiSub: 'more updates per second than Neon Realtime',
     title: 'Sustained live-query updates',
     sub: 'Top-10 leaderboard results delivered under 8 concurrent writers at 1,920 writes per second.',
-    max: 1687.4,
+    max: 1666.7,
     rows: [
-      { name: 'Kyber', value: 1687.4, label: '1,687/s', kyber: true },
+      { name: 'Kyber', value: 1666.7, label: '1,667/s', kyber: true },
       { name: 'Neon Realtime', value: 325.6, label: '326/s' },
       { name: 'Convex Cloud', value: 66.2, label: '66/s' },
       { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 59.8, label: '60/s' },
@@ -44,13 +45,13 @@ const BANDS: readonly Band[] = [
   },
   {
     id: 'latency',
-    kpi: '13.1×',
+    kpi: '12.2×',
     kpiSub: 'faster than self-hosted Convex',
     title: 'Write-to-update latency',
     sub: 'Time from an author rename until all three affected chat rooms update.',
     max: 100,
     rows: [
-      { name: 'Kyber', value: 2.01, label: '2.01 ms', kyber: true },
+      { name: 'Kyber', value: 2.17, label: '2.17 ms', kyber: true },
       { name: 'Neon Realtime', value: 11.36, label: '11.36 ms' },
       { name: 'Convex', detail: 'self-hosted', value: 26.39, label: '26.39 ms' },
       { name: 'Convex Cloud', value: 87.08, label: '87.08 ms' },
@@ -59,16 +60,16 @@ const BANDS: readonly Band[] = [
   },
   {
     id: 'bytes',
-    kpi: '2.6×',
+    kpi: '2.3×',
     kpiSub: 'fewer bytes per update than Supabase',
     title: 'Network traffic per update',
     sub: 'Inbound bytes for one demotion in a 1,000-row leaderboard.',
     max: 10000,
     rows: [
-      { name: 'Kyber', value: 195.9, label: '196 B', kyber: true },
+      { name: 'Kyber', value: 221.5, label: '222 B', kyber: true },
       { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes', value: 510.5, label: '511 B' },
       { name: 'Convex', value: 8128.7, label: '8.1 KB' },
-      { name: 'Neon Realtime', value: 116822.2, label: '116.8 KB', overflow: true },
+      { name: 'Neon Realtime', value: 116820.2, label: '116.8 KB', overflow: true },
     ],
   },
 ];

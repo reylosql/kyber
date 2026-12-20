@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// Zero-dependency offline verifier for benchmarks/README.md.
-// Recomputes every table cell directly from benchmarks/data/*.jsonl.gz and
-// env*.json, checks raw sample invariants (monotonic timestamps, full sample
-// counts, round rotation, and zero spurious updates), and exits nonzero on any
-// discrepancy.
+// Zero-dependency offline verifier for benchmarks/README.md and
+// site/components/home-benchmarks.tsx.
+// Recomputes every table cell and homepage figure directly from
+// benchmarks/data/*.jsonl.gz and env*.json, checks raw sample invariants
+// (monotonic timestamps, full sample counts, round rotation, and zero spurious
+// updates), and exits nonzero on any discrepancy.
 //
 // Usage:
 //   node benchmarks/verify.mjs
@@ -579,5 +580,87 @@ for (const [label, key] of rttRows) {
   eq(row["8-writer sweep median / p95 (ms)"], rmw ? `${fmt(rmw.p50Ms)} / ${fmt(rmw.p95Ms)}` : "—", `RTT 8w ${key}`);
 }
 
+// 10. Homepage benchmark cards (site/components/home-benchmarks.tsx)
+const HOME_BENCH_PATH = join(BENCH_DIR, "..", "site", "components", "home-benchmarks.tsx");
+if (existsSync(HOME_BENCH_PATH)) {
+  const src = readFileSync(HOME_BENCH_PATH, "utf8");
+  const parseBand = (id) => {
+    const start = src.indexOf(`id: '${id}'`);
+    assert.ok(start >= 0, `home-benchmarks.tsx: missing band ${id}`);
+    const next = src.indexOf("\n  {\n    id:", start + 1);
+    const block = src.slice(start, next >= 0 ? next : src.indexOf("\n];", start));
+    const kpi = /kpi:\s*'([^']+)'/.exec(block)?.[1];
+    const max = Number(/max:\s*([0-9.]+)/.exec(block)?.[1]);
+    const rows = new Map();
+    for (const m of block.matchAll(/\{\s*name:\s*'([^']+)'(?:,\s*detail:\s*'([^']+)')?[^}]*?\bvalue:\s*([0-9.]+),\s*label:\s*'([^']+)'/g)) {
+      const key = m[2] ? `${m[1]} (${m[2]})` : m[1];
+      rows.set(key, { value: Number(m[3]), label: m[4] });
+    }
+    return { kpi, max, rows };
+  };
+
+  const mwRate = (groups, mode) => {
+    const g = groups.get(`paced:8:1920:${mode}`);
+    return Number((g.send.length * 1000 / g.duration).toFixed(1));
+  };
+  const rmP50 = (byMode, mode) => Number(percentiles(byMode.get(mode).send).p50.toFixed(2));
+  const wireBytes = (map, mode) => {
+    const g = map.get(`demote:1000:${mode}`);
+    return Number((g.received / g.writes).toFixed(1));
+  };
+
+  const bSus = parseBand("sustained");
+  const susExpected = {
+    Kyber: mwRate(hoMw.groups, "kyber"),
+    "Neon Realtime": mwRate(hoMw.groups, "neon"),
+    "Convex Cloud": mwRate(hoMw.groups, "convex"),
+    "Supabase (self-hosted)": mwRate(shMw.groups, "changes"),
+    "Convex (self-hosted)": mwRate(shMw.groups, "convex"),
+  };
+  eq(String(bSus.rows.size), String(Object.keys(susExpected).length), "home sustained row count");
+  eq(String(bSus.max), String(susExpected.Kyber), "home sustained max");
+  eq(bSus.kpi, `${(susExpected.Kyber / susExpected["Neon Realtime"]).toFixed(1)}×`, "home sustained kpi");
+  for (const [key, val] of Object.entries(susExpected)) {
+    const row = bSus.rows.get(key);
+    assert.ok(row, `home sustained: missing row ${key}`);
+    eq(String(row.value), String(val), `home sustained ${key} value`);
+    eq(row.label, `${fmtInt(val)}/s`, `home sustained ${key} label`);
+  }
+
+  const bLat = parseBand("latency");
+  const latExpected = {
+    Kyber: rmP50(hoRm.byMode, "kyber"),
+    "Neon Realtime": rmP50(hoRm.byMode, "neon"),
+    "Convex (self-hosted)": rmP50(shRm.byMode, "convex"),
+    "Convex Cloud": rmP50(hoRm.byMode, "convex"),
+    "Supabase (self-hosted)": rmP50(shRm.byMode, "changes"),
+  };
+  eq(String(bLat.rows.size), String(Object.keys(latExpected).length), "home latency row count");
+  eq(bLat.kpi, `${(latExpected["Convex (self-hosted)"] / latExpected.Kyber).toFixed(1)}×`, "home latency kpi");
+  for (const [key, val] of Object.entries(latExpected)) {
+    const row = bLat.rows.get(key);
+    assert.ok(row, `home latency: missing row ${key}`);
+    eq(String(row.value), String(val), `home latency ${key} value`);
+    eq(row.label, `${fmt(val)} ms`, `home latency ${key} label`);
+  }
+
+  const bBytes = parseBand("bytes");
+  const bytesExpected = {
+    Kyber: wireBytes(hoWire, "kyber"),
+    "Supabase (self-hosted)": wireBytes(shWire, "changes"),
+    Convex: wireBytes(shWire, "convex"),
+    "Neon Realtime": wireBytes(hoWire, "neon"),
+  };
+  eq(String(bBytes.rows.size), String(Object.keys(bytesExpected).length), "home bytes row count");
+  eq(bBytes.kpi, `${(bytesExpected["Supabase (self-hosted)"] / bytesExpected.Kyber).toFixed(1)}×`, "home bytes kpi");
+  for (const [key, val] of Object.entries(bytesExpected)) {
+    const row = bBytes.rows.get(key);
+    assert.ok(row, `home bytes: missing row ${key}`);
+    eq(String(row.value), String(val), `home bytes ${key} value`);
+    eq(row.label, val >= 1000 ? `${fmtNum(val / 1000, 1)} KB` : `${fmtInt(val)} B`, `home bytes ${key} label`);
+  }
+}
+
 const totalTables = [...tables.values()].reduce((sum, list) => sum + list.length, 0);
-console.log(`PASS: verified ${cellsChecked} table cells across ${totalTables} tables and all raw archive invariants.`);
+const homeSuffix = existsSync(HOME_BENCH_PATH) ? " and 3 homepage cards" : "";
+console.log(`PASS: verified ${cellsChecked} values across ${totalTables} tables${homeSuffix} and all raw archive invariants.`);
