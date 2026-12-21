@@ -37,6 +37,7 @@ import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
 import { fromStandard, type ListResult } from "./statement.ts";
+import { openFor } from "./target.ts";
 import { decoderFor, encode } from "./values.ts";
 
 /** A postgres.js query, as kybersql reads, routes and copies it. */
@@ -345,9 +346,17 @@ function elsewhere(o: Record<string, unknown>): Record<string, unknown> {
   return rest;
 }
 
-/** A postgres.js instance from a URL and options, as postgres.js reads both. */
+/**
+ * A postgres.js instance from a URL and options, as postgres.js reads both, which chooses its server
+ * for `target_session_attrs` as libpq does (target.ts). Where postgres.js's own choice is not
+ * libpq's, the instance is made again with an `open` that is.
+ */
 function instance(url: string | undefined, options: Record<string, unknown>): PgSql {
-  return (url === undefined ? pg(options) : pg(...connectionUrl(url, options))) as unknown as PgSql;
+  const [u, o] = url === undefined ? [url, options] : connectionUrl(url, options);
+  const make = (given: Record<string, unknown>) => (u === undefined ? pg(given) : pg(u, given)) as unknown as PgSql;
+  const sql = make(o);
+  const open = o.open === undefined ? openFor(sql.options.target_session_attrs) : undefined;
+  return open ? make({ ...o, open }) : sql;
 }
 
 /** A Link (client.ts) to a postgres.js instance kybersql makes from a URL and options. */

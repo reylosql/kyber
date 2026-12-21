@@ -731,6 +731,43 @@ describe("a primary and two read replicas", { skip }, () => {
     }
   });
 
+  test("target_session_attrs settles on a server as libpq does: read-write on neither a standby nor a primary read-only by default", async () => {
+    await primary.query("create role fenced login");
+    await primary.query("alter role fenced set default_transaction_read_only = on");
+    await replayed();
+    /** Where a client with `attrs` settles among `ports` as `user`, or the code it refuses them with. */
+    const settles = async (attrs: string, ports: number[], user = "postgres") => {
+      const sql = postgres({ host: ports.map(() => "127.0.0.1"), port: ports, user, database: "postgres", max: 1, connect_timeout: 5, fetch_types: false, target_session_attrs: attrs as "read-write" });
+      try {
+        const [{ port }] = (await sql`select inet_server_port() as port`) as unknown as [{ port: number }];
+        return `${user === "fenced" ? "read-only " : ""}${name(port)}`;
+      } catch (e) {
+        return (e as { code?: string }).code;
+      } finally {
+        await sql.end();
+      }
+    };
+    const kinds = { primary: [primaryPort, "postgres"], "read-only primary": [primaryPort, "fenced"], a: [aPort, "postgres"], "read-only a": [aPort, "fenced"] } as const;
+    for (const [attrs, fits] of Object.entries({
+      "read-write": ["primary"],
+      "read-only": ["read-only primary", "a", "read-only a"],
+      primary: ["primary", "read-only primary"],
+      standby: ["a", "read-only a"],
+      "prefer-standby": ["primary", "read-only primary", "a", "read-only a"],
+    })) {
+      for (const [kind, [port, user]] of Object.entries(kinds)) assert.equal(await settles(attrs, [port], user), fits.includes(kind) ? kind : "CONNECTION_DESTROYED", `${attrs} on ${kind}`);
+    }
+    assert.equal(await settles("read-write", [aPort, bPort, primaryPort]), "primary");
+    assert.equal(await settles("read-only", [primaryPort, bPort]), "b");
+    assert.equal(await settles("read-write", [aPort, bPort]), "CONNECTION_DESTROYED");
+    const fromUrl = postgres(`postgres://postgres@127.0.0.1:${aPort},127.0.0.1:${primaryPort}/postgres?target_session_attrs=read-write`, { max: 1 });
+    try {
+      assert.equal(name(((await fromUrl`select inet_server_port() as port`) as unknown as [{ port: number }])[0].port), "primary", "from a URL");
+    } finally {
+      await fromUrl.end();
+    }
+  });
+
   test("a client without replicas runs everything on its own server, as before", async () => {
     const plain = client(urlOf(primaryPort), { max: 2 });
     for (let i = 0; i < 4; i++) assert.equal(await at(plain, "select inet_server_port() as port"), "primary");
