@@ -275,6 +275,8 @@ for await (const change of live) {
 
 Start your `for await` loop before the next `await` so you don't miss early changes. A separate `.changes()` call opens its own snapshot.
 
+Running live queries lazily opens a second pool of up to `max` connections (inheriting `idle_timeout`) so subscriptions do not wait behind app queries, plus one dedicated listener (`application_name: "kybersql live"`). That puts a single client's ceiling at `2 * max + 1` server connections — size for it under PgBouncer, serverless, or small Postgres limits.
+
 ### Watch options
 
 Use `sql.watch` with a tagged template, SQL string, `sql\`…\`` query, or Standard Query (or call `.watch(options)` on any `sql\`…\`` query). It resolves once the initial result arrives:

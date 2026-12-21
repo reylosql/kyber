@@ -145,3 +145,43 @@ diagnostics.subscribe("kybersql:live", (e) => {
 ```
 
 A live query cannot be started inside `sql.begin()`, nor combined with `.values()`, `.raw()`, batches, cursors, `forEach()`, streams, or `describe()`.
+
+## Coming from `pg`
+
+Five behaviors differ when moving an app from `pg` (node-postgres) to `kybersql`:
+
+```ts
+import { postgres } from "kybersql";
+
+const sql = postgres(process.env.DATABASE_URL!, {
+  max: 5,             // live queries open a second pool of up to max + 1 listener (2 * max + 1 total)
+  idle_timeout: 20,   // seconds; releases idle connections in both pools
+  connect_timeout: 5, // seconds (default 30)
+  queue_timeout: 5,   // seconds waiting for a pool connection (default 0)
+  onnotice: false,    // silence notices instead of logging with console.log
+});
+
+// dynamic SQL string (never interpolate user input into query text)
+const rows = await sql.unsafe("select id, title from todos where owner = $1", ["ada"]);
+
+// create a fresh query on each retry attempt
+async function withRetry<T>(run: () => PromiseLike<T>, tries = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try { return await run(); }
+    catch (err) { if (i >= tries) throw err; }
+  }
+}
+const latest = await withRetry(() => sql`select id from todos limit 1`);
+
+// per-statement or per-transaction settings over the shared pool
+const scoped = sql.as({ settings: { "app.tenant_id": "42" } });
+const scopedTodos = await scoped`select id, title from todos`;
+```
+
+Where `kybersql` differs from `pg`:
+
+- **Timeouts are split and in seconds:** Unlike `pg`'s `connectionTimeoutMillis`, which covers both connecting and pool waits, `connect_timeout` (default `30`, `code: "CONNECT_TIMEOUT"`) bounds connecting only. Pool waits use `queue_timeout` (default `0`, no limit) across queries, `sql.begin()`, and `sql.reserve()`, rejecting with `code: "QUEUE_TIMEOUT"` before sending.
+- **Notices log by default:** Leaving `onnotice` unset logs every Postgres notice (such as `DROP TABLE IF EXISTS`) with `console.log`, whereas `pg` stays silent without a listener. Pass `onnotice: false` (or a handler `onnotice: () => {}`) to silence notices.
+- **Dynamic strings and single-use queries:** Map `pool.query(text, params)` to `sql.unsafe(text, params)` and never interpolate user input into `text`. Each `PendingQuery` executes once when awaited — re-awaiting the same object returns its settled promise — so retry helpers should accept a factory `() => sql...` and call it on each attempt.
+- **Per-transaction session settings:** Instead of checking out a connection to run `SET` or `SET LOCAL` and manually resetting it, `sql.as({ settings: { ... } })` applies `set_config(..., true)` per statement or `sql.begin()` transaction over the shared pool and verifies session reset before reuse (see [Identities & RLS](/docs/identities)).
+- **Live-query pool sizing:** Running live queries lazily opens a second pool of up to `max` connections (for subscribing, unsubscribing, and reading deliveries so live queries do not wait behind app queries) plus one dedicated listener (`application_name: "kybersql live"`). Size `max` for up to `2 * max + 1` server connections (21 at `max: 10`) when limits are tight (PgBouncer, serverless, or small instances); the live pool inherits `idle_timeout` and releases idle connections too.
