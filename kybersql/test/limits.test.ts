@@ -350,12 +350,12 @@ describe("a rerun's limits", { skip: server }, () => {
   });
 
   test("after a catalog change that reaches every query, sync() waits for its own query's rerun, not for one its share put off", { timeout: 60_000 }, async () => {
-    await limits({ "kyber.rerun_max_share": "10", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
+    // At 4%, a run of 0.4 s is put off for 9.6 s: well past the 4 s or so the cheap query below can wait for the worker.
+    await limits({ "kyber.rerun_max_share": "4", "kyber.rerun_delay_warn_after": "0", "kyber.rerun_warn_after": "0" });
     await sql.query("create or replace function label() returns int language sql stable as $$ select 1 $$");
     await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 1; end $$");
-    // No autovacuum: each of its updates to the table's statistics sends a message about the table the query below reads, which sends that query's run of a second back to run again, and the cheap query's sync() waited for that one too.
-    await sql.query("create table if not exists noise (id int primary key, v int) with (autovacuum_enabled = off)");
-    await sql.query("insert into noise values (1, 0) on conflict do nothing");
+    await sql.query("create table if not exists noise (id int primary key, v int)");
+    await sql.query("insert into noise values (1, 0), (2, 0) on conflict do nothing");
     const one = new Postgres(db, { max: 4, onnotice: () => {} });
     // Commits nothing reads, all the while: the worker decodes past the position a client asks for before it takes in the catalog's messages.
     let noisy = true;
@@ -368,18 +368,18 @@ describe("a rerun's limits", { skip: server }, () => {
       await slow.sync({ timeout: 10_000 });
       // Put off now with no commit of its own pending: the sweep alone makes it dirty, after the position the clients ask for.
       const cheap = await one.watch<{ t: number }>("select tag() as t, v from b where id = 4");
-      // A rerun of a second that the worker is in when the catalog changes: it takes in the messages after it has decoded past the position the clients ask for.
-      const holding = sql.watch<{ b: number }>("select busy(1.0) as b from noise where id = 1 offset 0");
+      // A run of a second that the worker is in when the catalog changes: it takes in the messages after it has decoded past the position the clients ask for. The change sends that run back to run again, ahead of the cheap query: 1.7 s in all. busy() is PL/pgSQL, whose tables the worker cannot know, so an autovacuum of any table here sends it back once more, 2.7 s, and up to OUTRUN_MAX times (worker.c). How long the cheap query waits says nothing, then, only what it waited for.
+      const holding = sql.watch<{ b: number }>("select busy(1.0) as b from noise where id = 2 offset 0");
       await sleep(300);
       // A function's body: no read set says which query calls it, so every query runs again.
       await sql.query("create or replace function tag() returns int language plpgsql stable as $$ begin return 2; end $$");
       await sql.query("create or replace function label() returns int language sql stable as $$ select 2 $$");
-      const slowSynced = later(slow.sync({ timeout: 10_000 }));
+      const slowSynced = later(slow.sync({ timeout: 20_000 }));
       const started = Date.now();
-      await cheap.sync({ timeout: 10_000 });
-      const waited = Date.now() - started;
+      await cheap.sync({ timeout: 20_000 });
       assert.equal(cheap.data[0]?.t, 2, "the cheap query ran again on the new function");
-      assert.ok(waited < 2500, `the cheap query's sync() waited ${waited} ms, behind a query put off for 3.6 s and the second of the one running`);
+      // One client holds both and applies their results in the order the worker sent them, so a sync() that had waited for the query put off would find its new result applied already.
+      assert.equal(slow.data[0]?.l, 1, `the cheap query's sync() returned only once the query put off had run again, after ${Date.now() - started} ms`);
       await slowSynced;
       assert.equal(slow.data[0]?.l, 2, "the query put off shows the new function once its own sync() returns");
       await (await holding).close();
