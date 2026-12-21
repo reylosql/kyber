@@ -1,6 +1,6 @@
 ---
 title: Compare
-description: How Kyber compares with polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Electric, Drizzle Pulse, Zero, Convex, Hasura, and streaming IVM engines.
+description: How Kyber compares with polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Electric, Drizzle Pulse, Zero, Streamgres, Convex, Hasura, and streaming IVM engines.
 ---
 
 
@@ -88,6 +88,14 @@ Where each tool runs, what it delivers, and how access control works:
     meta="Push · Client store · ZQL · Backend endpoints · Offline-first"
   >
     Replicates synced Postgres tables into a SQLite cache for sub-frame browser reads and optimistic mutators.
+  </CompareEntry>
+  <CompareEntry
+    name="Streamgres"
+    href="https://github.com/juspay/streamgres"
+    where="Rust sync service"
+    meta="WAL push · Full-row views · Zero protocol · Backend endpoints · Browser WS"
+  >
+    Maintains in-memory joined views from Postgres logical replication for unmodified `@rocicorp/zero` browser clients over WebSocket.
   </CompareEntry>
   <CompareEntry
     name="Convex"

@@ -33,6 +33,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | [Electric](https://electric.ax/docs/guides/shapes) | Rows of a shape | One table with a `WHERE` clause | A service beside any Postgres with logical replication | Yes | [A proxy you run](https://electric.ax/docs/guides/auth) |
 | [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) | Rows of one table that match a filter | Column filters | A library in your Node server, on any Postgres with logical replication | Yours | Yours |
 | [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Query results, in a client-side store | ZQL | A service with a replica, beside Postgres | Yes | Your backend's query and mutation endpoints |
+| [Streamgres](https://github.com/juspay/streamgres) | Full-row views, in memory | Zero client queries (single-table SQL parser) | A Rust service beside Postgres, via logical replication | Yes (`@rocicorp/zero`) | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
 | Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | No | Postgres roles and row-level security |
@@ -66,6 +67,10 @@ On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgr
 ### Zero
 
 [Zero](https://zero.rocicorp.dev/docs/when-to-use) is a sync engine. Its `zero-cache` service keeps a SQLite replica of Postgres and syncs each client's queries into a local store with optimistic writes. Queries are written in ZQL rather than SQL, making it a strong fit for interactive TypeScript clients.
+
+### Streamgres
+
+[Streamgres](https://github.com/juspay/streamgres) is an Apache-2.0 Rust sync engine from Juspay that runs beside Postgres over logical replication and serves unmodified `@rocicorp/zero` browser clients over WebSocket. After setup on the primary (a mutation schema, publication, and DDL triggers), it can follow a primary or replica to maintain full-row views in memory — covering indexed filters, `ORDER BY`/`LIMIT` windows, multi-table joins, and `EXISTS` via the Zero protocol (its SQL parser handles single-table queries only). Queries and mutations route through your application server instead of Postgres row-level security; it omits column projections and arbitrary SQL (aggregates, window functions, CTEs, views, JSON or pattern operators), and clients start a fresh sync after a server restart.
 
 ### Convex
 
