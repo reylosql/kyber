@@ -327,7 +327,40 @@
   white-space: nowrap;
 }
 
-/* Code blocks: wrap cleanly with hanging indents instead of horizontal scrollbars */
+/* Code blocks: 0px recessed drafting plates with steady neutral corner brackets, wrapping cleanly. */
+.wp-prose figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
+  position: relative;
+  border-radius: 0;
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+  box-shadow: none;
+  overflow: visible;
+}
+
+.wp-prose figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) > div:first-child:not([role='region']) {
+  background: var(--dk-plate-bar);
+  border-radius: 0;
+}
+
+.wp-prose figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+}
+
 .wp-prose figure.shiki,
 .wp-prose pre {
   font-size: 0.8125rem;
@@ -414,7 +447,7 @@
 .wp-prose .dk-details {
   margin: 1.15rem 0 1.4rem;
   border: 1px solid color-mix(in oklab, var(--color-fd-border) 68%, transparent);
-  border-radius: 8px;
+  border-radius: 0;
   background: color-mix(in oklab, var(--color-fd-muted) 42%, transparent);
   transition: border-color 120ms ease, background-color 120ms ease;
 }

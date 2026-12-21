@@ -2,12 +2,32 @@
    Uses docs-kit tokens so every figure adapts natively to light and dark themes. */
 
 .kh-fig {
+  position: relative;
   margin: 1.5rem 0;
   border: 1px solid var(--color-fd-border);
-  border-radius: 10px;
-  background: var(--color-fd-card);
-  overflow: hidden;
+  border-radius: 0;
+  background: var(--dk-plate);
+  overflow: visible;
   font-family: var(--font-text);
+}
+
+.kh-fig::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
 .kh-fig-head {
@@ -18,7 +38,7 @@
   flex-wrap: wrap;
   padding: 0.65rem 1rem;
   border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
+  background: var(--dk-plate-bar);
 }
 
 .kh-fig-title {
@@ -34,14 +54,34 @@
   color: var(--color-fd-muted-foreground);
 }
 
-/* ── Minimalist Hero-KPI + real multi-point Tufte curve cards ─────────────── */
+/* ── Minimalist Hero-KPI + real multi-point Tufte curve plates (0px with steady neutral corner brackets) ── */
 .kh-card {
+  position: relative;
   margin: 1.75rem 0;
   padding: 1.25rem 1.25rem 1.35rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 12px;
-  background: var(--color-fd-card);
+  border-radius: 0;
+  background: var(--dk-plate);
   font-family: var(--font-text);
+}
+
+.kh-card::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
 .kh-card-title {
@@ -56,8 +96,8 @@
 .kh-sql {
   margin: 0 0 1.25rem;
   padding: 0.55rem 0.8rem;
-  border-radius: 7px;
-  background: var(--color-fd-muted);
+  border-radius: 0;
+  background: var(--dk-plate-bar);
   border: 1px solid color-mix(in oklab, var(--color-fd-border) 65%, transparent);
   font-family: var(--font-code);
   font-size: 0.74rem;
@@ -149,7 +189,7 @@
 .kh-plot:focus-visible {
   outline: 1.5px solid color-mix(in oklab, var(--color-fd-primary) 55%, transparent);
   outline-offset: 4px;
-  border-radius: 6px;
+  border-radius: 0;
 }
 
 .kh-crosshair {
@@ -177,7 +217,7 @@
   pointer-events: none;
   min-width: 11.25rem;
   padding: 0.5rem 0.65rem;
-  border-radius: 8px;
+  border-radius: 0;
   border: 1px solid var(--color-fd-border);
   background: color-mix(in oklab, var(--color-fd-background) 94%, transparent);
   backdrop-filter: blur(8px);
@@ -365,13 +405,26 @@
 .kh-svg-box {
   fill: var(--color-fd-background);
   stroke: var(--color-fd-border);
-  stroke-width: 1.25;
+  stroke-width: 1;
 }
 
 .kh-svg-box-accent {
   fill: color-mix(in srgb, var(--dk-accent) 9%, var(--color-fd-background));
   stroke: color-mix(in srgb, var(--color-fd-primary) 62%, var(--color-fd-border));
-  stroke-width: 1.4;
+  stroke-width: 1;
+}
+
+.kh-svg-tick {
+  fill: none;
+  stroke: var(--dk-tick);
+  stroke-width: 1.5;
+  opacity: 0.72;
+}
+
+.kh-svg-tick-accent {
+  fill: none;
+  stroke: var(--color-fd-primary);
+  stroke-width: 1.5;
 }
 
 .kh-svg-title {
@@ -513,7 +566,7 @@
   height: 1.625rem;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 0;
   background: transparent;
   cursor: default;
   transition: background-color 110ms ease;
@@ -574,7 +627,7 @@ button.kh-rw-mark[data-open] {
   max-width: 220px;
   padding: 0.42rem 0.58rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 7px;
+  border-radius: 0;
   background: color-mix(in srgb, var(--color-fd-card) 96%, var(--color-fd-background));
   box-shadow: 0 8px 22px -12px rgb(0 0 0 / 0.55);
   font: 450 0.72rem/1.42 var(--font-text);

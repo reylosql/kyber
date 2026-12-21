@@ -385,12 +385,36 @@
   }
 }
 
-.dark .kb-blog-article figure.shiki {
-  background: #0f0f12;
-  border-color: hsl(0 0% 16%);
-  box-shadow: 0 10px 28px -20px rgb(0 0 0 / 0.65);
+/* 0px recessed drafting plates with steady neutral corner brackets matching /docs. */
+.kb-blog-article figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
+  position: relative;
+  border-radius: 0;
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+  box-shadow: none;
+  overflow: visible;
 }
 
-.dark .kb-blog-article figure.shiki > div:first-child:not([role='region']) {
-  background: #151519;
+.kb-blog-article figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) > div:first-child:not([role='region']) {
+  background: var(--dk-plate-bar);
+  border-radius: 0;
+}
+
+.kb-blog-article figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }

@@ -298,25 +298,25 @@
   max-width: 100%;
 }
 
-/* Quiet upper-left inline labels with Soft Neutral Pill active fill (zero outer box). */
+/* Quiet upper-left inline labels with sharp 0px drafting tabs (light purple wash + primary text). */
 .kh-install-labels {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 3px;
-  padding-left: 2px;
+  gap: 2px;
+  padding-left: 0;
 }
 
 .kh-install-labels button {
-  padding: 4px 9px 3px;
-  border: 0;
-  border-radius: 6px;
+  padding: 3px 9px 4px;
+  border: 1px solid transparent;
+  border-radius: 0;
   background: transparent;
   font: 500 0.75rem/1rem var(--font-code);
   color: var(--color-fd-muted-foreground);
   white-space: nowrap;
   cursor: pointer;
-  transition: color 120ms, background-color 120ms;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
 }
 
 .kh-install-labels button:hover:not(.on) {
@@ -325,18 +325,20 @@
 }
 
 .kh-install-labels button.on {
-  background: hsl(0 0% 91.5%);
-  color: var(--color-fd-headings);
+  border-color: transparent;
+  background: var(--dk-switch-on);
+  color: var(--color-fd-primary);
 }
 
 .dark .kh-install-labels button:hover:not(.on) {
-  background: hsl(0 0% 12%);
+  background: hsl(0 0% 11%);
   color: var(--color-fd-foreground);
 }
 
 .dark .kh-install-labels button.on {
-  background: hsl(0 0% 15.5%);
-  color: var(--color-fd-headings);
+  border-color: transparent;
+  background: var(--dk-switch-on);
+  color: var(--color-fd-primary);
 }
 
 .kh-install-labels button:focus-visible {
@@ -398,7 +400,7 @@
   padding: 0 0.5rem 0 1.25rem;
   font-size: 0.9375rem;
   line-height: 1.25rem;
-  border-radius: 0.75rem;
+  border-radius: 0;
 }
 
 .kh-hero-actions .ml-copybtn {
@@ -412,7 +414,7 @@
   padding: 0 1.375rem;
   font-size: 0.9375rem;
   line-height: 1.25rem;
-  border-radius: 0.75rem;
+  border-radius: 0;
 }
 
 .kh-hero-actions .ml-docs-primary {
@@ -488,18 +490,18 @@
   gap: 2px;
   padding: 3px;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.5625rem;
-  background: var(--color-fd-secondary);
+  border-radius: 0;
+  background: var(--dk-plate-bar);
 }
 
 .dark .kh-seg-switch {
-  background: hsl(0 0% 8%);
+  background: var(--dk-plate-bar);
 }
 
 .kh-seg-switch button {
-  padding: 6px 14px 5px;
+  padding: 5px 14px 6px;
   border: 0;
-  border-radius: 0.375rem;
+  border-radius: 0;
   background: transparent;
   font: 500 0.8125rem/1rem var(--font-code);
   color: var(--color-fd-muted-foreground);
@@ -517,14 +519,14 @@
 }
 
 .kh-seg-switch button[data-state='active'] {
-  background: var(--color-fd-background);
+  background: var(--dk-switch-on);
   color: var(--color-fd-primary);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+  box-shadow: none;
 }
 
 .dark .kh-seg-switch button[data-state='active'] {
-  background: hsl(0 0% 15.5%);
-  color: #cfa0ff;
+  background: var(--dk-switch-on);
+  color: var(--color-fd-primary);
   box-shadow: none;
 }
 
@@ -595,20 +597,40 @@
   opacity: 0.85;
 }
 
-/* ── Beat 04: Reylo-style unified SELECT + live diff event card ── */
+/* ── Beat 04: Reylo-style unified SELECT + live diff event plate (0px with steady neutral corner brackets) ── */
 .kh-sql-card {
+  position: relative;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.75rem;
-  background: var(--color-fd-secondary);
-  overflow: hidden;
+  border-radius: 0;
+  background: var(--dk-plate);
+  overflow: visible;
   text-align: left;
-  box-shadow: var(--ml-win-shadow);
+  box-shadow: none;
+}
+
+.kh-sql-card::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
 .kh-sql-tabs {
   padding: 0.5625rem 0.75rem 0.5rem;
   border-bottom: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
+  background: var(--dk-plate-bar);
   text-align: center;
   text-wrap: balance;
   line-height: 1.875rem;
@@ -618,14 +640,14 @@
   display: inline-block;
   margin: 0 0.0625rem;
   padding: 0.375rem 0.625rem;
-  border: 0;
-  border-radius: 0.4375rem;
+  border: 1px solid transparent;
+  border-radius: 0;
   background: transparent;
   font: 500 0.8125rem/1 var(--font-text);
   white-space: nowrap;
   color: var(--color-fd-muted-foreground);
   cursor: pointer;
-  transition: color 120ms, background-color 120ms;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
 }
 
 .kh-sql-tabs button:hover {
@@ -633,8 +655,9 @@
 }
 
 .kh-sql-tabs button.on {
-  background: color-mix(in oklab, var(--color-fd-foreground) 9%, transparent);
-  color: var(--color-fd-headings);
+  border-color: transparent;
+  background: var(--dk-switch-on);
+  color: var(--color-fd-primary);
 }
 
 .kh-sql-tabs button:focus-visible {
@@ -660,7 +683,7 @@
 
 .kh-sql-tray {
   border-top: 1px solid var(--color-fd-border);
-  background: var(--color-fd-muted);
+  background: var(--dk-plate-bar);
 }
 
 .kh-sql-tray .kh-sql-row:not(:last-child) .kh-code {
@@ -702,10 +725,10 @@
   max-width: 100%;
   padding: 1.75rem 1.75rem 1.625rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.875rem;
-  background: var(--color-fd-card);
+  border-radius: 0;
+  background: var(--dk-plate);
   color: inherit;
-  transition: border-color 160ms, background-color 160ms, box-shadow 160ms;
+  transition: border-color 160ms, background-color 160ms;
 }
 
 .kh-ov-card:hover {
@@ -804,7 +827,7 @@
   margin: 1.375rem 0 0;
   padding: 0.875rem 1rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.625rem;
+  border-radius: 0;
   background: var(--color-fd-background);
   font: 400 0.75rem/1.375rem var(--font-code);
   color: #24292e;
@@ -946,7 +969,7 @@
   padding: 0 0.5rem 0 1.25rem;
   font-size: 0.9375rem;
   line-height: 1.25rem;
-  border-radius: 0.75rem;
+  border-radius: 0;
 }
 
 .kh-bp-end .ml-docs {
@@ -954,7 +977,7 @@
   padding: 0 1.375rem;
   font-size: 0.9375rem;
   line-height: 1.25rem;
-  border-radius: 0.75rem;
+  border-radius: 0;
 }
 
 .kh-bp-end .ml-docs-primary {
@@ -1212,11 +1235,31 @@
 }
 
 .kh-bench-band {
+  position: relative;
   width: 100%;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.75rem;
-  overflow: hidden;
-  background: var(--color-fd-background);
+  border-radius: 0;
+  overflow: visible;
+  background: var(--dk-plate);
+}
+
+.kh-bench-band::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
 .kh-bench-band + .kh-bench-band {
@@ -1342,7 +1385,7 @@
   translate: 0 -50%;
   padding: 0.375rem 0.625rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: var(--color-fd-popover);
   box-shadow: 0 6px 20px rgb(0 0 0 / 0.12);
   font: 500 0.75rem/1rem var(--font-code);
@@ -1376,7 +1419,7 @@
   flex: none;
   display: block;
   height: 28px;
-  border-radius: 4px;
+  border-radius: 0;
   fill: hsl(0 0% 76%);
   /* ink-align: the bar sat 0.63px low against its Geist Mono label. */
   translate: 0 -0.625px;

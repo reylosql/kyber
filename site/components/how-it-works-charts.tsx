@@ -217,6 +217,32 @@ function TufteBenchCard({
   );
 }
 
+/** Sharp 0px SVG drafting plate with 6px L-corner brackets matching Darjeeling's drafting frame. */
+function BracketBox({
+  x,
+  y,
+  w,
+  h,
+  accent = false,
+}: {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  accent?: boolean;
+}) {
+  const t = 6;
+  const x2 = x + w;
+  const y2 = y + h;
+  const d = `M${x} ${y + t}V${y}H${x + t}M${x2 - t} ${y}H${x2}V${y + t}M${x} ${y2 - t}V${y2}H${x + t}M${x2 - t} ${y2}H${x2}V${y2 - t}`;
+  return (
+    <g>
+      <rect x={x} y={y} width={w} height={h} rx={0} className={accent ? 'kh-svg-box-accent' : 'kh-svg-box'} />
+      <path d={d} className={accent ? 'kh-svg-tick-accent' : 'kh-svg-tick'} />
+    </g>
+  );
+}
+
 export function ArchitectureDiagram() {
   return (
     <figure className="kh-fig not-prose">
@@ -241,13 +267,13 @@ export function ArchitectureDiagram() {
           </defs>
 
           {/* Outer boundary: Postgres server */}
-          <rect x="208" y="8" width="444" height="280" rx="11" className="kh-svg-server" />
+          <rect x="208" y="8" width="444" height="280" rx="0" className="kh-svg-server" />
           <text x="224" y="28" className="kh-svg-server-label">
             Postgres server
           </text>
 
           {/* Inner boundary: kyber extension nested inside Postgres */}
-          <rect x="220" y="38" width="420" height="170" rx="9" className="kh-svg-ext" />
+          <rect x="220" y="38" width="420" height="170" rx="0" className="kh-svg-ext" />
           <svg
             x="234"
             y="45.5"
@@ -264,7 +290,7 @@ export function ArchitectureDiagram() {
           </svg>
 
           {/* App Server (outside Postgres) */}
-          <rect x="6" y="96" width="120" height="74" rx="8" className="kh-svg-box" />
+          <BracketBox x={6} y={96} w={120} h={74} />
           <text x="66" y="125" textAnchor="middle" className="kh-svg-title">
             App server
           </text>
@@ -276,7 +302,7 @@ export function ArchitectureDiagram() {
           </text>
 
           {/* Client PG backend + Shared Memory Queue (inside kyber extension) */}
-          <rect x="232" y="96" width="128" height="74" rx="8" className="kh-svg-box" />
+          <BracketBox x={232} y={96} w={128} h={74} />
           <text x="296" y="125" textAnchor="middle" className="kh-svg-title">
             PG backend + DSM
           </text>
@@ -288,13 +314,13 @@ export function ArchitectureDiagram() {
           </text>
 
           {/* Background Worker (inside kyber extension) */}
-          <rect x="396" y="66" width="232" height="130" rx="8" className="kh-svg-box-accent" />
+          <BracketBox x={396} y={66} w={232} h={130} accent />
           <text x="512" y="86" textAnchor="middle" className="kh-svg-title">
             Per-DB background worker
           </text>
 
           {/* Inner modules */}
-          <rect x="410" y="96" width="96" height="42" rx="6" className="kh-svg-box" />
+          <rect x="410" y="96" width="96" height="42" rx="0" className="kh-svg-box" />
           <text x="458" y="114" textAnchor="middle" className="kh-svg-title">
             Observer
           </text>
@@ -302,7 +328,7 @@ export function ArchitectureDiagram() {
             index ranges
           </text>
 
-          <rect x="516" y="96" width="98" height="42" rx="6" className="kh-svg-box" />
+          <rect x="516" y="96" width="98" height="42" rx="0" className="kh-svg-box" />
           <text x="565" y="114" textAnchor="middle" className="kh-svg-title">
             Rerun &amp; delta
           </text>
@@ -310,7 +336,7 @@ export function ArchitectureDiagram() {
             probes &amp; diffs
           </text>
 
-          <rect x="410" y="146" width="204" height="40" rx="6" className="kh-svg-box" />
+          <rect x="410" y="146" width="204" height="40" rx="0" className="kh-svg-box" />
           <text x="512" y="164" textAnchor="middle" className="kh-svg-title">
             WAL matcher
           </text>
@@ -319,7 +345,7 @@ export function ArchitectureDiagram() {
           </text>
 
           {/* Postgres WAL (inside Postgres server, outside kyber extension) */}
-          <rect x="396" y="236" width="232" height="40" rx="8" className="kh-svg-box" />
+          <BracketBox x={396} y={236} w={232} h={40} />
           <text x="512" y="255" textAnchor="middle" className="kh-svg-title">
             Postgres WAL
           </text>
@@ -361,12 +387,12 @@ export function ArchitectureDiagram() {
             </marker>
           </defs>
 
-          <rect x="4" y="108" width="292" height="408" rx="11" className="kh-svg-server" />
+          <rect x="4" y="108" width="292" height="408" rx="0" className="kh-svg-server" />
           <text x="16" y="127" className="kh-svg-server-label">
             Postgres server
           </text>
 
-          <rect x="12" y="136" width="276" height="288" rx="9" className="kh-svg-ext" />
+          <rect x="12" y="136" width="276" height="288" rx="0" className="kh-svg-ext" />
           <svg
             x="24"
             y="144"
@@ -382,7 +408,7 @@ export function ArchitectureDiagram() {
             <path transform={wordmark.wordTransform} d={wordmark.word} />
           </svg>
 
-          <rect x="60" y="6" width="180" height="72" rx="8" className="kh-svg-box" />
+          <BracketBox x={60} y={6} w={180} h={72} />
           <text x="150" y="33" textAnchor="middle" className="kh-svg-title">
             App server
           </text>
@@ -393,7 +419,7 @@ export function ArchitectureDiagram() {
             ordinary PG conn
           </text>
 
-          <rect x="60" y="166" width="180" height="74" rx="8" className="kh-svg-box" />
+          <BracketBox x={60} y={166} w={180} h={74} />
           <text x="150" y="195" textAnchor="middle" className="kh-svg-title">
             PG backend + DSM
           </text>
@@ -404,12 +430,12 @@ export function ArchitectureDiagram() {
             zero WAL written
           </text>
 
-          <rect x="22" y="276" width="256" height="136" rx="8" className="kh-svg-box-accent" />
+          <BracketBox x={22} y={276} w={256} h={136} accent />
           <text x="150" y="296" textAnchor="middle" className="kh-svg-title">
             Per-DB background worker
           </text>
 
-          <rect x="32" y="306" width="114" height="44" rx="6" className="kh-svg-box" />
+          <rect x="32" y="306" width="114" height="44" rx="0" className="kh-svg-box" />
           <text x="89" y="324" textAnchor="middle" className="kh-svg-title">
             Observer
           </text>
@@ -417,7 +443,7 @@ export function ArchitectureDiagram() {
             index ranges
           </text>
 
-          <rect x="154" y="306" width="114" height="44" rx="6" className="kh-svg-box" />
+          <rect x="154" y="306" width="114" height="44" rx="0" className="kh-svg-box" />
           <text x="211" y="324" textAnchor="middle" className="kh-svg-title">
             Rerun &amp; delta
           </text>
@@ -425,7 +451,7 @@ export function ArchitectureDiagram() {
             probes &amp; diffs
           </text>
 
-          <rect x="32" y="358" width="236" height="42" rx="6" className="kh-svg-box" />
+          <rect x="32" y="358" width="236" height="42" rx="0" className="kh-svg-box" />
           <text x="150" y="376" textAnchor="middle" className="kh-svg-title">
             WAL matcher
           </text>
@@ -433,7 +459,7 @@ export function ArchitectureDiagram() {
             hash + range tree + keys
           </text>
 
-          <rect x="22" y="462" width="256" height="42" rx="8" className="kh-svg-box" />
+          <BracketBox x={22} y={462} w={256} h={42} />
           <text x="150" y="481" textAnchor="middle" className="kh-svg-title">
             Postgres WAL
           </text>
@@ -526,7 +552,7 @@ export function DeltaPathDiagram() {
             </marker>
           </defs>
 
-          <rect x="6" y="14" width="136" height="66" rx="8" className="kh-svg-box" />
+          <BracketBox x={6} y={14} w={136} h={66} />
           <text x="74" y="42" textAnchor="middle" className="kh-svg-title">
             1. Commit
           </text>
@@ -534,7 +560,7 @@ export function DeltaPathDiagram() {
             todos.id = 42
           </text>
 
-          <rect x="166" y="14" width="146" height="66" rx="8" className="kh-svg-box-accent" />
+          <BracketBox x={166} y={14} w={146} h={66} accent />
           <text x="239" y="42" textAnchor="middle" className="kh-svg-title">
             2. Keyed probe
           </text>
@@ -542,7 +568,7 @@ export function DeltaPathDiagram() {
             + WHERE id = 42
           </text>
 
-          <rect x="336" y="14" width="154" height="66" rx="8" className="kh-svg-box-accent" />
+          <BracketBox x={336} y={14} w={154} h={66} accent />
           <text x="413" y="42" textAnchor="middle" className="kh-svg-title">
             3. Postgres executor
           </text>
@@ -550,7 +576,7 @@ export function DeltaPathDiagram() {
             RLS, joins, TOAST
           </text>
 
-          <rect x="514" y="14" width="140" height="66" rx="8" className="kh-svg-box" />
+          <BracketBox x={514} y={14} w={140} h={66} />
           <text x="584" y="42" textAnchor="middle" className="kh-svg-title">
             4. Merge &amp; emit
           </text>
@@ -575,7 +601,7 @@ export function DeltaPathDiagram() {
             </marker>
           </defs>
 
-          <rect x="50" y="6" width="200" height="54" rx="8" className="kh-svg-box" />
+          <BracketBox x={50} y={6} w={200} h={54} />
           <text x="150" y="29" textAnchor="middle" className="kh-svg-title">
             1. Commit
           </text>
@@ -583,7 +609,7 @@ export function DeltaPathDiagram() {
             todos.id = 42
           </text>
 
-          <rect x="50" y="84" width="200" height="54" rx="8" className="kh-svg-box-accent" />
+          <BracketBox x={50} y={84} w={200} h={54} accent />
           <text x="150" y="107" textAnchor="middle" className="kh-svg-title">
             2. Keyed probe
           </text>
@@ -591,7 +617,7 @@ export function DeltaPathDiagram() {
             + WHERE id = 42
           </text>
 
-          <rect x="50" y="162" width="200" height="54" rx="8" className="kh-svg-box-accent" />
+          <BracketBox x={50} y={162} w={200} h={54} accent />
           <text x="150" y="185" textAnchor="middle" className="kh-svg-title">
             3. Postgres executor
           </text>
@@ -599,7 +625,7 @@ export function DeltaPathDiagram() {
             RLS, joins, TOAST
           </text>
 
-          <rect x="50" y="240" width="200" height="54" rx="8" className="kh-svg-box" />
+          <BracketBox x={50} y={240} w={200} h={54} />
           <text x="150" y="263" textAnchor="middle" className="kh-svg-title">
             4. Merge &amp; emit
           </text>
