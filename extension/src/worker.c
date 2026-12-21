@@ -371,7 +371,7 @@ typedef struct KyberDb
 	int32		nrefused;
 	int32		refused_next;	/* the place the next goes in: the oldest's, once every place is taken */
 	uint64		checks;			/* the read sets changes were checked against one by one */
-	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reruns them */
+	int32		ncoarse;		/* queries whose last run read a table whole, so that every write to it reaches them */
 	int32		ncoarse_rows;
 	CoarseRow	coarse_rows[COARSE_ROWS];	/* the commonest of them */
 	char		coarse[COARSE_REPORT_SIZE];	/* their rows' JSON */
@@ -12795,12 +12795,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 #if HAVE_KYBER_CORE
 			if (using_core_ring && !in_delta_check)
 				ring_capture_filters(q, dest.seed);
-			coarse = kyber_capture_coarse(batch, using_core_ring ? q->hybrid_filter : NULL);
-#else
-			coarse = kyber_capture_coarse(batch, NULL);
 #endif
 			q->hidden = kyber_capture_hidden();
-			kyber_capture_end(&capture);
+			coarse = kyber_capture_end(&capture, batch, using_core_ring ? q->hybrid_filter : NULL);
 			kyber_capture_reset();
 			if (refused)
 				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("%s", why)));
@@ -17553,17 +17550,12 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 					MemoryContext here = MemoryContextSwitchTo(results);
 
 					initStringInfo(&members[i].readset);
-#if HAVE_KYBER_CORE
-					dest.result->coarse = kyber_capture_coarse(results, using_core_ring ? q->hybrid_filter : NULL);
-#else
-					dest.result->coarse = kyber_capture_coarse(results, NULL);
-#endif
 					dest.result->bytes = dest.bytes;
 					MemoryContextSwitchTo(here);
 				}
 				note_probe_run(dest.result, dest.seed);
 				q->hidden = kyber_capture_hidden();
-				kyber_capture_end(&members[i].readset);
+				dest.result->coarse = kyber_capture_end(&members[i].readset, results, using_core_ring ? q->hybrid_filter : NULL);
 				/* The query's turn is done, and its time: nothing after this is its to answer for. */
 				disarm_rerun_limits();
 				delta_after_run(q, k->plan, dest.result, seen, dest.seed);

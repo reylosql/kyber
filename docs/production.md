@@ -319,7 +319,7 @@ How memory adds up in practice:
 - **Shared queries and RLS:** subscriptions with identical SQL, parameters, role, and settings share one query in the worker (1,000 clients = 1 query). Separate queries reading the same rows (such as per-user RLS queries) share the worker's row-key index: 24 queries over the same 10,000 rows use 223 KB each.
 - **Resident overhead and in-flight runs:** actual worker RSS is roughly `1.5×` what `kyber.max_worker_memory` accounts for, before counting shared buffers. One active rerun sits outside the budget, holding its rows' text (up to `kyber.max_result_bytes`) and output bodies (up to ~4× that).
 - **Default budget:** `kyber.max_worker_memory` defaults to 1/16 of host, container, or systemd RAM (minimum 16 MB; 256 MB on a 4 GB machine), checked at worker start and reload and shown as `max_memory` in `kyber.server()`. Because the limit is per database, three active databases can use 3× as much. See [the design](design.md#what-the-worker-holds) for details on automatic worker recycling.
-- **Coarse scans:** a query that reads a whole table with no [condition Kyber can check](design.md#conditions-beside-an-index) reruns on every write to it. Watch `coarse` and `coarse_queries` in `kyber.server()` to spot them.
+- **Coarse scans:** any write to a table can reach a query with a whole-table dependency, though the delta path can still update it without a full rerun. Common causes are queries with no [condition Kyber can check](design.md#conditions-beside-an-index) or, on logical decoding, unbounded ordered index scans whose `LIMIT` did not fill; watch `coarse` and `coarse_queries` in `kyber.server()` to spot them.
 
 ## `kyber.server()`
 
@@ -402,7 +402,7 @@ Key fields to monitor:
 | `worker`, `waiting` | Worker PID (`0` when stopped) and what it waits on while creating its slot (such as open transactions). |
 | `queries`, `subscriptions` | Distinct live queries running in the worker and total subscriptions sharing them. |
 | `memory`, `max_memory` | Current worker memory vs. `kyber.max_worker_memory`, in bytes. |
-| `coarse`, `coarse_queries` | Count and commonest statements of queries that read a whole table with no condition Kyber can check (like `select count(*) from todos`). |
+| `coarse`, `coarse_queries` | Count and commonest statements of queries whose last run holds a whole-table dependency (such as no checkable condition, or an unfilled unbounded ordered `LIMIT` on logical decoding). |
 | `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
 | `delta_mismatches`, `off_path` | Delta results that differed from a full run, and statements removed from the delta path. Both should stay `0`. |
 | `recycles`, `last_recycle` | How often and when the worker restarted itself to reclaim permanent Postgres cache memory. |

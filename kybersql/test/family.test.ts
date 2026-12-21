@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { after, before, describe, test, type TestContext } from "node:test";
 import { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, restartWorker, sameAsRun } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, restartWorker, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -14,7 +14,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: "/kyber_test_family" }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; plans: number; families: number; family_queries: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; plans: number; families: number; family_queries: number; coarse: number };
   /**
    * A reading of the worker's counts that the worker has caught up to, for the test `t`. The worker publishes its counts at the end of each pass: a first result is delivered before its query is counted, and a query that was closed is counted until the worker takes that in and frees its plan. A sync is answered by a pass that began after it was asked, so each reading first syncs a query of its own. That query stays open until the test ends and is counted in every reading alike, so readings are compared with each other and none is taken alone.
    */
@@ -460,6 +460,26 @@ describe("queries that differ by parameters or identity", { skip }, () => {
       assert.equal((await asFamily(lives, write)).reruns, 6);
       for (let i = 0; i < args.length; i++) assert.equal(JSON.stringify(lives[i]!.data), await fresh(text, args[i]!), `query ${i}`);
       await Promise.all(lives.map((l) => l.close()));
+    });
+
+    test("each limit's whole-table report follows its last index scan, alone and in a family", async (t) => {
+      // On logical decoding only a full page has a last key to bound the scan. The ring uses the index's WatchLocks either way.
+      const ring = await onRing(sql);
+      await sql.query("create table pages_f (id int primary key, n int not null) with (autovacuum_enabled = false)");
+      await sql.query("insert into pages_f values (1, 0), (2, 0), (3, 0)");
+      const counts = await settling(t);
+      const before = await counts();
+      const reader = sql.as({ settings: { enable_seqscan: "off", enable_bitmapscan: "off", plan_cache_mode: "force_generic_plan" } });
+      const page = (limit: number) => reader.watch("select id, n from pages_f order by id limit $1::int", [limit]);
+      const lives = closing(t, [await page(4)]);
+      assert.equal((await counts()).coarse - before.coarse, ring ? 0 : 1);
+      lives.push(await page(3), await page(5));
+      await asFamily(lives, "update pages_f set n = n + 1 where id = 1");
+      assert.equal((await counts()).coarse - before.coarse, ring ? 0 : 2);
+      await counted(lives, "insert into pages_f values (4, 0)");
+      assert.equal((await counts()).coarse - before.coarse, ring ? 0 : 1);
+      await counted(lives, "insert into pages_f values (5, 0)");
+      assert.equal((await counts()).coarse - before.coarse, 0);
     });
 
     test("each query's reads are its own: after a family, a write reruns only the query it reaches", async (t) => {

@@ -715,7 +715,7 @@ kyber_watch_exec(PG_FUNCTION_ARGS)
 		{
 			MemoryContext prev = MemoryContextSwitchTo(outer_cxt);
 
-			kyber_capture_end(&readset);
+			kyber_capture_end(&readset, NULL, NULL);
 			MemoryContextSwitchTo(prev);
 		}
 		kyber_capture_reset();

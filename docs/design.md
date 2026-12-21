@@ -1279,7 +1279,11 @@ Worker CPU per append past every page previously scaled linearly with query coun
 | 10,000 | 50 ms | under 0.5 ms |
 | 100,000 | 787 ms | under 0.5 ms |
 
-Because tracking precision follows Postgres's query plan, a plan shift can downgrade a query from row-level to whole-table matching without changing its results. Kyber never refuses such queries, but exposes them in `kyber.server()`: `coarse` counts queries whose last run scanned a table whole, and `coarse_queries` lists the most common statements (tables, query counts, and first 200 bytes up to 2 kB total, refreshed at most once per second). Following `pg_stat_activity` visibility rules, text and table names appear only to roles holding the privileges of a subscribed role or `pg_read_all_stats`; other roles see `<insufficient privilege>` and the count.
+Because tracking precision follows Postgres's query plan, a plan shift can downgrade a query from row-level to whole-table matching without changing its results. Kyber never refuses those queries and reports them in `kyber.server()`:
+
+- **Coarse count (`coarse`):** Queries whose last run holds a whole-table dependency (including, on logical decoding, an unbounded ordered index scan whose `LIMIT` did not fill); any write to that table can reach the query, though the delta path can still avoid a full rerun.
+- **Top statements (`coarse_queries`):** The most common statements with their tables, query counts, and first 200 bytes (up to 2 kB total, refreshed at most once per second).
+- **Visibility:** Following `pg_stat_activity` rules, text and table names appear only to roles holding a subscribed role's privileges or `pg_read_all_stats`; other roles see `<insufficient privilege>` and the count.
 
 ### Family execution benchmarks
 

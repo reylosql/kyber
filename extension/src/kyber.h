@@ -146,7 +146,8 @@ extern bool kyber_capture_wide_lost(void);
 extern int	kyber_capture_wide_workers(void);
 extern bool kyber_capture_reads_whole(void);
 extern void kyber_capture_begin_core(void);
-extern void kyber_capture_end(StringInfo readset);
+struct KyberHybridFilter;
+extern char *kyber_capture_end(StringInfo readset, MemoryContext names_cxt, const struct KyberHybridFilter *filters);
 struct PlannedStmt;
 extern const char *kyber_plan_refused_call(struct PlannedStmt *stmt, bool *emits_message, char **unobserved);
 extern bool kyber_value_reads_clock(Oid type, const char *value);
@@ -202,8 +203,6 @@ extern List *kyber_plan_type_relations(struct PlannedStmt *stmt, const Oid *ptyp
 extern List *kyber_query_type_relations(List *queries, const Oid *ptypes, int nptypes, bool *over);
 extern List *kyber_query_calls(List *queries, bool *open);
 extern void kyber_capture_watches(void (*add) (int cacheid, uint32 hash));
-struct KyberHybridFilter;
-extern char *kyber_capture_coarse(MemoryContext cxt, const struct KyberHybridFilter *filters);
 extern int	kyber_capture_whole_rels(bool rescanned, Oid **relids);
 extern bool kyber_capture_whole(Oid relid);
 
