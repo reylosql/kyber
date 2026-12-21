@@ -6,18 +6,19 @@
 //   watch    a watch() per subscriber, as one per socket, each with a key function of its own (default)
 //   own      the same, each with share: false, a Kyber subscription of its own
 //   fanout   one watch(), its events sent on in the process to each subscriber, serialized once
+//   serve    serve() to a socket per subscriber, whose send() takes the message and does nothing with it
 //
 // KYBER_BENCH_N the subscribers (10,000), KYBER_BENCH_CLIENTS the clients they are spread over (1),
 // KYBER_BENCH_WRITES the inserts (100). Prints the worker's CPU and this process's per insert.
 import { execFileSync } from "node:child_process";
-import postgres from "../src/index.ts";
+import postgres, { serve } from "../src/index.ts";
 
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
 const mode = process.env.KYBER_BENCH_MODE ?? "watch";
 const n = Number(process.env.KYBER_BENCH_N ?? 10_000);
 const k = Number(process.env.KYBER_BENCH_CLIENTS ?? 1);
 const writes = Number(process.env.KYBER_BENCH_WRITES ?? 100);
-if (!["watch", "own", "fanout"].includes(mode)) throw new Error(`KYBER_BENCH_MODE is watch, own or fanout, not ${mode}`);
+if (!["watch", "own", "fanout", "serve"].includes(mode)) throw new Error(`KYBER_BENCH_MODE is watch, own, fanout or serve, not ${mode}`);
 
 const admin = postgres(url, { max: 2, onnotice: () => {} });
 const server = async () => JSON.parse((await admin<{ s: string }[]>`select kyber.server() as s`)[0]!.s);
@@ -69,17 +70,34 @@ const lives =
           },
         }),
       ]
-    : await Promise.all(
-        Array.from({ length: n }, (_, i) =>
-          room(clients[Math.floor((i * clients.length) / n)]!).watch({
-            key: (r) => r.id,
-            onAdded: (e) => {
-              if (e.row.body === marker) hit();
-            },
-            ...(mode === "own" ? { share: false } : {}),
+    : mode === "serve"
+      ? await Promise.all(
+          Array.from({ length: n }, async (_, i) => {
+            const socket = {
+              readyState: 1,
+              send(message: string) {
+                sinks[i] = message;
+                if (message.startsWith('{"event":"changes"')) hit();
+              },
+              close() {
+                socket.readyState = 3;
+              },
+            };
+            await serve(socket, room(clients[Math.floor((i * clients.length) / n)]!));
+            return socket;
           }),
-        ),
-      );
+        )
+      : await Promise.all(
+          Array.from({ length: n }, (_, i) =>
+            room(clients[Math.floor((i * clients.length) / n)]!).watch({
+              key: (r) => r.id,
+              onAdded: (e) => {
+                if (e.row.body === marker) hit();
+              },
+              ...(mode === "own" ? { share: false } : {}),
+            }),
+          ),
+        );
 const subscribeMs = performance.now() - started;
 
 const worker = (await server()).worker as number;

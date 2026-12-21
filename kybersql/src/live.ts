@@ -388,8 +388,16 @@ export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T,
 /** A changes() loop owns the watch: if the loop falls behind, no other reader can use it. */
 export const closeOnOverflow = Symbol("closeOnOverflow");
 
+/** `serve()`'s own hearing of a live query: each delivery as the handle's `data` has it, and its end, in the turn that made them. */
+export const tap = Symbol("tap");
+export interface LiveTap {
+  batch(batch: LiveBatch<unknown>): void;
+  /** `quietly` for the client's own `end()`. */
+  ended(error: unknown, quietly: boolean): void;
+}
+
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -675,6 +683,11 @@ class LiveHandle<T> implements LiveQuery<T> {
     return this.#out;
   }
 
+  /** What every handle that delivers the same results shares. */
+  get subscription(): object {
+    return this.#sub;
+  }
+
   get runCount(): number {
     return this.#ended?.runs ?? this.#sub.runs - this.#runsAt;
   }
@@ -829,6 +842,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       return;
     }
     this.#apply(batch, rows, moved);
+    this.#options[tap]?.batch(batch as LiveBatch<unknown>);
     if (this.#consumers.size > 0) this.#enqueue(batch, size);
     if (batch.events.length === 0) return;
     this.#manager.notify(() => this.#notify(batch));
@@ -936,6 +950,8 @@ class LiveHandle<T> implements LiveQuery<T> {
       c.wake?.();
     }
     this.#consumers.clear();
+    const served = this.#options[tap];
+    if (served) return served.ended(e, quietly);
     if (told) return;
     const { onError } = this.#options;
     // What onError itself throws has nowhere left to go.
@@ -962,6 +978,11 @@ class LiveHandle<T> implements LiveQuery<T> {
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
+}
+
+/** What `serve()` shares one live query by: the subscription of a handle, and the wait until the handle has every delivery it has been given. */
+export function sharedBy(live: LiveQuery<any, any>): { subscription: object; opening: Promise<void> | undefined } {
+  return live as LiveHandle<unknown>;
 }
 
 /** Calls a caller's handler. What it throws goes to `threw`, and so does what a promise it returns rejects with: thrown from here, either would end the process, since nothing of the caller's is on the stack to catch it. */

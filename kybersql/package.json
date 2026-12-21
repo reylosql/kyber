@@ -21,6 +21,7 @@
     "driver"
   ],
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -37,6 +38,14 @@
     "./effect": {
       "types": "./dist/effect.d.ts",
       "default": "./dist/effect.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
     },
     "./package.json": "./package.json"
   },
@@ -62,7 +71,8 @@
     "@types/node": ">=18.18.0",
     "drizzle-orm": ">=0.45.2 <0.46 || >=1.0.0-rc.0 <1.0.0",
     "effect": ">=4.2.1 <5",
-    "kysely": ">=0.28.17 <0.30"
+    "kysely": ">=0.28.17 <0.30",
+    "react": ">=18"
   },
   "peerDependenciesMeta": {
     "@types/node": {
@@ -76,16 +86,26 @@
     },
     "kysely": {
       "optional": true
+    },
+    "react": {
+      "optional": true
     }
   },
   "devDependencies": {
     "@effect/sql-pg": "4.2.1",
     "@types/node": "^26.6.1",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/ws": "^8",
     "drizzle-orm": "0.45.4",
     "effect": "4.2.1",
+    "happy-dom": "21.0.4",
     "kysely": "0.29.9",
     "kysely-postgres-js": "5.1.0",
-    "typescript": "^7.1.0-dev.20260918.1"
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "^7.1.0-dev.20260918.1",
+    "ws": "^8"
   },
   "devEngines": {
     "packageManager": {

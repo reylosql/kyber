@@ -1,0 +1,24 @@
+// `useLive(url)`: the result a server serves at `url` with `serve()`, kept current.
+//
+//   const { data: todos } = useLive<typeof GET>("/api/todos");
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { CONNECTING, type LiveState, type ServedOptions, stateOf, subscribe } from "./browser.ts";
+import type { Served } from "./wire.ts";
+
+export { type LiveState, ServedError, type ServedOptions } from "./browser.ts";
+
+/**
+ * The live query served at `url`, as `{ data, status, error }`: `data` is undefined until its first
+ * result, then follows every commit, a new array with its unchanged rows the same objects. Its type is
+ * the route handler's, `useLive<typeof GET>(…)`, or the result's own, `useLive<Todo[]>(…)`.
+ * Components that read one URL share one connection. No URL, no connection: `useLive(id && …)`.
+ */
+export function useLive<T = unknown>(url: string | null | undefined | false | "", options: ServedOptions = {}): LiveState<Served<T>> {
+  const latest = useRef(options);
+  useEffect(() => void (latest.current = options));
+  return useSyncExternalStore(
+    useCallback((changed) => (url ? subscribe(url, changed, () => latest.current) : () => {}), [url]),
+    () => (url ? stateOf(url) : CONNECTING),
+    () => CONNECTING,
+  );
+}
