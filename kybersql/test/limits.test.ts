@@ -357,15 +357,17 @@ describe("a rerun's limits", { skip: server }, () => {
     await sql.query("create table if not exists noise (id int primary key, v int)");
     await sql.query("insert into noise values (1, 0), (2, 0) on conflict do nothing");
     const one = new Postgres(db, { max: 4, onnotice: () => {} });
-    // Commits nothing reads, all the while: the worker decodes past the position a client asks for before it takes in the catalog's messages.
     let noisy = true;
-    const noise = (async () => {
-      while (noisy) await sql.query("update noise set v = v + 1 where id = 1");
-    })();
+    let noise: Promise<void> | undefined;
     try {
       const slow = await one.watch<{ b: number; v: number; l: number }>("select busy(0.4) as b, v, label() as l from a where id = 4 offset 0");
       await sql.query("update a set v = 1 where id = 4");
-      await slow.sync({ timeout: 10_000 });
+      // On the commit ring, any commit in flight as the query first ran sends it to run again, and its share then puts off the run this one asks for: 9.6 s after an autovacuum, say.
+      await slow.sync({ timeout: 20_000 });
+      // Commits nothing reads, begun only now for the same reason: the worker decodes past the position a client asks for before it takes in the catalog's messages.
+      noise = (async () => {
+        while (noisy) await sql.query("update noise set v = v + 1 where id = 1");
+      })();
       // Put off now with no commit of its own pending: the sweep alone makes it dirty, after the position the clients ask for.
       const cheap = await one.watch<{ t: number }>("select tag() as t, v from b where id = 4");
       // A run of a second that the worker is in when the catalog changes: it takes in the messages after it has decoded past the position the clients ask for. The change sends that run back to run again, ahead of the cheap query: 1.7 s in all. busy() is PL/pgSQL, whose tables the worker cannot know, so an autovacuum of any table here sends it back once more, 2.7 s, and up to OUTRUN_MAX times (worker.c). How long the cheap query waits says nothing, then, only what it waited for.
