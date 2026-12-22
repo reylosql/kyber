@@ -241,7 +241,7 @@ Existing reactive query systems split into in-database triggers and notification
 
 **Reactive databases with runtime read sets.** Convex uses the same runtime index-range invalidation model inside its own database and TypeScript runtime, following RethinkDB changefeeds and Meteor's MongoDB oplog tailing. Kyber brings runtime read sets inside Postgres for arbitrary SQL and RLS, adding checked executor-backed probes so large results do not rerun whole.
 
-**Realtime and sync services for Postgres.** Supabase Realtime (*Postgres Changes*) evaluates RLS per subscriber per event on one Elixir thread. Electric serves CDN-cacheable shape logs (including `WHERE` subqueries) and Rocicorp Zero maintains a `zero-cache` SQLite replica with ZQL IVM for offline-first optimistic clients; both work on managed Postgres. Hasura multiplexes GraphQL subscriptions over a 1 s poll loop, and Neon Realtime provides managed live SQL on Neon with server-sealed capability tokens instead of RLS.
+**Realtime and sync services for Postgres.** Supabase Realtime (*Postgres Changes*) evaluates RLS per subscriber per event on one Elixir thread. Electric serves CDN-cacheable shape logs (including `WHERE` subqueries) and Rocicorp Zero maintains a `zero-cache` SQLite replica with ZQL IVM for browser clients with optimistic writes; both work on managed Postgres. Hasura multiplexes GraphQL subscriptions over a 1 s poll loop, and Neon Realtime provides managed live SQL on Neon with server-sealed capability tokens instead of RLS.
 
 ## Conclusion
 
