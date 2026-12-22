@@ -324,6 +324,7 @@ export function served(req: Request, node: ServerResponse, incoming: IncomingMes
   const GET = (r: Request) => sse(r, pg<Stored[]>`select 1`);
   same<ReturnType<typeof useLive<typeof GET>>["data"], Read>(true);
   same<ReturnType<typeof useLive<Todo[]>>["data"], Todo[] | undefined>(true);
+  void ((id: number | undefined) => useLive<Todo[]>(id && `/api/lists/${id}`));
   // Nothing is returned where it writes to what it was given, and its handler's type is read as well.
   const written = (_: IncomingMessage, res: ServerResponse) => sse(res, pg<Stored[]>`select 1`);
   same<ReturnType<typeof useLive<typeof written>>["data"], Read>(true);

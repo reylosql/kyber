@@ -13,7 +13,7 @@ export { type LiveState, ServedError, type ServedOptions } from "./source.ts";
  * the route handler's, `useLive<typeof GET>(…)`, or the result's own, `useLive<Todo[]>(…)`.
  * Components that read one URL share one connection. No URL, no connection: `useLive(id && …)`.
  */
-export function useLive<T = unknown>(url: string | null | undefined | false | "", options: ServedOptions = {}): LiveState<Served<T>> {
+export function useLive<T = unknown>(url: string | null | undefined | false | 0 | "", options: ServedOptions = {}): LiveState<Served<T>> {
   const latest = useRef(options);
   useEffect(() => void (latest.current = options));
   return useSyncExternalStore(

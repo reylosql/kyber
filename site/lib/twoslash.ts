@@ -4,20 +4,27 @@ import type { DocsTwoslashOptions } from 'darjeeling/mdx';
 /**
  * Twoslash configuration for Kyber's docs: mounts `kybersql` directly from `../kybersql/src` so
  * `ts twoslash` code blocks resolve real `LiveQuery`, `RowEvent`, `ValueEvent`, `LiveBatch`, and
- * `sql.as()` types and JSDoc hovers straight from the driver source.
+ * `sql.as()` types and JSDoc hovers straight from the driver source, as do its other entry points.
  */
+const ENTRIES = { kybersql: 'index', 'kybersql/browser': 'browser', 'kybersql/react': 'react', 'kybersql/drizzle': 'drizzle' };
+
 export function kyberTwoslash(): DocsTwoslashOptions {
   const kybersqlRoot = path.resolve(process.cwd(), '../kybersql');
   return {
-    packages: [{ name: 'kybersql', root: kybersqlRoot, entries: ['src/index.ts'] }],
+    packages: [{ name: 'kybersql', root: kybersqlRoot, entries: Object.values(ENTRIES).map((file) => `src/${file}.ts`) }],
     compilerOptions: {
       types: ['node'],
       skipLibCheck: true,
-      // Point `kybersql` at its mounted TypeScript source (package.json points at dist/) and
-      // resolve its `postgres` 4.1 peer types from kybersql/node_modules.
+      jsx: 4, // react-jsx
+      // Point each of kybersql's entry points at its mounted TypeScript source (package.json points
+      // at dist/) and resolve what they and the examples import from kybersql/node_modules.
       paths: {
-        kybersql: [path.join(process.cwd(), 'node_modules/kybersql/src/index.ts')],
+        ...Object.fromEntries(Object.entries(ENTRIES).map(([name, file]) => [name, [path.join(process.cwd(), `node_modules/kybersql/src/${file}.ts`)]])),
+        '@/*': [path.join(process.cwd(), '*')], // an example's own files, by `// @filename:`
         postgres: [path.join(kybersqlRoot, 'node_modules/postgres/types/index.d.ts')],
+        ws: [path.join(kybersqlRoot, 'node_modules/@types/ws')],
+        'drizzle-orm': [path.join(kybersqlRoot, 'node_modules/drizzle-orm')],
+        'drizzle-orm/*': [path.join(kybersqlRoot, 'node_modules/drizzle-orm/*')],
       },
     },
     docsLimit: 320,

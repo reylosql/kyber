@@ -101,6 +101,8 @@ function blogPostsFor(command: 'build' | 'serve'): string[] {
     .map((name) => name.slice(0, -'.mdx'.length));
 }
 
+/** Each section with pages under it, in sidebar order. */
+const docSections = [...new Set(DOC_PAGES.flatMap((p) => p.parent ?? []))];
 const subHrefs = (prefix: string) => DOC_PAGES.filter((p) => p.href.startsWith(prefix)).map((p) => p.href);
 const topLevelDocHrefs = DOC_PAGES.filter((p) => p.href !== '/docs' && p.href.split('/').length === 3).map((p) => p.href);
 
@@ -109,10 +111,7 @@ const routesFor = (command: 'build' | 'serve') => {
   return [
     route('', 'routes/home.tsx'),
     route('docs', 'routes/docs.tsx', { id: 'docs' }),
-    route('docs/recipes/:sub', 'routes/docs.tsx', { id: 'routes/docs-recipes-sub', prerender: subHrefs('/docs/recipes/') }),
-    route('docs/clients/:sub', 'routes/docs.tsx', { id: 'routes/docs-clients-sub', prerender: subHrefs('/docs/clients/') }),
-    route('docs/deploy/:sub', 'routes/docs.tsx', { id: 'routes/docs-deploy-sub', prerender: subHrefs('/docs/deploy/') }),
-    route('docs/compare/:sub', 'routes/docs.tsx', { id: 'routes/docs-compare-sub', prerender: subHrefs('/docs/compare/') }),
+    ...docSections.map((s) => route(`docs/${s}/:sub`, 'routes/docs.tsx', { id: `routes/docs-${s}-sub`, prerender: subHrefs(`/docs/${s}/`) })),
     route('docs/:slug', 'routes/docs.tsx', { id: 'routes/docs-slug', prerender: topLevelDocHrefs }),
     route('whitepaper', 'routes/whitepaper.tsx'),
     route('blog', 'routes/blog.tsx'),

@@ -1,0 +1,128 @@
+---
+title: tRPC & oRPC
+description: Return a live Postgres query from a tRPC or oRPC subscription, with its rows inferred all the way to the client.
+---
+
+
+Return `generator()` from a tRPC or oRPC subscription to stream a live query as an async generator:
+
+<Tabs items={["tRPC", "oRPC"]}>
+<Tab value="tRPC">
+
+```ts title="router.ts"
+import { generator } from "kybersql";
+
+export const appRouter = t.router({
+  todos: t.procedure.subscription(({ signal }) =>
+    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
+  ),
+});
+```
+
+</Tab>
+<Tab value="oRPC">
+
+```ts title="router.ts"
+import { generator } from "kybersql";
+
+export const router = {
+  todos: os.handler(({ signal }) =>
+    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
+  ),
+};
+```
+
+</Tab>
+</Tabs>
+
+It yields the initial result and then the whole result after every commit that changes it.
+
+## Reading it
+
+The client infers the row type with nothing to annotate:
+
+<Tabs items={["tRPC with React", "tRPC", "oRPC"]}>
+<Tab value="tRPC with React">
+
+```tsx title="todos.tsx"
+import { useSubscription } from "@trpc/tanstack-react-query";
+
+export function Todos() {
+  const trpc = useTRPC();
+  const { data: todos } = useSubscription(trpc.todos.subscriptionOptions());
+  //      ^ { id: number; title: string }[] | undefined
+  return <ul>{todos?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+</Tab>
+<Tab value="tRPC">
+
+```ts title="client.ts"
+client.todos.subscribe(undefined, {
+  onData: (todos) => render(todos), // { id: number; title: string }[]
+});
+```
+
+</Tab>
+<Tab value="oRPC">
+
+```ts title="client.ts"
+for await (const todos of await client.todos(undefined, { signal })) {
+  render(todos); // { id: number; title: string }[]
+}
+```
+
+</Tab>
+</Tabs>
+
+Works over tRPC's SSE and WebSocket links and oRPC's HTTP and WebSocket links. Dates arrive as strings in tRPC unless your router configures a transformer.
+
+## Always pass the signal
+
+Without `signal`, tRPC over SSE and oRPC over WebSockets do not tell the generator when a browser leaves, so the live query stays open until its next change.
+
+## Inputs and signed-in users
+
+Read procedure inputs and context as usual, and run the query through [`sql.as()`](/docs/identities) to apply row-level security:
+
+```ts title="router.ts"
+list: t.procedure
+  .input(z.object({ listId: z.number() }))
+  .subscription(({ input, ctx, signal }) => {
+    const user = sql.as({
+      role: "authenticated",
+      settings: { "app.user_id": ctx.userId },
+    });
+    const todos = user<Todo[]>`
+      select id, title from todos where list_id = ${input.listId} order by id
+    `;
+    return generator(todos, { signal });
+  }),
+```
+
+Options are `signal`, `throttle`, and `expiresAt`, and a failed query throws like any other procedure error. Passing [several queries or an ORM](/docs/browsers#several-queries) works the same way as with `sse()`.
+
+## What is sent
+
+Both tRPC and oRPC send the whole result on every change, and a slow client gets the latest result rather than every missed one. Prefer `sse()` or `websocket()` for long lists or many viewers, since they send only the rows that changed.
+
+## In a loop
+
+Because `generator()` returns a standard async generator, a script or background worker can iterate it directly and leaving the loop ends the live query:
+
+```ts twoslash
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Job = { id: number };
+declare function run(jobs: Job[]): Promise<void>;
+// ---cut---
+// @hover: jobs
+import { generator } from "kybersql";
+
+const pending = sql<Job[]>`select id from jobs where done = false order by id`;
+
+for await (const jobs of generator(pending)) {
+  await run(jobs);
+}
+```

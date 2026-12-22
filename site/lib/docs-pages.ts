@@ -19,12 +19,15 @@ export type DocPageDef = {
 };
 
 export const DOC_PAGES: readonly DocPageDef[] = [
-  // Flat Zod-style top-level sidebar (no "Reference" group) with 4 collapsible sections:
-  // Recipes, Clients, Deployment, Comparison.
+  // Flat Zod-style top-level sidebar (no "Reference" group) with 5 collapsible sections:
+  // Browsers, Recipes, Clients, Deployment, Comparison.
   { slug: '', href: '/docs', title: 'Quickstart', breadcrumbs: ['Docs', 'Quickstart'] },
   { slug: 'live-queries', href: '/docs/live-queries', title: 'Live queries', breadcrumbs: ['Docs', 'Live queries'] },
   { slug: 'identities', href: '/docs/identities', title: 'Identities & RLS', breadcrumbs: ['Docs', 'Identities & RLS'] },
   { slug: 'browsers', href: '/docs/browsers', title: 'Browsers', breadcrumbs: ['Docs', 'Browsers'] },
+  { slug: 'browsers-react', href: '/docs/browsers/react', title: 'React', breadcrumbs: ['Docs', 'Browsers'], parent: 'browsers' },
+  { slug: 'browsers-websockets', href: '/docs/browsers/websockets', title: 'WebSockets', breadcrumbs: ['Docs', 'Browsers'], parent: 'browsers' },
+  { slug: 'browsers-trpc', href: '/docs/browsers/trpc', title: 'tRPC & oRPC', breadcrumbs: ['Docs', 'Browsers'], parent: 'browsers' },
   { slug: 'replicas', href: '/docs/replicas', title: 'Read replicas', breadcrumbs: ['Docs', 'Read replicas'] },
   { slug: 'scaling', href: '/docs/scaling', title: 'Scaling & fan-out', breadcrumbs: ['Docs', 'Scaling & fan-out'] },
   { slug: 'ephemeral-state', href: '/docs/ephemeral-state', title: 'Ephemeral state', breadcrumbs: ['Docs', 'Ephemeral state'] },

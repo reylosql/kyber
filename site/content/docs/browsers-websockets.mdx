@@ -1,0 +1,131 @@
+---
+title: WebSockets
+description: Send a live Postgres query over a WebSocket with ws, Bun, Deno, or Hono, and read it in React with its row type inferred.
+---
+
+
+Pass an accepted socket and a live query to `websocket()`:
+
+<Tabs items={["ws", "Bun", "Deno", "Hono"]}>
+<Tab value="ws">
+
+```ts twoslash title="server.ts"
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+// ---cut---
+// @hover: todos
+import { WebSocketServer, type WebSocket } from "ws";
+import { websocket } from "kybersql";
+
+export const todos = (socket: WebSocket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+
+new WebSocketServer({ port: 3000 }).on("connection", todos);
+```
+
+</Tab>
+<Tab value="Bun">
+
+```ts title="server.ts"
+import { websocket } from "kybersql";
+
+export const todos = (socket: Bun.ServerWebSocket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+
+Bun.serve({
+  fetch: (req, server) => (server.upgrade(req) ? undefined : new Response(null, { status: 426 })),
+  websocket: { open: todos, message() {} },
+});
+```
+
+</Tab>
+<Tab value="Deno">
+
+```ts title="server.ts"
+import { websocket } from "kybersql";
+
+export const todos = (socket: WebSocket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+
+Deno.serve((req) => {
+  const { socket, response } = Deno.upgradeWebSocket(req);
+  todos(socket);
+  return response;
+});
+```
+
+</Tab>
+<Tab value="Hono">
+
+```ts title="server.ts"
+import type { WSContext } from "hono/ws";
+import { websocket } from "kybersql";
+
+export const todos = (socket: WSContext) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+
+app.get("/todos", upgradeWebSocket(() => ({ onOpen: (_, socket) => todos(socket) })));
+```
+
+</Tab>
+</Tabs>
+
+## Reading it
+
+Pass a `ws://` or `wss://` URL to `useLive()` and infer the row type from the exported handler:
+
+```ts twoslash title="app/todos.tsx"
+// @filename: server.ts
+import { postgres, websocket } from "kybersql";
+import { type WebSocket } from "ws";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+export const todos = (socket: WebSocket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+// @filename: app/todos.ts
+// ---cut---
+// @hover: data
+import { useLive } from "kybersql/react";
+import type { todos } from "../server";
+
+const { data } = useLive<typeof todos>("wss://app.example.com/todos");
+```
+
+Everything on the [React](/docs/browsers/react) page works the same over a WebSocket, except custom headers.
+
+## SSE or WebSockets
+
+Both functions send the same events and update equally fast, so choose by what your server already runs:
+
+| | `sse()` | `websocket()` |
+| --- | --- | --- |
+| Server | Any route | A server that accepts sockets |
+| Cookies and middleware | As on any route | On the upgrade request |
+| Custom headers | Yes | No, browsers cannot send them |
+| Live URLs per page | About six over HTTP/1.1, no limit in practice over HTTP/2 | No such limit |
+
+## Checking who connects
+
+Browsers attach cookies to WebSocket connections from any site, so check the `Origin` header before accepting:
+
+```ts twoslash title="server.ts"
+import { postgres, websocket } from "kybersql";
+import { WebSocketServer, type WebSocket } from "ws";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+const todos = (socket: WebSocket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+// ---cut---
+new WebSocketServer({ port: 3000 }).on("connection", (socket, req) => {
+  if (req.headers.origin !== "https://app.example.com") return socket.close(1008);
+  todos(socket);
+});
+```
+
+## When a socket closes
+
+- Closing the page ends the live query right away, or within 15 seconds on Bun because Bun notifies only its own close handler.
+- The socket belongs to the query, and anything the browser sends is ignored.
+- When a query cannot start, the socket closes with code 1011 and the browser tries again.
+- It takes the same [multiple queries](/docs/browsers#several-queries) and [options](/docs/browsers#options) as `sse()`.
