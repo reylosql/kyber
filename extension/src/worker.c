@@ -18727,8 +18727,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		joins = !using_core_ring && kyber_delta_executed(k->delta) && !kyber_plan_calls_own(stmt);
 		capture |= joins;
 		keeps = kyber_delta_maintain(k->delta) != NULL && (kyber_delta_executed(k->delta) ? joins : !capture);
-		/* One group that is not kept is the statement itself, which a run answers, and a group no change names cannot be probed for one. */
-		if (!keeps && kyber_delta_grouped(k->delta) && (kyber_delta_grouped_keys(k->delta) == 0 || kyber_delta_computed(k->delta)))
+		/* One group that only the executor could have moved is the statement itself, which a run answers, and a group no change names cannot be probed for one. One the worker would have moved is probed: a min or a max through an index, whose plan reads its first row alone, where to keep it would read every row. */
+		if (!keeps && kyber_delta_grouped(k->delta) && ((kyber_delta_grouped_keys(k->delta) == 0 && kyber_delta_executed(k->delta)) || kyber_delta_computed(k->delta)))
 		{
 			kyber_delta_unprobeable(k->delta);
 			elog(ERROR, "kyber: this statement's groups cannot be kept");
