@@ -285,13 +285,14 @@ Pass a Web `Request` or Node `ServerResponse` to `sse()`, or an accepted WebSock
 import { sse, websocket } from "kybersql";
 
 // HTTP route (Next.js, Hono's c.req.raw, Express res, Fastify reply.raw)
-export const GET = (req: Request) =>
-  sse(req, sql<Todo[]>`select id, title from todos order by id`);
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
 
-// WebSocket (ws, Bun, Deno, or Hono)
-wss.on("connection", (socket) =>
-  websocket(socket, sql<Todo[]>`select id, title from todos order by id`),
-);
+// WebSocket (Hono, ws, Bun, or Deno)
+wss.on("connection", (socket) => {
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+});
 ```
 
 Read either transport in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `live()` from `kybersql/browser`:
@@ -315,9 +316,9 @@ For tRPC or oRPC subscriptions that stream an async generator, pass the query an
 import { generator } from "kybersql";
 
 export const appRouter = t.router({
-  todos: t.procedure.subscription(({ signal }) =>
-    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
-  ),
+  todos: t.procedure.subscription(({ signal }) => {
+    return generator(sql<Todo[]>`select id, title from todos order by id`, { signal });
+  }),
 });
 ```
 
@@ -497,7 +498,9 @@ Within one client, `sse()`, `websocket()`, `.watch()`, and `.changes()` automati
 
 ```ts
 // one per socket: one subscription and one JSON encoding for the room, however many sockets watch it
-wss.on("connection", (socket) => websocket(socket, sql, roomMessages, { room }));
+wss.on("connection", (socket) => {
+  websocket(socket, sql, roomMessages, { room });
+});
 
 // or pass share: false on .watch() for an isolated subscription of its own
 await sql.watch(roomMessages, { room }, { share: false });

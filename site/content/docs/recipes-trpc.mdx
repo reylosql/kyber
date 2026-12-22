@@ -13,9 +13,9 @@ Return `generator()` from a tRPC or oRPC subscription to stream a live query as 
 import { generator } from "kybersql";
 
 export const appRouter = t.router({
-  todos: t.procedure.subscription(({ signal }) =>
-    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
-  ),
+  todos: t.procedure.subscription(({ signal }) => {
+    return generator(sql<Todo[]>`select id, title from todos order by id`, { signal });
+  }),
 });
 ```
 
@@ -26,9 +26,9 @@ export const appRouter = t.router({
 import { generator } from "kybersql";
 
 export const router = {
-  todos: os.handler(({ signal }) =>
-    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
-  ),
+  todos: os.handler(({ signal }) => {
+    return generator(sql<Todo[]>`select id, title from todos order by id`, { signal });
+  }),
 };
 ```
 
@@ -37,7 +37,7 @@ export const router = {
 
 It yields the initial result and then the whole result after every commit that changes it.
 
-## Reading it
+## Subscribing from the client
 
 The client infers the row type with nothing to annotate:
 
@@ -60,7 +60,9 @@ export function Todos() {
 
 ```ts title="client.ts"
 client.todos.subscribe(undefined, {
-  onData: (todos) => render(todos), // { id: number; title: string }[]
+  onData(todos) {
+    render(todos); // { id: number; title: string }[]
+  },
 });
 ```
 
@@ -78,9 +80,9 @@ for await (const todos of await client.todos(undefined, { signal })) {
 
 Works over tRPC's SSE and WebSocket links and oRPC's HTTP and WebSocket links. Dates arrive as strings in tRPC unless your router configures a transformer.
 
-## Always pass the signal
+## Cleaning up with `signal`
 
-Without `signal`, tRPC over SSE and oRPC over WebSockets do not tell the generator when a browser leaves, so the live query stays open until its next change.
+Pass the subscription's `signal` to end the live query as soon as the browser leaves. Without it, tRPC over SSE and oRPC over WebSockets leave the query open until its next change.
 
 ## Inputs and signed-in users
 
@@ -101,13 +103,13 @@ list: t.procedure
   }),
 ```
 
-Options are `signal`, `throttle`, and `expiresAt`, and a failed query throws like any other procedure error. Passing [several queries or an ORM](/docs/browsers#several-queries) works the same way as with `sse()`.
+Options are `signal`, `throttle`, and `expiresAt`, and a failed query throws like any other procedure error. Passing [several queries](/docs/server-sent-events#multiple-queries) or [an ORM's query](/docs/server-sent-events#drizzle-kysely-and-sql-files) works the same way as with `sse()`.
 
-## What is sent
+## Whole results
 
-Both tRPC and oRPC send the whole result on every change, and a slow client gets the latest result rather than every missed one. Prefer `sse()` or `websocket()` for long lists or many viewers, since they send only the rows that changed.
+Both tRPC and oRPC send the whole result on every change, and a slow client gets the latest result rather than every missed one. For long lists or many viewers, prefer [`sse()`](/docs/server-sent-events) or [`websocket()`](/docs/websockets), which send only the rows that changed.
 
-## In a loop
+## Scripts and background jobs
 
 Because `generator()` returns a standard async generator, a script or background worker can iterate it directly and leaving the loop ends the live query:
 

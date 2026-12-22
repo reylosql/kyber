@@ -6,7 +6,7 @@ import type { DocsTwoslashOptions } from 'darjeeling/mdx';
  * `ts twoslash` code blocks resolve real `LiveQuery`, `RowEvent`, `ValueEvent`, `LiveBatch`, and
  * `sql.as()` types and JSDoc hovers straight from the driver source, as do its other entry points.
  */
-const ENTRIES = { kybersql: 'index', 'kybersql/browser': 'browser', 'kybersql/react': 'react', 'kybersql/drizzle': 'drizzle' };
+const ENTRIES = { kybersql: 'index', 'kybersql/browser': 'browser', 'kybersql/react': 'react', 'kybersql/drizzle': 'drizzle', 'kybersql/kysely': 'kysely' };
 
 export function kyberTwoslash(): DocsTwoslashOptions {
   const kybersqlRoot = path.resolve(process.cwd(), '../kybersql');
@@ -23,6 +23,7 @@ export function kyberTwoslash(): DocsTwoslashOptions {
         '@/*': [path.join(process.cwd(), '*')], // an example's own files, by `// @filename:`
         postgres: [path.join(kybersqlRoot, 'node_modules/postgres/types/index.d.ts')],
         ws: [path.join(kybersqlRoot, 'node_modules/@types/ws')],
+        kysely: [path.join(kybersqlRoot, 'node_modules/kysely')],
         'drizzle-orm': [path.join(kybersqlRoot, 'node_modules/drizzle-orm')],
         'drizzle-orm/*': [path.join(kybersqlRoot, 'node_modules/drizzle-orm/*')],
       },

@@ -4,7 +4,7 @@ description: Schemas, queries, and fan-out patterns for live feeds, chat, dashbo
 ---
 
 
-Each recipe pairs a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload. Every query runs through standard Postgres SQL and works from `psql`, `kybersql`, or [any Postgres driver](/docs/protocol).
+Most recipes pair a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload, and work from `psql`, `kybersql`, or [any Postgres driver](/docs/protocol). The tRPC and oRPC guide connects `kybersql` to those libraries.
 
 ## Guides
 
@@ -28,6 +28,12 @@ Start with the guide closest to your workload:
     title="Presence & live cursors"
     href="/docs/recipes/presence"
     description="Tracked unlogged tables, batched jsonb upserts, rolling motion trails, and smooth 60 Hz playback."
+  />
+  <LinkCard
+    icon="protocol"
+    title="tRPC & oRPC"
+    href="/docs/recipes/trpc"
+    description="Live queries returned from subscriptions, with their rows typed in the client."
   />
   <LinkCard
     icon="postgres"

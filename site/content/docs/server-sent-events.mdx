@@ -1,0 +1,293 @@
+---
+title: Server-sent events
+description: Stream a live Postgres query from any HTTP route with sse, and read it in the browser with its row type inferred.
+---
+
+
+Return a live query from a route with `sse()`:
+
+```ts twoslash title="app/api/todos/route.ts"
+// @filename: sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: app/api/todos/route.ts
+// ---cut---
+// @hover: GET
+import { sse } from "kybersql";
+import { sql } from "@/sql";
+
+type Todo = { id: number; title: string };
+
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+```
+
+Then read it with `useLive()`:
+
+```tsx twoslash title="app/todos.tsx"
+// @filename: sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: app/api/todos/route.ts
+import { sse } from "kybersql";
+import { sql } from "@/sql";
+type Todo = { id: number; title: string };
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/todos.tsx
+// ---cut---
+// @hover: todos
+"use client";
+import { useLive } from "kybersql/react";
+import type { GET } from "./api/todos/route";
+
+export function Todos() {
+  const { data: todos } = useLive<typeof GET>("/api/todos");
+  return <ul>{todos?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+The row type comes from the route, and `todos` updates after every commit that changes the result. The browser gets the whole result once, then only the rows that changed.
+
+Everyone viewing the same query shares one live query in Postgres, which ends when the last of them closes the page. Loading states, errors, and plain JavaScript are covered in [Browsers](/docs/browsers).
+
+## Frameworks
+
+Pass a fetch `Request` to get a `Response` back, or pass a Node `ServerResponse` to write straight to it:
+
+<Tabs items={["Next.js", "Hono", "Express", "Fastify", "Node"]}>
+<Tab value="Next.js">
+
+```ts
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+```
+
+</Tab>
+<Tab value="Hono">
+
+```ts
+app.get("/api/todos", (c) => {
+  return sse(c.req.raw, sql<Todo[]>`select id, title from todos order by id`);
+});
+```
+
+</Tab>
+<Tab value="Express">
+
+```ts
+app.get("/api/todos", (req, res) => {
+  sse(res, sql<Todo[]>`select id, title from todos order by id`);
+});
+```
+
+</Tab>
+<Tab value="Fastify">
+
+```ts
+fastify.get("/api/todos", (req, reply) => {
+  reply.hijack();
+  sse(reply.raw, sql<Todo[]>`select id, title from todos order by id`);
+});
+```
+
+</Tab>
+<Tab value="Node">
+
+```ts
+http.createServer((req, res) => {
+  sse(res, sql<Todo[]>`select id, title from todos order by id`);
+});
+```
+
+</Tab>
+</Tabs>
+
+## Signed-in users
+
+In the browser, attach the user's access token (the JWT they got at sign-in) to the request:
+
+```ts twoslash title="app/todos.tsx"
+// @filename: app/api/todos/route.ts
+import { postgres, sse } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/todos.ts
+import { useLive } from "kybersql/react";
+import type { GET } from "./api/todos/route";
+declare function getAccessToken(): Promise<string>;
+// ---cut---
+const { data: todos } = useLive<typeof GET>("/api/todos", {
+  headers: async () => {
+    const token = await getAccessToken(); // from your auth library
+    return { authorization: `Bearer ${token}` };
+  },
+});
+```
+
+The route reads that token, verifies it, and runs the query as the user with [`sql.as()`](/docs/identities), so row-level security applies:
+
+```ts twoslash title="app/api/todos/route.ts"
+// @filename: sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: auth.ts
+export declare function verifyToken(token: string | undefined): Promise<{ sub: string; exp: number } | null>;
+// @filename: app/api/todos/route.ts
+type Todo = { id: number; title: string };
+// ---cut---
+import { sse } from "kybersql";
+import { verifyToken } from "@/auth"; // your JWT library
+import { sql } from "@/sql";
+
+export async function GET(req: Request) {
+  // the JWT the browser sent
+  const token = req.headers.get("authorization")?.replace("Bearer ", "");
+
+  // its claims, once its signature checks out
+  const claims = await verifyToken(token);
+  if (!claims) return new Response("Unauthorized", { status: 401 });
+
+  // the query runs as this user until the token expires
+  const user = sql.as({
+    role: "authenticated",
+    settings: { "request.jwt.claims": JSON.stringify(claims) },
+    expiresAt: claims.exp,
+  });
+  return sse(req, user<Todo[]>`select id, title from todos order by id`);
+}
+```
+
+When the token expires, the live query ends and the browser reconnects with a new one from `getAccessToken()`. If you keep the token in a cookie, a same-origin request already carries it, so skip `headers` and read the cookie in the route.
+
+Each user gets a live query of their own. For a big shared room, check membership in the route and run the query [as one shared role](/docs/scaling#shared-rooms-and-feeds).
+
+## Multiple queries
+
+Pass an object of queries to send several over one connection:
+
+```ts twoslash
+import { postgres, sse } from "kybersql";
+import { useLive } from "kybersql/react";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+type List = { id: number; name: string };
+// ---cut---
+// @hover: data
+export async function GET(req: Request) {
+  return sse(req, {
+    todos: sql<Todo[]>`select id, title from todos order by id`,
+    lists: sql<List[]>`select id, name from lists order by id`,
+  });
+}
+
+// in the browser: { todos, lists }
+const { data } = useLive<typeof GET>("/api/home");
+```
+
+## Drizzle, Kysely, and `.sql` files
+
+Pass `sql` first, then the query it should run:
+
+<Tabs items={["Drizzle", "Kysely", "Reylo"]}>
+<Tab value="Drizzle">
+
+```ts twoslash
+import { postgres, sse } from "kybersql";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { integer, pgTable, text } from "drizzle-orm/pg-core";
+const sql = postgres(process.env.DATABASE_URL!);
+const db = drizzle({ client: sql as never });
+const todos = pgTable("todos", { id: integer().primaryKey(), title: text().notNull() });
+// ---cut---
+import { live } from "kybersql/drizzle";
+
+export async function GET(req: Request) {
+  const query = db.select().from(todos).orderBy(todos.id);
+  return sse(req, sql, live(query));
+}
+```
+
+</Tab>
+<Tab value="Kysely">
+
+```ts twoslash
+import { postgres, sse } from "kybersql";
+import type { Kysely } from "kysely";
+const sql = postgres(process.env.DATABASE_URL!);
+declare const kysely: Kysely<{ todos: { id: number; title: string } }>;
+// ---cut---
+import { live, liveQueries } from "kybersql/kysely";
+
+const db = liveQueries(kysely); // your Kysely instance
+
+export async function GET(req: Request) {
+  const query = db.selectFrom("todos").select(["id", "title"]).orderBy("id");
+  return sse(req, sql, live(query));
+}
+```
+
+</Tab>
+<Tab value="Reylo">
+
+```ts
+import listTodos from "./list_todos.sql";
+
+export async function GET(req: Request) {
+  return sse(req, sql, listTodos, { owner: "ada" });
+}
+```
+
+</Tab>
+</Tabs>
+
+## Throttling, expiry, and errors
+
+Pass options as the last argument:
+
+```ts twoslash
+import { postgres, sse } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Cell = { id: number; value: string };
+// ---cut---
+export async function GET(req: Request) {
+  return sse(req, sql<Cell[]>`select id, value from cells order by id`, {
+    throttle: 100, // send at most once every 100 ms
+    expiresAt: new Date(Date.now() + 3_600_000), // end it in an hour
+    onError: (error) => console.error(error), // why a live query ended
+  });
+}
+```
+
+A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or emits a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler and `sse(res, ...)` responds with 500.
+
+## Connection limits
+
+Over HTTP/1.1, a browser opens about six connections to one site, and each live URL holds one. HTTP/2 has no such limit in practice. Without it, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
+
+## Event format
+
+The stream is standard server-sent events, so `EventSource` or any other client can read it:
+
+| Event | Data |
+| --- | --- |
+| `value` | The whole result |
+| `changes` | `{ events, txids }`, each event with its `kind`, `row`, `oldIndex`, and `newIndex` |
+| `ok` | `{}`: the result the browser already holds is current |
+| `error` | `{ code }`: the live query ended, with its SQLSTATE |
+
+With several queries on one connection, `changes` also has `at`, the name of the query that changed. A result that is a single value arrives as `{ value, txids }`.
+
+Over a [WebSocket](/docs/websockets), each event is one JSON message:
+
+```json
+{"event":"value","data":[{"id":1,"title":"Ship it"}]}
+```
+
+A WebSocket also gets a `beat` event every 15 seconds, with `{}` as its data. Server-sent events carry that as a comment line, which clients skip.

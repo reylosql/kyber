@@ -4,7 +4,7 @@ description: Share one live query across thousands of client sockets and plan wr
 ---
 
 
-One distinct live query costs one rerun per commit regardless of how many browsers watch it. Pass each request to [`sse()`](/docs/browsers) (or each socket to `websocket()`) so every viewer shares one live query and one JSON serialization per change:
+One distinct live query costs one rerun per commit regardless of how many browsers watch it. Pass each request to [`sse()`](/docs/server-sent-events) (or each socket to `websocket()`) so every viewer shares one live query and one JSON serialization per change:
 
 ```ts twoslash
 // @hover: sse
@@ -12,10 +12,11 @@ import { postgres, sse } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const room = "general";
 // ---cut---
-export const GET = (req: Request) =>
-  sse(req, sql<{ id: number; body: string }[]>`
+export async function GET(req: Request) {
+  return sse(req, sql<{ id: number; body: string }[]>`
     select id, body from messages where room = ${room} order by id desc limit 50
   `);
+}
 ```
 
 ## Shared rooms and feeds

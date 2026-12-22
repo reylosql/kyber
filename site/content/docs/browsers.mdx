@@ -1,43 +1,22 @@
 ---
 title: Browsers
-description: Send a live Postgres query to the browser from any route, WebSocket server, or tRPC router, with its row type inferred.
+description: Read a live query in React or plain JavaScript, with its row type inferred, loading and error states, and automatic reconnects.
 ---
 
 
-Return a live query from a route with `sse()`:
-
-```ts twoslash title="app/api/todos/route.ts"
-// @filename: sql.ts
-import { postgres } from "kybersql";
-export const sql = postgres(process.env.DATABASE_URL!);
-// @filename: app/api/todos/route.ts
-// ---cut---
-// @hover: GET
-import { sse } from "kybersql";
-import { sql } from "@/sql";
-
-type Todo = { id: number; title: string };
-
-export const GET = (req: Request) =>
-  sse(req, sql<Todo[]>`select id, title from todos order by id`);
-```
-
-Then read it with `useLive()`:
+Call `useLive()` with any URL served by [`sse()`](/docs/server-sent-events) or [`websocket()`](/docs/websockets):
 
 ```tsx twoslash title="app/todos.tsx"
-// @filename: sql.ts
-import { postgres } from "kybersql";
-export const sql = postgres(process.env.DATABASE_URL!);
 // @filename: app/api/todos/route.ts
-import { sse } from "kybersql";
-import { sql } from "@/sql";
+import { postgres, sse } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
 type Todo = { id: number; title: string };
-export const GET = (req: Request) =>
-  sse(req, sql<Todo[]>`select id, title from todos order by id`);
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
 // @filename: app/todos.tsx
 // ---cut---
 // @hover: todos
-"use client";
 import { useLive } from "kybersql/react";
 import type { GET } from "./api/todos/route";
 
@@ -47,169 +26,117 @@ export function Todos() {
 }
 ```
 
-The `todos` array is typed straight from the route and updates on every commit that changes the result.
+The hook needs React 18 or later and adds 2 kB gzipped. Without React, use [plain JavaScript](#plain-javascript).
 
-## Which function to use
+Components reading the same URL share one connection. Unchanged rows keep the same object reference, so memoized rows do not render again.
 
-Pick the function that fits what your server already runs:
+## Inferred row types
 
-| Your server has | Send with | Read with |
-| --- | --- | --- |
-| Routes, in any framework | `sse(req, query)` | [React](/docs/browsers/react) or plain JavaScript |
-| [WebSockets](/docs/browsers/websockets) | `websocket(socket, query)` | The same two |
-| [tRPC or oRPC](/docs/browsers/trpc) | `generator(query)` | Your tRPC or oRPC client |
-
-Start with `sse()` when unsure, since cookies, headers, middleware, and proxies work as on any other route. Both `sse()` and `websocket()` send the whole result once, then only the rows that changed. Everyone viewing the same query shares one live query in Postgres, written as JSON once. Closing the tab ends it.
-
-## Frameworks
-
-Pass a fetch `Request` to get a `Response` back, or pass a Node `ServerResponse` to write straight to it:
-
-<Tabs items={["Next.js", "Hono", "Express", "Fastify", "Node"]}>
-<Tab value="Next.js">
-
-```ts
-export const GET = (req: Request) =>
-  sse(req, sql<Todo[]>`select id, title from todos order by id`);
-```
-
-</Tab>
-<Tab value="Hono">
-
-```ts
-app.get("/api/todos", (c) =>
-  sse(c.req.raw, sql<Todo[]>`select id, title from todos order by id`),
-);
-```
-
-</Tab>
-<Tab value="Express">
-
-```ts
-app.get("/api/todos", (req, res) => {
-  sse(res, sql<Todo[]>`select id, title from todos order by id`);
-});
-```
-
-</Tab>
-<Tab value="Fastify">
-
-```ts
-fastify.get("/api/todos", (req, reply) => {
-  reply.hijack();
-  sse(reply.raw, sql<Todo[]>`select id, title from todos order by id`);
-});
-```
-
-</Tab>
-<Tab value="Node">
-
-```ts
-http.createServer((req, res) =>
-  sse(res, sql<Todo[]>`select id, title from todos order by id`),
-);
-```
-
-</Tab>
-</Tabs>
-
-## Several queries
-
-Pass an object of queries to send several over one connection:
+Pass `typeof` your route handler to infer the rows as the browser receives them, or write the type out when the server is not TypeScript:
 
 ```ts twoslash
+// @filename: app/api/events/route.ts
 import { postgres, sse } from "kybersql";
-import { useLive } from "kybersql/react";
 const sql = postgres(process.env.DATABASE_URL!);
-type Todo = { id: number; title: string };
-type List = { id: number; name: string };
-// ---cut---
-// @hover: data
-export const GET = (req: Request) =>
-  sse(req, {
-    todos: sql<Todo[]>`select id, title from todos order by id`,
-    lists: sql<List[]>`select id, name from lists order by id`,
-  });
-
-// in the browser
-const { data } = useLive<typeof GET>("/api/home");
-```
-
-## Drizzle, Kysely, and `.sql` files
-
-Pass `sql` first when serving a Drizzle, Kysely, or Standard Query:
-
-```ts twoslash
-import { postgres, sse, type PostgresQuery, type StandardQueryV1 } from "kybersql";
-import { drizzle } from "drizzle-orm/postgres-js";
-import { integer, pgTable, text } from "drizzle-orm/pg-core";
-const sql = postgres(process.env.DATABASE_URL!);
-const db = drizzle({ client: sql as never });
-const todos = pgTable("todos", { id: integer().primaryKey(), title: text().notNull() });
-declare const listTodos: StandardQueryV1<{ owner: string }, { id: number; title: string }[], "postgres">;
-declare const req: Request;
-// ---cut---
-import { live } from "kybersql/drizzle"; // or "kybersql/kysely"
-
-sse(req, sql, live(db.select().from(todos)));
-
-// a Reylo .sql import and its input
-sse(req, sql, listTodos, { owner: "ada" });
-```
-
-## Signed-in users
-
-Verify the session in the route, then run the query as that user with [`sql.as()`](/docs/identities) so row-level security applies:
-
-```ts twoslash title="app/api/todos/route.ts"
-// @filename: sql.ts
-import { postgres } from "kybersql";
-export const sql = postgres(process.env.DATABASE_URL!);
-// @filename: app/api/todos/route.ts
-type Todo = { id: number; title: string };
-declare function verifySession(req: Request): Promise<{ sub: string; exp: number } | null>;
-// ---cut---
-import { sse } from "kybersql";
-import { sql } from "@/sql";
-
+type Event = { id: number; at: Date };
 export async function GET(req: Request) {
-  const claims = await verifySession(req);
-  if (!claims) return new Response(null, { status: 401 });
+  return sse(req, sql<Event[]>`select id, at from events order by id`);
+}
+// @filename: app/events.ts
+import { useLive } from "kybersql/react";
+type Todo = { id: number; title: string };
+import type { GET } from "./api/events/route";
+// ---cut---
+// @hover: events, todos
+// inferred from the route: `at` is a Date in Postgres, and a string in JSON
+const { data: events } = useLive<typeof GET>("/api/events");
 
-  const user = sql.as({
-    role: "authenticated",
-    settings: { "request.jwt.claims": JSON.stringify(claims) },
-    expiresAt: claims.exp, // Postgres stops delivering here
-  });
+// or written out
+const { data: todos } = useLive<Todo[]>("https://api.example.com/todos");
+```
 
-  return sse(req, user<Todo[]>`select id, title from todos order by id`);
+Type inference works for any exported `sse()` or `websocket()` handler in any framework. Hono's RPC client (`hc`) does not infer live routes.
+
+## Loading, errors, and reconnects
+
+Read `status` and `error` alongside `data` to handle loading, reconnects, and failed routes:
+
+```tsx twoslash
+import { useLive } from "kybersql/react";
+type Todo = { id: number; title: string };
+declare function List(props: { todos: Todo[]; stale: boolean }): React.ReactNode;
+// ---cut---
+export function Todos() {
+  const { data: todos, status, error } = useLive<Todo[]>("/api/todos");
+
+  if (status === "error") return <p>Could not load ({error.status})</p>;
+  if (!todos) return <p>Loading…</p>;
+  return <List todos={todos} stale={status === "connecting"} />;
 }
 ```
 
-Each signed-in user gets a live query of their own. For a large shared room, check membership in the route and run it under one shared role, covered in [Scaling](/docs/scaling).
+The `status` field reports the connection state:
 
-## Options
+| `status` | What it means |
+| --- | --- |
+| `"connecting"` | Waiting for the first result, or reconnecting. `data` keeps the last result, and `error` says what went wrong. |
+| `"live"` | Following every commit. |
+| `"error"` | The route answered with a `4xx`, or closed a WebSocket with code 1008, which counts as a 403. The hook has stopped trying. |
 
-Pass options as the last argument:
+The hook reconnects on its own, waiting up to 10 seconds between tries and retrying right away when the browser comes back online. Status codes 408, 425, and 429 retry too.
+
+When Postgres ends the query, `error.code` holds the SQLSTATE, such as `28000` after `expiresAt` passes.
+
+## Conditional queries
+
+Pass a falsy URL to stay disconnected until you are ready:
 
 ```ts twoslash
-import { postgres, sse } from "kybersql";
-const sql = postgres(process.env.DATABASE_URL!);
-declare const req: Request;
-declare const claims: { exp: number };
+import { useLive } from "kybersql/react";
+type Todo = { id: number; title: string };
+declare const listId: number | undefined;
 // ---cut---
-sse(req, sql`select id, value from cells order by id`, {
-  throttle: 100, // send at most once every 100 ms
-  expiresAt: claims.exp, // end it when the token expires
-  onError: (error) => console.error(error), // why a live query ended
+const { data: todos } = useLive<Todo[]>(listId && `/api/lists/${listId}`);
+```
+
+## Auth headers and cookies
+
+Same-origin cookies are sent automatically. Pass `headers` for a token, using a function when you want each reconnect to pick up a renewed token:
+
+```ts twoslash
+import { useLive } from "kybersql/react";
+type Todo = { id: number; title: string };
+declare function getAccessToken(): Promise<string>;
+// ---cut---
+const { data: todos } = useLive<Todo[]>("/api/todos", {
+  headers: async () => {
+    const token = await getAccessToken();
+    return { authorization: `Bearer ${token}` };
+  },
+});
+
+const { data: shared } = useLive<Todo[]>("https://api.example.com/todos", {
+  credentials: "include", // cookies for another origin
 });
 ```
 
-A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or emits a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler and `sse(res, ...)` responds with 500.
+Browsers cannot send headers on a WebSocket, so passing `headers` with a `wss://` URL ends with an error. For the server's side, see [Signed-in users](/docs/server-sent-events#signed-in-users).
 
-## Limits
+## Plain JavaScript
 
-- Browsers open about six HTTP/1.1 connections per site, one per URL, so use HTTP/2, a WebSocket, or an object of queries when you need more.
-- Your route decides who may read, since `sse()` and `websocket()` perform no auth checks themselves.
-- Writes go through your own endpoints.
-- Results travel as JSON, so dates arrive as ISO strings, `bigint` as strings, and `bytea` as hex, matching the inferred types.
+Outside React, call `live()` with a callback that gets the whole result when it arrives and again after every change:
+
+```ts twoslash
+type Todo = { id: number; title: string };
+declare function render(todos: Todo[]): void;
+// ---cut---
+import { live } from "kybersql/browser";
+
+const stop = live<Todo[]>("/api/todos", render, {
+  onStatus({ status, error }) {
+    console.log(status, error);
+  },
+});
+
+stop();
+```

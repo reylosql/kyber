@@ -1,0 +1,172 @@
+---
+title: WebSockets
+description: Send a live Postgres query over a WebSocket with Hono, ws, Bun, or Deno, and read it in the browser with its row type inferred.
+---
+
+
+Pass an accepted socket and a live query to `websocket()`:
+
+<Tabs items={["Hono", "ws", "Bun", "Deno"]}>
+<Tab value="Hono">
+
+```ts title="server.ts"
+import type { WSContext } from "hono/ws";
+import { websocket } from "kybersql";
+
+export function todos(socket: WSContext) {
+  return websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+}
+
+app.get(
+  "/todos",
+  upgradeWebSocket(() => {
+    return {
+      onOpen(_, socket) {
+        todos(socket);
+      },
+    };
+  }),
+);
+```
+
+</Tab>
+<Tab value="ws">
+
+```ts twoslash title="server.ts"
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+// ---cut---
+// @hover: todos
+import { WebSocketServer, type WebSocket } from "ws";
+import { websocket } from "kybersql";
+
+export function todos(socket: WebSocket) {
+  return websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+}
+
+new WebSocketServer({ port: 3000 }).on("connection", todos);
+```
+
+</Tab>
+<Tab value="Bun">
+
+```ts title="server.ts"
+import { websocket } from "kybersql";
+
+export function todos(socket: Bun.ServerWebSocket) {
+  return websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+}
+
+Bun.serve({
+  fetch(req, server) {
+    if (!server.upgrade(req)) return new Response(null, { status: 426 });
+  },
+  websocket: { open: todos, message() {} },
+});
+```
+
+</Tab>
+<Tab value="Deno">
+
+```ts title="server.ts"
+import { websocket } from "kybersql";
+
+export function todos(socket: WebSocket) {
+  return websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+}
+
+Deno.serve((req) => {
+  const { socket, response } = Deno.upgradeWebSocket(req);
+  todos(socket);
+  return response;
+});
+```
+
+</Tab>
+</Tabs>
+
+Then read it with `useLive()`, typed from the exported handler:
+
+```tsx twoslash title="app/todos.tsx"
+// @filename: server.ts
+import { postgres, websocket } from "kybersql";
+import { type WebSocket } from "ws";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+export function todos(socket: WebSocket) {
+  return websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/todos.tsx
+// ---cut---
+// @hover: data
+import { useLive } from "kybersql/react";
+import type { todos } from "../server";
+
+export function Todos() {
+  const { data } = useLive<typeof todos>("wss://app.example.com/todos");
+  return <ul>{data?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+A WebSocket sends the same events as [`sse()`](/docs/server-sent-events), and `websocket()` takes the same [queries](/docs/server-sent-events#multiple-queries) and [options](/docs/server-sent-events#throttling-expiry-and-errors) after the socket. Its one advantage is that a page can hold more than the six connections HTTP/1.1 allows.
+
+## Origin checks
+
+Browsers attach cookies to WebSocket connections from any site, so check the `Origin` header before accepting:
+
+```ts twoslash title="server.ts"
+import { postgres, websocket } from "kybersql";
+import { WebSocketServer, type WebSocket } from "ws";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+function todos(socket: WebSocket) {
+  return websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+}
+// ---cut---
+new WebSocketServer({ port: 3000 }).on("connection", (socket, req) => {
+  if (req.headers.origin !== "https://app.example.com") {
+    return socket.close(1008);
+  }
+  todos(socket);
+});
+```
+
+## Signed-in users
+
+A browser cannot send an `Authorization` header with a WebSocket, so read the token from a cookie and run the query [as that user](/docs/server-sent-events#signed-in-users):
+
+```ts twoslash title="server.ts"
+// @filename: auth.ts
+export declare function verifyToken(token: string | undefined): Promise<{ sub: string; exp: number } | null>;
+export declare function readCookie(header: string | undefined, name: string): string | undefined;
+// @filename: server.ts
+import { postgres, websocket } from "kybersql";
+import { WebSocketServer } from "ws";
+import { readCookie, verifyToken } from "@/auth";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+// ---cut---
+new WebSocketServer({ port: 3000 }).on("connection", async (socket, req) => {
+  if (req.headers.origin !== "https://app.example.com") {
+    return socket.close(1008);
+  }
+
+  const claims = await verifyToken(readCookie(req.headers.cookie, "session"));
+  if (!claims) return socket.close(1008);
+
+  const user = sql.as({
+    role: "authenticated",
+    settings: { "request.jwt.claims": JSON.stringify(claims) },
+    expiresAt: claims.exp,
+  });
+  websocket(socket, user<Todo[]>`select id, title from todos order by id`);
+});
+```
+
+## Disconnects and errors
+
+- Closing the page ends the live query right away, or within 15 seconds on Bun because Bun notifies only its own close handler.
+- The socket belongs to the query, and anything the browser sends is ignored.
+- When a query cannot start, the socket closes with code 1011 and the browser tries again.
+- To turn a browser away, close the socket with code 1008. The hook stops with status `"error"` and does not reconnect. A close reason, as in `socket.close(1008, "sign in first")`, is included in `error.message`.
