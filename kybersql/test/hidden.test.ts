@@ -623,7 +623,7 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
   });
 
   test("a write to a hidden row costs the worker the same, whatever it holds, where the groups of what its policy shows are kept: held groups or not, a value an expression fails on, or a change of nothing the statements read", async (context) => {
-    if (ring) return context.skip("on the commit ring no group under a policy is kept");
+    if (ring) return context.skip("counted on logical decoding: on the commit ring no group under a policy is kept");
     channel++;
     // Alice's rows are in buckets 1 to 4, and a write of hers makes the states of bucket 1's group. Bucket 9 is no group of any statement's.
     const statements = [

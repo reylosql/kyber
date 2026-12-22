@@ -538,6 +538,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select name, count(*) as c, sum(n) as s from ${t}_vj where name <> 'room 7' group by name order by name`, []], // a view that does, over a view
       [`with x as (select room, n from ${t} where ok), y as (select x.room, x.n, r.name from x join ${t}_r r using (room)) select room, sum(n) as s from y group by room order by room`, []], // WITH queries, one of the other
       [`select r.name, count(v) as c from ${t}_r r join ${t}_v v on v.room = r.room group by r.name order by r.name`, []], // a view's row, whole
+      [`select r.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by r.room order by r.name`, []], // a column the key implies: a group by both, and one that r.room alone names
     ];
     const computed: [string, unknown[]][] = [
       [`select room % 2 as odd, count(*) as c from ${t} group by room % 2 order by 1`, []], // a key that is not a column
@@ -545,7 +546,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select to_char(date_trunc('month', at), 'YYYY-MM') as month, room, sum(n) as s from ${t} group by date_trunc('month', at), room order by 1, room`, []], // shown another way, beside a column
       [`select date_trunc($1, at) as d, count(*) as c from ${t} group by 1 having count(*) > 1 order by 1`, ["day"]],
       [`select m.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by m.room, r.name order by m.room`, []], // a key of two tables
-      [`select r.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by r.room order by r.name`, []], // a column the key implies
       [`select distinct room % 2 as odd from ${t} order by 1`, []], // DISTINCT of what is no column
       [`select distinct m.who, r.name from ${t} m join ${t}_r r using (room) where m.n > 3 order by 1, 2`, []],
       [`select odd, count(*) as c from (select room % 2 as odd from ${t}) s group by odd order by odd`, []], // a grouping column that is a subquery's expression
@@ -598,8 +598,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`with x as (select room, n from ${t} where ok) select a.room, count(*) as c from x a join x b on b.room = a.room and b.n = a.n where a.room = 3 group by a.room order by a.room`, []], // and one read twice
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
-    // Over inner joins the worker keeps the groups where it reads the log itself: on the commit ring it reads a group again.
-    for (const [text, params] of joins) assert.equal(await lands(text, params), db.here.ring ? "probed" : "kept", text);
+    // Over inner joins the worker keeps the groups where it reads the log itself: on the commit ring it reads a group again, which for a statement of one group is a run.
+    for (const [text, params] of joins) assert.equal(await lands(text, params), !db.here.ring ? "kept" : /group by|distinct/.test(text) ? "probed" : "runs", text);
     // And a group no one table's columns tell is kept, or its statement runs.
     for (const [text, params] of computed) assert.equal(await lands(text, params), db.here.ring ? "runs" : "kept", text);
     for (const [text, params] of probed) assert.equal(await lands(text, params), "probed", text);
