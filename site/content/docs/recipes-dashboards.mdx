@@ -8,7 +8,7 @@ Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`)
 
 ## Leaderboard schema and query
 
-Create an index on the grouping column and group by plain table columns:
+Create an index on the grouping column:
 
 ```sql
 CREATE TABLE scores (
@@ -229,17 +229,40 @@ Aggregate shapes follow three worker paths:
 
 | Query shape | Worker path | Design note |
 | --- | --- | --- |
-| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances over 1 table or 2–5 inner-joined tables (no RLS) | **Maintained in memory** | Updates only touched groups without scanning them |
+| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances over 1 table or 2–5 inner-joined tables | **Maintained in memory** | Updates only touched groups without scanning them, under RLS and through views too |
 | `min` and `max` over byte-equal types (`int`, `text`, `uuid`, `timestamptz`, `numeric(p,s)`) | **Maintained** while extremum stays | Re-reads the group only when the current min or max leaves |
-| Aggregates over outer joins, RLS policies, or with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types | **Probed by group** | Re-reads only the groups touched by the commit (up to 4 secondary joined tables, 5 total) |
+| Aggregates over outer joins, with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types, or under a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`) | **Probed by group** | Re-reads only the groups touched by the commit (up to 4 secondary joined tables, 5 total) |
 | `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on one table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
-| Aggregates over views, unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, grouping expressions, `GROUPING SETS` | **Full rerun** | Avoid views on grouped watches; declare scale (`numeric(12,2)`) or add a unique `ORDER BY` to keep it incremental |
+| Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
+
+Group by expressions, or by columns of several joined tables:
+
+```sql
+SELECT date_trunc('day', m.sent_at) AS day, r.title, count(*)
+FROM messages m
+JOIN rooms r ON r.id = m.room
+GROUP BY 1, 2;
+```
+
+Combined with an outer join or `count(DISTINCT ...)`, such a key reruns the query whole.
+
+Subqueries in `WHERE`, join conditions, and RLS policies stay maintained too. A change to a table that only a subquery or a policy reads reruns the query.
+
+## Replica identity
 
 By default, Postgres logs the old primary key on an update or delete. If the key omits the grouping columns, Kyber remembers the group of each row the query reads, up to `kyber.delta_members` (`100,000` rows by default). For queries that read more rows, log the full old row instead:
 
 ```sql
 ALTER TABLE scores REPLICA IDENTITY FULL;
 ```
+
+Without it, an update or delete usually reruns an aggregate that:
+
+- Groups by an expression
+- Groups by columns of several joined tables
+- Joins the changed table under an RLS policy, and groups by another table
+
+Selecting a column the key implies (`SELECT r.id, r.title, count(*) … GROUP BY r.id`) re-reads each affected group unless every table in the query logs full rows.
 
 ## Window functions and DISTINCT
 
@@ -263,7 +286,7 @@ Window functions and `DISTINCT` follow these rules on the delta path:
 | `rank`, `dense_rank`, `percent_rank`, `cume_dist` | **Probed by partition** | `PARTITION BY` over plain columns of the driving table |
 | `row_number`, `ntile`, `lag`, `lead`, `first_value`, `ROWS` frames, float `sum`, `string_agg` | **Probed by partition** | Single table; `PARTITION BY` and `ORDER BY` cover a unique index on validated `NOT NULL` columns |
 | Any window without `PARTITION BY` | **Full rerun** | Add a partition column or keep the result small |
-| `SELECT DISTINCT` over driving-table columns | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over those columns |
+| `SELECT DISTINCT` | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over every column it returns |
 | `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
 
 Share one live subscription per dashboard view across connected clients ([Scaling & fan-out](/docs/scaling)), see the runnable [`examples/leaderboard`](https://github.com/reylosql/kyber/tree/main/examples/leaderboard) SSE starter, and review `kyber.max_worker_memory` and `kyber.rerun_timeout` in [Production](/docs/deploy/production) before putting heavy grouped queries online.

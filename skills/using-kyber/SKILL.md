@@ -20,7 +20,7 @@ Pick the table setup, query shape, and fan-out model for the workload, then read
 | Workload | Table setup | Query shape | Fan-out model | Reference |
 | --- | --- | --- | --- | --- |
 | Feeds, chat, activity logs | Logged table with index on `(scope, sort_col, id)` | `WHERE scope = $1 ORDER BY sort_col DESC, id DESC LIMIT $2`; keyset window for older pages | One `.watch()` per room, broadcast serialized batches; authorize at join | [`references/queries-and-delta.md`](references/queries-and-delta.md) |
-| Dashboards, counters, leaderboards | Logged table; `REPLICA IDENTITY FULL` past 100k rows when updates change groups | `GROUP BY` plain columns (1 table or 2–5 inner-joined tables), or partitioned window with unique index | Share one `.watch()` per dashboard view | [`references/queries-and-delta.md`](references/queries-and-delta.md) |
+| Dashboards, counters, leaderboards | Logged table; `REPLICA IDENTITY FULL` past 100k rows when updates change groups, or when grouping by an expression or several tables' columns | `GROUP BY` columns or expressions (1 table or 2–5 inner-joined tables), or partitioned window with unique index | Share one `.watch()` per dashboard view | [`references/queries-and-delta.md`](references/queries-and-delta.md) |
 | Live cursors, multiplayer drawing | `UNLOGGED` table + `kyber.track()`, rolling ~300 ms `trail jsonb` | Ordered scan over active cursors; separate logged table for durable strokes | One upstream WebSocket per browser, 30–50 ms server batch upsert, one `.watch()` fanned out | [`references/presence-and-cursors.md`](references/presence-and-cursors.md) |
 | Presence, leases, sessions, high-churn counters | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One `.watch()` per room; `sql.openConnection()` for socket-bound rows | [`references/ephemeral-state.md`](references/ephemeral-state.md) |
 | Private per-user views | Logged tables with Postgres RLS policies | `` sql.as({ role, settings })`...`.watch(...) `` | One watch per distinct user identity; Postgres filters per subscriber | [`references/identities-and-production.md`](references/identities-and-production.md) |
@@ -31,7 +31,7 @@ Skip Kyber when another tool fits the constraints better:
 - Seconds of staleness are fine: poll or refetch after writes.
 - Browsers need offline reads or an optimistic local store: use Zero or Electric.
 - An unbounded append-only log must be consumed whole: use logical decoding.
-- Heavy writes hit large aggregates over outer joins or subqueries: use Materialize or `pg_ivm`.
+- Heavy writes hit large aggregates over outer joins, or over subqueries whose own tables change often: use Materialize or Feldera.
 
 ## Setup and core usage
 

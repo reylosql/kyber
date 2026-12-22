@@ -18,7 +18,7 @@ On its delta path, Kyber uses Postgres's own tables and indexes as lookup state 
 | Query shape | Delta mechanism | Fallback & safety |
 | --- | --- | --- |
 | Keyed rows & window partitions | Injects changed primary keys (`WHERE pk = $key`) ahead of RLS and merges the executor's result | Full rerun when changes exceed the budget |
-| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`), however many of the joined tables change in a turn | Per-group probe or full rerun on cold groups, declined inverses, missing old images, or more join rows than the change budget |
+| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`), however many of the joined tables change in a turn, including under RLS and through views | Per-group probe or full rerun on cold groups, declined inverses, missing old images, more join rows than the change budget, or a change to a table only a subquery or policy reads |
 
 Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribers immediately, and take that statement off the delta path until restart. See the [whitepaper](/whitepaper#single-row-updates) and [Production sizing](/docs/deploy/production#sizing-and-monitoring) for eligibility rules and memory bounds.
 
@@ -39,13 +39,14 @@ Materialize and Feldera maintain these joins too, from indexed state of their ow
 
 Materialize and Feldera also provide:
 
-- Outer-join aggregates, decorrelated subqueries, and recursive views (`WITH MUTUALLY RECURSIVE` in Materialize, recursive views in Feldera).
+- Outer-join aggregates and recursive views (`WITH MUTUALLY RECURSIVE` in Materialize, recursive views in Feldera).
+- Decorrelated subqueries, which stay incremental when the subquery's own table changes. Kyber reruns an aggregate on such a change.
 - Derived view DAGs that share indexed intermediate arrangements across downstream queries.
 - Independent compute scaling and disk spill outside Postgres, whereas Kyber runs one serial worker per database within `kyber.max_worker_memory` (or on a PG 16+ [physical standby](/docs/replicas)).
 
 ## Workload comparison
 
-Table size rarely decides between them. An aggregate over indexed inner joins fits Kyber, while an outer-join aggregate or a stack of views built on each other favors a streaming engine:
+Table size rarely decides between them. An aggregate over indexed inner joins fits Kyber, while an outer-join aggregate, a subquery over a fast-changing table, or many views sharing intermediate results favors a streaming engine:
 
 <Compare
   columns={[
@@ -74,7 +75,7 @@ Table size rarely decides between them. An aggregate over indexed inner joins fi
       Enforced outside Postgres; Postgres RLS policies do not travel automatically into the streaming cluster.
     </CompareCell>
     <CompareCell lead="Postgres roles and native RLS">
-      Runs directly under each subscriber's Postgres role and settings via `sql.as()`.
+      Runs directly under each subscriber's Postgres role and settings via `sql.as()`, maintained aggregates included.
     </CompareCell>
   </CompareRow>
   <CompareRow label="What do you have to operate?">

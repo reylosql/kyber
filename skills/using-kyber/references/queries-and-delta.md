@@ -128,17 +128,19 @@ const board = await sql<Score[]>`
 `.watch({ key: (row) => row.player });
 ```
 
-For single-row ungrouped KPI queries (such as `select count(*)::int as n, coalesce(sum(points), 0)::bigint as total from scores`), plain SQL still returns a 1-element array: pass `key: () => 0` so count updates emit `changed` instead of `removed` plus `added`. Ungrouped aggregates stay maintained on 1 table or 2–5 inner-joined tables without RLS, and fall back to full reruns when combined with outer joins, RLS, or `DISTINCT`.
+For single-row ungrouped KPI queries (such as `select count(*)::int as n, coalesce(sum(points), 0)::bigint as total from scores`), plain SQL still returns a 1-element array: pass `key: () => 0` so count updates emit `changed` instead of `removed` plus `added`. Ungrouped aggregates stay maintained on 1 table or 2–5 inner-joined tables, under RLS too, and fall back to full reruns when combined with outer joins, `DISTINCT`, or a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`).
 
 ### Aggregate paths
 
 | Pattern | Worker path | Notes |
 | --- | --- | --- |
-| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances on 1 table or 2–5 inner-joined tables (no RLS) | **Maintained in memory** via Postgres transition and inverse functions | Only changed groups update; no group scan on writes |
+| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances on 1 table or 2–5 inner-joined tables | **Maintained in memory** via Postgres transition and inverse functions | Only changed groups update; no group scan on writes. Works under RLS and through views, `FROM` subqueries, and CTEs that only join and filter |
 | `min`, `max` on byte-equal types (`int`, `text`, `uuid`, `timestamptz`, `numeric(p,s)`) | **Maintained** while extremum stays; re-reads group only when current extremum leaves | Fast for monotonic appends |
-| Aggregates over outer joins, RLS policies, or with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types | **Probed by group** (re-reads only groups the commit touched) | Up to 4 secondary joined tables (5 tables total) |
+| Aggregates over outer joins, with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types, or under a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`) | **Probed by group** (re-reads only groups the commit touched) | Up to 4 secondary joined tables (5 tables total) |
 | `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on a single table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
-| Aggregates over views, unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, grouping by expression, or `GROUPING SETS` | **Full rerun** | Avoid views on grouped watches; declare scale (`numeric(12,2)`) or add a unique `ORDER BY` to keep it incremental |
+| Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, or `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
+
+Grouping keys can be columns, expressions such as `date_trunc('day', at)`, or columns of several joined tables, as long as equal values are the same bytes. An expression or several tables' columns rerun the query whole when combined with an outer join, `count(DISTINCT ...)`, or an ordered `string_agg`. Subqueries in `WHERE`, join conditions, or policies stay maintained too, but a change to a table that only a subquery or policy reads reruns the query.
 
 ### Replica identity and `kyber.delta_members`
 
@@ -151,6 +153,14 @@ ALTER TABLE scores REPLICA IDENTITY FULL;
 ```
 
 With `REPLICA IDENTITY FULL`, WAL carries the full old row, so updates and deletes move kept aggregate states directly, and the query remembers no rows.
+
+Without `REPLICA IDENTITY FULL` on the changed table, updates and deletes usually rerun these aggregates whole, whatever `kyber.delta_members` is:
+
+- Grouping by an expression
+- Grouping by columns of several joined tables
+- Joining the changed table under an RLS policy, and grouping by another table
+
+Selecting a column that the key implies (`SELECT r.id, r.title, count(*) … GROUP BY r.id`) re-reads each affected group unless every table in the query has `REPLICA IDENTITY FULL`.
 
 ## Delta-path rules
 
@@ -190,7 +200,7 @@ How window functions and `DISTINCT` classify on the delta path:
 | `rank`, `dense_rank`, `percent_rank`, `cume_dist` | **Probed by partition** | `PARTITION BY` over plain columns of the driving table |
 | `row_number`, `ntile`, `lag`, `lead`, `first_value`, `ROWS` frames, float `sum`, `string_agg` | **Probed by partition** | Single table; `PARTITION BY` and `ORDER BY` cover a unique index on validated `NOT NULL` columns |
 | Any window without `PARTITION BY` | **Full rerun** | Add a partition column or keep the result small |
-| `SELECT DISTINCT` over driving-table columns | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over those columns |
+| `SELECT DISTINCT` | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over every column it returns |
 | `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
 
 ## Refused constructs and rewrites
