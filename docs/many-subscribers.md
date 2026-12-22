@@ -1,43 +1,32 @@
 # Many subscribers and games
 
-A live query watched by thousands of clients still costs one rerun per commit, and calling `watch()` per socket shares one subscription whenever the query, parameters, and identity match:
+A live query watched by thousands of clients still costs one rerun per commit. Pass each request or WebSocket to `serve()` so every viewer of a room shares one live query and one JSON encoding per change:
 
 ```ts
-import { postgres } from "kybersql";
+import { postgres, serve } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);
 
-wss.on("connection", async (socket, request) => {
+wss.on("connection", (socket, request) => {
   const room = Number(new URL(request.url!, "http://app").searchParams.get("room"));
-  // one subscription for the room, however many sockets watch it
-  const live = await sql<{ id: number; body: string }[]>`select id, body from messages where room = ${room} order by id desc limit 50`.watch({
-    key: (m) => m.id,
-    onAdded: (e) => socket.send(JSON.stringify(e.row)),
-  });
-  socket.send(JSON.stringify(live.data));
-  socket.on("close", () => live.close()); // the last close() unsubscribes
+  // one subscription and one JSON encoding per change for the whole room
+  serve(
+    socket,
+    sql<{ id: number; body: string }[]>`select id, body from messages where room = ${room} order by id desc limit 50`,
+  );
 });
 ```
 
-Each handle still keeps its own `data` and callbacks, so each socket serializes the change separately. Holding one watch per room and fanning out in your app serializes each change once:
+Measured with 10,000 viewers of one room's last 20 messages in one process, one insert at a time (`kybersql/bench/fanout.ts`, Postgres 19.0 on an M1 Max at load averages of 13 to 21; sockets read and discarded each message):
 
-```ts
-const sockets = new Set<WebSocket>(); // the room's sockets, added as they join
-await sql<{ id: number; body: string }[]>`select id, body from messages where room = ${room} order by id desc limit 50`.watch({
-  onAdded: (e) => {
-    const message = JSON.stringify(e.row); // once per change
-    for (const socket of sockets) socket.send(message);
-  },
-});
-```
-
-Measured with 10,000 subscribers watching one room's last 20 messages in one process, inserting one row at a time (`kybersql/bench/fanout.ts`, Postgres 18.6 on an M1 Max at load averages of 13 to 16):
-
-| How the app watches | Last subscriber saw it, median | App CPU per message |
+| How | Last viewer, median | App CPU per message |
 | --- | --- | --- |
-| A `watch()` per subscriber, each with `share: false` | 220 ms | 263 ms |
-| A `watch()` per subscriber | 15 ms | 19 ms |
-| One `watch()`, sent on by the app | 0.6 ms | 1.2 ms |
+| `.watch({ share: false })` per socket | 50 ms | 71 ms |
+| `.watch()` per socket | 15 ms | 23 ms |
+| `serve()` per socket | 3.5 ms | 4.1 ms |
+| One `.watch()`, sent on by the app | 0.5 ms | 1.2 ms |
+
+The `serve()` row includes writing JSON; the two `.watch()`-per-socket rows do not. Past thousands of viewers of one query, holding a single `.watch()` and broadcasting in app code still takes about a third of the CPU.
 
 ## A room on one app process
 
@@ -50,7 +39,7 @@ Check room membership once when a client connects, then watch the room under a s
 ```ts
 const [member] = await sql`select 1 from members where room = ${room} and user_id = ${userId}`;
 if (!member) return socket.close(4403, "not a member");
-const live = await sql`select id, body from messages where room = ${room} order by id desc limit 50`.watch();
+serve(socket, sql`select id, body from messages where room = ${room} order by id desc limit 50`);
 ```
 
 Using `sql.as()` for per-viewer row-level security creates a separate live query per viewer. Each identity's rerun takes about 18 µs of worker CPU per message ([measured](design.md#matching-at-scale)), so 100,000 viewers in one room would burn ~1.8 s of worker time on every message.

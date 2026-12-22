@@ -24,6 +24,7 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: '', href: '/docs', title: 'Quickstart', breadcrumbs: ['Docs', 'Quickstart'] },
   { slug: 'live-queries', href: '/docs/live-queries', title: 'Live queries', breadcrumbs: ['Docs', 'Live queries'] },
   { slug: 'identities', href: '/docs/identities', title: 'Identities & RLS', breadcrumbs: ['Docs', 'Identities & RLS'] },
+  { slug: 'browsers', href: '/docs/browsers', title: 'Browsers', breadcrumbs: ['Docs', 'Browsers'] },
   { slug: 'replicas', href: '/docs/replicas', title: 'Read replicas', breadcrumbs: ['Docs', 'Read replicas'] },
   { slug: 'scaling', href: '/docs/scaling', title: 'Scaling & fan-out', breadcrumbs: ['Docs', 'Scaling & fan-out'] },
   { slug: 'ephemeral-state', href: '/docs/ephemeral-state', title: 'Ephemeral state', breadcrumbs: ['Docs', 'Ephemeral state'] },

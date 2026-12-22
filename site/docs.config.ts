@@ -21,6 +21,7 @@ export default defineSite({
     '',
     'live-queries',
     'identities',
+    'browsers',
     'replicas',
     'scaling',
     'ephemeral-state',

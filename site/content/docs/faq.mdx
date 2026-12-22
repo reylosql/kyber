@@ -12,9 +12,9 @@ Design notes, refusal edge cases, and benchmark details live in [design.md](http
 Kyber runs on any vanilla Postgres 14 to 19, including Docker (`ghcr.io/reylosql/kyber:18`), VMs, bare metal, and Kubernetes. Managed providers such as RDS, Cloud SQL, Neon, Supabase, and PlanetScale restrict third-party C extensions behind allowlists, so support depends on each host adding `kyber`. Upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945), [PlanetScale](https://ps-extensions.io), or [Pigsty](https://github.com/pgsty/pigsty/issues/821), and see [Cloud platforms](/docs/deploy/platforms) for hosts where you can run the container today.
 
 </Accordion>
-<Accordion title="Why is there no browser client or auth layer?" id="faq-server-only">
+<Accordion title="How do live queries reach the browser, and who handles auth?" id="faq-server-only">
 
-Kyber is a Postgres extension and database driver, so it runs in your backend process like any other Postgres driver. Your server holds the database connection and forwards initial results and row events to browsers over your existing WebSocket, SSE, or RPC layer. See [Scaling & fan-out](/docs/scaling) for broadcasting one watch to thousands of sockets.
+Kyber runs in Postgres and your backend process, not directly in the browser. Use `serve()` from `kybersql` with `useLive()` or `live()` to stream results and row edits over SSE or WebSockets; your backend still owns authentication, mutations, and any offline caching. See [Browsers](/docs/browsers) and [Scaling & fan-out](/docs/scaling).
 
 </Accordion>
 <Accordion title="Why not just use LISTEN/NOTIFY?" id="faq-listen-notify">

@@ -17,6 +17,8 @@ await sql.begin(async (tx) => {
 
 Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.1.1 test suite all work as documented.
 
+To stream live queries to browsers over SSE or WebSockets, import `serve()` alongside `kybersql/react` or `kybersql/browser` (see [Browsers](/docs/browsers)); bundlers drop `serve()` when unused.
+
 ## Typed `.sql` imports
 
 Any Standard Query — such as a [Reylo](https://reylo.dev) `.sql` import — runs typed from your database schema via `sql.query()` and `sql.watch()`:

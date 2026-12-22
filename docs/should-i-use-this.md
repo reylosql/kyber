@@ -36,7 +36,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | [Streamgres](https://github.com/juspay/streamgres) | Full-row views, in memory | Zero client queries (single-table SQL parser) | A Rust service beside Postgres, via logical replication | Yes (`@rocicorp/zero`) | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
-| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | No | Postgres roles and row-level security |
+| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | Through your server (`useLive()`, `live()`) | Postgres roles and row-level security |
 
 ## Each option in brief
 
@@ -86,4 +86,4 @@ On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgr
 - Setting `wal_level = logical` before Postgres 19. This requires a restart and adds WAL volume on updates to wide rows ([measured](design.md#the-slot)).
 - Running one background worker and one logical replication slot per database with active live queries.
 - Running the worker inside Postgres. If that worker crashes, Postgres restarts every session on the server, just like any other extension crash ([Production](production.md#worker-crashes)).
-- Building your own transport layer (WebSockets, SSE, etc.) to forward updates from your server to browsers.
+- Keeping your backend in the path. Browsers connect to your server (for example through `kybersql`'s `serve()` and `useLive()`), and your app still owns authentication, mutations, and any offline caching.

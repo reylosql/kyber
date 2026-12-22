@@ -219,6 +219,8 @@ Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row 
 
 </Details>
 
+To stream a live query straight to a browser over SSE or WebSockets instead of wiring up `.watch()` by hand, use `serve()` and `useLive()` (see [Browsers](/docs/browsers)).
+
 ## Throttled updates
 
 To limit how often a busy query delivers updates, set `kyber.throttle` (milliseconds, up to `60000`) in `kyber.subscribe()`'s `settings` array, or pass `throttle` in `kybersql`:

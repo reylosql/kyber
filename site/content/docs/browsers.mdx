@@ -1,0 +1,234 @@
+---
+title: Browsers
+description: Stream live Postgres queries to browsers over SSE or WebSockets with serve and read them in React or plain JavaScript.
+---
+
+
+Pass a request and a live query to `serve()` from `kybersql` to stream its initial result and every row edit to the browser:
+
+```ts title="app/api/todos/route.ts"
+import { serve } from "kybersql";
+import { sql } from "@/sql";
+
+type Todo = { id: number; title: string };
+
+export const GET = (req: Request) =>
+  serve(req, sql<Todo[]>`select id, title from todos order by id`);
+```
+
+Read the route with `useLive()` from `kybersql/react` (React 18 or later, optional peer dependency; adds 2 kB minified and gzipped, React apart):
+
+```tsx title="app/todos.tsx"
+"use client";
+import { useLive } from "kybersql/react";
+import type { GET } from "./api/todos/route";
+
+export function Todos() {
+  const { data: todos } = useLive<typeof GET>("/api/todos");
+  return <ul>{todos?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+What `serve()` and `useLive()` handle automatically:
+
+- **Row diffs and shared serialization:** Sends the full result once and only row edits on later commits. Viewers of the same query and identity share one live query on the server, serialized to JSON once.
+- **Shared connections and stable rows:** Components reading the same URL share one browser connection, and unchanged rows keep the same object reference so memoized rows skip re-rendering.
+- **Conditional hooks and direct types:** Pass a falsy URL (`useLive(id && "/api/lists/" + id)`) to stay disconnected, or pass the result type directly (`useLive<Todo[]>("/api/todos")`) when the route lives outside TypeScript.
+- **Teardown and backpressure:** Closing the tab ends the live query on the server. A browser that stops reading receives the current result when it resumes instead of every missed edit.
+
+## Transports
+
+Pass whatever your server framework hands the handler — a Web `Request`, a Node `ServerResponse`, or a WebSocket — as the first argument to `serve()`:
+
+<Tabs items={["Web Request", "Express & Node", "WebSocket"]}>
+<Tab value="Web Request">
+
+```ts
+// Next.js route handler
+export const GET = (req: Request) =>
+  serve(req, sql<Todo[]>`select id, title from todos order by id`);
+
+// Hono
+app.get("/api/todos", (c) =>
+  serve(c.req.raw, sql<Todo[]>`select id, title from todos order by id`),
+);
+```
+
+Returns a Server-Sent Events `Response`. If the query cannot start, `serve()` rejects so the framework answers as it does for any handler error.
+
+</Tab>
+<Tab value="Express & Node">
+
+```ts
+// Express (works with the compression middleware too)
+app.get("/api/todos", (_req, res) => {
+  serve(res, sql<Todo[]>`select id, title from todos order by id`);
+});
+
+// node:http
+if (req.method === "GET" && req.url === "/api/todos") {
+  return serve(res, sql<Todo[]>`select id, title from todos order by id`);
+}
+
+// Fastify
+fastify.get("/api/todos", (_req, reply) => {
+  reply.hijack();
+  serve(reply.raw, sql<Todo[]>`select id, title from todos order by id`);
+});
+```
+
+Writes Server-Sent Events directly to the `ServerResponse`. If the query cannot start, it responds with status `500` and an empty body.
+
+</Tab>
+<Tab value="WebSocket">
+
+```ts
+// Server (ws)
+wss.on("connection", (ws, req) => {
+  if (req.headers.origin !== "https://app.example.com") return ws.close(1008);
+  serve(ws, sql<Todo[]>`select id, title from todos order by id`);
+});
+
+// Browser (ws:// or wss:// URLs use WebSocket automatically)
+const { data: todos } = useLive<Todo[]>("wss://app.example.com/ws/todos");
+```
+
+Accepts `ws` or any socket with `send`, `close`, and `readyState`, sending the same events as JSON messages. A startup failure sends an error frame and closes the socket with code 1011.
+
+</Tab>
+</Tabs>
+
+Tested with Next.js 16, Express with `compression`, Hono, Fastify, and `ws`.
+
+## Multiple queries and ORMs
+
+Pass an object of queries to multiplex them over one connection, or pass a Drizzle, Kysely, or Standard Query alongside the `sql` client that runs it:
+
+```ts
+import { serve } from "kybersql";
+import { live } from "kybersql/drizzle"; // or "kybersql/kysely"
+import listTodos from "./queries/list_todos.sql";
+
+// several queries on one connection: browser receives { todos, lists }
+export const GET = (req: Request) =>
+  serve(req, {
+    todos: sql<Todo[]>`select id, title from todos order by id`,
+    lists: sql<List[]>`select id, name from lists order by id`,
+  });
+
+// Drizzle or Kysely query, with the sql client that runs it
+serve(req, sql, live(db.select().from(todos)));
+
+// Standard Query (such as a Reylo .sql import) and its input
+serve(req, sql, listTodos, { owner: "ada" });
+```
+
+Pass an optional options object as the final argument to throttle updates, set a server-side deadline, or handle query errors:
+
+```ts
+serve(req, sql<Cell[]>`select id, value from cells order by id`, {
+  throttle: 100, // ms; at most one net change per interval
+  expiresAt: claims.exp, // deadline (same formats as .watch(), including JWT exp)
+  onError: (err) => console.error(err), // hears runtime ends and Node/WebSocket startup failures
+});
+```
+
+Without `onError`, a runtime error (or a startup error on a `ServerResponse` or WebSocket) emits a Node process warning.
+
+## Signed-in users
+
+Verify the session in your route handler, then serve the query through [`sql.as()`](/docs/identities) with `expiresAt` set to the token's expiry so Postgres enforces row-level security and stops delivering at `exp`:
+
+```ts title="app/api/todos/route.ts"
+import { serve } from "kybersql";
+import { sql } from "@/sql";
+
+export async function GET(req: Request) {
+  const claims = await verifySession(req);
+  if (!claims) return new Response(null, { status: 401 });
+
+  const user = sql.as({
+    role: "authenticated",
+    settings: { "request.jwt.claims": JSON.stringify(claims) },
+    expiresAt: claims.exp,
+  });
+
+  return serve(req, user<Todo[]>`select id, title from todos order by id`);
+}
+```
+
+In the browser, pass `headers` (an object or a function called again on every connection so reconnects carry a renewed token) or `credentials` for cross-origin cookies:
+
+```tsx
+const { data: todos } = useLive<typeof GET>("/api/todos", {
+  headers: async () => ({ authorization: `Bearer ${await getAccessToken()}` }),
+});
+
+// cross-origin cookie auth
+const { data: crossOrigin } = useLive<Todo[]>("https://api.example.com/todos", {
+  credentials: "include",
+});
+```
+
+Browsers cannot attach custom headers to a WebSocket handshake, so passing `headers` with a `ws://` or `wss://` URL fails with a `ServedError`.
+
+## Status, errors, and reconnects
+
+Read `status` and `error` alongside `data` to show loading states or handle rejected routes:
+
+```tsx
+const { data: todos, status, error } = useLive<typeof GET>("/api/todos");
+
+if (status === "error") return <p>Could not load ({error.status})</p>;
+if (!todos) return <p>Loading…</p>;
+```
+
+The `status` field tracks the connection:
+
+| `status` | Meaning |
+| --- | --- |
+| `"connecting"` | Waiting for the first result (`data` is `undefined`), or reconnecting after a dropped stream or server failure (`data` keeps the last result and `error` holds the failure). |
+| `"live"` | Connected and following every commit (`error` is `undefined`). |
+| `"error"` | The route returned a non-retryable `4xx` response, or `headers` was passed with a WebSocket URL; the client stops retrying. |
+
+Reconnects, errors, and JSON value encoding:
+
+- **Automatic reconnects:** Dropped streams retry with exponential backoff up to 10 seconds (and immediately when the browser comes back online). Over HTTP on the same origin, the browser sends the SHA-256 hash of its current result in `Last-Event-ID`, and the server replies with `ok` instead of resending unchanged rows.
+- **Server errors stay private:** A Postgres error ends the live query and reaches the browser as a `ServedError` carrying only its SQLSTATE in `error.code` (for example, `28000` when `expiresAt` passes); the Postgres error message stays on the server.
+- **Retry vs. stop:** A `4xx` response from the route (other than `408`, `425`, and `429`) sets `status` to `"error"` and stops retrying. Network drops, `5xx` responses, and server-ended queries keep `status` at `"connecting"` with `error` set and reconnect automatically.
+- **JSON values:** Results travel as JSON, so `Date` arrives as an ISO string, `bigint` as a string, and `bytea` as Postgres hex (`\x...`). Typing the hook with `useLive<typeof GET>` reflects those types automatically.
+
+## Without React
+
+In plain JavaScript or another UI framework, import `live()` from `kybersql/browser`; it takes the same `headers` and `credentials` options and returns a function that stops the subscription:
+
+```ts
+import { live } from "kybersql/browser";
+
+const stop = live<Todo[]>(
+  "/api/todos",
+  (todos) => render(todos),
+  {
+    onStatus: ({ status, error }) => updateBadge(status, error),
+  },
+);
+
+// later
+stop();
+```
+
+Any client that reads Server-Sent Events (including `EventSource`) can consume the HTTP stream directly (over WebSockets, each frame arrives as a JSON `{"event": ..., "data": ...}` message):
+
+| Event | Payload |
+| --- | --- |
+| `value` | The full JSON result. |
+| `changes` | `{ events, txids }`, with each edit carrying `kind`, `row`, `oldIndex`, and `newIndex`. |
+| `ok` | `{}` — the result named in `Last-Event-ID` has not changed. |
+| `error` | `{ code }` — the live query ended with that SQLSTATE. |
+
+## Limits
+
+- **HTTP/1.1 connection cap:** Browsers open about six concurrent HTTP/1.1 connections per origin, and each distinct `useLive()` URL holds one. Use HTTP/2, switch to a WebSocket, or pass an object of queries to `serve()` so one connection carries several queries.
+- **Authentication and WebSocket origins:** Your route decides who may read; `serve()` checks nothing itself. On WebSocket upgrades, validate the `Origin` header before accepting, because browsers attach cookies to cross-site WebSocket handshakes.
+- **Per-user RLS cost:** Queries run through `sql.as(user)` open one tracked live query per distinct identity rather than one shared across all viewers. For large shared rooms, authorize membership on connect and serve under a shared role (see [Scaling & fan-out](/docs/scaling)).
+- **Reads only, no offline store:** Mutations, optimistic updates, and offline caching stay in your app; `serve()` streams committed query results from Postgres.

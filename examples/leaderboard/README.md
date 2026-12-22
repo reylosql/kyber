@@ -1,12 +1,12 @@
 # Leaderboard
 
-Live top-10 leaderboard backed by a single grouped `SELECT` watched with `kybersql` and streamed to browsers over Server-Sent Events (SSE).
+Live top-10 leaderboard backed by a single grouped `SELECT`, streamed to browsers with `serve()` from `kybersql` and read with `live()` from `kybersql/browser`.
 
 ## What it shows
 
-- Watching a grouped `ORDER BY ... LIMIT 10` aggregate query with `sql.watch(..., { key })`.
-- Sharing one Postgres subscription across every connected SSE client in `server.ts`.
-- Logging row-level `added`, `changed`, and `removed` events as commits land.
+- Serving a grouped `ORDER BY ... LIMIT 10` aggregate query straight to a Node `ServerResponse` with `serve(res, leaders())` in `server.ts`.
+- Sharing one Postgres subscription and one JSON encoding across every connected browser automatically.
+- Subscribing in `index.html` with `live("/leaders", render)` from `kybersql/browser`, with no custom Server-Sent Events parser or reconnect loop.
 
 ## Run it
 

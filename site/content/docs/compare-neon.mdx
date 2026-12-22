@@ -24,8 +24,8 @@ Both Kyber and [Neon Realtime](https://neon.com/docs/realtime/overview) turn arb
     <CompareCell lead="Managed WebSocket client">
       Browsers connect directly to Neon's realtime endpoint via `@neon/realtime`.
     </CompareCell>
-    <CompareCell lead="Your backend pushes row diffs">
-      Server-side Postgres driver; your backend fans updates out over WebSockets, SSE, or RPC.
+    <CompareCell lead="Through your backend via SSE or WebSockets">
+      Your server streams diffs with [`serve()` and `useLive()`](/docs/browsers) (or your own layer); your backend stays in the path for auth.
     </CompareCell>
   </CompareRow>
   <CompareRow label="How is access controlled?">
@@ -94,4 +94,4 @@ In `@neon/realtime` 0.2.3, adding `ORDER BY` disables incremental diff mode and 
 
 ## Choosing
 
-Pick Neon Realtime if your database already runs on Neon and you want managed browser WebSockets using backend-sealed capability tokens without managing Postgres servers or RLS. Pick Kyber when you control your Postgres instance or standby, rely on native Postgres roles and RLS, or need O(1) wire diffs on ordered queries and higher sustained throughput.
+Pick Neon Realtime if your database already runs on Neon and you want browsers connecting directly to a managed WebSocket endpoint with backend-sealed capability tokens, without managing Postgres servers or RLS. Pick Kyber when you control your Postgres instance or standby, want to stream live queries through your own backend with native Postgres roles and RLS, or need O(1) wire diffs on ordered queries and higher sustained throughput.
