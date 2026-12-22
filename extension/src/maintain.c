@@ -5,7 +5,7 @@
  *
  * A statement is kept this way (kyber_maintain_analyze) when it reads one table and nothing else, with no policy, subquery or function that is not built in and immutable, and each of its aggregates is a plain one, with no DISTINCT or ORDER BY of its own, that has an inverse or is a min or max. Everything else stays with the group's probe, or a run.
  *
- * A statement that joins tables, by inner joins alone, is kept the same way, with one difference: a group's inputs are its join rows', which no one table's row says. So the executor works them out: each aggregate's filter and arguments are columns of the statements that read a group's join rows (a fold's), and of the statement that says which join rows a changed row is in (delta.c, kyber_image_stmt), and the worker only hands those columns to the transition functions, added for each join row the change's new row is in and taken away for each its old row was in (kyber_maintain_delta_row, kyber_maintain_apply_join).
+ * A statement that joins tables, by inner joins alone, is kept the same way, with one difference: a group's inputs are its join rows', which no one table's row says. So the executor works them out: each aggregate's filter and arguments are columns of the statements that read a group's join rows (a fold's), and of the statements that say which join rows a turn's changed rows are in (delta.c, kyber_image_stmt), whichever of the tables they are in, and the worker only hands those columns to the transition functions, added for each join row the turn put in the group and taken away for each it took out (kyber_maintain_delta_row, kyber_maintain_apply_join).
  *
  * What is held is a claim about the rows, as every state the delta path builds is, and is held to the same account: at each check and by the scrub a run says whether it is so (worker.c). A state is only ever one a fold made at a batch's snapshot with every change since applied in commit order; a change it cannot apply (an old row the log does not hold whole, a value left in TOAST) drops the state, and the next change to the group folds it again.
  */
@@ -160,6 +160,7 @@ typedef struct ChangeAt
 typedef struct MaintDelta
 {
 	uint64		hash;
+	uint64		vhash;			/* of the columns' values, by which alike join rows are found (sum_deltas) */
 	char	   *key;
 	int64		net;			/* above zero added, below taken away */
 	Datum	   *values;
@@ -1313,7 +1314,7 @@ kyber_maintain_delta_reset(KyberMaintEval *ev)
 }
 
 /*
- * A join row a change's row is in, of the group under `key`, as the statement that finds them returns it (delta.c, kyber_image_stmt): after its first `skip` columns, the columns the aggregates take in. `net` is how many more changes of the turn have that row as their new row than as their old one: the join row is added to the group that many times, or taken away.
+ * A join row a turn's changed rows are in, of the group under `key`, as the statement that finds them returns it (delta.c, kyber_image_stmt): after its first `skip` columns, the columns the aggregates take in. `net` is how many times it is added to the group, or below zero taken away.
  */
 void
 kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, TupleTableSlot *slot, int skip, int64 net)
@@ -1332,6 +1333,7 @@ kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, TupleTableSlot *sl
 	}
 	d = &ev->deltas[ev->ndeltas++];
 	d->hash = group_hash(key);
+	d->vhash = 0;
 	d->key = pstrdup(key);
 	d->net = net;
 	d->values = palloc(sizeof(Datum) * Max(m->nin, 1));
@@ -1348,6 +1350,7 @@ kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, TupleTableSlot *sl
 			d->values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(slot->tts_values[skip + i]));
 		else
 			d->values[i] = datumCopy(slot->tts_values[skip + i], a->attbyval, a->attlen);
+		d->vhash = hash_combine64(d->vhash, d->nulls[i] ? UINT64CONST(1) << 32 : datum_image_hash(d->values[i], a->attbyval, a->attlen));
 	}
 	ev->deltas_sorted = false;
 	MemoryContextSwitchTo(old);
@@ -1359,7 +1362,86 @@ delta_cmp(const void *a, const void *b)
 	const MaintDelta *x = a;
 	const MaintDelta *y = b;
 
-	return x->hash < y->hash ? -1 : x->hash > y->hash;
+	if (x->hash != y->hash)
+		return x->hash < y->hash ? -1 : 1;
+	return x->vhash < y->vhash ? -1 : x->vhash > y->vhash;
+}
+
+/* Whether two join rows are one group's and hand its aggregates the same values, byte for byte. */
+static bool
+delta_alike(KyberMaintain *m, const MaintDelta *a, const MaintDelta *b)
+{
+	int			i;
+
+	if (a->hash != b->hash || a->vhash != b->vhash || strcmp(a->key, b->key) != 0)
+		return false;
+	for (i = 0; i < m->nin; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(m->indesc, i);
+
+		if (a->nulls[i] != b->nulls[i] || (!a->nulls[i] && !datumIsEqual(a->values[i], b->values[i], att->attbyval, att->attlen)))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The turn's join rows in the order their groups are found by, alike ones summed into one. Where a turn changed several tables, one of its statements adds a join row that another takes away (kyber_image_stmt): a row one commit deleted beside a row another inserted, which were never there together. Summed, such a row counts nothing and no state meets it, where moved one by one it would be the extremum that a min or max has to read its group again to give back.
+ */
+static void
+sum_deltas(KyberMaintEval *ev)
+{
+	int			n = 0;
+	int			i;
+
+	if (ev->deltas_sorted)
+		return;
+	ev->deltas_sorted = true;
+	if (ev->ndeltas < 2)
+		return;
+	qsort(ev->deltas, ev->ndeltas, sizeof(MaintDelta), delta_cmp);
+	for (i = 1; i < ev->ndeltas; i++)
+	{
+		if (delta_alike(ev->m, &ev->deltas[n], &ev->deltas[i]))
+			ev->deltas[n].net += ev->deltas[i].net;
+		else
+			ev->deltas[++n] = ev->deltas[i];
+	}
+	ev->ndeltas = n + 1;
+}
+
+/* The first of the turn's join rows under a group's hash, summed. */
+static int
+first_delta(KyberMaintEval *ev, uint64 hash)
+{
+	int			lo = 0;
+	int			hi;
+
+	sum_deltas(ev);
+	hi = ev->ndeltas;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (ev->deltas[mid].hash < hash)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* Whether the turn adds a join row to the group, or takes one away. */
+bool
+kyber_maintain_delta_reaches(KyberMaintEval *ev, const char *key)
+{
+	uint64		hash = group_hash(key);
+	int			at;
+
+	for (at = first_delta(ev, hash); at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
+		if (ev->deltas[at].net != 0 && strcmp(ev->deltas[at].key, key) == 0)
+			return true;
+	return false;
 }
 
 /*
@@ -1371,27 +1453,15 @@ kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *g, const char *key)
 	KyberMaintain *m = ev->m;
 	MaintGroup *grp = group_to_move(ev, g, key);
 	uint64		hash = group_hash(key);
-	int			lo = 0;
-	int			hi = ev->ndeltas;
+	int			first;
 	int			pass;
 	int			at;
 
 	if (grp == NULL)
 		return false;
-	if (!ev->deltas_sorted && ev->ndeltas > 1)
-		qsort(ev->deltas, ev->ndeltas, sizeof(MaintDelta), delta_cmp);
-	ev->deltas_sorted = true;
-	while (lo < hi)
-	{
-		int			mid = lo + (hi - lo) / 2;
-
-		if (ev->deltas[mid].hash < hash)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
+	first = first_delta(ev, hash);
 	for (pass = 0; pass < 2; pass++)
-		for (at = lo; at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
+		for (at = first; at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
 		{
 			MaintDelta *d = &ev->deltas[at];
 			int64		times = pass == 0 ? d->net : -d->net;

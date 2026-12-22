@@ -117,6 +117,7 @@
 #include "parser/parse_param.h"
 #include "pgstat.h"
 #include "port/atomics.h"
+#include "port/pg_bitutils.h"
 #include "portability/instr_time.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
@@ -14992,19 +14993,17 @@ moves_weighed(LiveQuery *q)
 
 	if (d->run_cost <= 0 || !d->keeps || kyber_delta_maintain(q->kept->delta) == NULL)
 		return false;
-	/* Groups kept over joins are moved by the join rows a changed row is in, where one table alone changed and each change says its row whole (probe_prepare). */
+	/* Groups kept over joins are moved by the join rows the changed rows are in, where each change says its row whole (probe_prepare). */
 	if (kyber_delta_keeps_joins(q->kept->delta))
 	{
-		int			which = -1;
-		int			tables = d->changes != NIL;
+		for (s = -1; s < kyber_delta_nsec(q->kept->delta); s++)
+		{
+			List	   *changed = s < 0 ? d->changes : d->sec_changes[s];
 
-		for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
-			if (d->sec_changes[s] != NIL)
-			{
-				which = s;
-				tables++;
-			}
-		return tables == 1 && kyber_image_whole(q->kept->delta, which, which < 0 ? d->changes : d->sec_changes[which]);
+			if (changed != NIL && !kyber_image_whole(q->kept->delta, s, changed))
+				return false;
+		}
+		return true;
 	}
 	for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
 		if (d->sec_changes[s] != NIL)
@@ -17767,8 +17766,9 @@ typedef struct SecKeyDest
 	FmgrInfo	send[INDEX_MAX_KEYS];
 	int16		typlen[INDEX_MAX_KEYS];
 	bool		typbyval[INDEX_MAX_KEYS];
-	/* For the join rows a turn's changed rows are in (kyber_image_stmt): each row is also kept for its group's states, as many times over as its last column says */
+	/* For the join rows a turn's changed rows are in (kyber_image_stmt): each row is also kept for its group's states, as many times over as its last column says, or taken away as many for a statement over an even number of tables */
 	KyberMaintEval *kept;
+	bool		less;
 } SecKeyDest;
 
 static void
@@ -17822,7 +17822,7 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		int64		net = DatumGetInt64(slot_getattr(slot, slot->tts_tupleDescriptor->natts, &isnull));
 
 		if (!isnull && net != 0)
-			kyber_maintain_delta_row(d->kept, kbuf.data, slot, d->ndrv_keys, net);
+			kyber_maintain_delta_row(d->kept, kbuf.data, slot, d->ndrv_keys, d->less ? -net : net);
 	}
 	if (kyber_keyset_has(&d->seen, kbuf.data))
 	{
@@ -18933,46 +18933,78 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			if (kyber_delta_eval_missed(ev))
 				m->delta->want_members = true;
 			/*
-			 * Groups kept over joins, and a turn that changed one table of them alone, each change saying its row whole: the groups are moved by the join rows each changed row was in and is in, which the statement says with that table the distinct rows the changes take away and add (kyber_image_stmt), run once for them all. Every other table is as it was before the turn, so those join rows are the whole of what changed. Anything less (two tables changed, an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
+			 * Groups kept over joins, and changes that each say their row whole: the groups are moved by the join rows the changed rows were in and are in, which the statement says with the tables that changed the distinct rows the changes take away and add (kyber_image_stmt), run once for each set of those tables. Anything less (an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
 			 */
 			if (joins)
 				kyber_maintain_delta_reset(kept);
 			if (joins && answered)
 			{
-				List	   *changed = visible;
-				int			which = -1;
-				int			tables = visible != NIL ? 1 : 0;
-				KyberProbed *sets = NULL;
-				int			nsets = -1;
-
-				for (s = 0; s < nsec; s++)
-					if (sec_visible[s] != NIL)
-					{
-						tables++;
-						which = s;
-						changed = sec_visible[s];
-					}
-				if (tables == 1)
-					nsets = kyber_image_sets(ev, which, changed, &sets);
-				if (nsets >= 0)
+				struct
 				{
-					SecKeyDest	jdest;
-					PlannedStmt *istmt = kyber_image_stmt(k->delta, which, k->plan, q->nptypes);
+					int			table;	/* a joined table's place, or -1 for the driving table */
+					int			nparams;
+					ParamExternData params[INDEX_MAX_KEYS + 1];	/* its rows, a column an array, and how many times each counts */
+				}			moved_tables[KYBER_DELTA_MAX_SEC + 1];
+				int			ntables = 0;
+				bool		whole = true;
+				instr_time	rows_started;
+
+				INSTR_TIME_SET_CURRENT(rows_started);
+				/* A row a change leaves as it found it, in every column the statement reads, is in the join rows it was in, and is left out; and so is a table with no other. */
+				for (s = -1; s < nsec && whole; s++)
+				{
+					List	   *changed = s < 0 ? visible : sec_visible[s];
+					KyberProbed *sets;
 					const Oid  *itypes;
 					const Oid  *iarrays;
-					int			inparams = kyber_image_params(k->delta, which, &itypes, &iarrays);
-					ParamListInfo iparams = makeParamList(q->nptypes + inparams + 1);
-					QueryDesc  *iqd;
-					instr_time	rows_started;
-					instr_time	rows_ended;
-					Datum	   *column = palloc(sizeof(Datum) * Max(nsets, 1));
-					bool	   *absent = palloc(sizeof(bool) * Max(nsets, 1));
+					Datum	   *column;
+					bool	   *absent;
+					int			nsets;
 					int			nrows = 0;
 					int			lower = 1;
+
+					if (changed == NIL)
+						continue;
+					nsets = kyber_image_sets(ev, s, changed, &sets);
+					whole = nsets >= 0;
+					for (i = 0; i < nsets; i++)
+						if (sets[i].net != 0)
+							sets[nrows++] = sets[i];
+					if (nrows == 0)
+						continue;
+					moved_tables[ntables].table = s;
+					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, &itypes, &iarrays) + 1;
+					column = palloc(sizeof(Datum) * nrows);
+					absent = palloc(sizeof(bool) * nrows);
+					for (j = 0; j < moved_tables[ntables].nparams; j++)
+					{
+						bool		net = j == moved_tables[ntables].nparams - 1;
+						Oid			type = net ? INT8OID : itypes[j];
+						int16		typlen;
+						bool		typbyval;
+						char		typalign;
+
+						for (i = 0; i < nrows; i++)
+						{
+							column[i] = net ? Int64GetDatum((int64) sets[i].net) : sets[i].values[j];
+							absent[i] = !net && ((sets[i].nulls >> j) & 1);
+						}
+						get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
+						moved_tables[ntables].params[j].ptype = net ? INT8ARRAYOID : iarrays[j];
+						moved_tables[ntables].params[j].pflags = PARAM_FLAG_CONST;
+						moved_tables[ntables].params[j].isnull = false;
+						moved_tables[ntables].params[j].value = PointerGetDatum(construct_md_array(column, absent, 1, &nrows, &lower, type, typlen, typbyval, typalign));
+					}
+					ntables++;
+				}
+				if (whole)
+				{
+					SecKeyDest	jdest;
+					instr_time	rows_ended;
 					bool		ok = true;
+					uint32		chosen;
 					int			kidx;
 
-					INSTR_TIME_SET_CURRENT(rows_started);
 					memset(&jdest, 0, sizeof(jdest));
 					jdest.pub.receiveSlot = seckey_receive;
 					jdest.pub.rStartup = seckey_startup;
@@ -18981,18 +19013,11 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					jdest.pub.mydest = DestTuplestore;
 					jdest.plan = k->delta;
 					jdest.cxt = cxt;
-					jdest.cap = Max(Max(nprobed, 0) * 2, 16);
+					jdest.cap = 16;
 					jdest.keys = palloc0(sizeof(KyberProbed) * jdest.cap);
 					jdest.max_keys = delta_cap(m);
 					jdest.kept = kept;
 					kyber_keyset_init(&jdest.seen);
-					if (nprobed > 0)
-					{
-						memcpy(jdest.keys, keys, sizeof(KyberProbed) * nprobed);
-						jdest.nkeys = nprobed;
-						for (i = 0; i < nprobed; i++)
-							(void) kyber_keyset_add(&jdest.seen, jdest.keys[i].key);
-					}
 					jdest.ndrv_keys = nkeys;
 					for (kidx = 0; kidx < nkeys; kidx++)
 					{
@@ -19003,34 +19028,34 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						fmgr_info_cxt(fn, &jdest.send[kidx], cxt);
 						get_typlenbyval(keytypes[kidx], &jdest.typlen[kidx], &jdest.typbyval[kidx]);
 					}
-					/* The rows, a column an array, and how many times each counts. A row a change leaves as it found it, in every column the statement reads, is in the join rows it was in, and is left out. */
-					iparams->numParams = q->nptypes + inparams + 1;
-					for (j = 0; j < q->nptypes; j++)
-						iparams->params[j] = params->params[j];
-					for (j = 0; j <= inparams; j++)
+					/* Each set of the tables that changed, those of an even number taken away: `chosen` has a bit for each of moved_tables. */
+					for (chosen = 1; ok && chosen < (uint32) 1 << ntables; chosen++)
 					{
-						Oid			type = j < inparams ? itypes[j] : INT8OID;
-						int16		typlen;
-						bool		typbyval;
-						char		typalign;
+						ParamListInfo iparams;
+						PlannedStmt *istmt;
+						QueryDesc  *iqd;
+						uint32		tables = 0;
+						int			n = q->nptypes;
+						int			t;
 
-						nrows = 0;
-						for (i = 0; i < nsets; i++)
-						{
-							if (sets[i].net == 0)
-								continue;
-							column[nrows] = j < inparams ? sets[i].values[j] : Int64GetDatum((int64) sets[i].net);
-							absent[nrows] = j < inparams && ((sets[i].nulls >> j) & 1);
-							nrows++;
-						}
-						get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
-						iparams->params[q->nptypes + j].ptype = j < inparams ? iarrays[j] : INT8ARRAYOID;
-						iparams->params[q->nptypes + j].pflags = PARAM_FLAG_CONST;
-						iparams->params[q->nptypes + j].isnull = false;
-						iparams->params[q->nptypes + j].value = PointerGetDatum(construct_md_array(column, absent, 1, &nrows, &lower, type, typlen, typbyval, typalign));
-					}
-					if (nrows > 0)
-					{
+						for (t = 0; t < ntables; t++)
+							if (chosen & ((uint32) 1 << t))
+							{
+								tables |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+								n += moved_tables[t].nparams;
+							}
+						iparams = makeParamList(n);
+						iparams->numParams = n;
+						for (n = 0; n < q->nptypes; n++)
+							iparams->params[n] = params->params[n];
+						for (t = 0; t < ntables; t++)
+							if (chosen & ((uint32) 1 << t))
+							{
+								memcpy(&iparams->params[n], moved_tables[t].params, sizeof(ParamExternData) * moved_tables[t].nparams);
+								n += moved_tables[t].nparams;
+							}
+						jdest.less = pg_popcount32(chosen) % 2 == 0;
+						istmt = kyber_image_stmt(k->delta, tables, k->plan, q->nptypes);
 						kyber_capture_push();
 						if (noting)
 							kyber_capture_note(&notes.pub);
@@ -19073,9 +19098,13 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					INSTR_TIME_SET_CURRENT(rows_ended);
 					if (ok)
 					{
+						/* The groups those join rows are of are all the turn reaches: a changed row in none of them, or in ones that sum to nothing, changes no group. */
 						joined = true;
 						keys = jdest.keys;
-						nprobed = jdest.nkeys;
+						nprobed = 0;
+						for (i = 0; i < jdest.nkeys; i++)
+							if (kyber_maintain_delta_reaches(kept, keys[i].key))
+								keys[nprobed++] = keys[i];
 						INSTR_TIME_ACCUM_DIFF(moving, rows_ended, rows_started);
 					}
 					else
@@ -20418,25 +20447,26 @@ run_batch(void)
 				double		cost;
 				const AttrNumber *group_atts;
 				const Oid  *group_types;
-				int			changed = -1;
 				int			nchanges = list_length(d->changes);
 				int			s;
 
-				/* Over joins the changes may be a joined table's: a move is then one read of the join rows its row is in. */
+				/* Over joins the changes may be joined tables': a move is then one read of the join rows its row is in. */
 				for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
-					if (d->sec_changes[s] != NIL)
-					{
-						changed = s;
-						nchanges += list_length(d->sec_changes[s]);
-					}
+					nchanges += list_length(d->sec_changes[s]);
 				moves = nchanges * (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS);
 				cost = moves;
 				if (!d->whole_due && cost <= d->run_cost)
 				{
-					/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */
-					int			unheld = changed < 0 ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) :
-						kyber_groups_whole_held(d->groups) ? 0 : kyber_delta_sec_count_keys(q->kept->delta, changed, d->sec_changes[changed], false);
+					int			unheld = d->changes != NIL ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) : 0;
 
+					/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */
+					for (s = 0; unheld >= 0 && !kyber_groups_whole_held(d->groups) && s < kyber_delta_nsec(q->kept->delta); s++)
+						if (d->sec_changes[s] != NIL)
+						{
+							int			theirs = kyber_delta_sec_count_keys(q->kept->delta, s, d->sec_changes[s], false);
+
+							unheld = theirs < 0 ? -1 : unheld + theirs;
+						}
 					if (unheld < 0)
 					{
 						d->rerun = true;

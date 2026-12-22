@@ -1334,8 +1334,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         [`insert into ${m} values (9003, 9, 8, 5, 'x')`, { ...by, folds: 1 }],
         [`update ${m} set room = 10 where id = 9003`, { ...by, kept: 1, folds: 1 }],
         [`update ${r} set title = 'ten' where id = 10`, { ...by, kept: 1, folds: 1 }],
-        // A user's deletion takes its messages with it: two joined tables lose rows in one commit, and a join row both were in is found through neither.
-        [`delete from ${u} where id = 8`, { ...by, reruns: 1, deltas: 0 }],
+        // A user's deletion takes its messages with it: two joined tables lose rows in one commit, and the join rows both were in go once.
+        [`delete from ${u} where id = 8`, { ...by, kept: 2 }],
       ]);
       // A statement of one group: its row is moved by each join row, with no read after the first.
       await each([`select count(*) as c, sum(m.n) as s, min(u.name) as lo from ${m} m join ${u} u on u.id = m.user_id where u.active`, []], [
@@ -1349,6 +1349,44 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       ]);
       // An anti-join shows a row for the very insert that takes its join row away: the joined table's changes are a run's.
       await each(statements[8]!, [[`insert into ${m} values (9004, 1, 9, 5, 'x')`, { ...by, reruns: 1, deltas: 0 }]]);
+    });
+  });
+
+  test("an aggregate over a join: a commit that changes several of its tables moves the groups too, each join row counted once whichever of the tables its rows changed in", (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
+    return steady(async () => {
+      const { u, r, m } = await joined(db, "full");
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
+      const text = `select u.team, count(*) as c, sum(m.n) as s, min(m.n) as lo, max(m.n) as hi, sum(m.n * 1.10) as a from ${m} m join ${u} u on u.id = m.user_id join ${r} r on r.id = m.room where u.active and r.open group by u.team order by u.team`;
+      const live = (await sql.watch(text)) as Live;
+      // Every team's aggregates held: each is read once.
+      await sql.query(`insert into ${m} select 9000 + g, 1, 1 + g, 5, 'x' from generate_series(1, 5) g`);
+      await live.sync({ timeout: 20_000 });
+      /** Writes made in one commit. */
+      const commit = (...writes: string[]) => () => sql.transaction(async (tx) => {
+        for (const w of writes) await tx.query(w);
+      });
+      // A value between a team's least and its most, whose going no aggregate reads its group for; and one past every other.
+      const each: [string, string[], object][] = [
+        ["a parent and its children", [`insert into ${u} values (101, 'new', 1, true)`, `insert into ${m} select 9100 + g, 1, 101, 4 + g, 'x' from generate_series(1, 3) g`], { ...by, kept: 1 }],
+        ["a row of each of the three", [`insert into ${r} values (101, 'new', true, null)`, `insert into ${u} values (102, 'newer', 2, true)`, `insert into ${m} values (9110, 101, 102, 4, 'x'), (9111, 101, 1, 4, 'x'), (9112, 2, 102, 4, 'x')`], { ...by, kept: 2 }],
+        ["a parent that moves as its children's values change", [`update ${u} set team = 3 where id = 101`, `update ${m} set n = n + 1 where user_id = 101`], { ...by, kept: 2 }],
+        ["a parent with no child", [`insert into ${u} values (103, 'other', 4, true)`], { ...by, deltas: 1 }],
+        ["its child", [`insert into ${m} values (9120, 1, 103, 99, 'x')`], { ...by, kept: 1 }],
+        // Message 9120 was in team 4 alone, whose most it was: that group is read. It was never in team 1, though its user is as the turn ends, and no aggregate of team 1 meets it.
+        ["a child that goes as its parent moves", [`delete from ${m} where id = 9120`, `update ${u} set team = 1 where id = 103`], { ...by, folds: 1 }],
+        ["a child that comes for a parent hidden in the same commit", [`insert into ${m} values (9121, 1, 103, 99, 'x')`, `update ${u} set active = false where id = 103`], by],
+        ["a child that moves to a parent that just came", [`insert into ${u} values (104, 'last', 4, true)`, `update ${m} set user_id = 104, n = 6 where id = 9111`], { ...by, kept: 2 }],
+        ["a parent, and with it its children", [`delete from ${u} where id = 101`], { ...by, kept: 1 }],
+        ["two parents, and with them one child", [`delete from ${u} where id = 102`, `delete from ${r} where id = 101`], { ...by, kept: 2 }],
+        ["changes to two tables, each of nothing the statement reads", [`update ${u} set name = name || '.' where id = 1`, `update ${m} set body = body || '.' where id = 9001`], by],
+        ["a row that comes and goes in the commit that changes its parent", [`insert into ${m} values (9130, 1, 1, 6, 'x')`, `update ${u} set name = name || '.' where id = 1`, `delete from ${m} where id = 9130`], by],
+      ];
+      for (const [what, writes, costs] of each) {
+        assert.deepEqual(await cost(live, commit(...writes)), costs, `${what}: ${writes.join("; ")}`);
+        await sameAsRun(live.data, sql, text, [], `after ${what}`);
+      }
+      await closed(live);
     });
   });
 

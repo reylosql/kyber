@@ -819,6 +819,7 @@ extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const 
 extern bool kyber_maintain_joins(KyberMaintain *m);
 extern void kyber_maintain_delta_reset(KyberMaintEval *ev);
 extern void kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, struct TupleTableSlot *slot, int skip, int64 net);
+extern bool kyber_maintain_delta_reaches(KyberMaintEval *ev, const char *key);
 extern bool kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
@@ -877,10 +878,11 @@ extern struct PlannedStmt *kyber_family_probe_stmt(DeltaPlan *plan, SPIPlanPtr s
 extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
 extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
-/* The join rows a change to one table of a kept statement that joins adds and takes away (delta.c): `table` is a joined table's place, or -1 for the driving table */
+/* The join rows a turn's changes add to a kept statement that joins, and take away (delta.c): `table` is a joined table's place, or -1 for the driving table, and a set of them has each one's bit */
+#define KYBER_IMAGE_TABLE(table)	((uint32) 1 << ((table) + 1))
 extern int kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out);
 extern int	kyber_image_params(DeltaPlan *plan, int table, const Oid **types, const Oid **arrays);
-extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, int table, SPIPlanPtr spi, int nparams);
+extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, SPIPlanPtr spi, int nparams);
 extern bool kyber_delta_keeps_joins(DeltaPlan *plan);
 extern int	kyber_delta_grouped_keys(DeltaPlan *plan);
 extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes);

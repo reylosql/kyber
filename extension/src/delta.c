@@ -128,10 +128,6 @@ typedef struct DeltaSecondary
 	bool		whole;
 	bool		read_in_identity;
 	Oid			readarrays[INDEX_MAX_KEYS];	/* the array type of each of those columns: a turn's rows are handed over a column an array (image_rows_rte) */
-	MemoryContext dstmt_cxt;
-	PlannedStmt *dstmt;			/* the join rows one row of it is in: the groups' columns, then what the aggregates take in */
-	int			dstmt_generation;
-	int			dstmt_params;
 	/*
 	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
 	 */
@@ -170,6 +166,15 @@ typedef struct DeltaLearned
 /* Something else in the statement also scanned secondary s, a function's own query of it, which reads it under keys the path does not name (note_probe_run): a change to it runs. */
 #define LEARNED_SEC_UNPROBEABLE(s)	((uint32) 0x100 << (s))
 StaticAssertDecl(KYBER_DELTA_MAX_SEC <= 24, "a mark for each secondary fits in DeltaLearned.marks");
+
+/* A statement whose groups are kept over its joins, with a set of its tables the rows a turn changed (kyber_image_stmt), once planned, in a memory of its own. */
+typedef struct ImageStmt
+{
+	MemoryContext cxt;
+	PlannedStmt *stmt;			/* the join rows those rows are in: the groups' columns, then what the aggregates take in, then how many times each counts */
+	int			generation;
+	int			params;
+} ImageStmt;
 
 struct DeltaPlan
 {
@@ -221,6 +226,8 @@ struct DeltaPlan
 	/* The driving table as a joined one is (DeltaSecondary's image), for a statement whose groups are kept over its joins: its row whole, the columns the statement reads anywhere. `dimg_ok` says it could be made. */
 	DeltaSecondary dimg;
 	bool		dimg_ok;
+	/* For such a statement, by which of its tables changed (KYBER_IMAGE_TABLE); NULL for a set no turn has met */
+	ImageStmt  *images[1 << (KYBER_DELTA_MAX_SEC + 1)];
 	/* TOAST relation OIDs of driving/secondary tables (and partitions), ignored in Gear 2 ring delta checks. */
 	int			ntoasts;
 	Oid		   *toasts;
@@ -5537,7 +5544,7 @@ kyber_maintain_whole_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 }
 
 /*
- * Makes one table of a copy of the classified query the rows a turn's changes take away and add: a subquery that returns, for each row, its values in the first nread columns of corratts, each column from an array parameter after the statement's own, a null in every other column, and in a column past the table's last how many times the row counts (kyber_image_sets's net), from one array more. Postgres plans the join of those rows with the other tables once, for all of them. The statement's groups are kept over inner joins of tables with no policy, so nothing here is a nulling side's or a policy's to carry.
+ * Makes one table of a copy of the classified query the rows a turn's changes take away and add: a subquery that returns, for each row, its values in the first nread columns of corratts, each column from an array parameter after the first `nparams`, a null in every other column, and in a column past the table's last how many times the row counts (kyber_image_sets's net), from one array more. Postgres plans the join of those rows with the other tables once, for all of them. The statement's groups are kept over inner joins of tables with no policy, so nothing here is a nulling side's or a policy's to carry.
  */
 static void
 image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
@@ -5617,7 +5624,7 @@ kyber_delta_keeps_joins(DeltaPlan *p)
 	return p != NULL && kyber_maintain_joins(p->maintain);
 }
 
-/* The parameters kyber_image_stmt adds: a table's row whole, in the columns the statement reads. `table` is a joined table's place, or -1 for the driving table. */
+/* The parameters a table takes in kyber_image_stmt, before the one that says how many times each of its rows counts: its row whole, in the columns the statement reads. `table` is a joined table's place, or -1 for the driving table. */
 int
 kyber_image_params(DeltaPlan *p, int table, const Oid **types, const Oid **arrays)
 {
@@ -5629,34 +5636,52 @@ kyber_image_params(DeltaPlan *p, int table, const Oid **types, const Oid **array
 }
 
 /*
- * The join rows a table's changed rows are in, for a statement whose groups are kept over its joins: the statement with its aggregation gone and that table the turn's rows (image_rows_rte), each row's values in every column the statement reads, returning for each join row its group's columns, then what the aggregates take in (kyber_maintain_input), then how many times its changed row counts. A row as it was counts less than nothing, and its join rows are taken from their groups' states; a row as it is counts more, and its join rows are added (maintain.c, kyber_maintain_delta_row). Every other table is read as the batch's snapshot shows it, which is as it was before the turn where no other table of the statement changed in it: the worker moves groups this way only then.
+ * The join rows a turn's changed rows are in, for a statement whose groups are kept over its joins: the statement with its aggregation gone and each of `tables` (KYBER_IMAGE_TABLE) the turn's rows of it (image_rows_rte), each row's values in every column the statement reads, returning for each join row its group's columns, then what the aggregates take in (kyber_maintain_input), then how many times it counts: the product of what its changed rows count. A row as it was counts less than nothing, and a row as it is counts more. Every other table is read as the batch's snapshot shows it, after the turn.
+ *
+ * What a turn adds to the join and takes away is worked out from these alone, with no table read as it was before. The join is each table's rows multiplied together, and a table before the turn is what it is now less what the turn changed, so for two tables the difference is R' x S' - (R' - dR) x (S' - dS), which is dR x S' + R' x dS - dR x dS: one such statement for each set of the tables the turn changed, those of an even number of tables taken away (probe_prepare). A change the read set let pass is not among a turn's rows. It is in no join row of what the statement was over, nor with it of any other such change, as the read set says, so the statement was the same over the tables with those changes made, and the difference is taken from there.
  */
 PlannedStmt *
-kyber_image_stmt(DeltaPlan *p, int table, SPIPlanPtr plan, int nparams)
+kyber_image_stmt(DeltaPlan *p, uint32 tables, SPIPlanPtr plan, int nparams)
 {
 	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
-	DeltaSecondary *sec = table < 0 ? &p->dimg : &p->sec[table];
+	ImageStmt  *held = p->images[tables];
 	MemoryContext scratch;
 	MemoryContext old;
 	Query	   *q;
 	List	   *tl = NIL;
+	Expr	   *count = NULL;
 	ListCell   *lc;
 	PlannedStmt *stmt;
+	int			first = nparams;
+	int			t;
 	int			k;
 
 	if (ps->gplan == NULL)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (sec->dstmt && sec->dstmt_generation == ps->gplan->generation && sec->dstmt_params == nparams)
-		return sec->dstmt;
-	if (sec->dstmt_cxt)
-		MemoryContextDelete(sec->dstmt_cxt);
-	sec->dstmt_cxt = NULL;
-	sec->dstmt = NULL;
+	if (held == NULL)
+		held = p->images[tables] = MemoryContextAllocZero(p->cxt, sizeof(ImageStmt));
+	if (held->stmt && held->generation == ps->gplan->generation && held->params == nparams)
+		return held->stmt;
+	if (held->cxt)
+		MemoryContextDelete(held->cxt);
+	held->cxt = NULL;
+	held->stmt = NULL;
 	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber join rows plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
-	image_rows_rte(q, sec, nparams);
+	for (t = -1; t < p->nsec; t++)
+	{
+		DeltaSecondary *sec = t < 0 ? &p->dimg : &p->sec[t];
+		Expr	   *times;
+
+		if (!(tables & KYBER_IMAGE_TABLE(t)))
+			continue;
+		image_rows_rte(q, sec, first);
+		first += sec->nread + 1;
+		times = (Expr *) makeVar(sec->rtindex, sec->desc->natts + 1, INT8OID, -1, InvalidOid, 0);
+		count = count == NULL ? times : (Expr *) makeFuncExpr(F_INT8MUL, INT8OID, list_make2(count, times), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	}
 	for (k = 0; k < p->nkeys; k++)
 	{
 		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
@@ -5670,19 +5695,18 @@ kyber_image_stmt(DeltaPlan *p, int table, SPIPlanPtr plan, int nparams)
 		tle->resno = list_length(tl) + 1;
 		tl = lappend(tl, tle);
 	}
-	/* And last, how many times the join row counts: its changed row's. */
-	tl = lappend(tl, makeTargetEntry((Expr *) makeVar(sec->rtindex, sec->desc->natts + 1, INT8OID, -1, InvalidOid, 0), list_length(tl) + 1, NULL, false));
+	tl = lappend(tl, makeTargetEntry(count, list_length(tl) + 1, NULL, false));
 	strip_aggregation(q, tl);
 	q->hasTargetSRFs = false;
 	stmt = plan_probe(q, ps->query_string);
-	sec->dstmt_cxt = AllocSetContextCreate(p->cxt, "kyber join rows", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(sec->dstmt_cxt);
-	sec->dstmt = copyObject(stmt);
-	sec->dstmt_generation = ps->gplan->generation;
-	sec->dstmt_params = nparams;
+	held->cxt = AllocSetContextCreate(p->cxt, "kyber join rows", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(held->cxt);
+	held->stmt = copyObject(stmt);
+	held->generation = ps->gplan->generation;
+	held->params = nparams;
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(scratch);
-	return sec->dstmt;
+	return held->stmt;
 }
 
 /* The statement's sort comparators, made once, in a transaction. */
