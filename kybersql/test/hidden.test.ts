@@ -658,11 +658,14 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
       await tx.query("update buckets set id = $1 where owner = 'nobody'", [v]);
       await tx.query("update tallies set bucket = $1 where id = 0", [v]);
     }), [9, 10, 11, 11]));
-    // A table that logs no old row whole: no change to it moves a group, and a hidden row's names none, whether or not alice's rows would join it.
+    // A table that logs no old row whole, of whose rows the worker remembers what the statement read: a hidden row's change moves no group and reads none, whether or not alice's rows would join it, and however large its value.
     await subscribe("select t.bucket, count(*) from tallies t join labels l on l.id = t.bucket and l.name <> 'label 0' group by t.bucket");
     const named = await costs((v) => sql.query("update labels set name = 'label ' || id % 4 where id = $1", [v]), [9, 3, 9, 3]);
     same(named);
-    assert.deepEqual([named[0]!.reruns, named[0]!.probes], [1, 0], `a run answers it: ${JSON.stringify(named)}`);
+    assert.deepEqual([named[0]!.reruns, named[0]!.probes, named[0]!.kept, named[0]!.folds], [0, 0, 0, 0], JSON.stringify(named));
+    const large = "(select string_agg(md5((g * $1)::text), '') from generate_series(1, $1) g)";
+    same(await costs((v) => sql.query(`update labels set name = ${large} where id = 9`, [v]), [1, 300, 2, 3000, 3000, 1]));
+    same(await costs((v) => sql.query("update labels set owner = $1 where id = 3", [`nobody ${v}`]), [1, 2, 3]));
   });
 
   test("where it reads no row its role cannot see, a commit that changed nothing is named as before", async () => {
