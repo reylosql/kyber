@@ -448,6 +448,9 @@ describe("serve", { skip }, () => {
     server.closeAllConnections();
     await until(() => tokens.length === 2, "it came back");
     assert.equal(tokens[1], "Bearer 2");
+    const lost = states.find((s) => s.status === "connecting" && s.error);
+    assert.match(lost!.error!.message, /^The connection to http.* failed$/, "a connection lost is an error to show until it is made again");
+    assert.equal(lost!.error!.status, undefined);
     refuse = true;
     await until(() => states.at(-1)?.status === "live", "it is live again");
     server.closeAllConnections();

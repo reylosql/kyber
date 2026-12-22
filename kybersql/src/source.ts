@@ -5,7 +5,7 @@ import { type Changes, type Events, HASH } from "./wire.ts";
 
 /**
  * `live`: `data` follows every commit. `connecting`: no result yet, or the connection was lost and is
- * being made again, with `data` as it last was, and `error` where the server failed. `error`: the
+ * being made again, with `data` as it last was, and `error` where that or the server failed. `error`: the
  * server refused with a 4xx, and is not asked again.
  */
 export type LiveState<T> =
@@ -27,8 +27,8 @@ export class ServedError extends Error {
   readonly status: number | undefined;
   /** The SQLSTATE the live query ended with. */
   readonly code: string | undefined;
-  constructor(message: string, { status, code }: { status?: number; code?: string } = {}) {
-    super(message);
+  constructor(message: string, { status, code, cause }: { status?: number; code?: string; cause?: unknown } = {}) {
+    super(message, cause === undefined ? undefined : { cause });
     this.status = status;
     this.code = code;
   }
@@ -169,7 +169,7 @@ class Source {
     };
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
-    const failed = () => over();
+    const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
     if (/^wss?:/.test(this.#url)) {
       if (headers) return over(new ServedError("A WebSocket cannot send headers: serve the query over HTTP, or name the token in the URL", { status: 400 }));
       const socket = new WebSocket(this.#url);
@@ -179,7 +179,7 @@ class Source {
         const { event, data } = JSON.parse(e.data as string);
         if (!signal.aborted) receive([[event, data]]);
       };
-      socket.onclose = failed;
+      socket.onclose = (e) => (e.wasClean ? over() : lost());
     } else
       (async () => {
         const have = this.state.data !== undefined && (await hashOf(this.#url, this.state.data));
@@ -210,7 +210,7 @@ class Source {
             }),
           );
         }
-      })().catch(failed);
+      })().catch(lost);
   }
 }
 
