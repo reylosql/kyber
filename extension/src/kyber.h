@@ -193,6 +193,7 @@ extern bool kyber_capture_hidden(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
+extern bool kyber_plan_calls_own(struct PlannedStmt *stmt);
 extern bool kyber_type_runs_own(Oid type);
 extern void kyber_verdicts_moved(void);
 /* On a standby's worker: whether an executor started in the turn's transaction ran a plan that does not share a run, so that the next query takes a transaction of its own. */
@@ -801,6 +802,7 @@ extern bool kyber_whole_fold_row(KyberWholeFold *fold, struct TupleTableSlot *sl
 extern bool kyber_whole_fold_end(KyberWholeFold *fold);
 extern uint32 kyber_key_nulls(const char *key);
 extern bool kyber_agg_order_free(Oid fnoid, List *args, bool distinct);
+extern bool kyber_aggs_order_free(struct Query *q);
 extern KyberGroups *kyber_groups_make(MemoryContext parent);
 extern void kyber_groups_free(KyberGroups *groups);
 extern void kyber_groups_reset(KyberGroups *groups);
@@ -816,7 +818,7 @@ extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, T
 extern void kyber_maintain_end(KyberMaintEval *ev);
 extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, const KyberChangeKeys *keys);
 /* A statement that joins (maintain.c): its groups are moved by the join rows a turn's changes add and take away */
-extern bool kyber_maintain_joins(KyberMaintain *m);
+extern bool kyber_maintain_executed(KyberMaintain *m);
 extern void kyber_maintain_delta_reset(KyberMaintEval *ev);
 extern void kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, struct TupleTableSlot *slot, int skip, int64 net);
 extern bool kyber_maintain_delta_reaches(KyberMaintEval *ev, const char *key);
@@ -883,7 +885,8 @@ extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, Kyber
 extern int kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out);
 extern int	kyber_image_params(DeltaPlan *plan, int table, const Oid **types, const Oid **arrays);
 extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, SPIPlanPtr spi, int nparams);
-extern bool kyber_delta_keeps_joins(DeltaPlan *plan);
+extern bool kyber_delta_executed(DeltaPlan *plan);
+extern bool kyber_delta_guarded(DeltaPlan *plan, int table);
 extern int	kyber_delta_grouped_keys(DeltaPlan *plan);
 extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */

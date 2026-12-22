@@ -127,6 +127,7 @@ typedef struct DeltaSecondary
 	int			nread;
 	bool		whole;
 	bool		read_in_identity;
+	bool		guarded;		/* under row security for the query's role: its changes move kept groups, by the rows its policies pass, and name none */
 	Oid			readarrays[INDEX_MAX_KEYS];	/* the array type of each of those columns: a turn's rows are handed over a column an array (image_rows_rte) */
 	/*
 	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
@@ -1632,10 +1633,10 @@ classify_images(DeltaPlan *p, Query *q)
 	ListCell   *lc;
 	int			pass;
 
-	/* A statement of one group has no group for a joined table's row to name: its joined tables are followed only for its kept states, which are kept only where every table is followed. */
-	if (!p->grouped || p->windowed || (p->nkeys == 0 && !kyber_maintain_joins(p->maintain)) || p->outer != 0 || p->outer_cte != 0 || q->setOperations != NULL)
+	/* A statement of one group has no group for a joined table's row to name: its joined tables are followed only for its kept states, which are kept only where every table of its FROM is followed. */
+	if (!p->grouped || p->windowed || (p->nkeys == 0 && !kyber_maintain_executed(p->maintain)) || p->outer != 0 || p->outer_cte != 0 || q->setOperations != NULL)
 	{
-		if (kyber_maintain_joins(p->maintain))
+		if (kyber_maintain_executed(p->maintain))
 			p->maintain = NULL;
 		return;
 	}
@@ -1663,9 +1664,10 @@ classify_images(DeltaPlan *p, Query *q)
 			if (rt == p->rtindex || p->nsec >= KYBER_DELTA_MAX_SEC)
 				continue;
 			/*
-			 * A table under row security for the query's role is followed by its runs alone, as maintain.c keeps no group over it: its image (image_rte) is the changed row's values with no policy on them, so the statement's joins and WHERE would be evaluated on a row the policies hide from the subscriber, and which groups that reached, and whether an expression of the subscriber's raised an error on it, are work any role can count.
+			 * A table under row security for the query's role is followed only where the groups are kept, whose rows of it keep its policies (image_rows_rte). A lookup of the groups one changed row reaches has none (image_rte): the statement's joins and WHERE would be evaluated on a row the policies hide from the subscriber, and which groups that reached, and whether an expression of the subscriber's raised an error on it, are work any role can count. A change to such a table that moves no group is a run's.
 			 */
-			if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL || rte->securityQuals != NIL)
+			if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL ||
+				(rte->securityQuals != NIL && !kyber_maintain_executed(p->maintain)))
 				continue;
 			(void) analyze_sec_join((Node *) q->jointree, rt, &nulling, &seen_null_join, &outer_ref);
 			bms_free(nulling);
@@ -1677,6 +1679,7 @@ classify_images(DeltaPlan *p, Query *q)
 			if (count.n != 1)
 				continue;
 			(void) read_cols_walker((Node *) q->jointree, &rc);
+			(void) read_cols_walker((Node *) rte->securityQuals, &rc);
 			foreach(rtc, q->rtable)
 			{
 				RangeTblEntry *other = lfirst_node(RangeTblEntry, rtc);
@@ -1825,6 +1828,7 @@ classify_images(DeltaPlan *p, Query *q)
 				s.keyindex = identity;
 				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 				s.corr_logged = s.corr_in_identity || logs_whole(rel);
+				s.guarded = rte->securityQuals != NIL;
 				*next_secondary(p) = s;
 				p->nsec++;
 			}
@@ -1832,22 +1836,16 @@ classify_images(DeltaPlan *p, Query *q)
 			bms_free(rc.atts);
 		}
 	}
-	list_free(inner);
-	list_free(nullable);
 	/*
-	 * Groups kept over the joins (maintain.c) are moved by the join rows a change adds and takes away, so every table of the join is followed, or none of it is kept: a table left to runs would leave states no run made. The driving table's own changes go the same way, its row whole in the columns the statement reads.
+	 * Groups the executor moves (maintain.c) are moved by the join rows a change adds and takes away, so every table of the FROM is followed, or none of it is kept: a table left to runs would leave states no run made. The driving table's own changes go the same way, its row whole in the columns the statement reads.
 	 */
-	if (kyber_maintain_joins(p->maintain))
+	if (kyber_maintain_executed(p->maintain))
 	{
 		ReadCols	all = {q, p->rtindex, 0, NULL, false};
-		int			tables = 0;
 		int			att;
 		int			i;
 
-		foreach(lc, q->rtable)
-			if (lfirst_node(RangeTblEntry, lc)->rtekind == RTE_RELATION)
-				tables++;
-		if (p->nsec != tables - 1)
+		if (p->nsec != list_length(inner) - 1)
 		{
 			p->maintain = NULL;
 			/* One group, and no states to move: as where none of its joined tables is followed. */
@@ -1890,8 +1888,11 @@ classify_images(DeltaPlan *p, Query *q)
 		p->dimg.rtindex = p->rtindex;
 		p->dimg.relid = p->relid;
 		p->dimg.desc = p->desc;
+		p->dimg.guarded = rt_fetch(p->rtindex, q->rtable)->securityQuals != NIL;
 		bms_free(all.atts);
 	}
+	list_free(inner);
+	list_free(nullable);
 }
 
 /* The arms of a UNION or a UNION ALL, left to right: the range table entries of the subqueries its set operations combine. False where one of them is another set operation, or where UNION and UNION ALL are mixed; `all` says which it is, -1 until one is met. */
@@ -2216,8 +2217,9 @@ aggs_order_free_walker(Node *node, void *context)
 	return expression_tree_walker(node, aggs_order_free_walker, context);
 }
 
-static bool
-aggs_order_free(Query *q)
+/* Whether no aggregate of the query's targets or HAVING follows the order its rows reach it in. */
+bool
+kyber_aggs_order_free(Query *q)
 {
 	return !aggs_order_free_walker((Node *) q->targetList, q) && !aggs_order_free_walker(q->havingQual, q);
 }
@@ -2232,7 +2234,7 @@ group_order_proved(Query *q)
 	List	   *clauses;
 	bool		total;
 
-	if (!aggs_order_free(q))
+	if (!kyber_aggs_order_free(q))
 		return false;
 	if (!q->hasDistinctOn)
 		return true;
@@ -3913,7 +3915,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 			memcmp(a->sec[s].rels, b->sec[s].rels, sizeof(Oid) * a->sec[s].nrels) != 0 ||
 			memcmp(a->sec[s].keyatts, b->sec[s].keyatts, sizeof(AttrNumber) * a->sec[s].nkeys) != 0 ||
 			!equalTupleDescs(a->sec[s].desc, b->sec[s].desc) ||
-			a->sec[s].sublink != b->sec[s].sublink || a->sec[s].arm != b->sec[s].arm || a->sec[s].union_key != b->sec[s].union_key || a->sec[s].ncorr != b->sec[s].ncorr || a->sec[s].corr_logged != b->sec[s].corr_logged ||
+			a->sec[s].sublink != b->sec[s].sublink || a->sec[s].guarded != b->sec[s].guarded || a->sec[s].arm != b->sec[s].arm || a->sec[s].union_key != b->sec[s].union_key || a->sec[s].ncorr != b->sec[s].ncorr || a->sec[s].corr_logged != b->sec[s].corr_logged ||
 			memcmp(a->sec[s].corratts, b->sec[s].corratts, sizeof(AttrNumber) * a->sec[s].ncorr) != 0)
 			return false;
 	}
@@ -5544,7 +5546,7 @@ kyber_maintain_whole_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 }
 
 /*
- * Makes one table of a copy of the classified query the rows a turn's changes take away and add: a subquery that returns, for each row, its values in the first nread columns of corratts, each column from an array parameter after the first `nparams`, a null in every other column, and in a column past the table's last how many times the row counts (kyber_image_sets's net), from one array more. Postgres plans the join of those rows with the other tables once, for all of them. The statement's groups are kept over inner joins of tables with no policy, so nothing here is a nulling side's or a policy's to carry.
+ * Makes one table of a copy of the classified query the rows a turn's changes take away and add: a subquery that returns, for each row, its values in the first nread columns of corratts, each column from an array parameter after the first `nparams`, a null in every other column, and in a column past the table's last how many times the row counts (kyber_image_sets's net), from one array more. Postgres plans the join of those rows with the other tables once, for all of them. The table's policies stay on the entry, which has the table's columns by their numbers: the planner makes them the first conditions of its rows' scan, as it does the table's, so a row they hide from the query's role is one nothing else of the statement is evaluated on. The statement's groups are kept over inner joins, so nothing here is a nulling side's to carry.
  */
 static void
 image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
@@ -5604,7 +5606,6 @@ image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
 	rte->tablesample = NULL;
 	rte->inh = false;
 	rte->lateral = false;
-	rte->securityQuals = NIL;
 #if PG_VERSION_NUM >= 160000
 	rte->perminfoindex = 0;
 #else
@@ -5617,11 +5618,18 @@ image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
 #endif
 }
 
-/* Whether the statement's groups are kept over its joins: every table of it is followed, and a change that says its row whole moves the groups by the join rows that row is in. */
+/* Whether the statement's groups are kept by what the executor works out of its rows (maintain.c): every table of its FROM is followed, and a change that says its row whole moves the groups by the join rows that row is in. */
 bool
-kyber_delta_keeps_joins(DeltaPlan *p)
+kyber_delta_executed(DeltaPlan *p)
 {
-	return p != NULL && kyber_maintain_joins(p->maintain);
+	return p != NULL && kyber_maintain_executed(p->maintain);
+}
+
+/* Whether a table of such a statement is under row security for the query's role: `table` as kyber_image_params has it. */
+bool
+kyber_delta_guarded(DeltaPlan *p, int table)
+{
+	return table < 0 ? p->dimg.guarded : p->sec[table].guarded;
 }
 
 /* The parameters a table takes in kyber_image_stmt, before the one that says how many times each of its rows counts: its row whole, in the columns the statement reads. `table` is a joined table's place, or -1 for the driving table. */

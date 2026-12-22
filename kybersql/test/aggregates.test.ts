@@ -354,6 +354,91 @@ async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "def
   for (const live of lives) await live.close();
 }
 
+/**
+ * Documents in folders, their tags, and which user sees which folder, under policies a role meets and the tables' owner does not; and the statements a fuzz watches over them as each of three users. A user is a setting, `app.user`.
+ */
+let shares = 0;
+async function shared(db: ReturnType<typeof database>, identity: "full" | "default") {
+  const { sql } = db;
+  const s = `sh_${++shares}`;
+  const [f, d, g, w] = [`${s}_f`, `${s}_d`, `${s}_g`, `${s}_w`];
+  await sql.query(`do $$ begin if not exists (select from pg_roles where rolname = 'kyber_agg_reader') then create role kyber_agg_reader; end if; end $$`);
+  await sql.query("grant usage on schema public to kyber_agg_reader");
+  await sql.query(`create table ${f} (id int primary key, title text not null, open bool not null default true) with (autovacuum_enabled = false)`);
+  await sql.query(`create table ${d} (id int primary key, folder int references ${f} (id) on delete cascade, owner int not null, n int, at timestamptz not null default '2026-01-01', body text) with (autovacuum_enabled = false)`);
+  await sql.query(`create table ${g} (id int primary key, doc int not null references ${d} (id) on delete cascade, tag text not null) with (autovacuum_enabled = false)`);
+  await sql.query(`create table ${w} (usr int, folder int, primary key (usr, folder)) with (autovacuum_enabled = false)`);
+  await sql.query(`create index on ${d} (folder)`);
+  await sql.query(`create index on ${g} (doc)`);
+  if (identity === "full") for (const t of [f, d, g]) await sql.query(`alter table ${t} replica identity full`);
+  await sql.query(`insert into ${f} select g, 'folder ' || g, g % 6 <> 0 from generate_series(1, 24) g`);
+  await sql.query(`insert into ${d} select g, 1 + g % 24, 1 + g % 3, nullif(g % 13, 0), '2026-01-01'::timestamptz + g * interval '7 hours', 'd' || g from generate_series(1, 1500) g`);
+  await sql.query(`insert into ${g} select g, 1 + g % 1500, 't' || g % 7 from generate_series(1, 3000) g`);
+  await sql.query(`insert into ${w} select 1 + g % 3, 1 + g % 24 from generate_series(1, 24) g on conflict do nothing`);
+  // The setting read through a function in SQL, which Postgres inlines, as a host's auth.uid() is.
+  await sql.query(`create function ${s}_me() returns int language sql stable as $$ select nullif(current_setting('app.user', true), '')::int $$`);
+  await sql.query(`create policy folders on ${f} for select to kyber_agg_reader using (open or id % 5 = 0)`);
+  await sql.query(`create policy docs on ${d} for select to kyber_agg_reader using (owner = ${s}_me() or folder in (select folder from ${w} where usr = ${s}_me()))`);
+  for (const t of [f, d]) await sql.query(`alter table ${t} enable row level security`);
+  await sql.query(`grant select on ${f}, ${d}, ${g}, ${w} to kyber_agg_reader`);
+  for (const t of [f, d, g, w]) await sql.query(`analyze ${t}`);
+  const statements: [string, unknown[]][] = [
+    [`select count(*) as c, sum(n) as s from ${d}`, []], // a badge: one group, of what the user may see
+    [`select folder, count(*) as c, sum(n) as s, max(n) as hi from ${d} group by folder order by folder`, []],
+    [`select folder, count(*) as c from ${d} where body like $1 group by folder having count(*) > 2 order by c desc, folder limit 5`, ["d1%"]],
+    [`select f.title, count(*) as c, min(d.n) as lo from ${d} d join ${f} f on f.id = d.folder group by f.title order by f.title`, []], // two tables under policies
+    [`select g.tag, count(*) as c, sum(d.n) as s from ${g} g join ${d} d on d.id = g.doc join ${f} f on f.id = d.folder where f.open group by g.tag order by g.tag`, []],
+    [`select distinct d.owner from ${d} d join ${g} g on g.doc = d.id where g.tag = $1 order by d.owner`, ["t3"]],
+    [`select folder, count(*) as c from ${d} d where exists (select 1 from ${g} g where g.doc = d.id and g.tag = 't1') group by folder order by folder`, []], // a sub-select of the statement's own
+    [`select owner, count(*) filter (where at > date_trunc('day', '2026-02-01 12:00+00'::timestamptz)) as late, count(*) filter (where at::date < '2026-02-01'::date) as early from ${d} group by owner order by owner`, []], // functions that read the time zone
+  ];
+  return { f, d, g, w, me: `${s}_me`, statements };
+}
+
+/** Writes to each of those tables, each state compared after it with a fresh run by the same user, the owner's too. */
+async function sharedFuzz(db: ReturnType<typeof database>, identity: "full" | "default", rounds: number, seed: number) {
+  const { sql } = db;
+  const { f, d, g, w, statements } = await shared(db, identity);
+  const random = randomFrom(seed);
+  const readers = [sql, ...["1", "2"].map((user) => sql.as({ role: "kyber_agg_reader", settings: { "app.user": user, TimeZone: user === "1" ? "Asia/Tokyo" : "America/New_York" } }))];
+  const lives: { live: Live; reader: (typeof readers)[number]; text: string; params: unknown[] }[] = [];
+  for (const reader of readers) for (const [text, params] of statements) lives.push({ live: (await reader.watch(text, params as never)) as Live, reader, text, params });
+  let next = 10_000;
+  const doc = () => 1 + random(next > 10_000 && random(3) === 0 ? next : 1500);
+  const folder = () => 1 + random(24);
+  const one = (): string => {
+    const kind = random(16);
+    if (kind < 3) return `insert into ${d} values (${next++}, ${folder()}, ${1 + random(3)}, ${random(5) === 0 ? "null" : random(14)}, '2026-01-20'::timestamptz + ${random(40)} * interval '13 hours', 'd${random(30)}')`;
+    if (kind === 3) return `insert into ${g} select ${next++}, id, 't${random(7)}' from ${d} where id = ${doc()}`;
+    if (kind === 4) return `update ${d} set n = ${random(4) === 0 ? "null" : random(14)} where id = ${doc()}`;
+    if (kind === 5) return `update ${d} set owner = ${1 + random(3)} where id = ${doc()}`; // out of one user's sight, and into another's
+    if (kind === 6) return `update ${d} set folder = ${folder()} where id = ${doc()}`;
+    if (kind === 7) return `update ${d} set body = 'd${random(30)}', at = at + interval '1 day' where id = ${doc()}`;
+    if (kind === 8) return `delete from ${d} where id = ${doc()}`;
+    if (kind === 9) return `update ${f} set open = not open where id = ${folder()}`;
+    if (kind === 10) return `update ${f} set title = 'folder ${random(30)}' where id = ${folder()}`;
+    if (kind === 11) return `update ${g} set tag = 't${random(7)}' where id = ${1 + random(3000)}`;
+    if (kind === 12) return `delete from ${g} where id = ${1 + random(3000)}`;
+    if (kind === 13) return `insert into ${w} values (${1 + random(2)}, ${folder()}) on conflict do nothing`; // a table a policy reads, not one the statement does
+    if (kind === 14) return `delete from ${w} where usr = ${1 + random(2)} and folder = ${folder()}`;
+    return `update ${d} set owner = ${1 + random(3)}, folder = ${folder()}, n = ${random(14)} where id % 97 = ${random(97)}`;
+  };
+  for (let round = 0; round < rounds; round++) {
+    const writes = Array.from({ length: random(3) === 0 ? 2 + random(4) : 1 }, one);
+    if (writes.length === 1) await sql.query(writes[0]!);
+    else
+      await sql.transaction(async (tx) => {
+        for (const write of writes) await tx.query(write);
+      });
+    for (const { live } of lives) await live.sync({ timeout: 30_000 });
+    for (const [i, { live, reader, text, params }] of lives.entries()) {
+      await sameAsRun(live.data, reader, text, params as never, `round ${round} (seed ${seed}), reader ${Math.floor(i / statements.length)}, after ${writes.join("; ")}: ${text}`);
+      assert.equal(live.repairCount, 0, `round ${round}: no repair of ${text}`);
+    }
+  }
+  for (const { live } of lives) await live.close();
+}
+
 describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   const db = database("kyber_test_aggregates", {
     // The worker holds its results against runs each second.
@@ -1212,7 +1297,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     }
     assert.notDeepEqual(theirs.data, mine.data);
     const s = await server();
-    assert.ok(s.probes > before.probes, "the reader's groups by probes, under its policy");
+    if (db.here.ring) assert.ok(s.probes > before.probes, "the reader's groups by probes, under its policy");
+    else assert.equal(s.probes, before.probes, "the reader's groups by kept aggregates too, of the rows its policy shows it");
     assert.ok(s.maintained + s.folds > before.maintained + before.folds, "the owner's, whom no policy binds, by kept aggregates");
     await theirs.close();
     await mine.close();
@@ -1233,7 +1319,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       await sameAsRun(mineThrough.data, sql, through, `the owner's, after ${write}`);
     }
     assert.notDeepEqual(theirsThrough.data, mineThrough.data);
-    assert.ok((await server()).probes > then.probes, "both by probes");
+    const now = await server();
+    assert.ok(now.probes + now.maintained + now.folds > then.probes + then.maintained + then.folds, "both by the path");
     await theirsThrough.close();
     await mineThrough.close();
     assert.equal((await server()).delta_mismatches, 0);
@@ -1289,6 +1376,85 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     }
     for (const live of lives) await live.close();
   });
+
+  test("under row-level security a group is kept by the rows its policies show: a change moves it, a row they hide reaches it not at all, and a change to a table a policy reads is a run's", (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres probes a group under a policy");
+    return steady(async () => {
+      const { f, d, g, w, statements } = await shared(db, "full");
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
+      const none = { ...by, deltas: 0 };
+      const reader = sql.as({ role: "kyber_agg_reader", settings: { "app.user": "1" } });
+      const each = async ([text, params]: [string, unknown[]], writes: [string, object][]) => {
+        const live = (await reader.watch(text, params as never)) as Live;
+        for (const [write, costs] of writes) {
+          assert.deepEqual(await cost(live, () => sql.query(write)), costs, `${text}: ${write}`);
+          await sameAsRun(live.data, reader, text, params as never, `${text}, after ${write}`);
+        }
+        await closed(live);
+      };
+      // User 1 is in folders 3, 6, 9, …, and sees its own documents anywhere.
+      await sql.query(`delete from ${w} where usr = 1`);
+      await sql.query(`insert into ${w} values (1, 3), (1, 6)`);
+      await each(statements[0]!, [
+        [`insert into ${d} values (9001, 3, 2, 5)`, { ...by, folds: 1 }],
+        [`insert into ${d} values (9002, 4, 1, 5)`, { ...by, kept: 1 }], // its own, in a folder it is not in
+        [`insert into ${d} values (9003, 4, 2, 5)`, none], // neither: what the policy reads says no row of it is one the user sees
+        [`update ${d} set owner = 1 where id = 9003`, { ...by, kept: 1 }], // and now one
+        [`update ${d} set n = 6 where id = 9003`, { ...by, kept: 1 }],
+        [`update ${d} set body = 'x' where id = 9003`, by], // a column nothing reads
+        [`update ${d} set owner = 2, folder = 3 where id = 9003`, by], // seen for another reason, and the same to the statement
+        [`delete from ${d} where id in (9001, 9002, 9003)`, { ...by, kept: 1 }],
+        [`insert into ${w} values (1, 4)`, { ...by, reruns: 1, deltas: 0 }], // what it may see changed, and nothing says by which rows
+        [`insert into ${d} values (9004, 4, 2, 5)`, { ...by, folds: 1 }],
+      ]);
+      await each(statements[3]!, [
+        [`insert into ${d} values (9005, 3, 2, 5)`, { ...by, folds: 1 }],
+        [`update ${f} set title = 'three' where id = 3`, { ...by, kept: 1, folds: 1 }],
+        [`update ${f} set open = false where id = 3`, { ...by, kept: 1 }], // the folder's own policy hides it, and every document with it: a group left with no row is not read for its new least
+        [`insert into ${d} values (9006, 3, 1, 5)`, by], // a document it sees, in a folder it does not
+        [`update ${f} set open = true where id = 3`, { ...by, folds: 1 }], // a group with no row is let go, and read as it comes back
+        [`delete from ${f} where id = 3`, { ...by, kept: 1 }],
+      ]);
+      // A sub-select of the statement's own reads another table: the documents' changes move the groups, and that table's are a run's.
+      await each(statements[6]!, [
+        [`update ${d} set n = 7 where id = 9004`, by],
+        [`insert into ${g} values (9001, 9004, 't1')`, { ...by, reruns: 1, deltas: 0 }],
+        [`update ${d} set folder = 5 where id = 9004`, { ...by, folds: 1 }],
+        [`update ${d} set folder = 7 where id = 9004`, by], // from one folder it does not see to another
+      ]);
+      assert.equal((await server()).delta_mismatches, 0);
+    });
+  });
+
+  test("a policy that calls a function no plan shows the inside of: its groups are read again, and a statement of one group runs", async () => {
+    const { d } = await shared(db, "full");
+    await sql.query(`create function ${d}_may(int) returns bool language plpgsql stable as $$ begin return $1 = current_setting('app.user')::int; end $$`);
+    await sql.query(`drop policy docs on ${d}`);
+    await sql.query(`create policy docs on ${d} for select to kyber_agg_reader using (${d}_may(owner))`);
+    const reader = sql.as({ role: "kyber_agg_reader", settings: { "app.user": "1" } });
+    for (const text of [`select folder, count(*) as c from ${d} group by folder order by folder`, `select count(*) as c, sum(n) as s from ${d}`]) {
+      const live = (await reader.watch(text)) as Live;
+      await live.sync();
+      const a = await server();
+      for (const write of [`insert into ${d} values (9001, 3, 1, 5)`, `insert into ${d} values (9002, 3, 2, 5)`, `update ${d} set owner = 1 where id = 9002`, `delete from ${d} where id in (9001, 9002)`]) {
+        await sql.query(write);
+        await live.sync();
+        await sameAsRun(live.data, reader, text, [], `${text}, after ${write}`);
+      }
+      const b = await server();
+      assert.equal(b.maintained + b.folds, a.maintained + a.folds, `no state is kept of it: ${text}`);
+      await closed(live);
+    }
+  });
+
+  for (const identity of ["full", "default"] as const)
+    test(`aggregates under policies, write after write, every user's state is that user's fresh run: replica identity ${identity}`, { timeout: 600_000 }, async () => {
+      const a = await server();
+      await sharedFuzz(db, identity, Number(process.env.KYBER_AGG_ROUNDS ?? 120), Number(process.env.KYBER_AGG_SEED ?? identity.length + 70));
+      const b = await server();
+      assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
+      if (!db.here.ring) assert.ok(b.maintained > a.maintained && b.folds > a.folds, "by groups moved by the rows each user sees, and read where they were not held");
+    });
 
   test("an aggregate over a join: a change to any of its tables moves the groups its row was in and is in, by the join rows it takes away and adds, and reads no other", (context) => {
     if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");

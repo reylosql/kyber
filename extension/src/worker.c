@@ -14993,8 +14993,8 @@ moves_weighed(LiveQuery *q)
 
 	if (d->run_cost <= 0 || !d->keeps || kyber_delta_maintain(q->kept->delta) == NULL)
 		return false;
-	/* Groups kept over joins are moved by the join rows the changed rows are in, where each change says its row whole (probe_prepare). */
-	if (kyber_delta_keeps_joins(q->kept->delta))
+	/* Groups the executor moves are moved by the join rows the changed rows are in, where each change says its row whole (probe_prepare). */
+	if (kyber_delta_executed(q->kept->delta))
 	{
 		for (s = -1; s < kyber_delta_nsec(q->kept->delta); s++)
 		{
@@ -18605,7 +18605,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		ProbeTurn  *turns = palloc0(sizeof(ProbeTurn) * list_length(members));
 		int			nturns = 0;
 		KyberMaintEval *kept = NULL;
-		bool		joins = false;	/* its groups are kept over its joins: they are moved by join rows, and read under a capture */
+		bool		joins = false;	/* its groups are kept by what the executor works out of its rows (kyber_delta_executed), a join's or one table's: they are moved by the rows it returns, and read under a capture */
 		bool		keeps;			/* its groups' aggregates are kept */
 		bool		records;		/* the driving rows its probes read are recorded (probe_records_driving) */
 		PlannedStmt *input = NULL;
@@ -18711,11 +18711,18 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		 * function of the database's own (alone) captures from its first probe.
 		 */
 		capture = kyber_delta_captures(k->delta) || (q->hidden && alone) || kyber_delta_nsec(k->delta) > 0 || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
-		joins = capture && !using_core_ring && kyber_delta_keeps_joins(k->delta);
 		/*
-		 * An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Its expressions read nothing but the row, so nothing of it is a capture's. Over joins they are kept under a capture all the same: what moves and makes them are statements of their own, each run under a capture of its own, whose reads join the read set (note_read). On the commit ring nothing a probe reads is registered that way, and such a statement's groups are probed.
+		 * An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Where the worker works out what a change brings, its expressions read nothing but the row, so nothing of it is a capture's. Where the executor does, what moves and makes the states are statements of their own, each run under a capture of its own, whose reads join the read set (note_read). On the commit ring nothing a probe reads is registered that way, and such a statement's groups are probed. So they are where its plan, whose expressions those statements have too, calls code of the database's own once Postgres has inlined what it can: what that answers for a row as it was is not ours to say.
 		 */
-		keeps = (!capture || joins) && kyber_delta_maintain(k->delta) != NULL;
+		joins = !using_core_ring && kyber_delta_executed(k->delta) && !kyber_plan_calls_own(stmt);
+		capture |= joins;
+		keeps = kyber_delta_maintain(k->delta) != NULL && (kyber_delta_executed(k->delta) ? joins : !capture);
+		/* One group that is not kept is the statement itself, which a run answers. */
+		if (!keeps && kyber_delta_grouped_keys(k->delta) == 0)
+		{
+			kyber_delta_unprobeable(k->delta);
+			elog(ERROR, "kyber: this statement's one group cannot be kept");
+		}
 		/* What it reads of its driving table, where that has to be recorded too: by the probe's own executor, or for kept aggregates by the folds that make them, which read it in the probe's place. */
 		records = probe_records_driving(k->delta, members);
 		capture |= records && !keeps;
@@ -18950,7 +18957,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				instr_time	rows_started;
 
 				INSTR_TIME_SET_CURRENT(rows_started);
-				/* A row a change leaves as it found it, in every column the statement reads, is in the join rows it was in, and is left out; and so is a table with no other. */
+				/* A row a change leaves as it found it, in every column the statement reads, is in the join rows it was in, and is left out; and so is a table with no other, but for one under row security: whether a row the query's role cannot see changed in what the statement reads is not its subscriber's to tell by the work it took. */
 				for (s = -1; s < nsec && whole; s++)
 				{
 					List	   *changed = s < 0 ? visible : sec_visible[s];
@@ -18970,12 +18977,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					for (i = 0; i < nsets; i++)
 						if (sets[i].net != 0)
 							sets[nrows++] = sets[i];
-					if (nrows == 0)
+					if (nrows == 0 && !(whole && kyber_delta_guarded(k->delta, s)))
 						continue;
 					moved_tables[ntables].table = s;
 					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, &itypes, &iarrays) + 1;
-					column = palloc(sizeof(Datum) * nrows);
-					absent = palloc(sizeof(bool) * nrows);
+					column = palloc(sizeof(Datum) * Max(nrows, 1));
+					absent = palloc(sizeof(bool) * Max(nrows, 1));
 					for (j = 0; j < moved_tables[ntables].nparams; j++)
 					{
 						bool		net = j == moved_tables[ntables].nparams - 1;
@@ -19173,6 +19180,12 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 					if (sec_visible[s] == NIL)
 						continue;
+					/* A table under row security names no groups (classify_images). */
+					if (kyber_delta_guarded(k->delta, s))
+					{
+						answered = false;
+						break;
+					}
 					nskeys = kyber_sec_probe_keys(ev, s, sec_visible[s], &skeys);
 					if (nskeys < 0)
 					{
@@ -19582,8 +19595,8 @@ probe_reserve:
 					TupleTableSlot *row;
 					instr_time	move_started;
 					bool		moved;
-					/* A group that is read because its states are not held, where they would be had every group been read at once: what that read costs counts toward a whole fold (the breaker). */
-					bool		cold = whole_us == 0 && kyber_groups_reads(m->delta->groups, keys[i].key);
+					/* A group that is read because its states are not held, where they would be had every group been read at once: what that read costs counts toward a whole fold (the breaker). Not where a row the query's role may not see named the group: whether that one is held is not its subscriber's to tell. */
+					bool		cold = whole_us == 0 && (joined || !joins || !kyber_delta_guarded(k->delta, -1)) && kyber_groups_reads(m->delta->groups, keys[i].key);
 
 					/* A group's move, or its fold, is timed apart from the turn it is in: one change's turn is nearly all what a turn costs, and says little of what the thousandth change of a commit adds, or its hundredth group. */
 					INSTR_TIME_SET_CURRENT(move_started);
@@ -20428,7 +20441,7 @@ run_batch(void)
 			/*
 			 * Groups kept over joins, in a turn that is not weighed as moves (below): what reads of groups not held have cost its turns (probe_prepare), once that is a whole fold's cost, make the next turn one. After it every group that has a row is held, and a change that says its row whole is a move.
 			 */
-			if (kyber_delta_keeps_joins(q->kept->delta) && q->delta->keeps && !q->delta->whole_over && !q->delta->whole_due && q->delta->run_cost > 0 &&
+			if (kyber_delta_executed(q->kept->delta) && q->delta->keeps && !q->delta->whole_over && !q->delta->whole_due && q->delta->run_cost > 0 &&
 				kyber_delta_grouped_keys(q->kept->delta) > 0 &&
 				q->delta->forgone >= (q->delta->whole_cost > 0 ? q->delta->whole_cost : WHOLE_FOLD_RUNS * q->delta->run_cost))
 			{
@@ -20457,7 +20470,10 @@ run_batch(void)
 				cost = moves;
 				if (!d->whole_due && cost <= d->run_cost)
 				{
-					int			unheld = d->changes != NIL ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) : 0;
+					/* Which group a changed row names, where the query's role may not see it, is not weighed: each such row is one group to read, as a joined table's are. */
+					bool		guarded = kyber_delta_executed(q->kept->delta) && kyber_delta_guarded(q->kept->delta, -1);
+					int			unheld = d->changes == NIL ? 0 : !guarded ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) :
+						kyber_groups_whole_held(d->groups) ? 0 : list_length(d->changes);
 
 					/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */
 					for (s = 0; unheld >= 0 && !kyber_groups_whole_held(d->groups) && s < kyber_delta_nsec(q->kept->delta); s++)
