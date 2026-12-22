@@ -92,7 +92,7 @@ jobs:
       - name: The driver's tests, compiled for the oldest Node
         working-directory: kybersql
         run: |
-          node node_modules/typescript/bin/tsc -p tsconfig.node-floor.json
+          node scripts/build.mjs node-floor
           # tsc rewrites a .ts import's extension only where the path ends in .ts, not with a query after it, as one test's fresh copy of the module has.
           sed -i 's#/reference/index\.ts?copy=#/reference/index.js?copy=#' build-node/test/driver.test.js
           ! grep -rn '\.ts?copy=' build-node/test
