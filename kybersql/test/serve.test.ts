@@ -495,6 +495,29 @@ describe("serve", { skip }, () => {
     for (const stop of stops) stop();
   });
 
+  test("a page whose WebSocket is closed with 1008 is refused, and one closed otherwise comes back", async () => {
+    const { server, base } = await listen(() => {});
+    const sockets = new WebSocketServer({ server });
+    let opened = 0;
+    sockets.on("connection", (ws) => {
+      if (++opened === 1) ws.close(1001);
+      else if (opened === 2) void websocket(ws, todos());
+      else ws.close(1008, "sign in first");
+    });
+    const states: LiveState<Todo[]>[] = [];
+    const stop = live<Todo[]>(base.replace("http", "ws"), () => {}, { onStatus: (s) => states.push(s) });
+    await until(() => states.at(-1)?.status === "live", "a server going away is asked again");
+    for (const ws of sockets.clients) ws.close(1001);
+    await until(() => states.at(-1)?.status === "error", "a refusal is final");
+    assert.equal(states.at(-1)!.error!.status, 403);
+    assert.match(states.at(-1)!.error!.message, /was refused: sign in first$/);
+    assert.deepEqual(states.at(-1)!.data, []);
+    await sleep(400);
+    assert.equal(opened, 3, "and is not asked again");
+    stop();
+    sockets.close();
+  });
+
   /** What a generator gives next, which is never long in coming. */
   const soon = <T>(next: Promise<T>): Promise<T> => Promise.race([next, sleep(5000).then(() => assert.fail("the generator said nothing"))]);
 

@@ -6,7 +6,7 @@ import { type Changes, type Events, HASH } from "./wire.ts";
 /**
  * `live`: `data` follows every commit. `connecting`: no result yet, or the connection was lost and is
  * being made again, with `data` as it last was, and `error` where that or the server failed. `error`: the
- * server refused with a 4xx, and is not asked again.
+ * server refused with a 4xx, or closed a WebSocket with 1008, and is not asked again.
  */
 export type LiveState<T> =
   | { readonly status: "connecting"; readonly data: T | undefined; readonly error: ServedError | undefined }
@@ -23,7 +23,7 @@ export interface ServedOptions {
 /** Why a served live query ended, or could not start. Postgres's message stays on the server. */
 export class ServedError extends Error {
   override name = "ServedError";
-  /** The HTTP status the server answered with. */
+  /** The HTTP status the server answered with; 403 for a WebSocket it closed with 1008. */
   readonly status: number | undefined;
   /** The SQLSTATE the live query ended with. */
   readonly code: string | undefined;
@@ -179,7 +179,11 @@ class Source {
         const { event, data } = JSON.parse(e.data as string);
         if (!signal.aborted) receive([[event, data]]);
       };
-      socket.onclose = (e) => (e.wasClean ? over() : lost());
+      socket.onclose = (e) => {
+        // 1008 is how a server turns away a socket it had to accept first, as it answers a request with 403.
+        if (e.code === 1008) over(new ServedError(`${this.#url} was refused${e.reason && `: ${e.reason}`}`, { status: 403 }));
+        else e.wasClean ? over() : lost();
+      };
     } else
       (async () => {
         const have = this.state.data !== undefined && (await hashOf(this.#url, this.state.data));
