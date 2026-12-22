@@ -29,7 +29,12 @@
     <input name="points" type="number" value="10" step="1" required />
     <button type="submit">Add points</button>
   </form>
-  <script>
+  <script type="importmap">
+    { "imports": { "kybersql/browser": "/kybersql/browser.js" } }
+  </script>
+  <script type="module">
+    import { live } from "kybersql/browser";
+
     const tbody = document.getElementById("rows");
 
     function render(leaders) {
@@ -46,8 +51,7 @@
       );
     }
 
-    const events = new EventSource("/events");
-    events.onmessage = (e) => render(JSON.parse(e.data));
+    live("/leaders", render);
 
     document.getElementById("add").addEventListener("submit", async (e) => {
       e.preventDefault();

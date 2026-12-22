@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { postgres } from "kybersql";
+import { postgres, serve } from "kybersql";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("Set DATABASE_URL to a Postgres database with kyber installed");
@@ -11,30 +11,13 @@ const sql = postgres(url);
 
 type Leader = { player: string; total: number };
 
-const live = await sql.watch(
-  sql<Leader[]>`
-    select player, sum(points)::int as total
-    from scores
-    group by player
-    order by total desc, player
-    limit 10
-  `,
-  { key: (row) => row.player },
-);
-
-const clients = new Set<ServerResponse>();
-
-void (async () => {
-  for await (const batch of live.batches()) {
-    for (const e of batch.events) {
-      if (e.kind === "added") console.log("added:", e.row.player, e.row.total);
-      if (e.kind === "removed") console.log("removed:", e.row.player, e.row.total);
-      if (e.kind === "changed") console.log("changed:", e.row.player, e.previous.total, "→", e.row.total);
-    }
-    const frame = `data: ${JSON.stringify(batch.value)}\n\n`;
-    for (const res of clients) res.write(frame);
-  }
-})().catch((err) => console.error("live watch ended:", err));
+const leaders = () => sql<Leader[]>`
+  select player, sum(points)::int as total
+  from scores
+  group by player
+  order by total desc, player
+  limit 10
+`;
 
 const server = createServer((req, res) => {
   void handle(req, res).catch((err) => {
@@ -50,15 +33,13 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     return;
   }
 
-  if (req.method === "GET" && req.url === "/events") {
-    res.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache",
-      connection: "keep-alive",
-    });
-    res.write(`data: ${JSON.stringify(live.data)}\n\n`);
-    clients.add(res);
-    req.on("close", () => clients.delete(res));
+  if (req.method === "GET" && req.url === "/leaders") return serve(res, leaders());
+
+  // kybersql's browser client, as index.html's import map names it: a bundler does this for an app that has one.
+  const module = /^\/kybersql\/(browser|wire)\.js$/.exec(req.url ?? "");
+  if (req.method === "GET" && module) {
+    res.writeHead(200, { "content-type": "text/javascript" });
+    res.end(readFileSync(new URL(`./${module[1]}.js`, import.meta.resolve("kybersql/browser"))));
     return;
   }
 
@@ -90,11 +71,8 @@ server.listen(port, "127.0.0.1", () => {
 });
 
 async function shutdown() {
-  for (const res of clients) res.end();
-  clients.clear();
   server.close();
-  await live.close();
-  await sql.end();
+  await sql.end(); // ends every stream it serves
 }
 
 process.once("SIGINT", () => void shutdown());
