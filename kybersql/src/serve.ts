@@ -404,7 +404,7 @@ export async function serve(to: unknown, ...args: unknown[]): Promise<Response |
   // Neither has a caller to throw to: `(req, res) => serve(res, query)` in node:http would end the process.
   try {
     if (isNode(to) && to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
-    const [feeds] = await Promise.all([join(viewer, queries, options), !isNode(to) && to.readyState === 0 && new Promise<void>((open) => to.addEventListener?.("open", open))]);
+    const [feeds] = await Promise.all([join(viewer, queries, options), !isNode(to) && opened(to)]);
     const have = isNode(to) ? to.req?.headers["last-event-id"] : undefined;
     viewer.start(feeds, typeof have === "string" ? have : undefined);
   } catch (e) {
@@ -419,6 +419,11 @@ export async function serve(to: unknown, ...args: unknown[]): Promise<Response |
       to.close(1011);
     }
   }
+}
+
+/** Waits for a socket still opening to open, or to close without. */
+async function opened(to: ServerSocket): Promise<void> {
+  if (to.readyState === 0) await new Promise<void>((settle) => (to.addEventListener?.("open", settle), to.addEventListener?.("close", settle)));
 }
 
 /** A viewer's place at each query's feed, or none at any. */

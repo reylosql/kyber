@@ -350,6 +350,26 @@ describe("serve", { skip }, () => {
     sockets.close();
   });
 
+  test("a socket still opening is waited for, and one that closes instead leaves nothing", async () => {
+    const socket = () => Object.assign(new EventTarget(), { readyState: 0, sent: [] as string[], send(m: string) { this.sent.push(m); }, close() {} });
+    const opens = socket();
+    const served = serve(opens, todos());
+    await sleep(40);
+    assert.deepEqual(opens.sent, []);
+    opens.readyState = 1;
+    opens.dispatchEvent(new Event("open"));
+    await served;
+    assert.equal(opens.sent.length, 1);
+    opens.dispatchEvent(new Event("close"));
+    const closes = socket();
+    const never = serve(closes, todos());
+    await sleep(40);
+    closes.readyState = 3;
+    closes.dispatchEvent(new Event("close"));
+    await never;
+    assert.deepEqual(closes.sent, []);
+  });
+
   test("the browser's rows are Postgres's after every kind of loss", async () => {
     const random = randomFrom(7);
     const table = () => sql`select id, title, owner from todos order by title, id limit 25`;
