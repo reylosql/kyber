@@ -106,7 +106,7 @@ One listener connection multiplexes every subscription on the channel by `row.su
 
 ## Wire session in `psql`
 
-This spec targets Kyber `0.2.0`. Here is a full session in `psql` — initial result plus edits from two commits:
+This spec targets Kyber `0.3.0`. Here is a full session in `psql` — initial result plus edits from two commits:
 
 ```sql
 create table todos (id int primary key, owner text, title text);
