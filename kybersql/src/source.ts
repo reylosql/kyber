@@ -42,6 +42,9 @@ export type Listener = (state: LiveState<unknown>, changes: readonly Changes[] |
 /** The state of a URL now, for something that is subscribed to it. */
 export const stateOf = (url: string): LiveState<any> => sources.get(url)?.state ?? CONNECTING;
 
+/** Resolves once a URL's result is one read after this was asked, which every commit made before it is in. For something that is subscribed to it. */
+export const confirm = (url: string): Promise<void> | undefined => sources.get(url)?.confirm();
+
 /** Hears a URL's state whenever it changes, connecting where nothing on the page reads that URL yet. */
 export function subscribe(url: string, listener: Listener, options: () => ServedOptions): () => void {
   let source = sources.get(url);
@@ -75,6 +78,10 @@ class Source {
   state: LiveState<any> = CONNECTING;
   /** Ends the connection there is, and stops the wait for the next. */
   #disconnect: (() => void) | undefined;
+  /** Whether the connection there is has sent its first event. */
+  #answered = false;
+  /** Who waits for a connection's first event, not asked for yet. */
+  #waiting: (() => void)[] = [];
   #attempt = 0;
 
   constructor(url: string) {
@@ -100,6 +107,19 @@ class Source {
     });
   }
 
+  /** A connection's first event follows every commit made before it was asked for, so this makes one, with what is shown staying as it is. */
+  confirm(): Promise<void> {
+    return new Promise((resolve) => {
+      this.#waiting.push(resolve);
+      if (this.#answered) this.#reconnect();
+    });
+  }
+
+  #reconnect(): void {
+    this.#disconnect?.();
+    this.#connect();
+  }
+
   #set(state: LiveState<unknown>, changes?: readonly Changes[]): void {
     this.state = state;
     for (const { listener } of [...this.#subscribers])
@@ -118,10 +138,16 @@ class Source {
     const { signal } = abort;
     let heard = Date.now();
     let since = 0;
+    let waiting = this.#waiting;
+    this.#waiting = [];
+    this.#answered = false;
     const silence = setInterval(() => Date.now() - heard > SILENT_MS && over(), 5_000);
     const stop = (this.#disconnect = () => {
       clearInterval(silence);
       abort.abort();
+      this.#answered = false;
+      this.#waiting.push(...waiting);
+      waiting = [];
     });
 
     /** The connection ended: made again after a wait, unless the server refused. */
@@ -165,7 +191,10 @@ class Source {
       if (error) return over(error);
       if (!current) return;
       since ||= Date.now();
-      this.#set({ status: "live", data, error: undefined }, changes);
+      this.#answered = true;
+      if (data !== this.state.data || this.state.status !== "live") this.#set({ status: "live", data, error: undefined }, changes);
+      for (const resolve of waiting.splice(0)) resolve();
+      if (this.#waiting.length) this.#reconnect();
     };
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();

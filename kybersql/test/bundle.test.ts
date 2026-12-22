@@ -32,9 +32,11 @@ test("nothing of the driver's imports serve.ts or generator.ts, so an app that s
 test("a browser loads the client and what it is sent, and React where it asked for it", () => {
   assert.deepEqual([...reaches("browser.ts")].sort(), ["source.ts", "wire.ts"]);
   assert.deepEqual([...reaches("react.ts")].sort(), ["react", "source.ts", "wire.ts"]);
+  assert.deepEqual([...reaches("tanstack-db.ts")].sort(), ["source.ts", "wire.ts"], "TanStack DB's own is the app's to load");
 });
 
 test("what an app may import of each is what its docs name", async () => {
   assert.deepEqual(Object.keys(await import("../src/browser.ts")).sort(), ["ServedError", "live"]);
   assert.deepEqual(Object.keys(await import("../src/react.ts")).sort(), ["ServedError", "useLive"]);
+  assert.deepEqual(Object.keys(await import("../src/tanstack-db.ts")).sort(), ["ServedError", "kyberCollectionOptions"]);
 });

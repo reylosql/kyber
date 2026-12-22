@@ -1,10 +1,12 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { createCollection } from "@tanstack/db";
 import type { WebSocket as Socket } from "ws";
 import type { AdaptedQuery } from "../src/adapted.ts";
 import { generator, type LiveQuery, type Sql, sse, type StandardQueryV1, type StandardWatchV1, type WatchOptions, websocket } from "../src/index.ts";
 import { useLive } from "../src/react.ts";
+import { kyberCollectionOptions } from "../src/tanstack-db.ts";
 import type { Postgres, PostgresRow as Row, Queryable, Transaction } from "./reference/index.ts";
 
 declare const sql: Postgres;
@@ -374,4 +376,29 @@ export function generated(signal: AbortSignal) {
   void generator(pg, ordered);
   // @ts-expect-error it names no client
   void generator(ordered, { owner: "ada" });
+}
+
+/** A TanStack DB collection's rows are its route's, and its handlers answer with the transaction that wrote. */
+export function collected(req: Request) {
+  const GET = () => sse(req, pg<{ id: number; at: Date }[]>`select 1`);
+  const todos = createCollection(
+    kyberCollectionOptions<typeof GET, number>({
+      url: "/api/todos",
+      getKey: (t) => t.id,
+      headers: async () => ({ authorization: "" }),
+      onInsert: async ({ transaction }) => {
+        same<(typeof transaction.mutations)[0]["modified"], { id: number; at: string }>(true);
+        return { id: 1, txid: "1" };
+      },
+      onDelete: async () => {},
+    }),
+  );
+  same<Pick<NonNullable<ReturnType<typeof todos.get>>, "id" | "at">, { id: number; at: string }>(true);
+  same<Parameters<typeof todos.get>[0], number>(true);
+  same<ReturnType<typeof todos.utils.awaitTxId>, Promise<boolean>>(true);
+  createCollection(kyberCollectionOptions<Todo[]>({ url: "/api/todos", getKey: (t) => t.id }));
+  // @ts-expect-error a row has no such column
+  kyberCollectionOptions<typeof GET>({ url: "/api/todos", getKey: (t) => t.nope });
+  // @ts-expect-error what it resolves with names no transaction
+  kyberCollectionOptions<typeof GET>({ url: "/api/todos", getKey: (t) => t.id, onUpdate: async () => ({ id: 1 }) });
 }
