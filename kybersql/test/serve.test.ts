@@ -1,4 +1,4 @@
-// `sse()` and `websocket()`, and what reads them in a browser (serve.ts, browser.ts, react.ts), end to end: a query's
+// `sse()`, `websocket()` and `generator()`, and what reads the first two in a browser (serve.ts, browser.ts, react.ts), end to end: a query's
 // result over a fetch Response, a Node response and a WebSocket, held to what Postgres returns after
 // every change, through lost connections, slow readers and a server's restart; whom it runs as; and
 // what it leaves behind. A database of its own, kyber_test_serve.
@@ -7,12 +7,12 @@ import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import { after, afterEach, before, describe, test } from "node:test";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { asc } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { integer, pgTable, text } from "drizzle-orm/pg-core";
 import { WebSocketServer } from "ws";
 import { live, type LiveState, type ServedError } from "../src/browser.ts";
 import { live as drizzled } from "../src/drizzle.ts";
-import postgres, { sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
+import postgres, { generator, sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, randomFrom, restartWorker, sleep } from "./helpers.ts";
 
@@ -493,6 +493,98 @@ describe("serve", { skip }, () => {
     await sleep(400);
     assert.equal(tokens.length, 3, "and is not asked again");
     for (const stop of stops) stop();
+  });
+
+  /** What a generator gives next, which is never long in coming. */
+  const soon = <T>(next: Promise<T>): Promise<T> => Promise.race([next, sleep(5000).then(() => assert.fail("the generator said nothing"))]);
+
+  test("a generator gives the result, then the whole result after each change, and leaving its loop ends it", async () => {
+    const seen: Todo[][] = [];
+    for await (const rows of generator(todos())) {
+      seen.push(rows);
+      assert.deepEqual(rows, [...(await todos())]);
+      if (seen.length === 1) await sql`insert into todos values (1, 'a', 'ada'), (2, 'b', 'bob')`;
+      if (seen.length === 2) await sql`update todos set title = 'c' where id = 1`;
+      if (seen.length === 3) await sql`delete from todos where id = 2`;
+      if (seen.length === 4) break;
+    }
+    await nothingLeft();
+    assert.deepEqual(seen.map((rows) => rows.map((t) => t.title)), [[], ["a", "b"], ["c", "b"], ["c"]], "a result already given is not changed after");
+  });
+
+  test("a generator ended before its first result, while it waits, or by its signal ends at once and leaves nothing", async () => {
+    const unread = generator(todos());
+    assert.deepEqual(await soon(unread.return()), { done: true, value: undefined });
+    assert.deepEqual(await soon(unread.next()), { done: true, value: undefined });
+
+    const opening = generator(todos());
+    const first = opening.next();
+    await soon(opening.return());
+    assert.deepEqual(await soon(first), { done: true, value: undefined });
+
+    const waiting = generator(todos());
+    assert.deepEqual(await soon(waiting.next()), { done: false, value: [] });
+    const change = waiting.next();
+    await sleep(20);
+    await soon(waiting.return());
+    assert.deepEqual(await soon(change), { done: true, value: undefined });
+
+    for (const when of ["opening", "waiting"]) {
+      const gone = new AbortController();
+      const signalled = generator(todos(), { signal: gone.signal });
+      if (when === "waiting") await soon(signalled.next());
+      const next = signalled.next();
+      gone.abort();
+      assert.deepEqual(await soon(next), { done: true, value: undefined });
+    }
+    await nothingLeft();
+  });
+
+  test("a generator read slowly gives the result as it is, and none of what came between", async () => {
+    const results = generator(todos());
+    await soon(results.next());
+    for (let id = 1; id <= 20; id++) await sql`insert into todos values (${id}, 'a', 'ada')`;
+    await until(async () => JSON.parse((await sql<{ s: string }[]>`select kyber.server() as s`)[0]!.s).subscriptions === 1, "it is open");
+    const own = await todos().watch();
+    await own.sync();
+    await own.close();
+    assert.equal((await soon(results.next())).value!.length, 20);
+    const next = results.next();
+    assert.equal(await Promise.race([next, sleep(200).then(() => "nothing")]), "nothing", "one result for twenty commits");
+    await sql`delete from todos`;
+    assert.deepEqual((await soon(next)).value, []);
+    await results.return();
+    await nothingLeft();
+  });
+
+  test("a generator of several queries gives one object, a commit that reached both in both, and takes what sse() takes", async () => {
+    const counts = () => sql<{ n: number }[]>`select count(*)::int as n from todos`;
+    const both = generator({ todos: todos(), counts: counts() });
+    assert.deepEqual((await soon(both.next())).value, { todos: [], counts: [{ n: 0 }] });
+    for (let id = 1; id <= 20; id++) {
+      await sql`insert into todos values (${id}, 'a', 'ada')`;
+      const { todos, counts } = (await soon(both.next())).value!;
+      assert.equal(todos.length, id);
+      assert.deepEqual(counts, [{ n: id }]);
+    }
+    await both.return();
+
+    const table = pgTable("todos", { id: integer().primaryKey(), title: text().notNull() });
+    const one = generator(sql, drizzled(drizzle({ client: sql as never }).select().from(table).where(eq(table.id, 1))));
+    assert.deepEqual((await soon(one.next())).value, [{ id: 1, title: "a" }]);
+    await one.return();
+    assert.throws(() => generator(1 as never), /What is served is a query/);
+    await nothingLeft();
+  });
+
+  test("a generator throws why its query never began, or ended", async () => {
+    await assert.rejects(soon(generator(sql`select * from absent`).next()), { code: "42P01" });
+    await assert.rejects(soon(generator({ todos: todos(), absent: sql`select * from absent` }).next()), { code: "42P01" });
+    const brief = generator(todos(), { expiresAt: new Date(Date.now() + 700) });
+    await soon(brief.next());
+    await assert.rejects(soon(brief.next()), { code: "28000" });
+    assert.deepEqual(await soon(brief.next()), { done: true, value: undefined });
+    await nothingLeft();
   });
 
   test("ending the client ends its streams without an error, so browsers go to whoever answers next", async () => {

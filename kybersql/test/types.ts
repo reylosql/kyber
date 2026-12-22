@@ -3,7 +3,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { WebSocket as Socket } from "ws";
 import type { AdaptedQuery } from "../src/adapted.ts";
-import { type LiveQuery, type Sql, sse, type StandardQueryV1, type StandardWatchV1, type WatchOptions, websocket } from "../src/index.ts";
+import { generator, type LiveQuery, type Sql, sse, type StandardQueryV1, type StandardWatchV1, type WatchOptions, websocket } from "../src/index.ts";
 import { useLive } from "../src/react.ts";
 import type { Postgres, PostgresRow as Row, Queryable, Transaction } from "./reference/index.ts";
 
@@ -355,4 +355,22 @@ export function served(req: Request, node: ServerResponse, incoming: IncomingMes
   void sse(req, pg, ordered);
   // @ts-expect-error it names no client
   void sse(req, ordered, { owner: "ada" });
+}
+
+/** What a generator yields is what its query returns, as the server holds it. */
+export function generated(signal: AbortSignal) {
+  type Yields<G> = G extends AsyncGenerator<infer T, void, undefined> ? T : never;
+  const own = generator(pg<Todo[]>`select 1`, { signal, throttle: 100, expiresAt: 1 });
+  same<Yields<typeof own>, Todo[]>(true);
+  const several = generator({ todos: pg<Todo[]>`select 1`, count: pg<{ n: number }[]>`select 1` });
+  same<Yields<typeof several>, { todos: Todo[]; count: { n: number }[] }>(true);
+  const list = generator(pg, ordered, { owner: "ada" }, { signal });
+  same<Yields<typeof list>, Todo[]>(true);
+  const orm = generator(pg.as({ role: "reader" }), {} as AdaptedQuery<Todo[]>);
+  same<Yields<typeof orm>, Todo[]>(true);
+  void generator(pg, noInput);
+  // @ts-expect-error its input is required
+  void generator(pg, ordered);
+  // @ts-expect-error it names no client
+  void generator(ordered, { owner: "ada" });
 }

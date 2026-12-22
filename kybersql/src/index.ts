@@ -9,6 +9,8 @@ export type { Deadline, LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveS
 export { LiveError } from "./live.ts";
 export { sse, websocket } from "./serve.ts";
 export type { ServeOptions } from "./serve.ts";
+export { generator } from "./generator.ts";
+export type { GeneratorOptions } from "./generator.ts";
 export type { LiveResponse, LiveSent, Sent, Served } from "./wire.ts";
 export type { Identity } from "./identity.ts";
 export type { Connection } from "./connections.ts";

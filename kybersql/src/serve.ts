@@ -1,5 +1,6 @@
 // A query's live result, kept current in a browser over the connection the app's server was handed.
 // `sse()` answers a request with server-sent events; `websocket()` sends the same events over a socket.
+// What holds the connection itself, as tRPC does, is given `generator()` instead (generator.ts).
 //
 //   export const GET = (req: Request) => sse(req, sql`select id, title from todos order by id`);
 //   app.get("/todos", (req, res) => sse(res, sql`…`));
@@ -12,11 +13,11 @@
 // bytes from one live query (a `Feed`): a change is decoded and written as JSON once, however many
 // browsers show it.
 import { createHash } from "node:crypto";
-import { type AdaptedQuery, adaptedQuery } from "./adapted.ts";
-import type { PendingQuery } from "./compat.ts";
-import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
+import type { AdaptedQuery } from "./adapted.ts";
+import { asked, type Foreign, type Open, type Own, type Queries, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
+import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
 import { type Changes, type Edit, type Events, HASH, type LiveResponse, type LiveSent } from "./wire.ts";
-import { type Deadline, type LiveBatch, type LiveQuery, type LiveTap, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
+import { type Deadline, type LiveBatch, type LiveQuery, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
 
 /** A `Response` for a `Request`, and nothing where it writes to what it was given. */
 type Answer<To, T> = To extends Request ? LiveResponse<T> : LiveSent<T>;
@@ -54,20 +55,6 @@ export interface ServeOptions {
   /** Hears why a live query ended after it began, or why one never started on a `ServerResponse` or a WebSocket. Without it, the process is warned. */
   onError?: (error: unknown) => void;
 }
-
-/** One query of the client's own: `` sql`…` ``. */
-type Own = PendingQuery<any>;
-/** One query another library wrote, which names no client: an adapter's (`live()` from `kybersql/drizzle`), or a Standard Query, such as a Reylo `.sql` import, with no input. */
-type Foreign = AdaptedQuery<any> | PostgresQuery;
-type ResultOf<Q> = Q extends PendingQuery<infer T> ? T : Q extends AdaptedQuery<infer T> ? T : Q extends PostgresQuery ? StandardTypedV1.InferOutput<Q> : never;
-
-/** The client that runs a query which names none: `sql`, or `sql.as(identity)`. */
-export interface ServeClient {
-  watch(query: any, ...args: any[]): Promise<LiveQuery<any, any>>;
-}
-
-/** Opens one query live. */
-type Open = (options: { throttle?: number; expiresAt?: Deadline; signal?: AbortSignal; [tap]: LiveTap }) => Promise<LiveQuery<any, any>>;
 
 /** How often a quiet connection is written to, so that no proxy between takes it for dead. */
 const BEAT_MS = 15_000;
@@ -364,45 +351,18 @@ const isRequest = (t: unknown): t is Request => typeof (t as Request | null)?.he
 const isNode = (t: unknown): t is NodeResponse => typeof (t as NodeResponse | null)?.writeHead === "function";
 const isSocket = (t: unknown): t is ServerSocket => typeof (t as ServerSocket | null)?.send === "function" && typeof (t as ServerSocket).close === "function";
 
-const isOwn = (q: unknown): q is Own => q instanceof Promise && typeof (q as Partial<Own>).watch === "function";
-/** An `sql`, a function with `watch`: a Standard Query may be one too. */
-const isClient = (x: unknown): x is ServeClient => typeof x === "function" && typeof (x as Partial<ServeClient>).watch === "function" && !standardQuery(x);
-
-const NOT_A_QUERY = "What is served is a query, or an object of queries by name";
-
-/** How a query opens: through its own `watch`, or the client's. */
-function opener(client: ServeClient | undefined, query: unknown, input: unknown[]): Open {
-  if (client) return (options) => client.watch(query, ...input, options);
-  if (isOwn(query)) return (options) => query.watch(options);
-  if (adaptedQuery(query) || standardQuery(query)) throw new TypeError("This query names no client: name the one that runs it before it, as in sse(req, sql, query)");
-  throw new TypeError(NOT_A_QUERY);
-}
-
 /** What `sse()` and `websocket()` take after where the query is served. */
 export interface Serve<Tos> {
   /** One query, which runs as the `sql` that made it: `sql.as(user)` for a user's. */
   <To extends Tos, Q extends Own>(to: To, query: Q, options?: ServeOptions): Promise<Answer<To, ResultOf<Q>>>;
   /** Several queries on one connection, as one object of their results. */
-  <To extends Tos, Q extends Record<string, Own>>(to: To, queries: Q, options?: ServeOptions): Promise<Answer<To, { [K in keyof Q]: ResultOf<Q[K]> }>>;
+  <To extends Tos, Q extends Record<string, Own>>(to: To, queries: Q, options?: ServeOptions): Promise<Answer<To, ResultsOf<Q>>>;
   /** A query another library wrote, such as an ORM's, and the client that runs it. */
   <To extends Tos, Q extends AdaptedQuery<any>>(to: To, sql: ServeClient, query: Q, options?: ServeOptions): Promise<Answer<To, ResultOf<Q>>>;
   /** A Standard Query, such as a Reylo `.sql` import, with the client that runs it and its input. */
   <To extends Tos, Q extends PostgresQuery>(to: To, sql: ServeClient, query: Q, ...args: [...StandardQueryV1.InferArgs<Q>, options?: ServeOptions]): Promise<Answer<To, ResultOf<Q>>>;
   /** Several on one connection, another library's among them. */
-  <To extends Tos, Q extends Record<string, Own | Foreign>>(to: To, sql: ServeClient, queries: Q, options?: ServeOptions): Promise<Answer<To, { [K in keyof Q]: ResultOf<Q[K]> }>>;
-}
-
-type Queries = readonly [at: string | undefined, open: Open][];
-
-/** The queries and options a call names. */
-function asked(args: unknown[]): [Queries, ServeOptions] {
-  const client = isClient(args[0]) ? (args.shift() as ServeClient) : undefined;
-  const query = args.shift();
-  const queries: Queries = isOwn(query) || adaptedQuery(query) || standardQuery(query)
-    ? [[undefined, opener(client, query, standardQuery(query) ? [args.shift()] : [])]]
-    : Object.entries((query ?? {}) as object).map(([name, q]) => [name, opener(client, q, standardQuery(q) ? [undefined] : [])]);
-  if (!queries.length) throw new TypeError(NOT_A_QUERY);
-  return [queries, (args[0] ?? {}) as ServeOptions];
+  <To extends Tos, Q extends Record<string, Own | Foreign>>(to: To, sql: ServeClient, queries: Q, options?: ServeOptions): Promise<Answer<To, ResultsOf<Q>>>;
 }
 
 /**
@@ -411,7 +371,7 @@ function asked(args: unknown[]): [Queries, ServeOptions] {
  * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `live(url)` from `kybersql/browser`, reads it.
  */
 export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Promise<Response | void> => {
-  const [queries, options] = asked(args);
+  const [queries, options] = asked<ServeOptions>(args);
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
@@ -428,7 +388,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
  * reads it. The socket is this query's: nothing the browser sends is read.
  */
 export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<void> => {
-  const [queries, options] = asked(args);
+  const [queries, options] = asked<ServeOptions>(args);
   if (isSocket(to?.raw)) to = to.raw;
   if (!isSocket(to)) throw new TypeError("websocket() takes a WebSocket the server has accepted, and sse() a request");
   await begin(socketViewer(to, options), queries, options, opened(to), undefined, (e) => {
