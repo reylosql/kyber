@@ -9,7 +9,7 @@ export type { Deadline, LiveBatch, LiveEvent, LiveQuery, LiveQueryOptions, LiveS
 export { LiveError } from "./live.ts";
 export { sse, websocket } from "./serve.ts";
 export type { ServeOptions } from "./serve.ts";
-export type { LiveResponse, Sent, Served } from "./wire.ts";
+export type { LiveResponse, LiveSent, Sent, Served } from "./wire.ts";
 export type { Identity } from "./identity.ts";
 export type { Connection } from "./connections.ts";
 export type { PostgresQuery, StandardQueryV1, StandardTypedV1, StandardWatchV1 } from "./standard.ts";

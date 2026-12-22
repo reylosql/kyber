@@ -15,11 +15,11 @@ import { createHash } from "node:crypto";
 import { type AdaptedQuery, adaptedQuery } from "./adapted.ts";
 import type { PendingQuery } from "./compat.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1 } from "./standard.ts";
-import { type Changes, type Edit, type Events, HASH, type LiveResponse } from "./wire.ts";
+import { type Changes, type Edit, type Events, HASH, type LiveResponse, type LiveSent } from "./wire.ts";
 import { type Deadline, type LiveBatch, type LiveQuery, type LiveTap, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
 
 /** A `Response` for a `Request`, and nothing where it writes to what it was given. */
-type Answer<To, T> = To extends Request ? LiveResponse<T> : void;
+type Answer<To, T> = To extends Request ? LiveResponse<T> : LiveSent<T>;
 
 /** Node's `ServerResponse`, by what serving uses of it. */
 export interface NodeResponse {

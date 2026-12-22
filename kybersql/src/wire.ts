@@ -46,8 +46,14 @@ export type Sent<T> = T extends Date | bigint | Uint8Array
 
 declare const sent: unique symbol;
 
+/** What carries the type of a result a handler serves, for `useLive<typeof handler>` to read. No value has it. */
+type Carries<T> = { readonly [sent]?: T };
+
 /** A `Response` that streams a live result, whose type `useLive<typeof GET>` reads. */
-export type LiveResponse<T> = Response & { readonly [sent]?: T };
+export type LiveResponse<T> = Response & Carries<T>;
+
+/** Nothing, from what wrote a live result to a Node response or a WebSocket, whose type `useLive<typeof handler>` reads. */
+export type LiveSent<T> = void & Carries<T>;
 
 /** The result a route handler serves, as the browser reads it: `useLive<typeof GET>`'s, and any other type as it is. */
-export type Served<T> = T extends (...args: any[]) => infer R ? (Awaited<R> extends { readonly [sent]?: infer V } ? Sent<NonNullable<V>> : never) : T;
+export type Served<T> = T extends (...args: any[]) => infer R ? (Awaited<R> extends Carries<infer V> ? Sent<NonNullable<V>> : never) : T;

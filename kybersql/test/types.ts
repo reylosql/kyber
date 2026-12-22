@@ -324,9 +324,14 @@ export function served(req: Request, node: ServerResponse, incoming: IncomingMes
   const GET = (r: Request) => sse(r, pg<Stored[]>`select 1`);
   same<ReturnType<typeof useLive<typeof GET>>["data"], Read>(true);
   same<ReturnType<typeof useLive<Todo[]>>["data"], Todo[] | undefined>(true);
-  // Nothing is returned where it writes to what it was given.
-  const written = () => sse(node, pg<Todo[]>`select 1`);
-  same<Awaited<ReturnType<typeof written>>, void>(true);
+  // Nothing is returned where it writes to what it was given, and its handler's type is read as well.
+  const written = (_: IncomingMessage, res: ServerResponse) => sse(res, pg<Stored[]>`select 1`);
+  same<ReturnType<typeof useLive<typeof written>>["data"], Read>(true);
+  const sent = (s: Socket) => websocket(s, pg<Stored[]>`select 1`);
+  same<ReturnType<typeof useLive<typeof sent>>["data"], Read>(true);
+  const listener: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> = written;
+  const nothing: Promise<void> = sent(socket);
+  void [listener, nothing];
   void sse(node, pg`select 1`, { throttle: 100 });
   void websocket(socket, pg`select 1`);
   void websocket(socket, pg, ordered, { owner: "ada" }, { throttle: 100 });
