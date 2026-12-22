@@ -4,7 +4,7 @@ description: Schemas, queries, and fan-out patterns for live feeds, chat, dashbo
 ---
 
 
-Most recipes pair a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload, and work from `psql`, `kybersql`, or [any Postgres driver](/docs/protocol). The tRPC and oRPC guide connects `kybersql` to those libraries.
+Most recipes pair a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload, and work from `psql`, `kybersql`, or [any Postgres driver](/docs/protocol). The tRPC, oRPC, and TanStack DB guides connect `kybersql` to those libraries.
 
 ## Guides
 
@@ -34,6 +34,12 @@ Start with the guide closest to your workload:
     title="tRPC & oRPC"
     href="/docs/recipes/trpc"
     description="Live queries returned from subscriptions, with their rows typed in the client."
+  />
+  <LinkCard
+    icon="code"
+    title="TanStack DB"
+    href="/docs/recipes/tanstack-db"
+    description="A collection kept in sync by a live query, with optimistic writes confirmed by transaction ID."
   />
   <LinkCard
     icon="postgres"

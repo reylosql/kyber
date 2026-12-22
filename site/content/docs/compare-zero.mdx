@@ -36,8 +36,8 @@ Zero and Kyber make opposite choices on where data is replicated and where queri
     <CompareCell lead="Built in">
       Instant sub-frame local reads from browser memory/IndexedDB and custom optimistic mutators.
     </CompareCell>
-    <CompareCell lead="No offline store or browser writes">
-      Use [`sse()` or `websocket()` with `useLive()`](/docs/server-sent-events) to stream read-only diffs to the browser; mutations, optimistic UI, and offline caching stay in your app.
+    <CompareCell lead="Optimistic writes via TanStack DB; no offline store">
+      Use [`kyberCollectionOptions()`](/docs/recipes/tanstack-db) for optimistic mutations in TanStack DB; offline storage and server writes stay in your app.
     </CompareCell>
   </CompareRow>
   <CompareRow label="How is access controlled?">

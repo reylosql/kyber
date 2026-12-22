@@ -322,6 +322,8 @@ export const appRouter = t.router({
 });
 ```
 
+To sync a served list into a TanStack DB collection with optimistic writes, pass `kyberCollectionOptions()` from `kybersql/tanstack-db` to `createCollection()` (optional peer: `@tanstack/db` 1.0.0-rc.1.8+; see [TanStack DB](https://kybersql.com/docs/recipes/tanstack-db)).
+
 ### Watch options
 
 Use `sql.watch` with a tagged template, SQL string, `sql\`…\`` query, or Standard Query (or call `.watch(options)` on any `sql\`…\`` query). It resolves once the initial result arrives:

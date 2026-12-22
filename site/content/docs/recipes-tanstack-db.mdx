@@ -1,0 +1,119 @@
+---
+title: TanStack DB
+description: Keep a TanStack DB collection in sync with a live Postgres query, with optimistic writes confirmed by transaction ID.
+---
+
+
+Point a TanStack DB collection at any list route served by [`sse()`](/docs/server-sent-events):
+
+```ts twoslash title="app/collections.ts"
+// @filename: app/api/todos/route.ts
+import { postgres, sse } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/collections.ts
+// ---cut---
+// @hover: todos
+import { createCollection } from "@tanstack/react-db";
+import { kyberCollectionOptions } from "kybersql/tanstack-db";
+import type { GET } from "./api/todos/route";
+
+export const todos = createCollection(
+  kyberCollectionOptions<typeof GET>({
+    url: "/api/todos",
+    getKey: (todo) => todo.id,
+  }),
+);
+```
+
+Query the collection like any other in your components:
+
+```tsx title="app/todos.tsx"
+import { useLiveQuery } from "@tanstack/react-db";
+import { todos } from "./collections";
+
+export function Todos() {
+  const { data } = useLiveQuery((q) => q.from({ todo: todos }));
+  return <ul>{data.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+Requires `@tanstack/db` 1.0.0-rc.1.8 or later. It reads the same route as `useLive()`, sharing one connection when a page uses both, and works with a `wss://` URL from [`websocket()`](/docs/websockets) too.
+
+## Optimistic writes
+
+Add a mutation handler that calls your own endpoint:
+
+```ts twoslash title="app/collections.ts"
+// @filename: app/api/todos/route.ts
+import { postgres, sse } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/collections.ts
+import { createCollection } from "@tanstack/react-db";
+import { kyberCollectionOptions } from "kybersql/tanstack-db";
+import type { GET } from "./api/todos/route";
+declare function addTodo(todo: { id: number; title: string }): Promise<{ txid: string }>;
+// ---cut---
+export const todos = createCollection(
+  kyberCollectionOptions<typeof GET>({
+    url: "/api/todos",
+    getKey: (todo) => todo.id,
+    onInsert: ({ transaction }) => {
+      return addTodo(transaction.mutations[0].modified);
+    },
+  }),
+);
+
+todos.insert({ id: 3, title: "Ship it" }); // on screen at once
+```
+
+Return Postgres's transaction ID from that endpoint:
+
+```ts twoslash title="app/actions.ts"
+import { postgres } from "kybersql";
+const sql = postgres(process.env.DATABASE_URL!);
+type Todo = { id: number; title: string };
+// ---cut---
+export async function addTodo({ id, title }: Todo) {
+  const [row] = await sql<{ txid: string }[]>`
+    insert into todos (id, title) values (${id}, ${title})
+    returning pg_current_xact_id()::text as txid
+  `;
+  return row!;
+}
+```
+
+The optimistic row stays on screen until the collection holds that transaction, so it never flickers. Skipping `txid` still works, but every write asks the server for the list again, so return one for long lists.
+
+## Waiting for other writes
+
+Pass a transaction ID to wait for a write made outside the collection's handlers, using the 5-second default timeout or a custom one:
+
+```ts
+await todos.utils.awaitTxId(txid);
+```
+
+## Collection options
+
+| Option | What it is |
+| --- | --- |
+| `url` | A route served by `sse()`, or a `wss://` URL served by `websocket()` |
+| `getKey` | What identifies a row |
+| `onInsert`, `onUpdate`, `onDelete` | Write through your endpoint, and return `{ txid }` |
+| `headers`, `credentials` | As for [`useLive()`](/docs/browsers#auth-headers-and-cookies) |
+
+All other TanStack DB collection options work too, except `sync`, `syncMode`, `schema`, and `utils`, which the helper sets itself.
+
+## Limits
+
+- The route must serve one list whose rows have unique keys.
+- The whole result lives in browser memory, so bound a long list with `LIMIT`.
+- A `4xx` response from the route, or a WebSocket closed with code 1008, ends the collection. Other failures retry and appear in TanStack DB's `health.failureReason`.
+- Nothing is stored offline.

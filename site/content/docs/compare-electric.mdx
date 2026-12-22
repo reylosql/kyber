@@ -44,8 +44,8 @@ Where state lives and where queries execute separates the two designs:
     <CompareCell lead="Yes, through a local client store">
       Synced rows live in browser storage, enabling offline reads and optimistic mutations.
     </CompareCell>
-    <CompareCell lead="Your app owns browser state">
-      Kyber is a server-side database driver; browser caching and optimistic updates stay in your client layer.
+    <CompareCell lead="Optimistic writes via TanStack DB; no offline store">
+      Use [`kyberCollectionOptions()`](/docs/recipes/tanstack-db) for optimistic mutations in TanStack DB; offline storage and server writes stay in your app.
     </CompareCell>
   </CompareRow>
   <CompareRow label="How is access controlled?">
@@ -101,4 +101,4 @@ Kyber enforces access control with Postgres's own roles and RLS policies through
 
 ## Choosing
 
-Pick Electric when you want browser-side local stores (such as TanStack DB), offline reads, optimistic mutations, CDN-collapsed fan-out, or a managed Postgres host that blocks custom extensions. Pick Kyber when you want server-side SQL joins, aggregates, window functions, and native Postgres RLS straight from your database driver without running a separate sync service or auth proxy.
+Pick Electric when you want offline reads in browser storage, partial table shapes loaded on demand, CDN-collapsed fan-out, or a managed Postgres host that blocks custom extensions. Pick Kyber when you want server-side SQL joins, aggregates, window functions, and native Postgres RLS straight from your database driver (streaming into React or [TanStack DB](/docs/recipes/tanstack-db)) without running a separate sync service or auth proxy.

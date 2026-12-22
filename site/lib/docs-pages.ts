@@ -37,6 +37,7 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'recipes-dashboards', href: '/docs/recipes/dashboards', title: 'Dashboards & aggregates', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-presence', href: '/docs/recipes/presence', title: 'Presence & live cursors', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-trpc', href: '/docs/recipes/trpc', title: 'tRPC & oRPC', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
+  { slug: 'recipes-tanstack-db', href: '/docs/recipes/tanstack-db', title: 'TanStack DB', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
 
   // Clients (auto-expanding section: per-language driver guides)
   { slug: 'clients', href: '/docs/clients', title: 'Clients', breadcrumbs: ['Docs', 'Clients'] },

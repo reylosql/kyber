@@ -32,6 +32,7 @@ export default defineSite({
     'recipes-dashboards',
     'recipes-presence',
     'recipes-trpc',
+    'recipes-tanstack-db',
     'clients',
     'clients-typescript',
     'clients-python',
