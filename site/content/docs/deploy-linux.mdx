@@ -1,10 +1,10 @@
 ---
 title: Linux & VPS
-description: Install Kyber on Debian, Ubuntu, other Linux distributions, or macOS using PGDG deb packages, PGXN, or a PGXS source build.
+description: Install Kyber on RHEL, Debian, Ubuntu, other Linux distributions, or macOS using Pigsty RPM/DEB packages, PGDG deb packages, PGXN, or a PGXS source build.
 ---
 
 
-Install Kyber into an existing Postgres 14 through 19 server using a prebuilt Debian package, PGXN, or a PGXS source build.
+Install Kyber into an existing Postgres 14 through 19 server using Pigsty RPM/DEB packages (Postgres 15–19), a prebuilt PGDG Debian package, PGXN, or a PGXS source build.
 
 ## Installation
 
@@ -14,6 +14,16 @@ Choose the package format that matches your Postgres installation:
 # PGDG Postgres 14-19 on Debian 12/13 or Ubuntu 22.04/24.04 (amd64 or arm64)
 curl -fsSLO https://github.com/reylosql/kyber/releases/download/v0.3.0/postgresql-18-kyber_0.3.0-1_amd64.deb
 sudo apt install ./postgresql-18-kyber_0.3.0-1_amd64.deb
+```
+
+```sh tab="Pigsty (RPM / DEB)"
+# Signed RPM and DEB packages for Postgres 15–19 (EL 9/10, Debian 12/13, Ubuntu 22.04/24.04/26.04; x86_64 and arm64)
+pig repo add pgsql -u
+pig install kyber -v 18
+
+# Or use dnf / apt directly once the Pigsty repo is enabled:
+# sudo dnf install kyber_18
+# sudo apt install postgresql-18-kyber
 ```
 
 ```sh tab="PGXN"
@@ -38,7 +48,7 @@ make -C extension PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
 make -C extension install PG_CONFIG=/opt/homebrew/opt/postgresql@18/bin/pg_config
 ```
 
-Browse all `.deb` architectures and Postgres major versions on the [v0.3.0 release](https://github.com/reylosql/kyber/releases/tag/v0.3.0). When compiling from source for more than one Postgres major version in the same checkout, run `make -C extension clean PG_CONFIG=...` between builds.
+Browse all `.deb` architectures and Postgres major versions on the [v0.3.0 release](https://github.com/reylosql/kyber/releases/tag/v0.3.0). When compiling from source for more than one Postgres major version in the same checkout, run `make -C extension clean PG_CONFIG=...` between builds. Pigsty publishes signed RPM and DEB packages for EL 9/10, Debian 12/13, and Ubuntu 22.04/24.04/26.04 on Postgres 15–19 via [PGEXT](https://pgext.cloud/ext/kyber).
 
 To build a PGDG Debian source package (`.dsc`) for an internal APT repository (requires `dpkg-dev`, `debhelper`, and `postgresql-server-dev-all`):
 
