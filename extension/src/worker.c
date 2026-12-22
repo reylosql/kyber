@@ -5066,7 +5066,7 @@ static DeltaPlan *
 classify_plan(SPIPlanPtr plan, MemoryContext parent)
 {
 	classifications++;
-	return kyber_delta_classify(plan, parent);
+	return kyber_delta_classify(plan, parent, using_core_ring);
 }
 
 static bool refusal_holds(KeptPlan *k, SPIPlanPtr plan);
@@ -17800,6 +17800,13 @@ seckey_receive(TupleTableSlot *slot, DestReceiver *self)
 		size_t		len;
 		char	   *hex;
 
+		/* A group may have no value in a column of its key: GROUP BY's group of that column's NULLs. A row's own key has one in each. */
+		if (isnull && kyber_delta_grouped(d->plan))
+		{
+			vals[i] = (Datum) 0;
+			appendStringInfoChar(&kbuf, KYBER_KEY_NULL);
+			continue;
+		}
 		if (isnull)
 		{
 			pfree(kbuf.data);
@@ -18710,18 +18717,21 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 		 * hidden row that passed them, and the run that follows would tell its subscriber so. A plan that calls a
 		 * function of the database's own (alone) captures from its first probe.
 		 */
-		capture = kyber_delta_captures(k->delta) || (q->hidden && alone) || kyber_delta_nsec(k->delta) > 0 || !(list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid);
+		capture = kyber_delta_captures(k->delta) || (q->hidden && alone) || kyber_delta_nsec(k->delta) > 0 ||
+			!((list_length(stmt->relationOids) == 1 && linitial_oid(stmt->relationOids) == relid) ||
+			  /* So it goes where the groups are kept and the plan names the table's partitions too, or a view it is read through. */
+			  (kyber_delta_maintain(k->delta) != NULL && reads_only_driving(stmt, driving, ndriving)));
 		/*
 		 * An aggregate statement whose groups' aggregates are kept: a key's row comes from them, and the probe's executor stays unrun (maintain.c). Where the worker works out what a change brings, its expressions read nothing but the row, so nothing of it is a capture's. Where the executor does, what moves and makes the states are statements of their own, each run under a capture of its own, whose reads join the read set (note_read). On the commit ring nothing a probe reads is registered that way, and such a statement's groups are probed. So they are where its plan, whose expressions those statements have too, calls code of the database's own once Postgres has inlined what it can: what that answers for a row as it was is not ours to say.
 		 */
 		joins = !using_core_ring && kyber_delta_executed(k->delta) && !kyber_plan_calls_own(stmt);
 		capture |= joins;
 		keeps = kyber_delta_maintain(k->delta) != NULL && (kyber_delta_executed(k->delta) ? joins : !capture);
-		/* One group that is not kept is the statement itself, which a run answers. */
-		if (!keeps && kyber_delta_grouped_keys(k->delta) == 0)
+		/* One group that is not kept is the statement itself, which a run answers, and a group no change names cannot be probed for one. */
+		if (!keeps && kyber_delta_grouped(k->delta) && (kyber_delta_grouped_keys(k->delta) == 0 || kyber_delta_computed(k->delta)))
 		{
 			kyber_delta_unprobeable(k->delta);
-			elog(ERROR, "kyber: this statement's one group cannot be kept");
+			elog(ERROR, "kyber: this statement's groups cannot be kept");
 		}
 		/* What it reads of its driving table, where that has to be recorded too: by the probe's own executor, or for kept aggregates by the folds that make them, which read it in the probe's place. */
 		records = probe_records_driving(k->delta, members);
@@ -18933,7 +18943,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				probes += nprobed;
 			}
 			else
-				nprobed = visible != NIL ? kyber_probe_keys(ev, visible, &keys) : 0;
+				nprobed = visible != NIL && !kyber_delta_computed(k->delta) ? kyber_probe_keys(ev, visible, &keys) : 0;
 			if (nprobed < 0)
 				answered = false;
 			/* An old row whose group nothing said: its members would have, and its run makes them. */
@@ -19123,6 +19133,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					}
 				}
 			}
+			/* Nothing else says which groups a change to such a statement reaches. */
+			if (kyber_delta_computed(k->delta) && !joined)
+				answered = false;
 #if RING_PROBE_WATCHES
 			/* On the ring, what its probes read takes WatchLocks, installed beside its run's once its turn is answered (ring_probe_watches). */
 			recording = using_core_ring && capture && !fam && answered;
@@ -20470,9 +20483,9 @@ run_batch(void)
 				cost = moves;
 				if (!d->whole_due && cost <= d->run_cost)
 				{
-					/* Which group a changed row names, where the query's role may not see it, is not weighed: each such row is one group to read, as a joined table's are. */
-					bool		guarded = kyber_delta_executed(q->kept->delta) && kyber_delta_guarded(q->kept->delta, -1);
-					int			unheld = d->changes == NIL ? 0 : !guarded ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) :
+					/* Which group a changed row names, where the query's role may not see it, is not weighed, and where the group is an expression is not known: each such row is one group to read, as a joined table's are. */
+					bool		unnamed = kyber_delta_executed(q->kept->delta) && (kyber_delta_guarded(q->kept->delta, -1) || kyber_delta_computed(q->kept->delta));
+					int			unheld = d->changes == NIL ? 0 : !unnamed ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->groups) :
 						kyber_groups_whole_held(d->groups) ? 0 : list_length(d->changes);
 
 					/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */

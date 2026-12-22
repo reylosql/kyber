@@ -309,7 +309,7 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
   });
 
   const server = async (on: Postgres) => JSON.parse(((await on.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Record<string, unknown>;
-  type Cost = { v: number; reruns: number; probes: number; deltas: number; breaks: number; stale: number };
+  type Cost = { v: number; reruns: number; probes: number; deltas: number; kept: number; folds: number; breaks: number; stale: number };
   /** What the worker did for each write, read as the superuser: its reruns, probes and the changes the delta path applied, the reruns it chose over the delta path as cheaper (`breaks`), and those a cache invalidation cost (`stale`). An invalidation sends a query to a run whatever was written, and comes when it will, most on a loaded machine: the writes are made again until none met one. */
   const costs = async (write: (v: number) => Promise<unknown>, values: number[]) => {
     const count = async () => {
@@ -633,6 +633,10 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
       "select bucket, sum(1000 / (secret - 7)) from tallies group by bucket",
       "select b.name, count(*), min(t.secret) from tallies t join buckets b on b.id = t.bucket group by b.name",
       "select t.bucket, count(*) from tallies t join buckets b on b.id = t.bucket and 10 / (t.secret - 7) < 5 group by t.bucket",
+      // Groups an expression says, one the hidden row's value would divide by zero in.
+      "select secret % 5, count(*) from tallies group by 1",
+      "select 1000 / (secret - 7), count(*) from tallies where secret > 1000 group by 1",
+      "select b.name, t.bucket % 2, count(*) from tallies t join buckets b on b.id = t.bucket group by 1, 2",
     ];
     for (const text of statements) await subscribe(text);
     await sql.query("update tallies set secret = 20 where id = 4");

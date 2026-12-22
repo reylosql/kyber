@@ -244,6 +244,9 @@ async function joined(db: ReturnType<typeof database>, identity: "full" | "defau
   await sql.query(`analyze ${u}`);
   await sql.query(`analyze ${r}`);
   await sql.query(`analyze ${m}`);
+  await sql.query(`create view ${j}_v as select m.id, m.room, m.n, u.name, u.team from ${m} m join ${u} u on u.id = m.user_id where u.active`);
+  await sql.query(`create view ${j}_vv as select v.*, r.title from ${j}_v v join ${r} r on r.id = v.room where r.open`);
+  await sql.query(`create view ${j}_vl as select u.team, m.id as message, m.n from ${u} u left join ${m} m on m.user_id = u.id`);
   const statements: [string, unknown[]][] = [
     [`select u.name, count(*) as c, sum(m.n) as s from ${m} m join ${u} u on u.id = m.user_id group by u.name order by u.name`, []], // the many rows are the joined table's
     [`select m.room, count(*) as c, max(u.name) as hi from ${m} m join ${u} u on u.id = m.user_id where u.active group by m.room order by m.room`, []], // and the one row is
@@ -254,7 +257,16 @@ async function joined(db: ReturnType<typeof database>, identity: "full" | "defau
     [`select r.id, count(*) filter (where u.active) as c, min(m.n) as lo from ${r} r join ${m} m on m.room = r.id left join ${u} u on u.id = m.user_id group by r.id having count(*) > 2 order by r.id`, []],
     [`select r.title, count(*) as c from ${r} r join ${m} m on m.room = r.id and m.n between $1 and $2 group by r.title order by c desc, r.title limit 5`, [2, 9]],
     [`select u.team, count(*) as c from ${u} u left join ${m} m on m.user_id = u.id where m.id is null group by u.team order by u.team`, []], // an anti-join: the joined table's changes run
-    [`select m.room, r.title, count(*) as c from ${m} m join ${r} r on r.id = m.room group by m.room, r.title order by m.room`, []], // a key of two tables: runs
+    [`select m.room, r.title, count(*) as c from ${m} m join ${r} r on r.id = m.room group by m.room, r.title order by m.room`, []], // a key of two tables
+    [`select team, count(*) as c, sum(n) as s from ${j}_v group by team order by team`, []], // a view that joins
+    [`select title, team, count(*) as c, min(n) as lo from ${j}_vv group by title, team order by title, team`, []], // and one over it
+    [`select team, count(message) as c, max(n) as hi from ${j}_vl group by team order by team`, []], // and one whose join fills with nulls
+    [`with x as (select name, n from ${j}_v where n > $1), y as (select left(name, 6) as who, n from x) select who, count(*) as c, sum(n) as s from y group by who order by who`, [2]],
+    [`select n / 4 as band, count(*) as c, sum(n) as s, max(id) as latest from ${m} group by n / 4 order by band`, []], // an expression, null for some
+    [`select r.id, r.title, r.open, count(*) as c from ${r} r join ${m} m on m.room = r.id group by r.id order by r.id`, []], // columns the key implies
+    [`select m.room % 3 as third, u.team, count(*) filter (where m.n > 5) as c, max(m.n) as hi from ${m} m join ${u} u on u.id = m.user_id group by 1, 2 having count(*) > 1 order by 1, 2`, []],
+    [`select distinct u.team * 10 + coalesce(m.n, 0) as mark, r.open from ${m} m join ${u} u on u.id = m.user_id join ${r} r on r.id = m.room where u.active order by 1, 2`, []],
+    [`select (select r.title from ${r} r where r.id = m.room) as t, count(*) as c from ${m} m group by 1 order by 1`, []], // a key another table's row says
   ];
   return { u, r, m, statements };
 }
@@ -380,7 +392,8 @@ async function shared(db: ReturnType<typeof database>, identity: "full" | "defau
   await sql.query(`create policy folders on ${f} for select to kyber_agg_reader using (open or id % 5 = 0)`);
   await sql.query(`create policy docs on ${d} for select to kyber_agg_reader using (owner = ${s}_me() or folder in (select folder from ${w} where usr = ${s}_me()))`);
   for (const t of [f, d]) await sql.query(`alter table ${t} enable row level security`);
-  await sql.query(`grant select on ${f}, ${d}, ${g}, ${w} to kyber_agg_reader`);
+  await sql.query(`create view ${s}_v as select f.title, d.n from ${d} d join ${f} f on f.id = d.folder where d.n > 2`);
+  await sql.query(`grant select on ${f}, ${d}, ${g}, ${w}, ${s}_v to kyber_agg_reader`);
   for (const t of [f, d, g, w]) await sql.query(`analyze ${t}`);
   const statements: [string, unknown[]][] = [
     [`select count(*) as c, sum(n) as s from ${d}`, []], // a badge: one group, of what the user may see
@@ -391,6 +404,11 @@ async function shared(db: ReturnType<typeof database>, identity: "full" | "defau
     [`select distinct d.owner from ${d} d join ${g} g on g.doc = d.id where g.tag = $1 order by d.owner`, ["t3"]],
     [`select folder, count(*) as c from ${d} d where exists (select 1 from ${g} g where g.doc = d.id and g.tag = 't1') group by folder order by folder`, []], // a sub-select of the statement's own
     [`select owner, count(*) filter (where at > date_trunc('day', '2026-02-01 12:00+00'::timestamptz)) as late, count(*) filter (where at::date < '2026-02-01'::date) as early from ${d} group by owner order by owner`, []], // functions that read the time zone
+    [`select date_trunc('day', at) as day, count(*) as c, sum(n) as s from ${d} group by 1 order by 1`, []], // and a key that does
+    [`select to_char(date_trunc('month', at), 'YYYY-MM TZ') as month, f.title, count(*) as c from ${d} d join ${f} f on f.id = d.folder group by date_trunc('month', at), f.title order by 1, 2`, []],
+    [`select f.id, f.title, f.open, count(*) as c from ${f} f join ${d} d on d.folder = f.id group by f.id order by f.id`, []],
+    [`select folder in (select folder from ${w} where usr = 1) as theirs, count(*) as c from ${d} group by 1 order by 1`, []], // a key a sub-select says
+    [`select title, count(*) as c, max(n) as hi from ${s}_v group by title order by title`, []], // a view, its tables read as its owner reads them
   ];
   return { f, d, g, w, me: `${s}_me`, statements };
 }
@@ -455,11 +473,14 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   test("which aggregate statements take the path, and which of them the worker keeps", { timeout: 300_000 }, async () => {
     const t = await table("full", ", at timestamptz not null default '2026-01-01', tag bpchar not null default 'a', ca text collate \"C\" not null default 'x', cb text collate \"POSIX\" not null default 'y'");
     await sql.query(`create table ${t}_r (room int primary key, name text not null)`);
+    await sql.query(`alter table ${t}_r replica identity full`);
     await sql.query(`insert into ${t}_r select g, 'room ' || g from generate_series(0, 30) g`);
     await sql.query(`create function ${t}_twice(int) returns int language plpgsql immutable as 'begin return $1 * 2; end'`);
     await sql.query(`create function ${t}_add(int, int) returns int language sql immutable as 'select coalesce($1, 0) + coalesce($2, 0)'`);
     await sql.query(`create aggregate ${t}_total(int) (sfunc = ${t}_add, stype = int)`);
-    await sql.query(`create view ${t}_v as select id, room, n from ${t} where ok`);
+    await sql.query(`create view ${t}_v as select id, room, n, who from ${t} where ok`);
+    await sql.query(`create view ${t}_vj as select v.room, v.n + 1 as n, r.name from ${t}_v v join ${t}_r r using (room)`);
+    await sql.query(`create view ${t}_vb with (security_barrier) as select id, room, n from ${t} where ok`);
     await sql.query(`analyze`);
     // Many of these return what SQL leaves to the plan, which a plan in parallel decides otherwise: the live queries and the runs they are held to stay serial, whatever the server's settings.
     const serial = sql.as({ settings: { max_parallel_workers_per_gather: "0" } });
@@ -505,12 +526,31 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`with x as (select room, n * 2 as twice from ${t} where n > 3) select room, count(*) as c, sum(twice) as s from x group by room order by room`, []], // and a WITH query read once
       [`select distinct room from ${t} order by room`, []], // DISTINCT is a grouping by every column it returns
       [`select distinct who, room from ${t} where room < 5`, []],
+      [`select room, count(*) as c from ${t}_v group by room order by room`, []], // a view of the table
+      [`select room, to_char(sum(n), 'FM999G999') as s from ${t} group by room having to_char(count(*), 'FM999') <> '0' order by room`, []], // what the query's settings say of an aggregate
     ];
     const joins: [string, unknown[]][] = [
       [`select m.room, count(*) as c, min(r.name) as name from ${t} m join ${t}_r r using (room) group by m.room order by m.room`, []], // a join, grouped by one table's column
       [`select m.room, sum(m.n) filter (where r.name <> 'room 7') as s, avg(m.amt) as a from ${t} m join ${t}_r r on r.room = m.room where m.ok group by m.room order by m.room`, []], // a FILTER and a WHERE over both tables
       [`select count(*) as c, sum(m.n) as s from ${t} m join ${t}_r r using (room) where r.name <> 'room 7'`, []], // one group, of every joined row
       [`select distinct m.room from ${t} m join ${t}_r r using (room) where r.name <> 'room 7' order by m.room`, []], // DISTINCT over a join
+      [`select s.room, count(*) as c from (select m.room from ${t} m join ${t}_r r using (room)) s group by s.room order by s.room`, []], // a subquery in FROM that joins
+      [`select name, count(*) as c, sum(n) as s from ${t}_vj where name <> 'room 7' group by name order by name`, []], // a view that does, over a view
+      [`with x as (select room, n from ${t} where ok), y as (select x.room, x.n, r.name from x join ${t}_r r using (room)) select room, sum(n) as s from y group by room order by room`, []], // WITH queries, one of the other
+      [`select r.name, count(v) as c from ${t}_r r join ${t}_v v on v.room = r.room group by r.name order by r.name`, []], // a view's row, whole
+    ];
+    const computed: [string, unknown[]][] = [
+      [`select room % 2 as odd, count(*) as c from ${t} group by room % 2 order by 1`, []], // a key that is not a column
+      [`select date_trunc('day', at) as d, count(*) as c from ${t} group by 1 order by 1`, []],
+      [`select to_char(date_trunc('month', at), 'YYYY-MM') as month, room, sum(n) as s from ${t} group by date_trunc('month', at), room order by 1, room`, []], // shown another way, beside a column
+      [`select date_trunc($1, at) as d, count(*) as c from ${t} group by 1 having count(*) > 1 order by 1`, ["day"]],
+      [`select m.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by m.room, r.name order by m.room`, []], // a key of two tables
+      [`select r.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by r.room order by r.name`, []], // a column the key implies
+      [`select distinct room % 2 as odd from ${t} order by 1`, []], // DISTINCT of what is no column
+      [`select distinct m.who, r.name from ${t} m join ${t}_r r using (room) where m.n > 3 order by 1, 2`, []],
+      [`select odd, count(*) as c from (select room % 2 as odd from ${t}) s group by odd order by odd`, []], // a grouping column that is a subquery's expression
+      [`select case when n > 5 then 'many' else 'few' end as kind, room, count(*) as c from ${t}_v group by 1, 2 order by 1, 2`, []],
+      [`select n is null as none, coalesce(who, '') || room::text as at, count(*) as c from ${t} group by 1, 2 order by 1, 2`, []],
     ];
     const probed: [string, unknown[]][] = [
       [`select room, count(distinct who) as c from ${t} group by room order by room`, []], // DISTINCT in an aggregate
@@ -542,12 +582,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select room, max(tag) as hi from ${t} group by room order by room`, []],
       [`select room, max(ca || cb) as hi from ${t} where id = 3 group by room order by room`, []], // two columns' collations conflict: Postgres asks for one only where two rows meet
       [`select room, sum(distinct amt) as s from ${t} group by room order by room`, []], // of 2 and 2.00, DISTINCT adds whichever its sort met first
-      [`select room % 2 as odd, count(*) as c from ${t} group by room % 2 order by 1`, []], // a key that is not a column
-      [`select date_trunc('day', at) as d, count(*) as c from ${t} group by 1 order by 1`, []],
-      [`select m.room, r.name, count(*) as c from ${t} m join ${t}_r r using (room) group by m.room, r.name order by m.room`, []], // a key of two tables
       [`select room, count(*) as c from ${t} group by room order by c desc limit 3`, []], // a LIMIT over groups that tie
       [`select room, who, count(*) as c from ${t} group by rollup (room, who) order by 1, 2`, []], // grouping sets
-      [`select distinct room % 2 as odd from ${t} order by 1`, []], // DISTINCT of what is no column
       [`select distinct on (room) room, id, n from ${t} order by room, n desc`, []], // DISTINCT ON whose order ties: which row is a room's first is the scan's to say
       [`select distinct on (room) room, id from ${t}`, []],
       [`select distinct on (room % 2) room, id from ${t} order by room % 2, id`, []],
@@ -556,15 +592,16 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       [`select room, ${t}_total(n) as s from ${t} group by room order by room`, []], // an aggregate of the database's own
       [`select room, count(*) as c from ${t} group by room order by room offset 1`, []], // OFFSET
       [`select room, count(*) as c from (select * from ${t} where ok limit 1000) s group by room order by room`, []], // a subquery in FROM that is more than a table's rows filtered
-      [`select s.room, count(*) as c from (select m.room from ${t} m join ${t}_r r using (room)) s group by s.room order by s.room`, []], // or more than one table's
-      [`select odd, count(*) as c from (select room % 2 as odd from ${t}) s group by odd order by odd`, []], // a grouping column that is an expression of the table's
+      [`select room, count(*) as c from ${t}_vb group by room order by room`, []], // a view whose condition comes before any the statement has
+      [`select extract(hour from at) as h, count(*) as c from ${t} group by 1 order by 1`, []], // an expression whose equal values need not be the same bytes
       [`with x as materialized (select room, n from ${t} where ok) select room, count(*) as c from x group by room order by room`, []], // a WITH query Postgres is told to keep whole
       [`with x as (select room, n from ${t} where ok) select a.room, count(*) as c from x a join x b on b.room = a.room and b.n = a.n where a.room = 3 group by a.room order by a.room`, []], // and one read twice
-      [`select room, count(*) as c from ${t}_v group by room order by room`, []], // a view: its own entry is what its permission is checked by
     ];
     for (const [text, params] of kept) assert.equal(await lands(text, params), "kept", text);
     // Over inner joins the worker keeps the groups where it reads the log itself: on the commit ring it reads a group again.
     for (const [text, params] of joins) assert.equal(await lands(text, params), db.here.ring ? "probed" : "kept", text);
+    // And a group no one table's columns tell is kept, or its statement runs.
+    for (const [text, params] of computed) assert.equal(await lands(text, params), db.here.ring ? "runs" : "kept", text);
     for (const [text, params] of probed) assert.equal(await lands(text, params), "probed", text);
     for (const [text, params] of runs) assert.equal(await lands(text, params), "runs", text);
 
@@ -1515,6 +1552,78 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       ]);
       // An anti-join shows a row for the very insert that takes its join row away: the joined table's changes are a run's.
       await each(statements[8]!, [[`insert into ${m} values (9004, 1, 9, 5, 'x')`, { ...by, reruns: 1, deltas: 0 }]]);
+    });
+  });
+
+  test("a group a view, an expression or two tables' columns tell is moved as any other, by what the statement says of the rows a change takes away and adds; and where the log does not say those whole, it runs", (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs such a statement");
+    return steady(async () => {
+      const { u, r, m, statements } = await joined(db, "full");
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
+      const each = async ([text, params]: [string, unknown[]], writes: [string, object][]) => {
+        const live = (await sql.watch(text, params as never)) as Live;
+        for (const [write, costs] of writes) {
+          assert.deepEqual(await cost(live, () => sql.query(write)), costs, `${text}: ${write}`);
+          await sameAsRun(live.data, sql, text, params as never, `${text}, after ${write}`);
+        }
+        await closed(live);
+      };
+      // The view of a view, over three tables: user 8 is of team 3, user 9 of team 4.
+      await each(statements[11]!, [
+        [`insert into ${m} values (9001, 1, 8, 5, 'x')`, { ...by, folds: 1 }],
+        [`update ${m} set n = 6 where id = 9001`, { ...by, kept: 1 }],
+        [`update ${m} set user_id = 9 where id = 9001`, { ...by, kept: 1, folds: 1 }],
+        [`update ${u} set active = false where id = 9`, { ...by, kept: 1, folds: 1 }], // the inner view's condition: its messages are in rooms 1 and 9
+        [`update ${r} set open = false where id = 1`, { ...by, kept: 1, folds: 3 }], // the outer one's: four teams' groups of the room are left with no row, one of them held
+        [`update ${r} set open = true where id = 1`, { ...by, folds: 4 }],
+        [`update ${u} set active = true where id = 9`, { ...by, folds: 2 }], // its two groups, which had no other row
+        [`delete from ${m} where id = 9001`, { ...by, kept: 1 }],
+      ]);
+      // An expression, whose NULL is a group too. An index of it is what one group is read by: without one a group's read is the whole table's, and the worker soon reads them all at once.
+      const page = "nullif(id / 50, 3)";
+      const paged: [string, unknown[]] = [`select ${page} as page, count(*) as c, sum(n) as s, max(n) as hi from ${m} group by ${page} order by page`, []];
+      await sql.query(`create index on ${m} ((${page}))`);
+      await sql.query(`analyze ${m}`);
+      await each(paged, [
+        [`insert into ${m} values (9000, 1, 8, 5, 'x')`, { ...by, folds: 1 }],
+        [`insert into ${m} values (9001, 1, 8, 6, 'x')`, { ...by, kept: 1 }],
+        [`update ${m} set n = 4 where id = 9000`, { ...by, kept: 1 }],
+        [`update ${m} set body = 'y' where id = 9000`, by], // a column the statement does not read
+        [`update ${m} set id = 9060 where id = 9000`, { ...by, kept: 1, folds: 1 }], // from one group to another
+        [`update ${m} set n = n where id = 151`, by], // in the group of the NULLs, and no change
+        [`update ${m} set n = 1 where id = 151`, { ...by, folds: 1 }],
+        [`update ${m} set n = 2 where id = 151`, { ...by, kept: 1 }],
+        [`delete from ${m} where id in (9001, 9060)`, { ...by, kept: 2 }], // two groups end
+      ]);
+      // Columns the key implies: a room renamed is a group that ends and one that begins.
+      await each(statements[15]!, [
+        [`insert into ${m} values (9003, 5, 8, 5, 'x')`, { ...by, folds: 1 }],
+        [`update ${r} set title = 'five' where id = 5`, { ...by, kept: 1, folds: 1 }],
+        [`update ${r} set open = not open, owner = null where id = 5`, { ...by, kept: 1, folds: 1 }],
+        [`delete from ${m} where id = 9003`, { ...by, kept: 1 }],
+      ]);
+      // A table that logs its key alone says nothing of a row it changes: an insert moves the group, and an update or a delete runs. A statement watched since before finds that out, and is probed where its key's own columns are one table's.
+      const [implied] = statements[15]!;
+      const still = (await sql.watch(implied)) as Live;
+      await sql.query(`update ${m} set room = 6 where id = 3`);
+      await still.sync();
+      await sql.query(`alter table ${m} replica identity default`);
+      const before = await server();
+      for (const room of [7, 5, 6]) {
+        await sql.query(`update ${m} set room = ${room} where id = 3`);
+        await still.sync({ timeout: 20_000 });
+        await sameAsRun(still.data, sql, implied, [], `watched as its tables stopped logging whole rows, in room ${room}`);
+      }
+      assert.ok((await server()).probes > before.probes, "its groups are read again");
+      await closed(still);
+      await each(paged, [
+        [`insert into ${m} values (9004, 1, 8, 5, 'x')`, { ...by, folds: 1 }],
+        [`insert into ${m} values (9005, 1, 8, 6, 'x')`, { ...by, kept: 1 }],
+        [`update ${m} set n = 7 where id = 9005`, { ...by, reruns: 1, deltas: 0 }],
+        [`delete from ${m} where id in (9004, 9005)`, { ...by, reruns: 1, deltas: 0 }],
+      ]);
+      await each(statements[15]!, [[`update ${m} set room = 7 where id = 3`, { ...by, probes: 2 }]]);
+      assert.equal((await server()).delta_mismatches, 0);
     });
   });
 

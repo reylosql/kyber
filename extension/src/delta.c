@@ -205,6 +205,10 @@ struct DeltaPlan
 	bool	   *target_byval;
 	int			nkeys;			/* the replica identity's columns: */
 	AttrNumber	keyatts[INDEX_MAX_KEYS];	/* in the table, in the order of their numbers, as the observer writes keys */
+	/* A group told by what no one table's columns are: an expression, or columns of several tables. No change's row says which group it is in, so none names one: what the executor says of its rows moves the group (maintain.c), or the turn is a run's. keyatts then names nothing. */
+	bool		computed;
+	bool		computed_whole;	/* though a change does name the groups its columns group by: its tables all log their rows whole, so every change moves them (logs_all_whole) */
+	List	   *keyexprs;		/* a grouped statement's key columns, as expressions over the tables of its FROM, in that order */
 	int			keycols[INDEX_MAX_KEYS];	/* in the result (visible or extra) */
 	Oid			keytypes[INDEX_MAX_KEYS];
 	FmgrInfo   *keysend;		/* their send functions, once found */
@@ -1854,7 +1858,7 @@ classify_images(DeltaPlan *p, Query *q)
 			return;
 		}
 		(void) query_tree_walker(q, read_cols_walker, &all, QTW_IGNORE_JOINALIASES);
-		for (i = 0; i < p->nkeys; i++)
+		for (i = 0; !p->computed && i < p->nkeys; i++)
 			all.atts = bms_add_member(all.atts, p->keyatts[i]);
 		memset(&p->dimg, 0, sizeof(p->dimg));
 		p->dimg_ok = !all.whole && bms_num_members(all.atts) <= INDEX_MAX_KEYS;
@@ -2384,8 +2388,12 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 		p->rtindex = rtindex;
 		p->keyindex = InvalidOid;
 		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+		p->computed = false;
+		p->keyexprs = NIL;
+		for (i = 0; i < p->nkeys; i++)
+			p->keyexprs = lappend(p->keyexprs, kyber_flat_expr(q, (Node *) shown[i]));
 		/* DISTINCT ON's row is one of its group's rows, which no state says: its group is read again. */
-		p->maintain = q->hasDistinctOn ? NULL : kyber_maintain_analyze(q, rtindex, p->nkeys, p->keyatts, p->extra_targets, p->desc);
+		p->maintain = q->hasDistinctOn ? NULL : kyber_maintain_analyze(q, rtindex, p->keyexprs, p->extra_targets);
 		/* An update or delete that does not say its old row's group still says which row: the worker can remember each row's group by its identity. */
 		if (!p->old_keyed && p->nkeys > 0 && OidIsValid(identity_index(rel)) && rel->rd_rel->relreplident != REPLICA_IDENTITY_NOTHING)
 		{
@@ -2430,6 +2438,185 @@ classify_group(DeltaPlan *p, Query *q, int rtindex)
 	if (!ok && list_length(p->extra_targets) > saved_extra)
 		p->extra_targets = list_truncate(p->extra_targets, saved_extra);
 	table_close(rel, AccessShareLock);
+	return ok;
+}
+
+/* Whether no table of the statement under this one logs less than a change's whole row, so that every change to it can move the groups. */
+static bool
+logs_all_whole(Query *q)
+{
+	List	   *rels = NIL;
+	ListCell   *lc;
+	bool		whole = true;
+
+	preserved_rels((Node *) q->jointree, &rels);
+	foreach(lc, rels)
+	{
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), q->rtable);
+		Relation	rel;
+
+		if (rte->rtekind != RTE_RELATION)
+			return false;
+		rel = table_open(rte->relid, AccessShareLock);
+		whole = whole && logs_whole(rel);
+		table_close(rel, AccessShareLock);
+	}
+	return whole;
+}
+
+/* A column the statement shows, sorts or filters its groups by that no grouping column is: one its grouping columns imply, holding a table's primary key. */
+typedef struct Implied
+{
+	List	   *keys;
+	List	   *found;
+} Implied;
+
+static bool
+implied_walker(Node *node, void *context)
+{
+	Implied    *c = context;
+
+	if (node == NULL || IsA(node, Aggref) || list_member(c->keys, node) || list_member(c->found, node))
+		return false;
+	if (IsA(node, Var))
+	{
+		if (((Var *) node)->varlevelsup == 0)
+			c->found = lappend(c->found, node);
+		return false;
+	}
+	return expression_tree_walker(node, implied_walker, context);
+}
+
+/*
+ * An aggregate statement whose groups no one table's columns tell: it groups by an expression (`date_trunc('day', at)`), by columns of several of the tables it joins, or shows a column its grouping columns imply (`select r.id, r.name, count(*) ... group by r.id`). Each is a column of its key, which only the executor works out, so no change names a group, and nothing here can be probed by one: the statement is on the path for its kept states alone (maintain.c), moved by what the executor says of the rows a change takes away and adds, and any other change is a run's. `rtindex` is a table of its FROM, no more its groups' than another is.
+ */
+static bool
+classify_computed(DeltaPlan *p, Query *q, int rtindex)
+{
+	RangeTblEntry *rte = rt_fetch(rtindex, q->rtable);
+	Relation	rel;
+	CountRel	count;
+	Implied		implied = {NIL, NIL};
+	List	   *shown = NIL;
+	List	   *keys = NIL;
+	List	   *clauses = NIL;
+	List	   *rels;
+	ListCell   *lc;
+	int			saved_extra = list_length(p->extra_targets);
+	bool		ok;
+	int			i;
+
+	if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL || q->hasDistinctOn || q->groupClause == NIL)
+		return false;
+	count.relid = rte->relid;
+	count.n = 0;
+	(void) query_tree_walker(q, count_rel_walker, &count, QTW_EXAMINE_RTES_BEFORE);
+	if (count.n != 1 || !group_order_proved(q))
+		return false;
+	foreach(lc, q->groupClause)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		TargetEntry *tle = get_sortgroupclause_tle(sgc, q->targetList);
+		Node	   *e = kyber_flat_expr(q, (Node *) tle->expr);
+
+		if (!OidIsValid(sgc->eqop))
+			return false;
+		if (list_member(keys, e))
+			continue;
+		keys = lappend(keys, e);
+		shown = lappend(shown, tle->expr);
+		clauses = lappend_oid(clauses, sgc->eqop);
+	}
+	/* What the grouping columns imply has one value a group, so with it as a column of the key the groups are the same. */
+	implied.keys = keys;
+	foreach(lc, q->targetList)
+		(void) implied_walker(kyber_flat_expr(q, (Node *) lfirst_node(TargetEntry, lc)->expr), &implied);
+	(void) implied_walker(kyber_flat_expr(q, q->havingQual), &implied);
+	foreach(lc, implied.found)
+	{
+		Oid			eqop;
+
+		get_sort_group_operators(exprType(lfirst(lc)), false, false, false, NULL, &eqop, NULL, NULL);
+		if (!OidIsValid(eqop))
+			return false;
+		keys = lappend(keys, lfirst(lc));
+		shown = lappend(shown, lfirst(lc));
+		clauses = lappend_oid(clauses, eqop);
+	}
+	if (list_length(keys) > INDEX_MAX_KEYS)
+		return false;
+	p->nkeys = list_length(keys);
+	foreach(lc, keys)
+	{
+		Node	   *e = lfirst(lc);
+		ListCell   *tc;
+		int			col = 0;
+
+		i = foreach_current_index(lc);
+		p->keyatts[i] = InvalidAttrNumber;
+		p->keyeq[i] = list_nth_oid(clauses, i);
+		p->keytypes[i] = exprType(e);
+		if (!equal_is_identical(p->keytypes[i], exprTypmod(e), exprCollation(e)))
+			return false;
+		p->keycols[i] = -1;
+		foreach(tc, q->targetList)
+		{
+			TargetEntry *tle = lfirst_node(TargetEntry, tc);
+
+			if (tle->resjunk)
+				continue;
+			if (equal(kyber_flat_expr(q, (Node *) tle->expr), e))
+			{
+				p->keycols[i] = col;
+				break;
+			}
+			col++;
+		}
+	}
+	rel = table_open(rte->relid, AccessShareLock);
+	ok = changes_decoded(rel) && (rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE ? rte->inh : !(rte->inh && rel->rd_rel->relhassubclass));
+	if (ok)
+	{
+		p->old_keyed = false;
+		rels = driving_relations(rel, 0, p->keyatts, &p->old_keyed);
+		ok = rels != NIL;
+		p->ndriving = list_length(rels);
+		p->driving = palloc(sizeof(Oid) * Max(p->ndriving, 1));
+		foreach(lc, rels)
+			p->driving[foreach_current_index(lc)] = lfirst_oid(lc);
+		list_free(rels);
+	}
+	if (ok)
+	{
+		for (i = 0; i < p->nkeys; i++)
+			if (p->keycols[i] < 0)
+				p->keycols[i] = add_extra_target(p, list_nth(shown, i));
+		p->grouped = true;
+		p->computed = true;
+		p->keyexprs = keys;
+		p->relid = rte->relid;
+		p->outer = 0;
+		p->outer_cte = 0;
+		p->rtindex = rtindex;
+		p->keyindex = InvalidOid;
+		p->nid = 0;
+		p->desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
+		p->maintain = kyber_maintain_analyze(q, 0, p->keyexprs, p->extra_targets);
+		/* Every table of its FROM followed, each change's row whole in what the statement reads: or nothing of it is kept, and it runs. */
+		if (p->maintain != NULL)
+			classify_images(p, q);
+		ok = p->maintain != NULL && p->dimg_ok;
+	}
+	table_close(rel, AccessShareLock);
+	if (!ok)
+	{
+		p->extra_targets = list_truncate(p->extra_targets, saved_extra);
+		p->grouped = false;
+		p->computed = false;
+		p->keyexprs = NIL;
+		p->maintain = NULL;
+		p->nsec = 0;
+	}
 	return ok;
 }
 
@@ -3085,11 +3272,12 @@ sec_rte(Query *q, DeltaSecondary *sec)
 }
 
 static bool
-classify(DeltaPlan *p, Query *q)
+classify(DeltaPlan *p, Query *q, bool ring)
 {
 	List	   *candidates = NIL;
 	ListCell   *lc;
 	bool		found = false;
+	int			nsorts;
 	int			i;
 
 	p->visible_ncols = 0;
@@ -3148,6 +3336,7 @@ classify(DeltaPlan *p, Query *q)
 			return false;
 		p->window_total = window_total(q);
 	}
+	nsorts = list_length(p->extra_targets);
 	if (q->setOperations != NULL)
 		found = classify_union(p, q);
 	else
@@ -3174,6 +3363,17 @@ classify(DeltaPlan *p, Query *q)
 		{
 			if (rte->rtekind == RTE_RELATION && classify_group(p, q, rt))
 			{
+				/* Its groups are read again for each change, where with what its columns imply in the key they could be moved. */
+				if (p->maintain == NULL && !ring && p->nkeys > 0 && !q->hasDistinctOn && logs_all_whole(q))
+				{
+					DeltaPlan	probed = *p;
+
+					p->extra_targets = list_truncate(list_copy(p->extra_targets), nsorts);
+					if (classify_computed(p, q, rt))
+						p->computed_whole = true;
+					else
+						*p = probed;
+				}
 				found = true;
 				break;
 			}
@@ -3237,6 +3437,13 @@ classify(DeltaPlan *p, Query *q)
 				break;
 		}
 	}
+	if (!found && !ring && grouped_shape(q) && q->setOperations == NULL)
+		foreach(lc, candidates)
+			if (classify_computed(p, q, lfirst_int(lc)))
+			{
+				found = true;
+				break;
+			}
 	list_free(candidates);
 	if (!found)
 		return false;
@@ -3247,7 +3454,7 @@ classify(DeltaPlan *p, Query *q)
 		classify_secondaries(p, q);
 		classify_sublinks(p, q);
 	}
-	else
+	else if (!p->computed)
 		classify_images(p, q);
 	/* Collect TOAST relation OIDs of driving & secondary tables so Gear 2 ring delta skips TOAST chunks (the main table tuple is in the same frame). */
 	{
@@ -3465,126 +3672,203 @@ distinct_is_grouping(Query *q)
 		!q->hasWindowFuncs && q->windowClause == NIL && !q->hasTargetSRFs && q->setOperations == NULL;
 }
 
-/*
- * Whether a subquery is one table's rows, each as some expressions of its columns, filtered by a WHERE and nothing else: what the planner would flatten into the statement that reads it.
- * One with a sublink stays as it is, and so does a view, whose entry in the range table (two of its own before Postgres 16) is what its permission is checked by.
- */
+/* Whether a FROM reads plain tables alone, however it joins them. */
+static bool
+plain_tables(Query *q, Node *node)
+{
+	ListCell   *lc;
+
+	if (IsA(node, RangeTblRef))
+	{
+		RangeTblEntry *rte = rt_fetch(((RangeTblRef *) node)->rtindex, q->rtable);
+
+		return rte->rtekind == RTE_RELATION && (rte->relkind == RELKIND_RELATION || rte->relkind == RELKIND_PARTITIONED_TABLE) && rte->tablesample == NULL;
+	}
+	if (IsA(node, JoinExpr))
+		return plain_tables(q, ((JoinExpr *) node)->larg) && plain_tables(q, ((JoinExpr *) node)->rarg);
+	if (!IsA(node, FromExpr) || ((FromExpr *) node)->fromlist == NIL)
+		return false;
+	foreach(lc, ((FromExpr *) node)->fromlist)
+		if (!plain_tables(q, lfirst(lc)))
+			return false;
+	return true;
+}
+
+/* Whether a subquery is the rows of a join of plain tables, or of one, each as some expressions of its columns, filtered by a WHERE and nothing else: what the planner would flatten into the statement that reads it. */
 static bool
 flat_subquery(Query *sq)
 {
-	RangeTblEntry *rte;
-
-	if (sq == NULL || !IsA(sq, Query) || sq->commandType != CMD_SELECT || sq->hasAggs || sq->hasWindowFuncs || sq->hasTargetSRFs || sq->hasSubLinks || sq->hasDistinctOn ||
+	if (sq == NULL || !IsA(sq, Query) || sq->commandType != CMD_SELECT || sq->hasAggs || sq->hasWindowFuncs || sq->hasTargetSRFs || sq->hasDistinctOn ||
 		sq->hasRecursive || sq->hasModifyingCTE || sq->hasForUpdate || sq->cteList != NIL || sq->setOperations != NULL || sq->groupClause != NIL || sq->groupingSets != NIL ||
 		sq->havingQual != NULL || sq->windowClause != NIL || sq->distinctClause != NIL || sq->sortClause != NIL || sq->limitOffset != NULL || sq->limitCount != NULL ||
-		sq->rowMarks != NIL || sq->jointree == NULL || list_length(sq->jointree->fromlist) != 1 || !IsA(linitial(sq->jointree->fromlist), RangeTblRef) ||
-		list_length(sq->rtable) != 1 || linitial_node(RangeTblRef, sq->jointree->fromlist)->rtindex != 1)
+		sq->rowMarks != NIL || sq->jointree == NULL || !plain_tables(sq, (Node *) sq->jointree))
 		return false;
-	rte = linitial_node(RangeTblEntry, sq->rtable);
-	if (rte->rtekind != RTE_RELATION || (rte->relkind != RELKIND_RELATION && rte->relkind != RELKIND_PARTITIONED_TABLE) || rte->tablesample != NULL)
+	return !contain_volatile_functions((Node *) sq->targetList) && !contain_volatile_functions((Node *) sq->jointree);
+}
+
+/* Puts a WITH query's own statement where the statement reads it. `level` is how many queries down from the WITH the node is. */
+typedef struct InlineCte
+{
+	CommonTableExpr *cte;
+	int			level;
+} InlineCte;
+
+static bool
+inline_cte_walker(Node *node, void *context)
+{
+	InlineCte  *c = context;
+
+	if (node == NULL)
 		return false;
-	return !contain_volatile_functions((Node *) sq->targetList) && !contain_volatile_functions(sq->jointree->quals);
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) node;
+
+		if (rte->rtekind == RTE_CTE && (int) rte->ctelevelsup == c->level && rte->ctename != NULL && strcmp(rte->ctename, c->cte->ctename) == 0)
+		{
+			/* What the entry says of a WITH query is a subquery's to say no more. */
+			rte->rtekind = RTE_SUBQUERY;
+			rte->subquery = copyObject((Query *) c->cte->ctequery);
+			if (c->level > 0)
+				IncrementVarSublevelsUp((Node *) rte->subquery, c->level, 1);
+			rte->security_barrier = false;
+			rte->ctename = NULL;
+			rte->ctelevelsup = 0;
+			rte->self_reference = false;
+			rte->coltypes = NIL;
+			rte->coltypmods = NIL;
+			rte->colcollations = NIL;
+		}
+		return false;
+	}
+	if (IsA(node, Query))
+	{
+		c->level++;
+		/* The entry is made a subquery after what it held is walked, so the statement put there is not. */
+		(void) query_tree_walker((Query *) node, inline_cte_walker, context, QTW_EXAMINE_RTES_AFTER);
+		c->level--;
+		return false;
+	}
+	return expression_tree_walker(node, inline_cte_walker, context);
+}
+
+/* Each WITH query the planner would put where it is read made a subquery there: not recursive, not MATERIALIZED, not volatile, and read once. */
+static void
+inline_ctes(Query *q)
+{
+	ListCell   *lc;
+
+	foreach(lc, q->cteList)
+	{
+		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
+		CountCte	refs = {cte->ctename, 0, 0};
+		InlineCte	in = {cte, 0};
+
+		if (cte->cterecursive || cte->ctematerialized == CTEMaterializeAlways || !IsA(cte->ctequery, Query) || ((Query *) cte->ctequery)->commandType != CMD_SELECT ||
+			((Query *) cte->ctequery)->hasModifyingCTE || contain_volatile_functions(cte->ctequery))
+			continue;
+		(void) query_tree_walker(q, count_cte_walker, &refs, QTW_EXAMINE_RTES_BEFORE);
+		if (refs.n != 1)
+			continue;
+		q->cteList = foreach_delete_current(q->cteList, lc);
+		(void) query_tree_walker(q, inline_cte_walker, &in, QTW_EXAMINE_RTES_AFTER);
+	}
+}
+
+/* Puts `with` where a FROM reads this entry. */
+static Node *
+replace_ref(Node *node, int rt, Node *with)
+{
+	ListCell   *lc;
+
+	if (IsA(node, RangeTblRef))
+		return ((RangeTblRef *) node)->rtindex == rt ? with : node;
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+			lfirst(lc) = replace_ref(lfirst(lc), rt, with);
+	}
+	else if (IsA(node, JoinExpr))
+	{
+		((JoinExpr *) node)->larg = replace_ref(((JoinExpr *) node)->larg, rt, with);
+		((JoinExpr *) node)->rarg = replace_ref(((JoinExpr *) node)->rarg, rt, with);
+	}
+	return node;
 }
 
 /*
- * A grouped statement over a plain subquery, a view or a WITH query of one table is that grouping over the table itself: `with x as (select g, v from t where v > 3) select g, count(*)
- * from x group by g` groups t's rows where v > 3. Written so, the table drives it directly, with its groups kept and its rows' groups remembered as any grouping's are. This is the
- * planner's own flattening, for the one shape that needs no placeholder: a subquery the statement's FROM lists directly, on no side of an outer join, reading one table with a WHERE. A
- * WITH query is flattened where the planner would inline it: not recursive, not MATERIALIZED, and read once. The table's entry takes the subquery's place in the range table, so every
- * other entry keeps its number, and with it come its policies and the permissions it is checked for.
+ * A grouped statement over plain subqueries, views or WITH queries of tables is that grouping over the tables themselves: `with x as (select g, v from t where v > 3) select g, count(*) from x group by g` groups t's rows where v > 3. Written so, a table drives it directly, with its groups kept and its rows' groups remembered as any grouping's are. This is the planner's own flattening (pull_up_simple_subquery), for the shape that needs no placeholder: a subquery no outer join fills with nulls, reading plain tables with a WHERE. Its tables' entries go after the statement's own, with their policies and the permissions they are checked for. The subquery's own entry stays, read by nothing and holding an empty query: a view's is what its own permission is checked by. The planner leaves none in such an entry of its own, but Postgres 14 copies a query's entries (range_table_mutator) with no look at whether one is there. A view that is a security barrier stays as it is, since its condition comes before any the statement's own.
  */
 static void
 flatten_grouped(Query *q)
 {
+	List	   *refs = NIL;
+	List	   *from = NIL;
+	Node	   *quals;
 	ListCell   *lc;
 
-	if (q->jointree == NULL)
+	if (q->jointree == NULL || q->setOperations != NULL)
 		return;
-	foreach(lc, q->jointree->fromlist)
+	inline_ctes(q);
+	preserved_rels((Node *) q->jointree, &refs);
+	foreach(lc, refs)
 	{
-		RangeTblRef *rtr = lfirst(lc);
-		RangeTblEntry *rte;
-		RangeTblEntry *table;
-		CommonTableExpr *cte = NULL;
-		Query	   *sq = NULL;
+		int			rt = lfirst_int(lc);
+		RangeTblEntry *rte = rt_fetch(rt, q->rtable);
+		RangeTblEntry *held;
+		Query	   *sq;
 		Query	   *flat;
-		Node	   *quals;
-		int			rt;
+		int			offset;
 
-		if (!IsA(rtr, RangeTblRef))
+		if (rte->rtekind != RTE_SUBQUERY || rte->lateral || rte->security_barrier)
 			continue;
-		rt = rtr->rtindex;
-		rte = rt_fetch(rt, q->rtable);
-		if (rte->rtekind == RTE_SUBQUERY && !rte->lateral && !rte->security_barrier)
-		{
-#if PG_VERSION_NUM >= 160000
-			/* A view's entry is what its own permission is checked by: the view stays, and its statement runs. */
-			if (OidIsValid(rte->relid) || rte->perminfoindex != 0)
-				continue;
-#endif
-			sq = rte->subquery;
-		}
-		else if (rte->rtekind == RTE_CTE && rte->ctelevelsup == 0 && rte->ctename != NULL)
-		{
-			ListCell   *cc;
-
-			foreach(cc, q->cteList)
-			{
-				CommonTableExpr *c = lfirst_node(CommonTableExpr, cc);
-				CountCte	refs = {c->ctename, 0, 0};
-
-				if (strcmp(c->ctename, rte->ctename) != 0)
-					continue;
-				(void) query_tree_walker(q, count_cte_walker, &refs, QTW_EXAMINE_RTES_BEFORE);
-				if (!c->cterecursive && c->ctematerialized != CTEMaterializeAlways && refs.n == 1 && IsA(c->ctequery, Query))
-				{
-					cte = c;
-					sq = (Query *) c->ctequery;
-				}
-				break;
-			}
-		}
+		sq = copyObject(rte->subquery);
+		flatten_grouped(sq);
 		if (!flat_subquery(sq))
 			continue;
-		sq = copyObject(sq);
-		table = linitial_node(RangeTblEntry, sq->rtable);
-		ChangeVarNodes((Node *) sq->targetList, 1, rt, 0);
-		ChangeVarNodes(sq->jointree->quals, 1, rt, 0);
-		ChangeVarNodes((Node *) table->securityQuals, 1, rt, 0);
-		quals = sq->jointree->quals;
-		/* The table's entry and its permission check come along first: the copy below shares the lists. */
+		offset = list_length(q->rtable);
+		OffsetVarNodes((Node *) sq, offset, 0);
+		IncrementVarSublevelsUp((Node *) sq, -1, 1);
+		/* A reference to the subquery's whole row is spelled out by the columns of the query it held. */
+		held = copyObject(rte);
+		rte->subquery = makeNode(Query);
+		rte->subquery->commandType = CMD_SELECT;
+		rte->subquery->jointree = makeFromExpr(NIL, NULL);
+		/* The entries come along first: the copy below shares the lists. */
 #if PG_VERSION_NUM >= 160000
-		if (table->perminfoindex > 0)
-		{
-			q->rteperminfos = lappend(q->rteperminfos, list_nth(sq->rteperminfos, table->perminfoindex - 1));
-			table->perminfoindex = list_length(q->rteperminfos);
-		}
+		CombineRangeTables(&q->rtable, &q->rteperminfos, sq->rtable, sq->rteperminfos);
+#else
+		q->rtable = list_concat(q->rtable, sq->rtable);
 #endif
-		flat = (Query *) ReplaceVarsFromTargetList((Node *) q, rt, 0, rte, sq->targetList,
+		q->hasSubLinks |= sq->hasSubLinks;
+		q->hasRowSecurity |= sq->hasRowSecurity;
+		flat = (Query *) ReplaceVarsFromTargetList((Node *) q, rt, 0, held, sq->targetList,
 #if PG_VERSION_NUM >= 180000
 												   0,
 #endif
 												   REPLACEVARS_REPORT_ERROR, 0, &q->hasSubLinks);
 		*q = *flat;
-		lfirst(list_nth_cell(q->rtable, rt - 1)) = table;
-		q->jointree->quals = quals == NULL ? q->jointree->quals : q->jointree->quals == NULL ? quals : (Node *) make_andclause(list_make2(quals, q->jointree->quals));
-		q->hasRowSecurity |= sq->hasRowSecurity;
-		/* The WITH query is read by nothing now. The copy above made its node anew, so it is found by its name. */
-		if (cte != NULL)
-		{
-			ListCell   *cc;
-
-			foreach(cc, q->cteList)
-				if (strcmp(lfirst_node(CommonTableExpr, cc)->ctename, cte->ctename) == 0)
-				{
-					q->cteList = foreach_delete_current(q->cteList, cc);
-					break;
-				}
-		}
+		(void) replace_ref((Node *) q->jointree, rt, (Node *) sq->jointree);
 	}
+	/* What the FROM lists is listed in it directly, and its conditions are the WHERE's: a subquery's come first, as they did. */
+	quals = q->jointree->quals;
+	foreach(lc, q->jointree->fromlist)
+	{
+		FromExpr   *f = lfirst(lc);
+
+		if (!IsA(f, FromExpr))
+		{
+			from = lappend(from, f);
+			continue;
+		}
+		from = list_concat(from, f->fromlist);
+		quals = f->quals == NULL ? quals : quals == NULL ? f->quals : (Node *) make_andclause(list_make2(f->quals, quals));
+	}
+	q->jointree->fromlist = from;
+	q->jointree->quals = quals;
 }
 
-/* The form of an analysis that is classified and probed: its calls inlined, a DISTINCT written as its grouping, and a grouping over a plain subquery as one over its table. A run is the statement as it was written. */
+/* The form of an analysis that is classified and probed: its calls inlined, a DISTINCT written as its grouping, and a grouping over plain subqueries as one over their tables. A run is the statement as it was written. */
 static void
 classified_form(Query *q)
 {
@@ -3680,10 +3964,10 @@ kyber_delta_fits(DeltaPlan *p, int sec_idx, Oid relid, Oid file)
 
 /*
  * What a statement's plan says of the path: its classification, or NULL when it stays on reruns.
- * Called in the run's subtransaction, on the plan that is running, as the query's role.
+ * Called in the run's subtransaction, on the plan that is running, as the query's role. `ring` is where the worker reads the commit ring, which keeps no groups the executor moves.
  */
 DeltaPlan *
-kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
+kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent, bool ring)
 {
 	List	   *sources = SPI_plan_get_plan_sources(spi);
 	CachedPlanSource *ps;
@@ -3718,7 +4002,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent)
 	p->learned.probation = kyber_delta_probation;
 	p->learned.family_probation = kyber_delta_probation;
 #endif
-	ok = probe_shape(p->query, false) && classify(p, p->query);
+	ok = probe_shape(p->query, false) && classify(p, p->query, ring);
 	/* The analysis as the plan cache has it, which a later one is held to: the classified form itself, where nothing was rewritten. */
 	if (ok)
 		p->source = equal(p->query, q) ? p->query : copyObject(q);
@@ -3754,13 +4038,14 @@ driving_unchanged(DeltaPlan *p)
 		(!p->keyless || rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || rel->rd_rel->relreplident == REPLICA_IDENTITY_FULL) &&
 		/* An aggregate ordered by a unique index's columns, and DISTINCT ON, are on the path by that index and their NOT NULL, which may have gone since. */
 		(!p->grouped || group_order_proved(p->query)) &&
+		(!p->computed_whole || logs_all_whole(p->query)) &&
 		/* A window told apart by a unique index, which may have gone since. */
 		(!p->window_total || window_total(p->query));
 	/* A partition attached or detached since, one changed in shape, or one whose replica identity no longer carries the key. */
 	if (same)
 	{
 		bool		keyed = p->old_keyed;
-		List	   *rels = driving_relations(rel, p->nkeys, p->keyatts, p->grouped ? &keyed : NULL);
+		List	   *rels = driving_relations(rel, p->computed ? 0 : p->nkeys, p->keyatts, p->grouped ? &keyed : NULL);
 		ListCell   *lc;
 
 		same = list_length(rels) == p->ndriving && keyed == p->old_keyed;
@@ -3901,7 +4186,7 @@ kyber_delta_same(DeltaPlan *a, DeltaPlan *b)
 {
 	int			s;
 
-	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->keyless == b->keyless && a->grouped == b->grouped && a->windowed == b->windowed && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
+	if (!(a->relid == b->relid && a->keyindex == b->keyindex && a->keyless == b->keyless && a->grouped == b->grouped && a->windowed == b->windowed && a->computed == b->computed && a->old_keyed == b->old_keyed && (a->maintain == NULL) == (b->maintain == NULL) && a->outer == b->outer && a->outer_cte == b->outer_cte && a->rtindex == b->rtindex &&
 		  a->nkeys == b->nkeys && a->ndriving == b->ndriving && a->visible_ncols == b->visible_ncols && a->ncols == b->ncols && a->nsec == b->nsec &&
 		  memcmp(a->driving, b->driving, sizeof(Oid) * a->ndriving) == 0 &&
 		  memcmp(a->keyatts, b->keyatts, sizeof(AttrNumber) * a->nkeys) == 0 && memcmp(a->keytypes, b->keytypes, sizeof(Oid) * a->nkeys) == 0 &&
@@ -4042,6 +4327,13 @@ int
 kyber_delta_grouped_keys(DeltaPlan *plan)
 {
 	return plan->nkeys;
+}
+
+/* Whether no change names a group of the statement, its key being an expression or columns of several tables (classify_computed): it is on the path for its kept states alone. */
+bool
+kyber_delta_computed(DeltaPlan *plan)
+{
+	return plan->computed;
 }
 
 /* The columns of a row's key, by number, and their types. */
@@ -4236,6 +4528,18 @@ build_key_quals(Oid keyindex, TupleDesc desc, int rtindex, int nkeys, const Attr
 	return make_ands_explicit(quals);
 }
 
+/* A column of the key, as the statement has it before its rows are grouped. */
+static Expr *
+key_expr(DeltaPlan *p, int k)
+{
+	Form_pg_attribute a;
+
+	if (p->computed)
+		return copyObject(list_nth(p->keyexprs, k));
+	a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
+	return (Expr *) makeVar(p->rtindex, p->keyatts[k], a->atttypid, a->atttypmod, a->attcollation, 0);
+}
+
 /* The key's equalities on the driving table, by its index's own operators and collations, each to a parameter after the statement's own. */
 static Expr *
 key_quals(DeltaPlan *p, int nparams, uint32 nulls)
@@ -4248,9 +4552,10 @@ key_quals(DeltaPlan *p, int nparams, uint32 nulls)
 	/* A keyless table's row: each column by its type's equality. A group's: each grouping column by the equality the statement groups it by, or IS NULL for a column the group's key has no value of (`nulls`), since GROUP BY puts its NULLs in one group. One group has no key, and its probe is the statement. */
 	for (k = 0; k < p->nkeys; k++)
 	{
-		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
 		Param	   *param = makeNode(Param);
-		Expr	   *left = (Expr *) makeVar(p->rtindex, p->keyatts[k], a->atttypid, a->atttypmod, a->attcollation, 0);
+		Expr	   *left = key_expr(p, k);
+		Oid			type = exprType((Node *) left);
+		Oid			coll = exprCollation((Node *) left);
 		Expr	   *right;
 		OpExpr	   *eq;
 		Oid			lefttype;
@@ -4269,22 +4574,36 @@ key_quals(DeltaPlan *p, int nparams, uint32 nulls)
 		}
 		param->paramkind = PARAM_EXTERN;
 		param->paramid = nparams + k + 1;
-		param->paramtype = a->atttypid;
+		param->paramtype = type;
 		param->paramtypmod = -1;
-		param->paramcollid = a->attcollation;
+		param->paramcollid = coll;
 		param->location = -1;
 		right = (Expr *) param;
 		op_input_types(p->keyeq[k], &lefttype, &righttype);
-		if (a->atttypid != lefttype && !IsPolymorphicType(lefttype))
+		if (type != lefttype && !IsPolymorphicType(lefttype))
 		{
-			left = (Expr *) makeRelabelType(left, lefttype, -1, a->attcollation, COERCE_IMPLICIT_CAST);
-			right = (Expr *) makeRelabelType(right, lefttype, -1, a->attcollation, COERCE_IMPLICIT_CAST);
+			left = (Expr *) makeRelabelType(left, lefttype, -1, coll, COERCE_IMPLICIT_CAST);
+			right = (Expr *) makeRelabelType(right, lefttype, -1, coll, COERCE_IMPLICIT_CAST);
 		}
-		eq = (OpExpr *) make_opclause(p->keyeq[k], BOOLOID, false, left, right, InvalidOid, a->attcollation);
+		eq = (OpExpr *) make_opclause(p->keyeq[k], BOOLOID, false, left, right, InvalidOid, coll);
 		set_opfuncid(eq);
 		quals = lappend(quals, eq);
 	}
 	return quals == NIL ? NULL : make_ands_explicit(quals);
+}
+
+/* Restricts a copy of the classified query to one key: as the first security condition on the driving table, so that a scan by it reads that key's rows alone whatever policies follow. One that no single table's columns say is a condition of the WHERE, after every policy. */
+static void
+restrict_to_key(DeltaPlan *p, Query *q, Expr *quals)
+{
+	if (p->computed)
+		q->jointree->quals = q->jointree->quals == NULL ? (Node *) quals : (Node *) make_andclause(list_make2(q->jointree->quals, quals));
+	else
+	{
+		RangeTblEntry *rte = driving_rte(p, q, NULL);
+
+		rte->securityQuals = lcons(quals, rte->securityQuals);
+	}
 }
 
 /* Whether a window of the query partitions or orders by the target of this reference. */
@@ -5125,20 +5444,19 @@ static Query *
 probe_query(DeltaPlan *p, int nparams, bool batch)
 {
 	Query	   *q = copyObject(p->query);
-	RangeTblEntry *rte = driving_rte(p, q, NULL);
 
 	if (batch)
-		rte->securityQuals = lcons(batch_key_quals(p, key_quals(p, nparams, 0)), rte->securityQuals);
+		restrict_to_key(p, q, batch_key_quals(p, key_quals(p, nparams, 0)));
 	else if (!p->grouped || p->nkeys > 0)
-		rte->securityQuals = lcons(key_quals(p, nparams, 0), rte->securityQuals);
+		restrict_to_key(p, q, key_quals(p, nparams, 0));
 	/* Every arm of a UNION ALL by the same parameter, each by its own index's equality; of a UNION by the same parameters, each by the equality the UNION compares that column with. */
 	for (int s = 0; s < p->nsec; s++)
 		if (p->sec[s].arm != 0)
 		{
 			DeltaSecondary *sec = &p->sec[s];
 			Expr	   *quals = sec->union_key ? union_arm_quals(p, sec, nparams) : build_key_quals(sec->keyindex, sec->desc, sec->rtindex, 1, sec->keyatts, nparams);
+			RangeTblEntry *rte = sec_rte(q, sec);
 
-			rte = sec_rte(q, sec);
 			rte->securityQuals = lcons(batch ? batch_key_quals(p, quals) : quals, rte->securityQuals);
 		}
 	/* DISTINCT ON's order says which row of the group it keeps. */
@@ -5468,7 +5786,6 @@ kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, uint32 nulls)
 	int		   *generation = nulls ? &p->null_generation : &p->input_generation;
 	int		   *params = nulls ? &p->null_params : &p->input_params;
 	Query	   *q;
-	RangeTblEntry *rte;
 	PlannedStmt *stmt;
 
 	if (ps->gplan == NULL)
@@ -5483,9 +5800,8 @@ kyber_maintain_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams, uint32 nulls)
 	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber fold plan", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(scratch);
 	q = copyObject(p->query);
-	rte = driving_rte(p, q, NULL);
 	if (p->nkeys > 0)
-		rte->securityQuals = lcons(key_quals(p, nparams, nulls), rte->securityQuals);
+		restrict_to_key(p, q, key_quals(p, nparams, nulls));
 	strip_aggregation(q, kyber_maintain_input(p->maintain, p->desc));
 	stmt = plan_probe(q, ps->query_string);
 	*held_cxt = AllocSetContextCreate(p->cxt, "kyber fold", ALLOCSET_SMALL_SIZES);
@@ -5528,11 +5844,7 @@ kyber_maintain_whole_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	q = copyObject(p->query);
 	tl = kyber_maintain_input(p->maintain, p->desc);
 	for (i = 0; i < p->nkeys; i++)
-	{
-		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[i] - 1);
-
-		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(p->rtindex, p->keyatts[i], a->atttypid, a->atttypmod, a->attcollation, 0), list_length(tl) + 1, NULL, false));
-	}
+		tl = lappend(tl, makeTargetEntry(key_expr(p, i), list_length(tl) + 1, NULL, false));
 	strip_aggregation(q, tl);
 	stmt = plan_probe(q, ps->query_string);
 	p->whole_cxt = AllocSetContextCreate(p->cxt, "kyber whole fold", ALLOCSET_SMALL_SIZES);
@@ -5691,11 +6003,7 @@ kyber_image_stmt(DeltaPlan *p, uint32 tables, SPIPlanPtr plan, int nparams)
 		count = count == NULL ? times : (Expr *) makeFuncExpr(F_INT8MUL, INT8OID, list_make2(count, times), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
 	}
 	for (k = 0; k < p->nkeys; k++)
-	{
-		Form_pg_attribute a = TupleDescAttr(p->desc, p->keyatts[k] - 1);
-
-		tl = lappend(tl, makeTargetEntry((Expr *) makeVar(p->rtindex, p->keyatts[k], a->atttypid, a->atttypmod, a->attcollation, 0), k + 1, NULL, false));
-	}
+		tl = lappend(tl, makeTargetEntry(key_expr(p, k), k + 1, NULL, false));
 	foreach(lc, kyber_maintain_input(p->maintain, p->desc))
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
@@ -5965,9 +6273,6 @@ append_key_value(StringInfo key, FmgrInfo *send, Datum value)
 	pfree(b);
 }
 
-/* A group's key has no value in this column: GROUP BY's group of its NULLs. No value's part begins so, each beginning with its length. */
-#define KEY_NULL 'n'
-
 /* Which of a group's key columns are NULL, one bit a column in the key's order: what its fold tests IS NULL and its row shows as NULL. */
 uint32
 kyber_key_nulls(const char *key)
@@ -5981,7 +6286,7 @@ kyber_key_nulls(const char *key)
 		char	   *colon = NULL;
 		unsigned long hexlen;
 
-		if (*s == KEY_NULL)
+		if (*s == KYBER_KEY_NULL)
 		{
 			nulls |= (uint32) 1 << k;
 			s++;
@@ -6010,7 +6315,7 @@ kyber_delta_decode_key(DeltaPlan *p, const char *key, Datum *values_out)
 		uint64		binlen;
 		StringInfoData buf;
 
-		if (*s == KEY_NULL && (p->grouped || p->keyless))
+		if (*s == KYBER_KEY_NULL && (p->grouped || p->keyless))
 		{
 			values_out[k] = (Datum) 0;
 			s++;
@@ -6049,6 +6354,9 @@ kyber_delta_tuple_key(DeltaPlan *p, int sec_idx, HeapTuple tuple, StringInfo key
 	bool		pure;
 	int			k;
 
+	/* A computed key is not a row's to say. */
+	if (sec_idx < 0 && p->computed)
+		return false;
 	if (sec_idx < 0)
 	{
 		if (!p->keysend_ready)
@@ -6094,7 +6402,7 @@ kyber_delta_tuple_key(DeltaPlan *p, int sec_idx, HeapTuple tuple, StringInfo key
 		/* A group's key may be NULL in a column, as no row's identity is. */
 		if (isnull && sec_idx < 0 && p->grouped)
 		{
-			appendStringInfoChar(key, KEY_NULL);
+			appendStringInfoChar(key, KYBER_KEY_NULL);
 			continue;
 		}
 		if (isnull || (TupleDescAttr(desc, keyatts[k] - 1)->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d))))
@@ -6275,7 +6583,7 @@ kyber_whole_fold_row(KyberWholeFold *w, TupleTableSlot *slot)
 		for (k = 0; k < p->nkeys; k++)
 		{
 			if (isnull[k])
-				appendStringInfoChar(&w->key, KEY_NULL);
+				appendStringInfoChar(&w->key, KYBER_KEY_NULL);
 			else
 				append_key_value(&w->key, &p->keysend[k], values[k]);
 		}
@@ -6390,7 +6698,7 @@ kyber_delta_row_noted(DeltaPlan *p, int sec_idx, TupleTableSlot *slot, StringInf
 		else if (k < nid)
 			return false;
 		else
-			appendStringInfoChar(value, KEY_NULL);
+			appendStringInfoChar(value, KYBER_KEY_NULL);
 	}
 #undef NOTED_ATT
 	return true;
@@ -6619,7 +6927,7 @@ ready_corrio(DeltaPlan *p, DeltaSecondary *sec)
 	sec->corrio_ready = true;
 }
 
-/* A row's values on a sublink's equalities, as a map holds them: each one's binary form, or KEY_NULL. False for one the tuple does not hold (an unchanged TOASTed value). */
+/* A row's values on a sublink's equalities, as a map holds them: each one's binary form, or KYBER_KEY_NULL. False for one the tuple does not hold (an unchanged TOASTed value). */
 static bool
 corr_value(DeltaPlan *p, DeltaSecondary *sec, HeapTuple tuple, StringInfo out)
 {
@@ -6634,7 +6942,7 @@ corr_value(DeltaPlan *p, DeltaSecondary *sec, HeapTuple tuple, StringInfo out)
 		Datum		v = heap_getattr(tuple, sec->corratts[i], sec->desc, &isnull);
 
 		if (isnull)
-			appendStringInfoChar(out, KEY_NULL);
+			appendStringInfoChar(out, KYBER_KEY_NULL);
 		else if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(v)))
 			return false;
 		else
@@ -6657,7 +6965,7 @@ corr_decode(DeltaPlan *p, DeltaSecondary *sec, const char *value, Datum *values,
 		unsigned long hexlen;
 		StringInfoData buf;
 
-		if (*s == KEY_NULL)
+		if (*s == KYBER_KEY_NULL)
 		{
 			values[i] = (Datum) 0;
 			nulls[i] = true;
@@ -6776,7 +7084,7 @@ kyber_delta_seed_row(DeltaPlan *p, TupleTableSlot *slot, char **key_out, Datum *
 		/* A keyless table's row with no value in a column is held under a key no change names: a change to such a row runs (kyber_delta_tuple_key). */
 		if (isnull && (p->grouped || p->keyless))
 		{
-			appendStringInfoChar(&key, KEY_NULL);
+			appendStringInfoChar(&key, KYBER_KEY_NULL);
 			continue;
 		}
 		if (isnull)
@@ -7393,6 +7701,8 @@ count_keys_for(DeltaPlan *p, int sec_idx, List *changes, bool mapped, bool unhel
 	ListCell   *lc;
 	int			n = 0;
 
+	if (sec_idx < 0 && p->computed)
+		return changes == NIL ? 0 : -1;
 	kyber_keyset_init(&seen);
 	initStringInfo(&key);
 	foreach(lc, changes)
@@ -8080,7 +8390,7 @@ sublink_keys_for(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out)
 						isnull = mapped_null[i];
 					if (isnull)
 					{
-						appendStringInfoChar(&value, KEY_NULL);
+						appendStringInfoChar(&value, KYBER_KEY_NULL);
 						continue;
 					}
 					if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(d)))

@@ -691,7 +691,7 @@ extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple 
 extern bool kyber_change_kept(const KyberChange *change, TupleDesc desc, AttrNumber att, Datum *value);
 extern void kyber_change_release(KyberChange *change);
 extern Size kyber_change_bytes(void);
-extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);
+extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent, bool ring);
 extern bool kyber_delta_current(DeltaPlan *plan, SPIPlanPtr spi);
 extern void kyber_delta_untie(DeltaPlan *plan);
 extern bool kyber_delta_tie(DeltaPlan *plan, SPIPlanPtr spi);
@@ -791,7 +791,8 @@ typedef struct KyberGroups KyberGroups;
 struct Query;
 struct TupleTableSlot;
 struct ParamListInfoData;
-extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc);
+extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, List *keys, List *extra_targets);
+extern Node *kyber_flat_expr(struct Query *q, Node *node);
 extern List *kyber_maintain_input(KyberMaintain *m, TupleDesc desc);
 extern KyberMaintain *kyber_delta_maintain(DeltaPlan *plan);
 extern struct PlannedStmt *kyber_maintain_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, uint32 nulls);
@@ -888,6 +889,7 @@ extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, SPIP
 extern bool kyber_delta_executed(DeltaPlan *plan);
 extern bool kyber_delta_guarded(DeltaPlan *plan, int table);
 extern int	kyber_delta_grouped_keys(DeltaPlan *plan);
+extern bool kyber_delta_computed(DeltaPlan *plan);
 extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */
 typedef struct DeltaAdd
@@ -966,6 +968,8 @@ extern bool kyber_delta_captures(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
+/* In place of a part, where a group's key has no value in this column: GROUP BY's group of its NULLs. No value's part begins so, each beginning with its length. */
+#define KYBER_KEY_NULL 'n'
 extern bool kyber_append_key_datum(StringInfo key, Oid send, Datum value);
 /* Numbers as text, as appendStringInfo's %lld, %llu, %X and %016llx write them, with no format to parse: the worker writes them for every key, commit and edit. */
 extern void kyber_append_int(StringInfo s, int64 value);

@@ -68,7 +68,7 @@ struct KyberMaintain
 {
 	int			rtindex;
 	int			nkeys;
-	AttrNumber	keyatts[INDEX_MAX_KEYS];
+	List	   *keys;			/* the grouping columns, each an expression over the tables of the FROM */
 	int			naggs;
 	MaintAgg   *aggs;
 	List	   *where;			/* the statement's WHERE over the table's row, as an implicit AND; NIL for none */
@@ -258,6 +258,15 @@ flatten_groups(Node *node, Flatten *c)
 	return expression_tree_mutator(node, flatten_groups, c);
 }
 
+/* What an expression of the statement's targets is over the tables of its FROM, in the current memory. */
+Node *
+kyber_flat_expr(Query *q, Node *node)
+{
+	Flatten		flat = {q->rtable};
+
+	return flatten_groups(node, &flat);
+}
+
 static bool
 not_builtin(Oid fn, void *context)
 {
@@ -354,6 +363,37 @@ not_settled(Node *node, void *context)
 	return expression_tree_walker(node, not_settled, context);
 }
 
+/* A built-in function that runs a query of its own, whose reads no capture would see of a row the worker makes: one in SQL that is not immutable. */
+static bool
+runs_query(Oid fn, void *context)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	bool		runs;
+
+	if (!HeapTupleIsValid(tp))
+		return true;
+	runs = ((Form_pg_proc) GETSTRUCT(tp))->prolang == SQLlanguageId && ((Form_pg_proc) GETSTRUCT(tp))->provolatile != PROVOLATILE_IMMUTABLE;
+	ReleaseSysCache(tp);
+	return runs;
+}
+
+static bool
+runs_query_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	return check_functions_in_node(node, runs_query, NULL) || expression_tree_walker(node, runs_query_walker, context);
+}
+
+/* Whether the worker can make a result column, or HAVING, from a group's key and aggregates (over_group): by functions built in, whose answers follow their arguments and the query's settings, which it makes the row under. */
+static bool
+makes_row(Node *e)
+{
+	Plain		plain = {1, false};
+
+	return !not_plain(e, &plain) && !contain_volatile_functions(e) && !runs_query_walker(e, NULL);
+}
+
 typedef struct Collect
 {
 	List	   *aggs;
@@ -380,7 +420,6 @@ collect_aggs(Node *node, Collect *c)
 typedef struct Rewrite
 {
 	KyberMaintain *m;
-	TupleDesc	desc;
 	bool		failed;
 } Rewrite;
 
@@ -388,10 +427,14 @@ typedef struct Rewrite
 static Node *
 over_group(Node *node, Rewrite *c)
 {
+	ListCell   *lc;
 	int			i;
 
 	if (node == NULL)
 		return NULL;
+	foreach(lc, c->m->keys)
+		if (equal(node, lfirst(lc)))
+			return (Node *) makeVar(1, foreach_current_index(lc) + 1, exprType(node), exprTypmod(node), exprCollation(node), 0);
 	if (IsA(node, Aggref))
 	{
 		for (i = 0; i < c->m->naggs; i++)
@@ -402,15 +445,6 @@ over_group(Node *node, Rewrite *c)
 	}
 	if (IsA(node, Var))
 	{
-		Var		   *var = (Var *) node;
-
-		for (i = 0; i < c->m->nkeys; i++)
-			if (var->varlevelsup == 0 && (int) var->varno == c->m->rtindex && var->varattno == c->m->keyatts[i])
-			{
-				Form_pg_attribute a = TupleDescAttr(c->desc, var->varattno - 1);
-
-				return (Node *) makeVar(1, i + 1, a->atttypid, a->atttypmod, a->attcollation, 0);
-			}
 		c->failed = true;
 		return node;
 	}
@@ -545,10 +579,10 @@ inner_joins(Query *query, Node *node, List **quals, int *tables)
 }
 
 /*
- * What keeping this statement's groups takes, in the current memory, or NULL for a statement that is not kept. `query` is the rewritten query the delta path classified, `rtindex` its driving table, and `keyatts` its grouping columns; `extra_targets` are the hidden columns its probe shows after its own. The driving table is the only thing in its FROM, or one of the tables its FROM joins, by inner joins alone. Where the executor is to work out what each row brings, the delta path must follow every one of those tables (delta.c, classify_images), or the statement is not kept after all.
+ * What keeping this statement's groups takes, in the current memory, or NULL for a statement that is not kept. `query` is the rewritten query the delta path classified, `rtindex` its driving table, or 0 where its groups are no one table's, and `keys` its grouping columns (kyber_flat_expr); `extra_targets` are the hidden columns its probe shows after its own. The driving table is the only thing in its FROM, or one of the tables its FROM joins, by inner joins alone. Where the executor is to work out what each row brings, the delta path must follow every one of those tables (delta.c, classify_images), or the statement is not kept after all.
  */
 KyberMaintain *
-kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc)
+kyber_maintain_analyze(Query *query, int rtindex, List *keys, List *extra_targets)
 {
 	KyberMaintain *m;
 	Flatten		flat = {query->rtable};
@@ -581,14 +615,14 @@ kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *k
 	(void) collect_aggs((Node *) targets, &collect);
 	(void) collect_aggs(having, &collect);
 	/* One table, its rows whole in a change, and everything the statement asks of one the worker's to work out: it does, with no executor. */
-	executed = tables > 1 || rt_fetch(rtindex, query->rtable)->securityQuals != NIL || list_length(query->jointree->fromlist) != 1 || !IsA(linitial(query->jointree->fromlist), RangeTblRef);
+	executed = tables > 1 || rtindex == 0 || rt_fetch(rtindex, query->rtable)->securityQuals != NIL || list_length(query->jointree->fromlist) != 1 || !IsA(linitial(query->jointree->fromlist), RangeTblRef);
 	where = executed ? NULL : flatten_groups(query->jointree->quals, &flat);
 	executed |= where != NULL && !evaluable(where, rtindex);
 	foreach(lc, collect.aggs)
 		executed = executed || !agg_evaluable(lfirst_node(Aggref, lc), rtindex);
 	if (executed)
 	{
-		if (not_settled((Node *) quals, NULL))
+		if (not_settled((Node *) quals, NULL) || not_settled((Node *) keys, NULL))
 			return NULL;
 		foreach(lc, collect.aggs)
 			if (not_settled((Node *) lfirst_node(Aggref, lc)->args, NULL) || not_settled((Node *) lfirst_node(Aggref, lc)->aggfilter, NULL))
@@ -596,8 +630,8 @@ kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *k
 	}
 	m = palloc0(sizeof(KyberMaintain));
 	m->rtindex = rtindex;
-	m->nkeys = nkeys;
-	memcpy(m->keyatts, keyatts, sizeof(AttrNumber) * nkeys);
+	m->nkeys = list_length(keys);
+	m->keys = copyObject(keys);
 	m->naggs = list_length(collect.aggs);
 	m->aggs = palloc0(sizeof(MaintAgg) * Max(m->naggs, 1));
 	m->executed = executed;
@@ -605,23 +639,20 @@ kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *k
 		if (!analyze_agg(&m->aggs[foreach_current_index(lc)], lfirst_node(Aggref, lc)))
 			return NULL;
 	rewrite.m = m;
-	rewrite.desc = desc;
 	rewrite.failed = false;
 	foreach(lc, targets)
 	{
 		Node	   *e = over_group(lfirst(lc), &rewrite);
-		Plain		plain = {1, false};
 
-		if (rewrite.failed || not_plain(e, &plain) || contain_mutable_functions(e))
+		if (rewrite.failed || !makes_row(e))
 			return NULL;
 		m->out = lappend(m->out, expression_planner((Expr *) e));
 	}
 	if (having != NULL)
 	{
 		Node	   *e = over_group(having, &rewrite);
-		Plain		plain = {1, false};
 
-		if (rewrite.failed || not_plain(e, &plain) || contain_mutable_functions(e))
+		if (rewrite.failed || !makes_row(e))
 			return NULL;
 		m->having = make_ands_implicit(expression_planner((Expr *) e));
 	}
@@ -1116,12 +1147,12 @@ kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDes
 	ev->row = MakeSingleTupleTableSlot(ev->desc, &TTSOpsVirtual);
 	ev->old = MakeSingleTupleTableSlot(ev->desc, &TTSOpsVirtual);
 	ev->delta_cxt = AllocSetContextCreate(CurrentMemoryContext, "kyber join rows", ALLOCSET_DEFAULT_SIZES);
-	for (i = 0; i < m->nkeys; i++)
+	foreach(lc, m->keys)
 	{
-		Form_pg_attribute a = TupleDescAttr(desc, m->keyatts[i] - 1);
+		Node	   *key = lfirst(lc);
 
-		TupleDescInitEntry(agg, i + 1, NULL, a->atttypid, a->atttypmod, 0);
-		TupleDescInitEntryCollation(agg, i + 1, a->attcollation);
+		TupleDescInitEntry(agg, foreach_current_index(lc) + 1, NULL, exprType(key), exprTypmod(key), 0);
+		TupleDescInitEntryCollation(agg, foreach_current_index(lc) + 1, exprCollation(key));
 	}
 	for (i = 0; i < m->naggs; i++)
 	{
