@@ -6,12 +6,12 @@
 //   watch    a watch() per subscriber, as one per socket, each with a key function of its own (default)
 //   own      the same, each with share: false, a Kyber subscription of its own
 //   fanout   one watch(), its events sent on in the process to each subscriber, serialized once
-//   serve    serve() to a socket per subscriber, whose send() takes the message and does nothing with it
+//   serve    websocket() to a socket per subscriber, whose send() takes the message and does nothing with it
 //
 // KYBER_BENCH_N the subscribers (10,000), KYBER_BENCH_CLIENTS the clients they are spread over (1),
 // KYBER_BENCH_WRITES the inserts (100). Prints the worker's CPU and this process's per insert.
 import { execFileSync } from "node:child_process";
-import postgres, { serve } from "../src/index.ts";
+import postgres, { websocket } from "../src/index.ts";
 
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
 const mode = process.env.KYBER_BENCH_MODE ?? "watch";
@@ -83,7 +83,7 @@ const lives =
                 socket.readyState = 3;
               },
             };
-            await serve(socket, room(clients[Math.floor((i * clients.length) / n)]!));
+            await websocket(socket, room(clients[Math.floor((i * clients.length) / n)]!));
             return socket;
           }),
         )

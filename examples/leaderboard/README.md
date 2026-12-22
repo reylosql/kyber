@@ -1,10 +1,10 @@
 # Leaderboard
 
-Live top-10 leaderboard backed by a single grouped `SELECT`, streamed to browsers with `serve()` from `kybersql` and read with `live()` from `kybersql/browser`.
+Live top-10 leaderboard backed by a single grouped `SELECT`, streamed to browsers with `sse()` from `kybersql` and read with `live()` from `kybersql/browser`.
 
 ## What it shows
 
-- Serving a grouped `ORDER BY ... LIMIT 10` aggregate query straight to a Node `ServerResponse` with `serve(res, leaders())` in `server.ts`.
+- Serving a grouped `ORDER BY ... LIMIT 10` aggregate query straight to a Node `ServerResponse` with `sse(res, leaders())` in `server.ts`.
 - Sharing one Postgres subscription and one JSON encoding across every connected browser automatically.
 - Subscribing in `index.html` with `live("/leaders", render)` from `kybersql/browser`, with no custom Server-Sent Events parser or reconnect loop.
 

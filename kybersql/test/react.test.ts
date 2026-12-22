@@ -1,4 +1,4 @@
-// `useLive` (react.ts) in React's own renderer, on a server that speaks what `serve()` sends: no database.
+// `useLive` (react.ts) in React's own renderer, on a server that speaks what `sse()` sends: no database.
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";

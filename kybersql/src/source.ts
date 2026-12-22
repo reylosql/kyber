@@ -1,4 +1,4 @@
-// What a page reads of `serve()`'s, by its URL: one connection each, made again by itself, however much
+// What a page reads of `sse()`'s or `websocket()`'s, by its URL: one connection each, made again by itself, however much
 // of the page reads it. browser.ts and react.ts are what an app imports; this is what they share. It
 // imports nothing of Node's, and nothing else of kybersql's but types and a constant.
 import { type Changes, type Events, HASH } from "./wire.ts";
@@ -171,7 +171,7 @@ class Source {
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
     const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
     if (/^wss?:/.test(this.#url)) {
-      if (headers) return over(new ServedError("A WebSocket cannot send headers: serve the query over HTTP, or name the token in the URL", { status: 400 }));
+      if (headers) return over(new ServedError("A WebSocket cannot send headers: serve the query with sse(), or name the token in the URL", { status: 400 }));
       const socket = new WebSocket(this.#url);
       signal.addEventListener("abort", () => socket.close());
       socket.onmessage = (e) => {

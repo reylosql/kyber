@@ -4,32 +4,32 @@ description: Share one live query across thousands of client sockets and plan wr
 ---
 
 
-One distinct live query costs one rerun per commit regardless of how many browsers watch it. Pass each request or socket to [`serve()`](/docs/browsers) so every viewer shares one live query and one JSON serialization per change:
+One distinct live query costs one rerun per commit regardless of how many browsers watch it. Pass each request or socket to [`sse()`](/docs/browsers) so every viewer shares one live query and one JSON serialization per change:
 
 ```ts twoslash
 // @hover: serve
-import { postgres, serve } from "kybersql";
+import { postgres, sse } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 const room = "general";
 // ---cut---
 export const GET = (req: Request) =>
-  serve(req, sql<{ id: number; body: string }[]>`
+  sse(req, sql<{ id: number; body: string }[]>`
     select id, body from messages where room = ${room} order by id desc limit 50
   `);
 ```
 
 ## Shared rooms and feeds
 
-When multiple callers watch the same query and identity, `kybersql` shares one subscription automatically, and `serve()` serializes each change once for all connected browsers. Measured with 10,000 viewers of one room's last 20 messages in one process, one insert at a time (`kybersql/bench/fanout.ts`, Postgres 19.0, M1 Max at load averages of 13 to 21; sockets read and discarded each message):
+When multiple callers watch the same query and identity, `kybersql` shares one subscription automatically, and `sse()` serializes each change once for all connected browsers. Measured with 10,000 viewers of one room's last 20 messages in one process, one insert at a time (`kybersql/bench/fanout.ts`, Postgres 19.0, M1 Max at load averages of 13 to 21; sockets read and discarded each message):
 
 | Pattern | Last viewer, median | App CPU per message |
 | --- | --- | --- |
 | `.watch({ share: false })` per socket | 50 ms | 71 ms |
 | `.watch()` per socket | 15 ms | 23 ms |
-| `serve()` per socket | 3.5 ms | 4.1 ms |
+| `sse()` per socket | 3.5 ms | 4.1 ms |
 | One `.watch()`, broadcast by app | 0.5 ms | 1.2 ms |
 
-The `serve()` row includes JSON serialization; the two `.watch()`-per-socket rows do not. Past thousands of viewers on one query, broadcasting from a single `.watch()` in app code still takes a third of the CPU.
+The `sse()` row includes JSON serialization; the two `.watch()`-per-socket rows do not. Past thousands of viewers on one query, broadcasting from a single `.watch()` in app code still takes a third of the CPU.
 
 Hash rooms to app processes at your load balancer so each room holds one subscription. For large rooms, authorize membership once at join time and watch the room under a shared role instead of per-viewer RLS (`sql.as()` costs ~18 µs of worker CPU per distinct identity per write).
 

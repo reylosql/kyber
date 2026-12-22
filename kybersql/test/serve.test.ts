@@ -1,10 +1,10 @@
-// `serve()` and what reads it in a browser (serve.ts, browser.ts, react.ts), end to end: a query's
+// `sse()` and `websocket()`, and what reads them in a browser (serve.ts, browser.ts, react.ts), end to end: a query's
 // result over a fetch Response, a Node response and a WebSocket, held to what Postgres returns after
 // every change, through lost connections, slow readers and a server's restart; whom it runs as; and
 // what it leaves behind. A database of its own, kyber_test_serve.
 import assert from "node:assert/strict";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import { after, afterEach, before, describe, test } from "node:test";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { asc } from "drizzle-orm";
@@ -12,7 +12,7 @@ import { integer, pgTable, text } from "drizzle-orm/pg-core";
 import { WebSocketServer } from "ws";
 import { live, type LiveState, type ServedError } from "../src/browser.ts";
 import { live as drizzled } from "../src/drizzle.ts";
-import postgres, { serve, type Sql, type StandardQueryV1 } from "../src/index.ts";
+import postgres, { sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, randomFrom, restartWorker, sleep } from "./helpers.ts";
 
@@ -102,7 +102,7 @@ describe("serve", { skip }, () => {
 
   test("a Request is answered with the result, then each change", async () => {
     await sql`insert into todos values (1, 'a', 'ada'), (2, 'b', 'ada')`;
-    const response = await serve(request(), todos());
+    const response = await sse(request(), todos());
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("content-type"), "text/event-stream");
     const frames = framesOf(response);
@@ -116,42 +116,42 @@ describe("serve", { skip }, () => {
 
   test("a request aborted while its query opens, or later, leaves nothing", async () => {
     const early = new AbortController();
-    const opening = serve(request({}, early.signal), todos());
+    const opening = sse(request({}, early.signal), todos());
     early.abort();
     await (await opening).body!.cancel().catch(() => {});
     const late = new AbortController();
-    const frames = framesOf(await serve(request({}, late.signal), todos()));
+    const frames = framesOf(await sse(request({}, late.signal), todos()));
     await frames.next();
     late.abort();
     assert.equal(await frames.next(), undefined);
     const gone = AbortSignal.abort();
-    await serve(request({}, gone), todos());
+    await sse(request({}, gone), todos());
     // One of several still opening.
     const several = new AbortController();
     await sql`insert into todos values (1, 'a', 'ada')`;
     const slow = sql`select count(*)::int as n from todos, generate_series(1, 2000000)`;
-    const both = serve(request({}, several.signal), { todos: todos(), slow });
+    const both = sse(request({}, several.signal), { todos: todos(), slow });
     await sleep(40);
     several.abort();
     await both;
   });
 
   test("a query that cannot start is the handler's to answer, and nobody else's to read", async () => {
-    await assert.rejects(serve(request(), sql`select * from no_such_table`), { code: "42P01" });
+    await assert.rejects(sse(request(), sql`select * from no_such_table`), { code: "42P01" });
     const heard: unknown[] = [];
-    const { base } = await listen((_, res) => serve(res, sql`select * from no_such_table`, { onError: (e) => heard.push(e) }));
+    const { base } = await listen((_, res) => sse(res, sql`select * from no_such_table`, { onError: (e) => heard.push(e) }));
     const response = await fetch(base);
     assert.equal(response.status, 500);
     assert.equal(await response.text(), "");
     assert.equal((heard[0] as { code: string }).code, "42P01");
-    await assert.rejects(serve({} as never, todos()), /takes what the server handed the app/);
-    await assert.rejects(sql.begin((tx) => serve(request(), tx`select 1` as unknown as ReturnType<typeof todos>)), /cannot start inside a transaction/);
+    await assert.rejects(sse({} as never, todos()), /sse\(\) takes a fetch Request or a Node ServerResponse/);
+    await assert.rejects(sql.begin((tx) => sse(request(), tx`select 1` as unknown as ReturnType<typeof todos>)), /cannot start inside a transaction/);
   });
 
   test("a HEAD gets the headers and no live query", async () => {
-    const { base } = await listen((_, res) => serve(res, todos()));
+    const { base } = await listen((_, res) => sse(res, todos()));
     assert.equal((await fetch(base, { method: "HEAD" })).headers.get("content-type"), "text/event-stream");
-    assert.equal((await serve(new Request("http://app/", { method: "HEAD" }), todos())).body, null);
+    assert.equal((await sse(new Request("http://app/", { method: "HEAD" }), todos())).body, null);
   });
 
   test("a browser that comes back with the result it holds is not sent it again", async () => {
@@ -159,26 +159,26 @@ describe("serve", { skip }, () => {
     const { HASH } = await import("../src/wire.ts");
     const { createHash } = await import("node:crypto");
     const have = HASH + createHash("sha256").update(JSON.stringify(await fresh())).digest("hex");
-    const same = framesOf(await serve(request({ "last-event-id": have }), todos()));
+    const same = framesOf(await sse(request({ "last-event-id": have }), todos()));
     assert.deepEqual(await same.next(), ["ok", {}]);
     await sql`insert into todos values (2, 'b', 'ada')`;
     assert.equal((await same.next())![0], "changes");
     await same.cancel();
-    const changed = framesOf(await serve(request({ "last-event-id": have }), todos()));
+    const changed = framesOf(await sse(request({ "last-event-id": have }), todos()));
     assert.equal((await changed.next())![0], "value");
     await changed.cancel();
   });
 
   test("every viewer of a query is served by one live query, and leaves alone", async () => {
     await sql`insert into todos values (1, 'a', 'ada')`;
-    const viewers = await Promise.all(Array.from({ length: 20 }, async () => framesOf(await serve(request(), todos()))));
+    const viewers = await Promise.all(Array.from({ length: 20 }, async () => framesOf(await sse(request(), todos()))));
     for (const v of viewers) assert.equal((await v.next())![0], "value");
     assert.equal(await subscriptions(), 1);
     await sql`insert into todos values (2, 'b', 'ada')`;
     for (const v of viewers) assert.equal((await v.next())![1].events.length, 1);
     // One that comes later starts from every commit before it came.
     await sql`insert into todos values (3, 'c', 'ada')`;
-    const late = framesOf(await serve(request(), todos()));
+    const late = framesOf(await sse(request(), todos()));
     assert.equal((await late.next())![1].length, 3);
     await Promise.all(viewers.map((v) => v.cancel()));
     await sql`insert into todos values (4, 'd', 'ada')`;
@@ -189,8 +189,8 @@ describe("serve", { skip }, () => {
   test("a viewer whose connection throws is dropped, and the others go on", async () => {
     let thrown = 0;
     const broken = { readyState: 1, close() {}, send() { if (thrown++) throw new Error("gone"); } };
-    await serve(broken, todos());
-    const frames = framesOf(await serve(request(), todos()));
+    await websocket(broken, todos());
+    const frames = framesOf(await sse(request(), todos()));
     await frames.next();
     for (const id of [1, 2]) {
       await sql`insert into todos values (${id}, 'a', 'ada')`;
@@ -206,11 +206,11 @@ describe("serve", { skip }, () => {
     process.on("warning", hear);
     await sql`create table brief (id int primary key)`;
     const query = () => sql<{ id: number }[]>`select id from brief order by id`;
-    const { base } = await listen((_, res) => serve(res, query()));
+    const { base } = await listen((_, res) => sse(res, query()));
     const states: LiveState<{ id: number }[]>[] = [];
     let rows: { id: number }[] = [];
     const stop = live<{ id: number }[]>(base, (r) => (rows = r), { onStatus: (s) => states.push(s) });
-    const frames = framesOf(await serve(request(), query()));
+    const frames = framesOf(await sse(request(), query()));
     await until(() => states.length === 1, "it is live");
     await sql`drop table brief`;
     assert.equal((await frames.next())![0], "value");
@@ -232,23 +232,23 @@ describe("serve", { skip }, () => {
 
   test("several queries are one object, each change naming its own", async () => {
     await sql`insert into todos values (1, 'a', 'ada')`;
-    const response = await serve(request(), { todos: todos(), again: todos(), count: sql<{ n: number }[]>`select count(*)::int as n from todos` });
+    const response = await sse(request(), { todos: todos(), again: todos(), count: sql<{ n: number }[]>`select count(*)::int as n from todos` });
     const frames = framesOf(response);
     assert.deepEqual(await frames.next(), ["value", { todos: await fresh(), again: await fresh(), count: [{ n: 1 }] }]);
     await sql`insert into todos values (2, 'b', 'ada')`;
     const named = [(await frames.next())![1].at, (await frames.next())![1].at, (await frames.next())![1].at];
     assert.deepEqual(named.sort(), ["again", "count", "todos"]);
     await frames.cancel();
-    await assert.rejects(serve(request(), { todos: todos(), bad: sql`select * from no_such_table` }), { code: "42P01" });
-    await assert.rejects(serve(request(), {}), /takes a query/);
+    await assert.rejects(sse(request(), { todos: todos(), bad: sql`select * from no_such_table` }), { code: "42P01" });
+    await assert.rejects(sse(request(), {}), /is a query, or an object of queries/);
   });
 
   test("an identity is served its own rows, until its deadline", async () => {
     await sql`insert into todos values (1, 'a', 'ada'), (2, 'b', 'bob')`;
     const as = (user: string, expiresAt?: Date) => sql.as({ role: "kyber_test_serve_user", settings: { "app.user": user }, ...(expiresAt && { expiresAt }) });
     const query = (s: Sql) => s<Todo[]>`select id, title, owner from todos order by id`;
-    const ada = framesOf(await serve(request(), query(as("ada"))));
-    const bob = framesOf(await serve(request(), query(as("bob"))));
+    const ada = framesOf(await sse(request(), query(as("ada"))));
+    const bob = framesOf(await sse(request(), query(as("bob"))));
     assert.deepEqual((await ada.next())![1].map((t: Todo) => t.id), [1]);
     assert.deepEqual((await bob.next())![1].map((t: Todo) => t.id), [2]);
     await sql`insert into todos values (3, 'c', 'ada')`;
@@ -258,7 +258,7 @@ describe("serve", { skip }, () => {
     await Promise.all([ada.cancel(), bob.cancel()]);
 
     const heard: unknown[] = [];
-    const brief = framesOf(await serve(request(), query(as("ada", new Date(Date.now() + 700))), { onError: (e) => heard.push(e) }));
+    const brief = framesOf(await sse(request(), query(as("ada", new Date(Date.now() + 700))), { onError: (e) => heard.push(e) }));
     assert.equal((await brief.next())![0], "value");
     assert.deepEqual(await brief.next(), ["error", { code: "28000" }], "its code, and not its message");
     assert.equal(await brief.next(), undefined);
@@ -268,14 +268,14 @@ describe("serve", { skip }, () => {
   test("another library's query, a Standard Query and one value are served", async () => {
     await sql`insert into todos values (1, 'a', 'ada')`;
     const table = pgTable("todos", { id: integer().primaryKey(), title: text().notNull() });
-    const orm = framesOf(await serve(request(), sql, drizzled(drizzle({ client: sql as never }).select().from(table).orderBy(asc(table.id)))));
+    const orm = framesOf(await sse(request(), sql, drizzled(drizzle({ client: sql as never }).select().from(table).orderBy(asc(table.id)))));
     assert.deepEqual(await orm.next(), ["value", [{ id: 1, title: "a" }]]);
     await orm.cancel();
 
     const one: StandardQueryV1<{ id: number }, { title: string } | null, "postgres"> = {
       "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: "select title from todos where id = $1", ordered: true, cardinality: "maybeOne", encode: ({ id }) => [String(id)], decode: (rows) => (rows[0] ? { title: rows[0][0]! } : null) } },
     };
-    const value = framesOf(await serve(request(), sql, one, { id: 1 }));
+    const value = framesOf(await sse(request(), sql, one, { id: 1 }));
     assert.deepEqual(await value.next(), ["value", { title: "a" }]);
     await sql`update todos set title = 'b' where id = 1`;
     assert.deepEqual((await value.next())![1].value, { title: "b" });
@@ -284,16 +284,16 @@ describe("serve", { skip }, () => {
     await value.cancel();
 
     // Both on one connection, with a query of the client's own.
-    const mixed = framesOf(await serve(request(), sql, { orm: drizzled(drizzle({ client: sql as never }).select().from(table)), own: todos() }));
+    const mixed = framesOf(await sse(request(), sql, { orm: drizzled(drizzle({ client: sql as never }).select().from(table)), own: todos() }));
     assert.deepEqual(await mixed.next(), ["value", { orm: [], own: [] }]);
     await mixed.cancel();
-    await assert.rejects(serve(request(), one as never), /names no client: serve\(req, sql, query\)/);
-    await assert.rejects(serve(request(), { todos: todos(), one: one as never }), /names no client/);
+    await assert.rejects(sse(request(), one as never), /names no client: .* sse\(req, sql, query\)/);
+    await assert.rejects(sse(request(), { todos: todos(), one: one as never }), /names no client/);
   });
 
   test("what JSON has no form for arrives as Postgres's JSON writes it", async () => {
     const read = postgres(db, { types: { bigint: postgres.BigInt } });
-    const frames = framesOf(await serve(request(), read`select 9007199254740993 as big, '\\x01ff'::bytea as bytes, 'NaN'::float8 as nan, '2026-01-02T03:04:05Z'::timestamptz as at, array[9007199254740993, null] as bigs, '{"a":[1,{"b":null}]}'::jsonb as doc`));
+    const frames = framesOf(await sse(request(), read`select 9007199254740993 as big, '\\x01ff'::bytea as bytes, 'NaN'::float8 as nan, '2026-01-02T03:04:05Z'::timestamptz as at, array[9007199254740993, null] as bigs, '{"a":[1,{"b":null}]}'::jsonb as doc`));
     assert.deepEqual(await frames.next(), ["value", [{ big: "9007199254740993", bytes: "\\x01ff", nan: "NaN", at: "2026-01-02T03:04:05.000Z", bigs: ["9007199254740993", null], doc: { a: [1, { b: null }] } }]]);
     await frames.cancel();
     await read.end();
@@ -302,7 +302,7 @@ describe("serve", { skip }, () => {
   test("a browser that stops reading is sent the result as it is, not every change it missed", async () => {
     const wide = "x".repeat(20_000);
     await sql`insert into todos select g, '', 'ada' from generate_series(1, 20) g`;
-    const frames = framesOf(await serve(request(), todos()));
+    const frames = framesOf(await sse(request(), todos()));
     const watcher = await todos().watch();
     // Three hundred changes of 20 kB, past what a viewer may leave unread, none of them read.
     for (let i = 0; i < 300; i++) await sql`update todos set title = ${`${i}${wide}`} where id = ${1 + (i % 20)}`;
@@ -332,7 +332,7 @@ describe("serve", { skip }, () => {
     await sql`insert into todos values (1, 'a', 'ada')`;
     const { server, base } = await listen((_, res) => res.end());
     const sockets = new WebSocketServer({ server });
-    sockets.on("connection", (ws, req) => (req.url === "/bad" ? serve(ws, sql`select * from no_such_table`, { onError() {} }) : serve(ws, todos())));
+    sockets.on("connection", (ws, req) => (req.url === "/bad" ? websocket(ws, sql`select * from no_such_table`, { onError() {} }) : websocket(ws, todos())));
     const seen: Todo[][] = [];
     const stop = live<Todo[]>(base.replace("http", "ws"), (t) => seen.push(t));
     await until(() => seen.length === 1, "no result over the socket");
@@ -350,10 +350,43 @@ describe("serve", { skip }, () => {
     sockets.close();
   });
 
+  test("a browser that sends what is no frame loses its socket, and the server goes on", async () => {
+    const { server } = await listen((_, res) => res.end());
+    const sockets = new WebSocketServer({ server });
+    const serving = new Promise<void>((resolve) => sockets.on("connection", (ws) => resolve(websocket(ws, todos()))));
+    const raw = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+    raw.write("GET / HTTP/1.1\r\nHost: app\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n");
+    await serving;
+    // Opcode 15 is none.
+    raw.write(Buffer.from([0xff, 0x80, 0, 0, 0, 0]));
+    await nothingLeft();
+    raw.destroy();
+    sockets.close();
+  });
+
+  test("Bun's socket, which tells nobody that it closed, and Hono's, which holds another, are served too", async () => {
+    const sent: string[] = [];
+    let queued = 0;
+    const bun = { readyState: 1, send: (m: string) => sent.push(m), close() {}, getBufferedAmount: () => queued };
+    await websocket({ raw: bun, readyState: 1, send: () => assert.fail("it is written to the socket it holds"), close() {} }, todos());
+    // Unread past what a viewer may leave, it is sent the whole result once it has read, and none of what came between.
+    queued = 8 * 1024 * 1024;
+    for (const id of [1, 2, 3]) await sql`insert into todos values (${id}, 'a', 'ada')`;
+    await sleep(150);
+    assert.equal(sent.length, 1);
+    queued = 0;
+    await until(() => sent.length === 2, "it was not caught up");
+    assert.deepEqual(JSON.parse(sent[1]!), { event: "value", data: await fresh() });
+    bun.readyState = 3;
+    await sql`insert into todos values (4, 'd', 'ada')`;
+    await nothingLeft();
+    assert.equal(sent.length, 2);
+  });
+
   test("a socket still opening is waited for, and one that closes instead leaves nothing", async () => {
     const socket = () => Object.assign(new EventTarget(), { readyState: 0, sent: [] as string[], send(m: string) { this.sent.push(m); }, close() {} });
     const opens = socket();
-    const served = serve(opens, todos());
+    const served = websocket(opens, todos());
     await sleep(40);
     assert.deepEqual(opens.sent, []);
     opens.readyState = 1;
@@ -362,7 +395,7 @@ describe("serve", { skip }, () => {
     assert.equal(opens.sent.length, 1);
     opens.dispatchEvent(new Event("close"));
     const closes = socket();
-    const never = serve(closes, todos());
+    const never = websocket(closes, todos());
     await sleep(40);
     closes.readyState = 3;
     closes.dispatchEvent(new Event("close"));
@@ -379,7 +412,7 @@ describe("serve", { skip }, () => {
       answered++;
       const write = res.write.bind(res);
       res.write = ((chunk: Uint8Array) => ((sent += chunk.byteLength), write(chunk))) as typeof res.write;
-      void serve(res, table());
+      void sse(res, table());
     };
     let { server, base } = await listen(handler);
     const port = (server.address() as AddressInfo).port;
@@ -434,7 +467,7 @@ describe("serve", { skip }, () => {
     const { server, base } = await listen((req, res) => {
       tokens.push(req.headers.authorization);
       if (refuse) res.writeHead(403).end();
-      else void serve(res, todos());
+      else void sse(res, todos());
     });
     let token = 0;
     const headers = async () => ({ authorization: `Bearer ${++token}` });
@@ -464,7 +497,7 @@ describe("serve", { skip }, () => {
 
   test("ending the client ends its streams without an error, so browsers go to whoever answers next", async () => {
     const other = postgres(db);
-    const frames = framesOf(await serve(request(), other`select 1 as x from todos`));
+    const frames = framesOf(await sse(request(), other`select 1 as x from todos`));
     assert.equal((await frames.next())![0], "value");
     await other.end();
     assert.equal(await frames.next(), undefined);

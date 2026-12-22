@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { postgres, serve } from "kybersql";
+import { postgres, sse } from "kybersql";
 
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("Set DATABASE_URL to a Postgres database with kyber installed");
@@ -33,7 +33,7 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
     return;
   }
 
-  if (req.method === "GET" && req.url === "/leaders") return serve(res, leaders());
+  if (req.method === "GET" && req.url === "/leaders") return sse(res, leaders());
 
   // kybersql's browser client, as index.html's import map names it, and the modules it imports: a bundler does this for an app that has one.
   const module = /^\/kybersql\/([a-z-]+)\.js$/.exec(req.url ?? "");

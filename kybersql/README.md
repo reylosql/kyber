@@ -279,14 +279,14 @@ Running live queries lazily opens a second pool of up to `max` connections (inhe
 
 ### Serving a browser
 
-Pass a Web `Request`, a Node `ServerResponse`, or a WebSocket and any live query to `serve()` from `kybersql`:
+Pass a Web `Request`, a Node `ServerResponse`, or a WebSocket and any live query to `sse()` from `kybersql`:
 
 ```ts
 // server route (Next.js, Hono's c.req.raw, Express res, Fastify reply.raw, or ws)
-import { serve } from "kybersql";
+import { sse } from "kybersql";
 
 export const GET = (req: Request) =>
-  serve(req, sql<Todo[]>`select id, title from todos order by id`);
+  sse(req, sql<Todo[]>`select id, title from todos order by id`);
 ```
 
 Read the stream in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `live()` from `kybersql/browser`:
@@ -298,9 +298,9 @@ import type { GET } from "./api/todos/route";
 const { data: todos, status, error } = useLive<typeof GET>("/api/todos");
 ```
 
-Pass an object of queries (`serve(req, { todos, lists })`) to multiplex them on one connection, pass `sql` before a Drizzle, Kysely, or Standard Query, or scope per user with `sql.as(user)`.
+Pass an object of queries (`sse(req, { todos, lists })`) to multiplex them on one connection, pass `sql` before a Drizzle, Kysely, or Standard Query, or scope per user with `sql.as(user)`.
 
-- **Options and sharing:** `serve()` accepts `throttle`, `expiresAt`, and `onError`, and shares one live query and one JSON encoding across all viewers of the same query and identity.
+- **Options and sharing:** `sse()` accepts `throttle`, `expiresAt`, and `onError`, and shares one live query and one JSON encoding across all viewers of the same query and identity.
 - **Reconnects and values:** Sends the full result once and row edits thereafter, reconnects automatically, sends only SQLSTATE codes on Postgres errors, and encodes `Date`, `bigint`, and `bytea` as JSON strings.
 - **Limits:** HTTP/1.1 allows about six connections per origin (use HTTP/2, WebSocket, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
 
@@ -476,11 +476,11 @@ Optional peer version: `effect` 4.2.1 or later. These setups fail with an explic
 
 ### Shared subscriptions
 
-Within one client, `serve()`, `.watch()`, and `.changes()` automatically deduplicate identical queries, parameters, and identities onto one server subscription:
+Within one client, `sse()`, `.watch()`, and `.changes()` automatically deduplicate identical queries, parameters, and identities onto one server subscription:
 
 ```ts
 // one per socket: one subscription and one JSON encoding for the room, however many sockets watch it
-wss.on("connection", (socket) => serve(socket, sql, roomMessages, { room }));
+wss.on("connection", (socket) => websocket(socket, sql, roomMessages, { room }));
 
 // or pass share: false on .watch() for an isolated subscription of its own
 await sql.watch(roomMessages, { room }, { share: false });

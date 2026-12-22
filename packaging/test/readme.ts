@@ -5,7 +5,7 @@ import diagnostics from "node:diagnostics_channel";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { postgres, exact, type LiveEvent, type LiveTrace, PostgresError, serve, type StandardQueryV1 } from "kybersql";
+import { postgres, exact, type LiveEvent, type LiveTrace, PostgresError, sse, type StandardQueryV1 } from "kybersql";
 import { live as read } from "kybersql/browser";
 
 type Todo = { id: number; title: string };
@@ -230,7 +230,7 @@ try {
 
   // Serving a browser
   {
-    const server = createServer((_req, res) => serve(res, sql<Todo[]>`select id, title from todos order by id`)).listen(0, "127.0.0.1");
+    const server = createServer((_req, res) => sse(res, sql<Todo[]>`select id, title from todos order by id`)).listen(0, "127.0.0.1");
     await once(server, "listening");
     const seen: Todo[][] = [];
     let changed = () => {};
@@ -244,14 +244,14 @@ try {
     const second = next();
     await sql`insert into todos (owner, title) values ('ada', 'Serve')`;
     await second;
-    check(seen.length === 2 && seen[1]!.at(-1)!.title === "Serve", "serve(res, query) sends the result, then a change, and live(url) reads them");
+    check(seen.length === 2 && seen[1]!.at(-1)!.title === "Serve", "sse(res, query) sends the result, then a change, and live(url) reads them");
     stop();
     server.closeAllConnections();
     server.close();
 
     const gone = new AbortController();
-    const response = await serve(new Request("http://app/todos", { signal: gone.signal }), sql, listTodos, { owner: "ada" });
-    check(response.headers.get("content-type") === "text/event-stream", "serve(req, sql, query, input) answers a Request");
+    const response = await sse(new Request("http://app/todos", { signal: gone.signal }), sql, listTodos, { owner: "ada" });
+    check(response.headers.get("content-type") === "text/event-stream", "sse(req, sql, query, input) answers a Request");
     gone.abort();
   }
 

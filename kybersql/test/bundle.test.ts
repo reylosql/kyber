@@ -1,4 +1,4 @@
-// What an app bundles is what it imports: serve() only where it is called, and nothing of the driver's or of
+// What an app bundles is what it imports: sse() or websocket() only where it is called, and nothing of the driver's or of
 // Node's in what a browser loads. A bundler drops a module no import reaches (`sideEffects` in package.json), so
 // this follows the imports that remain once types are gone. No database and no bundler.
 import assert from "node:assert/strict";
@@ -21,7 +21,7 @@ function reaches(file: string, seen = new Set<string>()): Set<string> {
   return seen;
 }
 
-test("nothing of the driver's imports serve(), so an app that serves no query does not bundle it", () => {
+test("nothing of the driver's imports serve.ts, so an app that serves no query does not bundle it", () => {
   assert.equal(JSON.parse(readFileSync(new URL("../package.json", src), "utf8")).sideEffects, false);
   for (const entry of ["compat.ts", "drizzle.ts", "kysely.ts", "effect.ts"]) assert.ok(!reaches(entry).has("serve.ts"), `${entry} reaches serve.ts`);
   assert.ok(reaches("compat.ts").has("live.ts"), "the imports were followed");

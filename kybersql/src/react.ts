@@ -1,4 +1,4 @@
-// `useLive(url)`: the result a server serves at `url` with `serve()`, kept current.
+// `useLive(url)`: the result a server serves at `url` with `sse()` or `websocket()`, kept current.
 //
 //   const { data: todos } = useLive<typeof GET>("/api/todos");
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";

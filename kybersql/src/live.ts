@@ -388,7 +388,7 @@ export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T,
 /** A changes() loop owns the watch: if the loop falls behind, no other reader can use it. */
 export const closeOnOverflow = Symbol("closeOnOverflow");
 
-/** `serve()`'s own hearing of a live query: each delivery as the handle's `data` has it, and its end, in the turn that made them. */
+/** serve.ts's own hearing of a live query: each delivery as the handle's `data` has it, and its end, in the turn that made them. */
 export const tap = Symbol("tap");
 export interface LiveTap {
   batch(batch: LiveBatch<unknown>): void;
@@ -980,7 +980,7 @@ class LiveHandle<T> implements LiveQuery<T> {
   }
 }
 
-/** What `serve()` shares one live query by: the subscription of a handle, and the wait until the handle has every delivery it has been given. */
+/** What serve.ts shares one live query by: the subscription of a handle, and the wait until the handle has every delivery it has been given. */
 export function sharedBy(live: LiveQuery<any, any>): { subscription: object; opening: Promise<void> | undefined } {
   return live as LiveHandle<unknown>;
 }

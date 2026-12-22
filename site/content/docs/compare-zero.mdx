@@ -37,7 +37,7 @@ Zero and Kyber make opposite choices on where data is replicated and where queri
       Instant sub-frame local reads from browser memory/IndexedDB and custom optimistic mutators.
     </CompareCell>
     <CompareCell lead="No offline store or browser writes">
-      Use [`serve()` and `useLive()`](/docs/browsers) to stream read-only diffs to the browser; mutations, optimistic UI, and offline caching stay in your app.
+      Use [`sse()` and `useLive()`](/docs/browsers) to stream read-only diffs to the browser; mutations, optimistic UI, and offline caching stay in your app.
     </CompareCell>
   </CompareRow>
   <CompareRow label="How is access controlled?">
@@ -62,7 +62,7 @@ Zero and Kyber make opposite choices on where data is replicated and where queri
 
 Zero replicates synced Postgres tables into `zero-cache` (backed by SQLite) and pushes incremental query results into browser memory. Filter changes, sorts, and optimistic writes execute locally within a single frame while custom mutators reconcile writes with your server.
 
-Kyber keeps one database and runs every live query inside Postgres. There is no SQLite replica to size or hydrate, and no offline browser store to manage. Your server streams row edits to browsers with [`serve()` and `useLive()`](/docs/browsers) (or handles events directly with `.watch()`), while mutations stay ordinary requests to your backend.
+Kyber keeps one database and runs every live query inside Postgres. There is no SQLite replica to size or hydrate, and no offline browser store to manage. Your server streams row edits to browsers with [`sse()` and `useLive()`](/docs/browsers) (or handles events directly with `.watch()`), while mutations stay ordinary requests to your backend.
 
 ## Query language
 

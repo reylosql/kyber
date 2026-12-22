@@ -58,7 +58,7 @@ Postgres Changes and Broadcast have very different latency, trigger, and scaling
       Browsers subscribe to broadcast channels through Supabase's client.
     </CompareCell>
     <CompareCell lead="Through your backend via SSE or WebSockets">
-      Your server streams diffs with [`serve()` and `useLive()`](/docs/browsers) (or your own layer); your backend stays in the path for auth.
+      Your server streams diffs with [`sse()` and `useLive()`](/docs/browsers) (or your own layer); your backend stays in the path for auth.
     </CompareCell>
   </CompareRow>
   <CompareRow label="Where does it run?">
