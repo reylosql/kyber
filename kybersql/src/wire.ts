@@ -1,4 +1,4 @@
-// What `serve()` sends a browser (serve.ts), and what the browser's client reads (browser.ts): the
+// What `serve()` sends a browser (serve.ts), and what the browser's client reads (source.ts): the
 // events, each a name and its JSON. As server-sent events they are the stream's own; over a
 // WebSocket each is one message, `{"event": …, "data": …}`.
 

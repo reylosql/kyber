@@ -2,10 +2,10 @@
 //
 //   const { data: todos } = useLive<typeof GET>("/api/todos");
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
-import { CONNECTING, type LiveState, type ServedOptions, stateOf, subscribe } from "./browser.ts";
+import { CONNECTING, type LiveState, type ServedOptions, stateOf, subscribe } from "./source.ts";
 import type { Served } from "./wire.ts";
 
-export { type LiveState, ServedError, type ServedOptions } from "./browser.ts";
+export { type LiveState, ServedError, type ServedOptions } from "./source.ts";
 
 /**
  * The live query served at `url`, as `{ data, status, error }`: `data` is undefined until its first

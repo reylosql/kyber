@@ -35,11 +35,12 @@ async function handle(req: IncomingMessage, res: ServerResponse) {
 
   if (req.method === "GET" && req.url === "/leaders") return serve(res, leaders());
 
-  // kybersql's browser client, as index.html's import map names it: a bundler does this for an app that has one.
-  const module = /^\/kybersql\/(browser|wire)\.js$/.exec(req.url ?? "");
+  // kybersql's browser client, as index.html's import map names it, and the modules it imports: a bundler does this for an app that has one.
+  const module = /^\/kybersql\/([a-z-]+)\.js$/.exec(req.url ?? "");
   if (req.method === "GET" && module) {
+    const code = readFileSync(new URL(`./${module[1]}.js`, import.meta.resolve("kybersql/browser")));
     res.writeHead(200, { "content-type": "text/javascript" });
-    res.end(readFileSync(new URL(`./${module[1]}.js`, import.meta.resolve("kybersql/browser"))));
+    res.end(code);
     return;
   }
 
