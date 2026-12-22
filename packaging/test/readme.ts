@@ -2,7 +2,11 @@
 //
 //   DATABASE_URL=postgres://… node readme.ts
 import diagnostics from "node:diagnostics_channel";
-import { postgres, exact, type LiveEvent, type LiveTrace, PostgresError, type StandardQueryV1 } from "kybersql";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { postgres, exact, type LiveEvent, type LiveTrace, PostgresError, serve, type StandardQueryV1 } from "kybersql";
+import { live as read } from "kybersql/browser";
 
 type Todo = { id: number; title: string };
 
@@ -223,6 +227,34 @@ try {
     await live.close();
     check(live.status === "closed", "live.close() ends it");
   }
+
+  // Serving a browser
+  {
+    const server = createServer((_req, res) => serve(res, sql<Todo[]>`select id, title from todos order by id`)).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const seen: Todo[][] = [];
+    let changed = () => {};
+    const next = () => new Promise<void>((resolve) => (changed = resolve));
+    const first = next();
+    const stop = read<Todo[]>(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`, (todos) => {
+      seen.push(todos);
+      changed();
+    });
+    await first;
+    const second = next();
+    await sql`insert into todos (owner, title) values ('ada', 'Serve')`;
+    await second;
+    check(seen.length === 2 && seen[1]!.at(-1)!.title === "Serve", "serve(res, query) sends the result, then a change, and live(url) reads them");
+    stop();
+    server.closeAllConnections();
+    server.close();
+
+    const gone = new AbortController();
+    const response = await serve(new Request("http://app/todos", { signal: gone.signal }), sql, listTodos, { owner: "ada" });
+    check(response.headers.get("content-type") === "text/event-stream", "serve(req, sql, query, input) answers a Request");
+    gone.abort();
+  }
+
   const refused = await sql.watch(listTodos, { owner: "ada" }, { signal: AbortSignal.abort() }).then(() => false, () => true);
   check(refused, "an aborted signal refuses a live query");
 

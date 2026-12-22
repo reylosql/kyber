@@ -1,6 +1,10 @@
 // What the type check shows of the client's calls: nothing here runs. The typecheck holds each line,
 // and each expected error to the line below it.
-import type { LiveQuery, Sql, StandardQueryV1, StandardWatchV1, WatchOptions } from "../src/index.ts";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { WebSocket as Socket } from "ws";
+import type { AdaptedQuery } from "../src/adapted.ts";
+import { type LiveQuery, serve, type Sql, type StandardQueryV1, type StandardWatchV1, type WatchOptions } from "../src/index.ts";
+import { useLive } from "../src/react.ts";
 import type { Postgres, PostgresRow as Row, Queryable, Transaction } from "./reference/index.ts";
 
 declare const sql: Postgres;
@@ -311,4 +315,34 @@ export function standardWatch() {
   // A list in any order, and one whose list-ness is not known, require nothing more.
   same<Watched<Sql, Todo[], true, false, "requires">, unknown>(true);
   same<Watched<Sql, Todo[], boolean, false, "requires">, unknown>(true);
+}
+
+/** What a page reads is what its route serves, as JSON carries it. */
+export function served(req: Request, node: ServerResponse, incoming: IncomingMessage, socket: Socket) {
+  type Stored = { id: number; at: Date; big: bigint | null; doc: { tags: string[] } };
+  type Read = { id: number; at: string; big: string | null; doc: { tags: string[] } }[] | undefined;
+  const GET = (r: Request) => serve(r, pg<Stored[]>`select 1`);
+  same<ReturnType<typeof useLive<typeof GET>>["data"], Read>(true);
+  same<ReturnType<typeof useLive<Todo[]>>["data"], Todo[] | undefined>(true);
+  // Nothing is returned where it writes to what it was given.
+  const written = () => serve(node, pg<Todo[]>`select 1`);
+  same<Awaited<ReturnType<typeof written>>, void>(true);
+  void serve(node, pg`select 1`, { throttle: 100 });
+  void serve(socket, pg`select 1`);
+  // @ts-expect-error the request is not what Node writes to
+  void serve(incoming, pg`select 1`);
+
+  const several = () => serve(req, { todos: pg<Todo[]>`select 1`, count: pg<{ n: number }[]>`select 1` });
+  same<ReturnType<typeof useLive<typeof several>>["data"], { todos: Todo[]; count: { n: number }[] } | undefined>(true);
+
+  // A query that names no client takes the one that runs it, and a Standard Query its input.
+  const list = () => serve(req, pg, ordered, { owner: "ada" });
+  same<ReturnType<typeof useLive<typeof list>>["data"], Todo[] | undefined>(true);
+  const orm = () => serve(req, pg.as({ role: "reader" }), {} as AdaptedQuery<Todo[]>, { expiresAt: 1 });
+  same<ReturnType<typeof useLive<typeof orm>>["data"], Todo[] | undefined>(true);
+  void serve(req, pg, noInput);
+  // @ts-expect-error its input is required
+  void serve(req, pg, ordered);
+  // @ts-expect-error it names no client
+  void serve(req, ordered, { owner: "ada" });
 }
