@@ -1,10 +1,10 @@
 ---
 title: Kyber vs. Zero
-description: Compare Rocicorp Zero's local-first ZQL sync engine and SQLite replica with Kyber's in-Postgres live SQL queries.
+description: Compare Rocicorp Zero's ZQL sync engine and SQLite replica with Kyber's in-Postgres live SQL queries.
 ---
 
 
-[Zero](https://zero.rocicorp.dev/docs/when-to-use) is a local-first sync engine built for sub-frame, interactive web applications. Kyber adds live queries inside Postgres without introducing a replica store or a second query language.
+[Zero](https://zero.rocicorp.dev/docs/when-to-use) is a client-server sync engine built for sub-frame, interactive web applications. Kyber adds live queries inside Postgres without introducing a replica store or a second query language.
 
 ## Architecture
 
@@ -33,8 +33,8 @@ Zero and Kyber make opposite choices on where data is replicated and where queri
     </CompareCell>
   </CompareRow>
   <CompareRow label="Does it handle offline and optimistic UI?">
-    <CompareCell lead="Built in">
-      Instant sub-frame local reads from browser memory/IndexedDB and custom optimistic mutators.
+    <CompareCell lead="Optimistic writes, read-only offline">
+      Instant sub-frame local reads from browser memory/IndexedDB, with optimistic mutators built in. While disconnected, synced rows stay readable, but [writes are rejected](https://zero.rocicorp.dev/docs/connection#offline).
     </CompareCell>
     <CompareCell lead="Your app owns browser state">
       Kyber delivers row diffs to your server; your backend handles WebSockets/SSE and browser caching.
@@ -84,4 +84,4 @@ Kyber runs inside Postgres with no extra service. Passing `{ role, settings }` t
 
 ## Choosing
 
-Zero fits collaborative apps where sub-frame local filtering, offline reads, and instant optimistic mutations are central, or deployments on managed Postgres hosts that restrict C extensions. Kyber fits server-driven Postgres apps that need full SQL and native RLS without operating a second store.
+Zero fits collaborative apps where sub-frame local filtering and instant optimistic mutations are central, or deployments on managed Postgres hosts that restrict C extensions. Kyber fits server-driven Postgres apps that need full SQL and native RLS without operating a second store.

@@ -14,7 +14,7 @@ Pick another approach over Kyber when your constraints match one of these cases:
 | --- | --- |
 | Your managed Postgres provider restricts C extensions (RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) | A hosted feature or external service. Managed providers gate extensions behind allowlists; Kyber runs on any vanilla Postgres 14–19 you control or via Docker (`ghcr.io/reylosql/kyber:18`). You can upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) and [PlanetScale](https://ps-extensions.io). |
 | A few seconds of staleness is acceptable | Polling on a timer, or refetching after your own writes. |
-| You want data synced into a browser store with offline reads or optimistic writes | A local-first sync engine such as [Electric](/docs/compare/electric) or [Zero](/docs/compare/zero). |
+| You want data synced into a browser store with offline reads or optimistic writes | A sync engine such as [Electric](/docs/compare/electric) or [Zero](/docs/compare/zero). |
 | You want reactivity, auth, and storage bundled in one platform and are not tied to Postgres | [Convex](/docs/compare/convex). |
 | You maintain heavy analytics over outer joins, subqueries, or simultaneously changing multi-table joins | A dedicated streaming IVM engine such as [Materialize or Feldera](/docs/compare/ivm). |
 | You need an unbounded append-only event stream | Logical decoding or `LISTEN`/`NOTIFY`. A live query holds a bounded result set (100,000 rows by default) and tracks sliding windows instead. |
@@ -85,7 +85,7 @@ Where each tool runs, what it delivers, and how access control works:
     name="Zero"
     href="/docs/compare/zero"
     where="zero-cache + SQLite"
-    meta="Push · Client store · ZQL · Backend endpoints · Offline-first"
+    meta="Push · Client store · ZQL · Backend endpoints · Browser WS"
   >
     Replicates synced Postgres tables into a SQLite cache for sub-frame browser reads and optimistic mutators.
   </CompareEntry>
@@ -144,7 +144,7 @@ Guides for individual tools:
     icon="zero"
     title="Zero"
     href="/docs/compare/zero"
-    description="Local-first ZQL sync with a SQLite replica beside full Postgres SQL with no second store."
+    description="ZQL sync with a SQLite replica beside full Postgres SQL with no second store."
   />
   <LinkCard
     icon="convex"
