@@ -18,7 +18,7 @@ On its delta path, Kyber uses Postgres's own tables and indexes as lookup state 
 | Query shape | Delta mechanism | Fallback & safety |
 | --- | --- | --- |
 | Keyed rows & window partitions | Injects changed primary keys (`WHERE pk = $key`) ahead of RLS and merges the executor's result | Full rerun when changes exceed the budget |
-| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`) when 1 input changes per turn | Per-group probe or full rerun on cold groups, declined inverses, missing old images, or multi-input writes |
+| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`), however many of the joined tables change in a turn | Per-group probe or full rerun on cold groups, declined inverses, missing old images, or more join rows than the change budget |
 
 Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribers immediately, and take that statement off the delta path until restart. See the [whitepaper](/whitepaper#single-row-updates) and [Production sizing](/docs/deploy/production#sizing-and-monitoring) for eligibility rules and memory bounds.
 
@@ -26,15 +26,18 @@ Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribe
 
 Materialize (Timely and Differential Dataflow) and Feldera (DBSP) use different formalisms and are distinct engines. Both maintain a continuous dataflow graph outside Postgres, covering shapes Kyber leaves on probes or full runs alongside shared intermediate arrangements, disk spill, and independent compute scaling.
 
-When two joined tables `R` and `S` both mutate in the same worker turn, maintaining the join incrementally requires evaluating the cross term `ΔR ⋈ ΔS` alongside each table's delta against the post-commit snapshot:
+When two joined tables `R` and `S` both change in one worker turn, Kyber evaluates the cross term `ΔR ⋈ ΔS` alongside each table's delta against the post-commit snapshot:
 
 ```text
 ΔJ = ΔR ⋈ S₁ + R₁ ⋈ ΔS − ΔR ⋈ ΔS
 ```
 
-Kyber's warm join-aggregate path handles one changed table per turn and falls back to re-reading affected groups or running the query whole when multiple joined tables change together — an implementation boundary in Kyber rather than a limit of snapshot lookups. Materialize and Feldera maintain multi-input joins incrementally across all inputs out of the box.
+Materialize and Feldera maintain these joins too, from indexed state of their own. Kyber keeps no second copy of the inputs and looks up unchanged rows in Postgres's tables, within two limits:
 
-Beyond multi-input joins, external streaming engines also provide:
+- **More joins per turn:** One for every combination of changed tables, so 3 for two tables, 7 for three, and 31 for five.
+- **Whole rows in the log:** An update or delete under the default replica identity usually means re-reading the affected groups, or a full run.
+
+Materialize and Feldera also provide:
 
 - Outer-join aggregates, decorrelated subqueries, and recursive views (`WITH MUTUALLY RECURSIVE` in Materialize, recursive views in Feldera).
 - Derived view DAGs that share indexed intermediate arrangements across downstream queries.
@@ -42,7 +45,7 @@ Beyond multi-input joins, external streaming engines also provide:
 
 ## Workload comparison
 
-Table size rarely decides between them. A large fact table updating one side of an indexed join fits Kyber; a smaller multi-way join where several inputs mutate together favors a streaming engine:
+Table size rarely decides between them. An aggregate over indexed inner joins fits Kyber, while an outer-join aggregate or a stack of views built on each other favors a streaming engine:
 
 <Compare
   columns={[
@@ -54,8 +57,8 @@ Table size rarely decides between them. A large fact table updating one side of 
     <CompareCell lead="Always incremental across inputs">
       Dataflow operators keep multi-way joins incremental even when several joined tables mutate in the same batch.
     </CompareCell>
-    <CompareCell lead="Incremental when one input changes per turn">
-      Maintains 2–5 table inner-join aggregates via signed-bag deltas in memory, falling back to group probes or full reruns on simultaneous multi-input writes.
+    <CompareCell lead="Incremental across 2–5 tables">
+      Maintains per-group states in memory via signed-bag deltas, even when several joined tables change in one turn. Falls back to group probes or full reruns on cold groups, declined inverses, or missing old images.
     </CompareCell>
   </CompareRow>
   <CompareRow label="What about outer-join aggregates and recursive views?">
@@ -92,4 +95,4 @@ Its supported SQL subset is narrower than Kyber's and disallows aggregates over 
 
 ## Choosing
 
-Pick Materialize or Feldera when multiple joined tables mutate together at sustained write rates, when pipelines rely on outer-join aggregates, recursive views, or shared intermediate DAGs, or when analytical compute needs independent scaling and disk spill. Pick Kyber when live views belong to an OLTP Postgres app that needs arbitrary Postgres SQL and native per-user RLS without running a second database or CDC pipeline.
+Pick Materialize or Feldera when pipelines rely on outer-join aggregates, recursive views, or shared intermediate DAGs, or when analytical compute needs independent scaling and disk spill. Pick Kyber when live views belong to an OLTP Postgres app that needs arbitrary Postgres SQL and native per-user RLS without running a second database or CDC pipeline.

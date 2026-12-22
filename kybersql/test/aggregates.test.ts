@@ -1387,6 +1387,17 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         await sameAsRun(live.data, sql, text, [], `after ${what}`);
       }
       await closed(live);
+      // A message that goes as its user comes to divide by zero: the two were never there together, and the statement that joins them fails where the query does not. A run answers.
+      await sql.query(`update ${u} set team = 5 where team = 0`);
+      const divides = `select m.room, sum(m.n / u.team) as s from ${m} m join ${u} u on u.id = m.user_id group by m.room order by m.room`;
+      const split = (await sql.watch(divides)) as Live;
+      await sql.query(`insert into ${u} values (105, 'apart', 1, true)`);
+      await sql.query(`insert into ${m} values (9140, 1, 105, 6, 'x')`);
+      await split.sync({ timeout: 20_000 });
+      const apart = await cost(split, commit(`delete from ${m} where id = 9140`, `update ${u} set team = 0 where id = 105`));
+      assert.deepEqual([apart.reruns, apart.deltas], [1, 0], "a pair that was never there fails, and a run answers");
+      await sameAsRun(split.data, sql, divides, [], "after a pair that was never there");
+      await closed(split);
     });
   });
 
