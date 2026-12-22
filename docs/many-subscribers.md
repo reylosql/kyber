@@ -1,16 +1,16 @@
 # Many subscribers and games
 
-A live query watched by thousands of clients still costs one rerun per commit. Pass each request or WebSocket to `sse()` so every viewer of a room shares one live query and one JSON encoding per change:
+A live query watched by thousands of clients still costs one rerun per commit. Pass each WebSocket to `websocket()` (or each HTTP request to `sse()`) so every viewer of a room shares one live query and one JSON encoding per change:
 
 ```ts
-import { postgres, sse } from "kybersql";
+import { postgres, websocket } from "kybersql";
 
 const sql = postgres(process.env.DATABASE_URL);
 
 wss.on("connection", (socket, request) => {
   const room = Number(new URL(request.url!, "http://app").searchParams.get("room"));
   // one subscription and one JSON encoding per change for the whole room
-  sse(
+  websocket(
     socket,
     sql<{ id: number; body: string }[]>`select id, body from messages where room = ${room} order by id desc limit 50`,
   );
@@ -23,10 +23,10 @@ Measured with 10,000 viewers of one room's last 20 messages in one process, one 
 | --- | --- | --- |
 | `.watch({ share: false })` per socket | 50 ms | 71 ms |
 | `.watch()` per socket | 15 ms | 23 ms |
-| `sse()` per socket | 3.5 ms | 4.1 ms |
+| `websocket()` per socket | 3.5 ms | 4.1 ms |
 | One `.watch()`, sent on by the app | 0.5 ms | 1.2 ms |
 
-The `sse()` row includes writing JSON; the two `.watch()`-per-socket rows do not. Past thousands of viewers of one query, holding a single `.watch()` and broadcasting in app code still takes about a third of the CPU.
+The `websocket()` row includes writing JSON; the two `.watch()`-per-socket rows do not. Past thousands of viewers of one query, holding a single `.watch()` and broadcasting in app code still takes about a third of the CPU.
 
 ## A room on one app process
 

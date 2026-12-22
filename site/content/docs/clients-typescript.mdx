@@ -17,7 +17,7 @@ await sql.begin(async (tx) => {
 
 Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.1.1 test suite all work as documented.
 
-To stream live queries to browsers over SSE or WebSockets, import `sse()` alongside `kybersql/react` or `kybersql/browser` (see [Browsers](/docs/browsers)); bundlers drop `sse()` when unused.
+To stream live queries to browsers over SSE or WebSockets, import `sse()` or `websocket()` alongside `kybersql/react` or `kybersql/browser` (see [Browsers](/docs/browsers)); bundlers include only what you import.
 
 ## Typed `.sql` imports
 

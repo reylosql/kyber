@@ -279,17 +279,22 @@ Running live queries lazily opens a second pool of up to `max` connections (inhe
 
 ### Serving a browser
 
-Pass a Web `Request`, a Node `ServerResponse`, or a WebSocket and any live query to `sse()` from `kybersql`:
+Pass a Web `Request` or Node `ServerResponse` to `sse()`, or an accepted WebSocket to `websocket()`, alongside any live query:
 
 ```ts
-// server route (Next.js, Hono's c.req.raw, Express res, Fastify reply.raw, or ws)
-import { sse } from "kybersql";
+import { sse, websocket } from "kybersql";
 
+// HTTP route (Next.js, Hono's c.req.raw, Express res, Fastify reply.raw)
 export const GET = (req: Request) =>
   sse(req, sql<Todo[]>`select id, title from todos order by id`);
+
+// WebSocket (ws, Bun, Deno, or Hono)
+wss.on("connection", (socket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`),
+);
 ```
 
-Read the stream in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `live()` from `kybersql/browser`:
+Read either transport in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `live()` from `kybersql/browser`:
 
 ```tsx
 import { useLive } from "kybersql/react";
@@ -298,11 +303,11 @@ import type { GET } from "./api/todos/route";
 const { data: todos, status, error } = useLive<typeof GET>("/api/todos");
 ```
 
-Pass an object of queries (`sse(req, { todos, lists })`) to multiplex them on one connection, pass `sql` before a Drizzle, Kysely, or Standard Query, or scope per user with `sql.as(user)`.
+Both functions take the same query arguments: an object of queries (`sse(req, { todos, lists })`) to multiplex on one connection, `sql` before a Drizzle, Kysely, or Standard Query, or `sql.as(user)` for row-level security.
 
-- **Options and sharing:** `sse()` accepts `throttle`, `expiresAt`, and `onError`, and shares one live query and one JSON encoding across all viewers of the same query and identity.
+- **Options and sharing:** Both accept `throttle`, `expiresAt`, and `onError`, and share one live query and one JSON encoding across all viewers of the same query and identity. Bundlers keep only whichever function you import.
 - **Reconnects and values:** Sends the full result once and row edits thereafter, reconnects automatically, sends only SQLSTATE codes on Postgres errors, and encodes `Date`, `bigint`, and `bytea` as JSON strings.
-- **Limits:** HTTP/1.1 allows about six connections per origin (use HTTP/2, WebSocket, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
+- **Limits:** HTTP/1.1 allows about six connections per origin (use HTTP/2, `websocket()`, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
 
 ### Watch options
 
@@ -476,7 +481,7 @@ Optional peer version: `effect` 4.2.1 or later. These setups fail with an explic
 
 ### Shared subscriptions
 
-Within one client, `sse()`, `.watch()`, and `.changes()` automatically deduplicate identical queries, parameters, and identities onto one server subscription:
+Within one client, `sse()`, `websocket()`, `.watch()`, and `.changes()` automatically deduplicate identical queries, parameters, and identities onto one server subscription:
 
 ```ts
 // one per socket: one subscription and one JSON encoding for the room, however many sockets watch it

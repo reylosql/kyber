@@ -1,6 +1,6 @@
 ---
 title: Browsers
-description: Stream live Postgres queries to browsers over SSE or WebSockets with serve and read them in React or plain JavaScript.
+description: Stream live Postgres queries to browsers over SSE or WebSockets with sse and websocket, and read them in React or plain JavaScript.
 ---
 
 
@@ -29,18 +29,18 @@ export function Todos() {
 }
 ```
 
-What `sse()` and `useLive()` handle automatically:
+What `sse()`, `websocket()`, and `useLive()` handle automatically:
 
 - **Row diffs and shared serialization:** Sends the full result once and only row edits on later commits. Viewers of the same query and identity share one live query on the server, serialized to JSON once.
 - **Shared connections and stable rows:** Components reading the same URL share one browser connection, and unchanged rows keep the same object reference so memoized rows skip re-rendering.
 - **Conditional hooks and direct types:** Pass a falsy URL (`useLive(id && "/api/lists/" + id)`) to stay disconnected, or pass the result type directly (`useLive<Todo[]>("/api/todos")`) when the route lives outside TypeScript.
 - **Teardown and backpressure:** Closing the tab ends the live query on the server. A browser that stops reading receives the current result when it resumes instead of every missed edit.
 
-## Transports
+## Server-sent events
 
-Pass whatever your server framework hands the handler — a Web `Request`, a Node `ServerResponse`, or a WebSocket — as the first argument to `sse()`:
+Start with `sse()` by default: it is an ordinary HTTP route, so cookies, headers, middleware, and proxies work as they do on any other route. Pass a fetch `Request` or a Node `ServerResponse` as the first argument:
 
-<Tabs items={["Web Request", "Express & Node", "WebSocket"]}>
+<Tabs items={["Web Request", "Express & Node"]}>
 <Tab value="Web Request">
 
 ```ts
@@ -80,29 +80,87 @@ fastify.get("/api/todos", (_req, reply) => {
 Writes Server-Sent Events directly to the `ServerResponse`. If the query cannot start, it responds with status `500` and an empty body.
 
 </Tab>
-<Tab value="WebSocket">
+</Tabs>
+
+Tested with Next.js 16, Express with `compression`, Hono, and Fastify.
+
+## WebSockets
+
+Use `websocket()` when your app already runs a WebSocket server or needs more live URLs on one page than HTTP/1.1's six connections allow. It takes an accepted socket, sends the same events as JSON messages, and ignores anything the browser sends:
+
+<Tabs items={["ws", "Bun", "Deno", "Hono"]}>
+<Tab value="ws">
 
 ```ts
-// Server (ws)
-wss.on("connection", (ws, req) => {
-  if (req.headers.origin !== "https://app.example.com") return ws.close(1008);
-  websocket(ws, sql<Todo[]>`select id, title from todos order by id`);
-});
+import { WebSocketServer } from "ws";
+import { websocket } from "kybersql";
 
-// Browser (ws:// or wss:// URLs use WebSocket automatically)
-const { data: todos } = useLive<Todo[]>("wss://app.example.com/ws/todos");
+new WebSocketServer({ server }).on("connection", (socket, req) => {
+  if (req.headers.origin !== "https://app.example.com") return socket.close(1008);
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+});
 ```
 
-Accepts `ws` or any socket with `send`, `close`, and `readyState`, sending the same events as JSON messages. A startup failure sends an error frame and closes the socket with code 1011.
+</Tab>
+<Tab value="Bun">
+
+```ts
+import { websocket } from "kybersql";
+
+Bun.serve({
+  fetch: (req, server) => (server.upgrade(req) ? undefined : new Response(null, { status: 426 })),
+  websocket: {
+    open: (socket) => websocket(socket, sql<Todo[]>`select id, title from todos order by id`),
+    message() {},
+  },
+});
+```
+
+</Tab>
+<Tab value="Deno">
+
+```ts
+import { websocket } from "kybersql";
+
+Deno.serve((req) => {
+  const { socket, response } = Deno.upgradeWebSocket(req);
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+  return response;
+});
+```
+
+</Tab>
+<Tab value="Hono">
+
+```ts
+// on Node; upgradeWebSocket from "@hono/node-server" 2
+import { websocket } from "kybersql";
+
+app.get(
+  "/todos",
+  upgradeWebSocket(() => ({
+    onOpen: (_, socket) => websocket(socket, sql<Todo[]>`select id, title from todos order by id`),
+  })),
+);
+```
 
 </Tab>
 </Tabs>
 
-Tested with Next.js 16, Express with `compression`, Hono, Fastify, and `ws`.
+In the browser, the same `useLive()` hook connects over WebSocket automatically for any `ws://` or `wss://` URL:
+
+```tsx
+const { data: todos } = useLive<Todo[]>("wss://app.example.com/todos");
+```
+
+WebSocket behavior and bundling details:
+
+- **Errors and cleanup:** A startup failure sends an error frame and closes the socket with code 1011, and a malformed frame from a browser closes that socket and nothing else. Closing the page ends the live query immediately (within 15 seconds on Bun, whose socket notifies only its own close handler).
+- **Type checking and bundling:** Passing a WebSocket to `sse()` or a request to `websocket()` is a type error (and throws a `TypeError` naming the other function at runtime). Your server bundles only whichever function it imports.
 
 ## Multiple queries and ORMs
 
-Pass an object of queries to multiplex them over one connection, or pass a Drizzle, Kysely, or Standard Query alongside the `sql` client that runs it:
+Both `sse()` and `websocket()` accept the same arguments after the first: an object of queries to multiplex over one connection, or a Drizzle, Kysely, or Standard Query alongside the `sql` client that runs it:
 
 ```ts
 import { sse } from "kybersql";
@@ -123,7 +181,7 @@ sse(req, sql, live(db.select().from(todos)));
 sse(req, sql, listTodos, { owner: "ada" });
 ```
 
-Pass an optional options object as the final argument to throttle updates, set a server-side deadline, or handle query errors:
+Pass an optional options object as the final argument to `sse()` or `websocket()` to throttle updates, set a server-side deadline, or handle query errors:
 
 ```ts
 sse(req, sql<Cell[]>`select id, value from cells order by id`, {
@@ -228,7 +286,7 @@ Any client that reads Server-Sent Events (including `EventSource`) can consume t
 
 ## Limits
 
-- **HTTP/1.1 connection cap:** Browsers open about six concurrent HTTP/1.1 connections per origin, and each distinct `useLive()` URL holds one. Use HTTP/2, switch to a WebSocket, or pass an object of queries to `sse()` so one connection carries several queries.
-- **Authentication and WebSocket origins:** Your route decides who may read; `sse()` checks nothing itself. On WebSocket upgrades, validate the `Origin` header before accepting, because browsers attach cookies to cross-site WebSocket handshakes.
+- **HTTP/1.1 connection cap:** Browsers open about six concurrent HTTP/1.1 connections per origin, and each distinct `useLive()` URL holds one. Use HTTP/2, switch to `websocket()`, or pass an object of queries to `sse()` so one connection carries several queries.
+- **Authentication and WebSocket origins:** Your route decides who may read; neither `sse()` nor `websocket()` checks auth itself. On WebSocket upgrades, validate the `Origin` header before accepting, because browsers attach cookies to cross-site WebSocket handshakes.
 - **Per-user RLS cost:** Queries run through `sql.as(user)` open one tracked live query per distinct identity rather than one shared across all viewers. For large shared rooms, authorize membership on connect and serve under a shared role (see [Scaling & fan-out](/docs/scaling)).
-- **Reads only, no offline store:** Mutations, optimistic updates, and offline caching stay in your app; `sse()` streams committed query results from Postgres.
+- **Reads only, no offline store:** Mutations, optimistic updates, and offline caching stay in your app; `sse()` and `websocket()` stream committed query results from Postgres.

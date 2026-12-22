@@ -86,4 +86,4 @@ On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgr
 - Setting `wal_level = logical` before Postgres 19. This requires a restart and adds WAL volume on updates to wide rows ([measured](design.md#the-slot)).
 - Running one background worker and one logical replication slot per database with active live queries.
 - Running the worker inside Postgres. If that worker crashes, Postgres restarts every session on the server, just like any other extension crash ([Production](production.md#worker-crashes)).
-- Keeping your backend in the path. Browsers connect to your server (for example through `kybersql`'s `sse()` and `useLive()`), and your app still owns authentication, mutations, and any offline caching.
+- Keeping your backend in the path. Browsers connect to your server (for example through `kybersql`'s `sse()` or `websocket()` and `useLive()`), and your app still owns authentication, mutations, and any offline caching.
