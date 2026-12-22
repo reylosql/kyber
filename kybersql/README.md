@@ -309,6 +309,18 @@ Both functions take the same query arguments: an object of queries (`sse(req, { 
 - **Reconnects and values:** Sends the full result once and row edits thereafter, reconnects automatically, sends only SQLSTATE codes on Postgres errors, and encodes `Date`, `bigint`, and `bytea` as JSON strings.
 - **Limits:** HTTP/1.1 allows about six connections per origin (use HTTP/2, `websocket()`, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
 
+For tRPC or oRPC subscriptions that stream an async generator, pass the query and the subscription's `signal` to `generator()` (yields the full result on each change; use `sse()` or `websocket()` outside those frameworks for row-level diffs):
+
+```ts
+import { generator } from "kybersql";
+
+export const appRouter = t.router({
+  todos: t.procedure.subscription(({ signal }) =>
+    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
+  ),
+});
+```
+
 ### Watch options
 
 Use `sql.watch` with a tagged template, SQL string, `sql\`…\`` query, or Standard Query (or call `.watch(options)` on any `sql\`…\`` query). It resolves once the initial result arrives:

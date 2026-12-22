@@ -147,20 +147,54 @@ app.get(
 </Tab>
 </Tabs>
 
-In the browser, the same `useLive()` hook connects over WebSocket automatically for any `ws://` or `wss://` URL:
+In the browser, `useLive()` connects over WebSocket automatically for any `ws://` or `wss://` URL, and infers row types from a named handler exported from the server:
 
-```tsx
-const { data: todos } = useLive<Todo[]>("wss://app.example.com/todos");
+```ts
+// server
+export const todos = (socket: WebSocket) =>
+  websocket(socket, sql<Todo[]>`select id, title from todos order by id`);
+wss.on("connection", todos);
+
+// browser
+const { data } = useLive<typeof todos>("wss://app.example.com/todos");
 ```
 
-WebSocket behavior and bundling details:
+The same type inference works for an Express or Node handler that returns `sse(res, ...)` — and for Hono, use `useLive<typeof handler>` on an exported handler rather than Hono's RPC client (`hc<typeof app>`).
 
 - **Errors and cleanup:** A startup failure sends an error frame and closes the socket with code 1011, and a malformed frame from a browser closes that socket and nothing else. Closing the page ends the live query immediately (within 15 seconds on Bun, whose socket notifies only its own close handler).
 - **Type checking and bundling:** Passing a WebSocket to `sse()` or a request to `websocket()` is a type error (and throws a `TypeError` naming the other function at runtime). Your server bundles only whichever function it imports.
 
+## tRPC and oRPC
+
+Frameworks such as tRPC and oRPC hold the connection themselves and stream whatever an async generator yields; pass a live query to `generator()` from `kybersql` to return one:
+
+```ts
+import { generator } from "kybersql";
+
+export const appRouter = t.router({
+  todos: t.procedure.subscription(({ signal }) =>
+    generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
+  ),
+});
+
+// oRPC
+export const todos = os.handler(({ signal }) =>
+  generator(sql<Todo[]>`select id, title from todos order by id`, { signal }),
+);
+
+// the client's `todos` is typed as Todo[]
+client.todos.subscribe(undefined, { onData: (todos) => render(todos) });
+```
+
+Always pass `signal` in a subscription: without it, tRPC over SSE and oRPC over WebSockets leave the live query open until its next change after a client disconnects (with `signal`, tested links ended the query 12 ms after disconnect).
+
+- **Full results per change:** `generator()` yields the initial result and the full result after each commit that changes it, and a slow reader receives the latest result when it next asks rather than every missed one. Outside tRPC and oRPC, use `sse()` or `websocket()`, which send only row edits and serialize them once for all viewers.
+- **Options, loops, and errors:** Accepts `{ signal, throttle, expiresAt }` and throws on query errors (there is no `onError` callback). It is a standard async generator, so `for await (const todos of generator(query))` works and leaving the loop ends the live query.
+- **Types and bundling:** Client rows are inferred without annotations (tRPC types dates as strings unless your router configures a transformer). Bundlers include `generator()` only when you import it.
+
 ## Multiple queries and ORMs
 
-Both `sse()` and `websocket()` accept the same arguments after the first: an object of queries to multiplex over one connection, or a Drizzle, Kysely, or Standard Query alongside the `sql` client that runs it:
+All three functions — `sse()`, `websocket()`, and `generator()` — accept the same query arguments: a single query, an object of queries, or a Drizzle, Kysely, or Standard Query alongside the `sql` client that runs it:
 
 ```ts
 import { sse } from "kybersql";
@@ -181,7 +215,7 @@ sse(req, sql, live(db.select().from(todos)));
 sse(req, sql, listTodos, { owner: "ada" });
 ```
 
-Pass an optional options object as the final argument to `sse()` or `websocket()` to throttle updates, set a server-side deadline, or handle query errors:
+Pass an optional options object as the final argument to `sse()` or `websocket()` to throttle updates, set a server-side deadline, or handle errors (`generator()` takes the same deadline and throttle options plus `signal`, and throws on error):
 
 ```ts
 sse(req, sql<Cell[]>`select id, value from cells order by id`, {
