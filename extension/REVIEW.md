@@ -385,7 +385,7 @@ A probe that stands a changed row's values in for a table, or reads a table with
 
 ### What a map says of a row it does not hold
 
-Where the log does not say what a row was, the worker's map of its table does (`DeltaQuery.members`, `corr`), and a row the map does not hold is taken as one the query never read: its change reaches no row of the result. So every row the statement's own plan reads goes to its table's map, in a run and in a probe alike, whichever table's change the probe answers.
+Where the log does not say what a row was, the worker's map of its table does (`DeltaQuery.rows`), and a row the map does not hold is taken as one the query never read: its change reaches no row of the result. So every row the statement's own plan reads goes to its table's map, in a run and in a probe alike, whichever table's change the probe answers.
 
 - **Taught by:**
   - A probe noted a table's rows only where another table had changed, on the argument that a row comes into what a query reads by its own change or by another table's. A sub-select that stops at its first row (an `EXISTS` or `IN` under a nested loop, a `max` or `min` through an index, a `LIMIT 1`) reads on to the next row when the first is deleted: a row of the changed table itself, which no run had returned. Its own deletion then named a row the map did not hold, nothing was probed, and the result stayed as it was until a check repaired it (the fix that added this rule).
@@ -393,7 +393,7 @@ Where the log does not say what a row was, the worker's map of its table does (`
   - `notes_turn` asks for every map the query holds, less those that hold their tables whole (`notes_due`, in `noted.h`). `make check-noted` holds that function, as the worker compiles it, to every set of maps a query can hold, so a new condition goes there and not in `notes_turn`. It needs a proof that covers every plan that stops a scan early, not an argument from which table changed.
   - A probe's turn notes nothing where its driving rows are not recorded and it reads no other table (`probe_records_driving`): its maps hold every row of its groups from the run.
   - Each executor a probe's turn starts whose rows can come into the result reads under `kyber_capture_note`: `kyber_capture_push` starts a capture that notes nothing until asked.
-  - A map is said to hold its table whole (`NotedMaps.whole`, `maps_whole`) only by a statement whose reads joined the read set: one abandoned part-way clears it.
+  - A map takes only rows whose keys the read set holds, so that a later change to one always reaches the query and moves it there: those of reads that joined the read set, and of changes handed over, whose keys it learns. So what an abandoned statement noted is thrown away (`notes_turn` starts again), and a map is said to hold its table whole (`NotedMaps.whole`, `maps_whole`) only by one whose reads joined.
   - A test of a statement with a sub-select keeps several rows behind each value the sub-select looks up, and removes them one at a time from the end the scan starts at.
 
 ### A row's place past its snapshot

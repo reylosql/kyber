@@ -80,7 +80,7 @@ Worker settings for the delta path and batching (set via `ALTER DATABASE … SET
 | --- | --- | --- |
 | `kyber.delta_path` | `on` | Enables/disables per-key delta probing. |
 | `kyber.delta_aggregates` | `maintain` | `maintain` updates kept group states; `probe` re-reads changed groups via SQL; `off` forces full runs. |
-| `kyber.delta_members` | `100000` (`0` = none) | Max rows of a table each query remembers the group (or join/sublink columns) of, out of those it has read, when the table's replica identity is neither `FULL` nor covers those columns. A query that reads more falls back to a full run on update/delete. |
+| `kyber.delta_members` | `100000` (`0` = none) | Max rows of a table each query remembers, out of those it has read, when the table's replica identity leaves out old values the query needs. A maintained aggregate remembers every column it reads, and other queries only their group, partition, join, or sublink columns. A query that reads more rows usually falls back to a full run on update/delete. |
 | `kyber.delta_check_seconds` | `60` (`0` = never) | Interval for verifying modified delta queries against a full run; mismatches log, increment counters, repair clients, and disable delta for that statement until restart. |
 | `kyber.delta_scrub_share` | `2`% (`0` = none) | Idle worker time spent running early verification checks on queries taking under 50 ms. Until checked, clients hold the delta-built state. |
 | `kyber.throttle` | `0` (none) | Max delivery rate of live queries subscribed under it: once per tick of this length, up to `60s`. Any role can set it, for a session or in `kyber.subscribe`'s `settings`. |

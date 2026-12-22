@@ -1,6 +1,6 @@
 ---
 title: Dashboards & aggregates
-description: Incremental grouped aggregates, single-row KPIs, window functions, DISTINCT queries, and REPLICA IDENTITY FULL sizing in Postgres.
+description: Incremental grouped aggregates, single-row KPIs, window functions, DISTINCT queries, and when to set REPLICA IDENTITY FULL in Postgres.
 ---
 
 
@@ -250,19 +250,17 @@ Subqueries in `WHERE`, join conditions, and RLS policies stay maintained too. A 
 
 ## Replica identity
 
-By default, Postgres logs the old primary key on an update or delete. If the key omits the grouping columns, Kyber remembers the group of each row the query reads, up to `kyber.delta_members` (`100,000` rows by default). For queries that read more rows, log the full old row instead:
+By default, Postgres logs only the primary key of an updated or deleted row. Kyber remembers the other columns a query reads, so most dashboards need no setup.
+
+A query remembers up to 100,000 rows of each table. If it reads more, and the table gets updates or deletes, log the full old row:
 
 ```sql
 ALTER TABLE scores REPLICA IDENTITY FULL;
 ```
 
-Without it, an update or delete usually reruns an aggregate that:
+Without it, those updates and deletes usually rerun the query. You can also raise the limit with [`kyber.delta_members`](/docs/deploy/production#settings).
 
-- Groups by an expression
-- Groups by columns of several joined tables
-- Joins the changed table under an RLS policy, and groups by another table
-
-Selecting a column the key implies (`SELECT r.id, r.title, count(*) … GROUP BY r.id`) re-reads each affected group unless every table in the query logs full rows.
+Full rows also help an aggregate that reads large values, over about 2 kB each. By default, an update that replaces one can re-read its group.
 
 ## Window functions and DISTINCT
 

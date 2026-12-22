@@ -144,23 +144,22 @@ Grouping keys can be columns, expressions such as `date_trunc('day', at)`, or co
 
 ### Replica identity and `kyber.delta_members`
 
-On `INSERT`, Kyber always knows the row's group. On `UPDATE` or `DELETE` under Postgres's default replica identity (primary key only), WAL omits old values of non-PK grouping columns, so Kyber remembers the group of each row the query has read, up to `kyber.delta_members` (`100,000` rows by default, 45–90 bytes/row).
+Leave tables on Postgres's default replica identity unless a query reads over 100,000 rows of one that gets updates or deletes. By default, WAL holds only the primary key of an updated or deleted row. Kyber remembers the rest of what each query needs, so every maintained aggregate updates as it would with full rows logged.
 
-For queries that read over 100,000 rows of a table whose updates or deletes touch non-PK grouping, partition, or sublink columns, set `REPLICA IDENTITY FULL`:
+| | |
+| --- | --- |
+| **Remembered for a maintained aggregate** | Every column it reads |
+| **Remembered for other queries** | Group, partition, join, or sublink columns |
+| **Limit** | `kyber.delta_members` rows of each table (`100,000` by default) per query |
+| **Memory** | 45–100 bytes/row, more if the query reads long text |
+
+Past the limit, updates and deletes usually rerun the query whole. Raise `kyber.delta_members`, or log full rows:
 
 ```sql
 ALTER TABLE scores REPLICA IDENTITY FULL;
 ```
 
-With `REPLICA IDENTITY FULL`, WAL carries the full old row, so updates and deletes move kept aggregate states directly, and the query remembers no rows.
-
-Without `REPLICA IDENTITY FULL` on the changed table, updates and deletes usually rerun these aggregates whole, whatever `kyber.delta_members` is:
-
-- Grouping by an expression
-- Grouping by columns of several joined tables
-- Joining the changed table under an RLS policy, and grouping by another table
-
-Selecting a column that the key implies (`SELECT r.id, r.title, count(*) … GROUP BY r.id`) re-reads each affected group unless every table in the query has `REPLICA IDENTITY FULL`.
+Full rows also help an aggregate that reads large values (over about 2 kB). By default, an update that replaces one can re-read its group.
 
 ## Delta-path rules
 

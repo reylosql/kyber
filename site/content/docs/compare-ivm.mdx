@@ -18,7 +18,7 @@ On its delta path, Kyber uses Postgres's own tables and indexes as lookup state 
 | Query shape | Delta mechanism | Fallback & safety |
 | --- | --- | --- |
 | Keyed rows & window partitions | Injects changed primary keys (`WHERE pk = $key`) ahead of RLS and merges the executor's result | Full rerun when changes exceed the budget |
-| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`), however many of the joined tables change in a turn, including under RLS and through views | Per-group probe or full rerun on cold groups, declined inverses, missing old images, more join rows than the change budget, or a change to a table only a subquery or policy reads |
+| Single-table & 2–5 table inner-join aggregates | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`), however many of the joined tables change in a turn, including under RLS and through views | Per-group probe or full rerun on cold groups, declined inverses, updates or deletes past `kyber.delta_members` rows read, more join rows than the change budget, or a change to a table only a subquery or policy reads |
 
 Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribers immediately, and take that statement off the delta path until restart. See the [whitepaper](/whitepaper#single-row-updates) and [Production sizing](/docs/deploy/production#sizing-and-monitoring) for eligibility rules and memory bounds.
 
@@ -32,10 +32,9 @@ When two joined tables `R` and `S` both change in one worker turn, Kyber evaluat
 ΔJ = ΔR ⋈ S₁ + R₁ ⋈ ΔS − ΔR ⋈ ΔS
 ```
 
-Materialize and Feldera maintain these joins too, from indexed state of their own. Kyber keeps no second copy of the inputs and looks up unchanged rows in Postgres's tables, within two limits:
+Materialize and Feldera maintain these joins too, from indexed state of their own. Kyber looks up unchanged rows in Postgres's tables instead, which takes more joins per turn: one for every combination of changed tables, so 3 for two tables, 7 for three, and 31 for five.
 
-- **More joins per turn:** One for every combination of changed tables, so 3 for two tables, 7 for three, and 31 for five.
-- **Whole rows in the log:** An update or delete under the default replica identity usually means re-reading the affected groups, or a full run.
+For updates and deletes, Kyber also remembers the columns a query reads, for up to 100,000 rows of each table by default. Past that, those changes usually rerun the query, unless the table [logs whole rows](/docs/recipes/dashboards#replica-identity).
 
 Materialize and Feldera also provide:
 
@@ -59,7 +58,7 @@ Table size rarely decides between them. An aggregate over indexed inner joins fi
       Dataflow operators keep multi-way joins incremental even when several joined tables mutate in the same batch.
     </CompareCell>
     <CompareCell lead="Incremental across 2–5 tables">
-      Maintains per-group states in memory via signed-bag deltas, even when several joined tables change in one turn. Falls back to group probes or full reruns on cold groups, declined inverses, or missing old images.
+      Maintains per-group states in memory via signed-bag deltas, even when several joined tables change in one turn. Falls back to group probes or full reruns on cold groups, declined inverses, or old rows past the `kyber.delta_members` limit.
     </CompareCell>
   </CompareRow>
   <CompareRow label="What about outer-join aggregates and recursive views?">
