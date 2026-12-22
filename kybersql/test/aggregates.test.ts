@@ -84,23 +84,36 @@ function database(name: string, settings: Record<string, string | number>) {
       await live.sync({ timeout: 20_000 });
       const b = await server();
       // An invalidation, or the breaker on a loaded machine, sent the write to a run; or reads of groups not held had cost what reading every group at once does, as they soon do where a run is cheap beside them, and the write's turn was that read (a whole fold), which counts neither a group's read nor its move: what it cost says nothing of the path (steady).
-      if ((b.delta_revalidations !== a.delta_revalidations || b.delta_breaks !== a.delta_breaks || b.whole_folds !== a.whole_folds) && (!again || i === 4)) here.unsettled++;
-      if (b.delta_revalidations === a.delta_revalidations || !again || i === 4)
-        return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes, kept: b.maintained - a.maintained, folds: b.folds - a.folds, seeds: b.member_seeds - a.member_seeds };
+      if (b.delta_revalidations !== a.delta_revalidations && again && i < 4) continue;
+      if (b.delta_revalidations !== a.delta_revalidations || b.delta_breaks !== a.delta_breaks || b.whole_folds !== a.whole_folds) here.unsettled++;
+      return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes, kept: b.maintained - a.maintained, folds: b.folds - a.folds, seeds: b.member_seeds - a.member_seeds };
     }
   };
-  /** A test of what writes cost, from its start again where a write met an invalidation: its run leaves the statement's kept aggregates to be made again, and every count after it is another. */
-  const steady = async (body: () => Promise<void>) => {
+  /** A test of what writes cost, from its start again where a write met an invalidation or a break: its run leaves the statement's kept aggregates to be made again, by `held` where the test needs them, and every count after it is another. A body told which attempt it is writes other rows in each. */
+  const steady = async (body: (attempt: number) => Promise<void>, held?: () => Promise<unknown>) => {
     for (let i = 0; ; i++) {
       const before = here.unsettled;
+      if (i > 0) await held?.();
       try {
-        return await body();
+        return await body(i);
       } catch (e) {
         if (here.unsettled === before || i === 3) throw e;
       }
     }
   };
-  return { admin, sql, server, create, end, table, closed, cost, steady, here };
+  /** Commits that each reach every group or hundreds, until one's turn reads every group at once (a whole fold), which holds them all, or finds them held: that commit's place, or -1 where none did. */
+  const foldWhole = async (live: Live, commit: (i: number) => PromiseLike<unknown>, same: (what: string) => Promise<void>, most = 12) => {
+    for (let i = 0; i < most; i++) {
+      const a = await server();
+      await commit(i);
+      await live.sync({ timeout: 30_000 });
+      await same(`commit ${i}`);
+      const b = await server();
+      if (b.whole_folds > a.whole_folds || (b.deltas > a.deltas && b.reruns === a.reruns && b.folds === a.folds && b.probes === a.probes)) return i;
+    }
+    return -1;
+  };
+  return { admin, sql, server, create, end, table, closed, cost, steady, foldWhole, here };
 }
 
 /** The statements a table's fuzz watches together: scalar and grouped, one and several aggregates, HAVING, a LIMIT, a parameter, and ones that stay on runs. */
@@ -466,7 +479,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     "kyber.delta_scrub_share": 0,
     "kyber.rerun_max_share": 25,
   });
-  const { sql, server, table, closed, cost, steady } = db;
+  const { sql, server, table, closed, cost, steady, foldWhole } = db;
   before(db.create);
   after(db.end);
 
@@ -1167,14 +1180,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     // 1,200 rows of some 700 groups in one commit, none of whose aggregates is held: reading each group is a read of the table, so it runs, and a run leaves none held.
     const bulk = (i: number) => sql.query(`update ${t} set v = (v + 1) % 7 where id % 100 = ${i % 100}`);
     const start = await server();
-    let folded = -1;
-    for (let i = 0; i < 12 && folded < 0; i++) {
-      const a = await server();
-      await bulk(i);
-      await live.sync({ timeout: 30_000 });
-      await same(`commit ${i}`);
-      if ((await server()).whole_folds > a.whole_folds) folded = i;
-    }
+    const folded = await foldWhole(live, bulk, same);
+    const fold = () => foldWhole(live, bulk, same);
     assert.ok(folded > 0, `a whole fold after the runs before it had cost one (commit ${folded})`);
     assert.equal((await server()).whole_folds - start.whole_folds, 1);
     // From here every group's aggregates are held: the same commits are moves, with no read of the table.
@@ -1182,15 +1189,15 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       const after = await cost(live, () => bulk(13), () => bulk(14));
       assert.deepEqual({ reruns: after.reruns, deltas: after.deltas, folds: after.folds, probes: after.probes }, { reruns: 0, deltas: 1, folds: 0, probes: 0 }, "a commit over hundreds of groups, after");
       assert.ok(after.kept >= 500, `${after.kept} groups moved`);
-    });
+    }, fold);
     await same("moved");
     // And every group that has a row is held, so one that is not has none: it begins from nothing, with no read.
     const moved = { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 };
-    await steady(async () => {
-      assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (200001, 5001, 3)`), () => sql.query(`insert into ${t} values (200002, 5002, 3)`)), moved, "a group begins");
+    await steady(async (n) => {
+      assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (${200011 + 10 * n}, ${5011 + 10 * n}, 3)`), () => sql.query(`insert into ${t} values (${200012 + 10 * n}, ${5012 + 10 * n}, 3)`)), moved, "a group begins");
       await same("a group begun");
-      assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where g in (5001, 5002)`)), moved, "and ends");
-    });
+      assert.deepEqual(await cost(live, () => sql.query(`delete from ${t} where g in (${5011 + 10 * n}, ${5012 + 10 * n})`)), moved, "and ends");
+    }, fold);
     await same("ended");
     // The value with the most decimal places leaves its group: the inverse declines, and that group alone is read again, or a run answers. The others are still every other group there is.
     await sql.query(`insert into ${t} values (200003, 17, 3, 0.125)`);
@@ -1232,14 +1239,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     const live = (await sql.watch(text)) as Live;
     const same = async (what: string) => await sameAsRun(live.data, sql, text, `${what}: a fresh run's`);
     const start = await server();
-    let folded = -1;
-    for (let i = 0; i < 16 && folded < 0; i++) {
-      const a = await server();
-      await sql.query(`update ${t} set v = (v + 1) % 7 where id % 50 = ${i % 50}`);
-      await live.sync({ timeout: 30_000 });
-      await same(`commit ${i}`);
-      if ((await server()).whole_folds > a.whole_folds) folded = i;
-    }
+    const folded = await foldWhole(live, (i) => sql.query(`update ${t} set v = (v + 1) % 7 where id % 50 = ${i % 50}`), same, 16);
     assert.ok(folded >= 0, "every group was read at once");
     // Every row goes, in commits the path takes: each group ends, and every group that has a row is held still, there being none.
     for (let i = 0; i < 50; i++) {
@@ -1284,14 +1284,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     // 1,200 of the many rows in one commit, in some 700 teams none of whose aggregates is held.
     const bulk = (i: number) => sql.query(`update ${m} set v = (v + 1) % 7 where id % 100 = ${i % 100}`);
     const start = await server();
-    let folded = -1;
-    for (let i = 0; i < 12 && folded < 0; i++) {
-      const a = await server();
-      await bulk(i);
-      await live.sync({ timeout: 30_000 });
-      await same(`commit ${i}`);
-      if ((await server()).whole_folds > a.whole_folds) folded = i;
-    }
+    const folded = await foldWhole(live, bulk, same);
+    const fold = () => foldWhole(live, bulk, same);
     assert.ok(folded > 0, `a whole fold after the runs before it had cost one (commit ${folded})`);
     assert.equal((await server()).whole_folds - start.whole_folds, 1);
     // From here every team's aggregates are held: the same commits are moves, each row's by the one join row it is in.
@@ -1299,17 +1293,18 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       const after = await cost(live, () => bulk(13), () => bulk(14));
       assert.deepEqual({ reruns: after.reruns, deltas: after.deltas, folds: after.folds, probes: after.probes }, { reruns: 0, deltas: 1, folds: 0, probes: 0 }, "a commit over hundreds of groups, after");
       assert.ok(after.kept >= 500, `${after.kept} groups moved`);
-    });
+    }, fold);
     await same("moved");
     const moved = (kept: number) => ({ reruns: 0, deltas: 1, probes: 0, kept, folds: 0, seeds: 0 });
-    await steady(async () => {
+    await steady(async (n) => {
       // A user changes teams: the join rows it is in leave one group for another, a team nobody was in.
-      assert.deepEqual(await cost(live, () => sql.query(`update ${u} set team = 5001 where id = 17`), () => sql.query(`update ${u} set team = 5002 where id = 18`)), moved(2), "a row of the grouping table, by its join rows");
+      const [one, two] = [17 + 10 * n, 18 + 10 * n];
+      assert.deepEqual(await cost(live, () => sql.query(`update ${u} set team = ${5000 + one} where id = ${one}`), () => sql.query(`update ${u} set team = ${5000 + two} where id = ${two}`)), moved(2), "a row of the grouping table, by its join rows");
       await same("a team begun");
       // And a row of the many joins a user, and leaves.
-      assert.deepEqual(await cost(live, () => sql.query(`insert into ${m} values (200001, 17, 3)`), () => sql.query(`insert into ${m} values (200002, 18, 3)`)), moved(1), "an insert");
-      assert.deepEqual(await cost(live, () => sql.query(`delete from ${m} where id in (200001, 200002)`)), moved(1), "a delete");
-    });
+      assert.deepEqual(await cost(live, () => sql.query(`insert into ${m} values (${200000 + one}, ${one}, 3)`), () => sql.query(`insert into ${m} values (${200000 + two}, ${two}, 3)`)), moved(1), "an insert");
+      assert.deepEqual(await cost(live, () => sql.query(`delete from ${m} where id in (${200000 + one}, ${200000 + two})`)), moved(1), "a delete");
+    }, fold);
     await same("ended");
     // Writes to both tables, each held against a fresh run.
     let seed = 20261214;
@@ -1455,14 +1450,8 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     // Every residue of 101 is a commit of 297 rows, one or more in each of the 60 groups.
     const bulk = (i: number) => sql.query(`update ${t} set v = (v + 1) % 7 where id % 101 = ${i % 101}`);
     const start = await server();
-    let folded = -1;
-    for (let i = 0; i < 12 && folded < 0; i++) {
-      const a = await server();
-      await bulk(i);
-      await live.sync({ timeout: 30_000 });
-      await same(`commit ${i}`);
-      if ((await server()).whole_folds > a.whole_folds) folded = i;
-    }
+    const folded = await foldWhole(live, bulk, same);
+    const fold = () => foldWhole(live, bulk, same);
     assert.ok(folded > 0, `a whole fold after the runs before it had cost one (commit ${folded})`);
     assert.equal((await server()).whole_folds - start.whole_folds, 1);
     // From here every group's aggregates are held: the same commits are moves, with no read of the table, and a new group begins from nothing.
@@ -1470,11 +1459,11 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       const after = await cost(live, () => bulk(13), () => bulk(14));
       assert.deepEqual({ reruns: after.reruns, deltas: after.deltas, folds: after.folds, probes: after.probes }, { reruns: 0, deltas: 1, folds: 0, probes: 0 }, "a commit over every group, after");
       assert.equal(after.kept, 60, "every group moved");
-    });
+    }, fold);
     await same("moved");
-    await steady(async () => {
-      assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (100001, ${long("'new'")}, 3)`), () => sql.query(`insert into ${t} values (100002, ${long("'other'")}, 3)`)), { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 }, "a group begins");
-    });
+    await steady(async (n) => {
+      assert.deepEqual(await cost(live, () => sql.query(`insert into ${t} values (${100001 + 10 * n}, ${long(`'new${n}'`)}, 3)`), () => sql.query(`insert into ${t} values (${100002 + 10 * n}, ${long(`'other${n}'`)}, 3)`)), { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 }, "a group begins");
+    }, fold);
     await same("begun");
     await live.close();
     assert.equal((await server()).delta_mismatches, 0);
