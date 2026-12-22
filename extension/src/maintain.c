@@ -1250,6 +1250,39 @@ load_row(KyberMaintEval *ev, TupleTableSlot *slot, const KyberChange *c, bool ne
 	return true;
 }
 
+/* Whether a change left every column the expressions read as it was, byte for byte: then it is no change to them. Taking its old row away to put the same back could cost its group a read, as an extremum's own row or a sum's longest value does. */
+static bool
+reads_unchanged(KyberMaintEval *ev, const KyberChange *c)
+{
+	int			natts = ev->desc->natts;
+	Datum	   *was = ev->old->tts_values;
+	bool	   *wasnull = ev->old->tts_isnull;
+	Datum	   *is = ev->row->tts_values;
+	bool	   *isnull = ev->row->tts_isnull;
+	int			x = -1;
+
+	ExecClearTuple(ev->old);
+	ExecClearTuple(ev->row);
+	heap_deform_tuple(c->oldt, ev->desc, was, wasnull);
+	heap_deform_tuple(c->newt, ev->desc, is, isnull);
+	while ((x = bms_next_member(ev->m->used, x)) >= 0)
+	{
+		AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
+		Form_pg_attribute a;
+
+		if (att > natts || wasnull[att - 1] != isnull[att - 1])
+			return false;
+		if (isnull[att - 1])
+			continue;
+		a = TupleDescAttr(ev->desc, att - 1);
+		if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(is[att - 1])))
+			(void) kyber_change_kept(c, ev->desc, att, &is[att - 1]);
+		if (!datumIsEqual(was[att - 1], is[att - 1], a->attbyval, a->attlen))
+			return false;
+	}
+	return true;
+}
+
 /* A row's part in its group: whether the statement's WHERE passes it, and then each aggregate's inputs for it added (or taken away). False when a state cannot give an input back. */
 static bool
 contribute(KyberMaintEval *ev, KyberGroups *g, MaintGroup *grp, TupleTableSlot *slot, bool add, bool filtered)
@@ -1367,6 +1400,8 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 		KyberChange *c = list_nth(changes, i);
 		bool		ok = true;
 
+		if (keys->old[i] == KYBER_OLD_WHOLE && keys->newkey[i] != NULL && strcmp(keys->oldkey[i], keys->newkey[i]) == 0 && reads_unchanged(ev, c))
+			continue;
 		if (keys->old[i] == KYBER_OLD_UNKNOWN)
 			ok = false;
 		else if (keys->old[i] != KYBER_OLD_NONE && strcmp(keys->oldkey[i], key) == 0)
@@ -1386,6 +1421,13 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 		}
 	}
 	return true;
+}
+
+/* The columns of its table a statement whose rows the worker evaluates reads, each offset as pull_varattnos has it; empty for one the executor does. */
+Bitmapset *
+kyber_maintain_used(KyberMaintain *m)
+{
+	return m->used;
 }
 
 /* Whether the executor works out what each row brings its group: the groups are moved by the rows it returns (kyber_maintain_delta_row), and a turn's changes alone say nothing of them. */
@@ -1736,165 +1778,4 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 		ev->result->tts_values[i] = ExecEvalExprSwitchContext(ev->out[i], ev->econtext, &ev->result->tts_isnull[i]);
 	ExecStoreVirtualTuple(ev->result);
 	return ev->result;
-}
-
-/* ---------------------------------------------------------------------------------------------
- * Members: which group each row is in
- *
- * Under a replica identity that is not FULL, an update or a delete says which row but not what the row was, so not which group it left, unless the grouping columns are the identity's. The worker can remember that: each row of the statement's driving table that its scans returned, by a keyed hash of its replica identity, with its group's key. A run leaves them as it reads (kyber_capture_note), a probe adds the rows it read that another table's change can have brought in, and they follow every change the result takes. So they hold every row the result came of as it was read last, and a row they do not hold was in no group; one they hold that has left the result since names a group to read again for nothing. They cost memory by the row, so they are kept up to kyber.delta_members rows.
- */
-
-typedef struct MemberGroup
-{
-	uint64		hash;
-	char	   *key;
-	int64		rows;
-} MemberGroup;
-
-typedef struct Member
-{
-	KyberRowHash row;
-	MemberGroup *group;
-} Member;
-
-struct KyberMembers
-{
-	MemoryContext cxt;
-	HTAB	   *rows;
-	HTAB	   *groups;
-	MemberGroup *last;			/* the group a row went into last: rows read together are often one group's */
-};
-
-KyberMembers *
-kyber_members_make(MemoryContext parent)
-{
-	MemoryContext cxt = AllocSetContextCreate(parent, "kyber members", ALLOCSET_SMALL_SIZES);
-	KyberMembers *m = MemoryContextAllocZero(cxt, sizeof(KyberMembers));
-	HASHCTL		ctl;
-
-	m->cxt = cxt;
-	memset(&ctl, 0, sizeof(ctl));
-	ctl.keysize = sizeof(KyberRowHash);
-	ctl.entrysize = sizeof(Member);
-	ctl.hcxt = m->cxt;
-	m->rows = hash_create("kyber members", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	memset(&ctl, 0, sizeof(ctl));
-	ctl.keysize = sizeof(uint64);
-	ctl.entrysize = sizeof(MemberGroup);
-	ctl.hcxt = m->cxt;
-	m->groups = hash_create("kyber member groups", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	return m;
-}
-
-void
-kyber_members_free(KyberMembers *m)
-{
-	if (m != NULL)
-		MemoryContextDelete(m->cxt);
-}
-
-/* They live as long as this memory from here on. */
-void
-kyber_members_move(KyberMembers *m, MemoryContext parent)
-{
-	MemoryContextSetParent(m->cxt, parent);
-}
-
-long
-kyber_members_count(KyberMembers *m)
-{
-	return m ? hash_get_num_entries(m->rows) : 0;
-}
-
-static void
-take_hashed(KyberMembers *m, const KyberRowHash *h)
-{
-	Member	   *e = hash_search(m->rows, h, HASH_FIND, NULL);
-
-	if (e == NULL)
-		return;
-	if (--e->group->rows == 0)
-	{
-		if (m->last == e->group)
-			m->last = NULL;
-		pfree(e->group->key);
-		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
-	}
-	(void) hash_search(m->rows, h, HASH_REMOVE, NULL);
-}
-
-static bool
-put_hashed(KyberMembers *m, const KyberRowHash *h, const char *group, uint64 gh)
-{
-	MemberGroup *g = m->last;
-	Member	   *e;
-	bool		found;
-
-	if (g == NULL || g->hash != gh || strcmp(g->key, group) != 0)
-	{
-		g = hash_search(m->groups, &gh, HASH_ENTER, &found);
-		if (!found)
-		{
-			g->key = MemoryContextStrdup(m->cxt, group);
-			g->rows = 0;
-		}
-		else if (strcmp(g->key, group) != 0)
-			return false;
-	}
-	/* Held by this row from here on, whatever group it leaves. */
-	m->last = g;
-	g->rows++;
-	e = hash_search(m->rows, h, HASH_ENTER, &found);
-	if (found && --e->group->rows == 0)
-	{
-		pfree(e->group->key);
-		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
-	}
-	e->group = g;
-	return hash_get_num_entries(m->rows) <= kyber_delta_members;
-}
-
-/* The row leaves whatever group it was in. */
-void
-kyber_members_take(KyberMembers *m, const char *row)
-{
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-
-	take_hashed(m, &h);
-}
-
-/* The row is in this group from here on; false when the members are full, or two groups' keys share a hash. */
-bool
-kyber_members_put(KyberMembers *m, const char *row, const char *group)
-{
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-
-	return put_hashed(m, &h, group, hash_bytes_extended((const unsigned char *) group, strlen(group), 0));
-}
-
-/* Every row of `from` is in the group it is in there from here on; false as a put's. */
-bool
-kyber_members_merge(KyberMembers *m, KyberMembers *from)
-{
-	HASH_SEQ_STATUS seq;
-	Member	   *e;
-
-	hash_seq_init(&seq, from->rows);
-	while ((e = hash_seq_search(&seq)) != NULL)
-		if (!put_hashed(m, &e->row, e->group->key, e->group->hash))
-		{
-			hash_seq_term(&seq);
-			return false;
-		}
-	return true;
-}
-
-/* The key of the group the row is in, or NULL for a row in none. */
-const char *
-kyber_members_group(KyberMembers *m, const char *row)
-{
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-	Member	   *e = hash_search(m->rows, &h, HASH_FIND, NULL);
-
-	return e ? e->group->key : NULL;
 }
