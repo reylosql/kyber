@@ -1793,8 +1793,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     });
   });
 
-  test("a left join by values of any type finds a row's first match and its last by the join's own equality, in a partitioned table too", async (context) => {
-    if (db.here.ring) return context.skip("a patched Postgres runs a joined table's change");
+  test("a left join by values of any type finds a row's first match and its last by the join's own equality, in a partitioned table too", async () => {
     await steady(async () => {
       await sql.query("create type valued_mood as enum ('t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9')");
       const word = (i: number) => `'t${i}'`;
@@ -1838,15 +1837,16 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
           await sameAsRun(live.data, sql, text, [], `${here} and ${there}, after ${write}`);
         }
         const after = await server();
-        assert.equal(after.reruns - before.reruns, 0, `${here} and ${there}: no run`);
-        assert.ok(after.maintained - before.maintained >= 5, `${here} and ${there}: its groups are moved`);
+        // A patched Postgres runs a joined table's change.
+        if (!db.here.ring) assert.equal(after.reruns - before.reruns, 0, `${here} and ${there}: no run`);
+        if (!db.here.ring) assert.ok(after.maintained - before.maintained >= 5, `${here} and ${there}: its groups are moved`);
         await closed(live);
       }
     });
   });
 
   test("the first matches of many rows are found by reading their table once where no index finds them, and one by one where one does", (context) => {
-    if (db.here.ring) return context.skip("a patched Postgres runs a joined table's change");
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { u, m } = await joined(db, "full");
       await sql.query(`insert into ${u} select 200 + g, 'user ' || g, 1, true from generate_series(1, 80) g`);
