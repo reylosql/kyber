@@ -19020,6 +19020,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				struct
 				{
 					int			table;	/* a joined table's place, or -1 for the driving table */
+					int			nrows;	/* its changed rows */
 					int			nparams;
 					ParamExternData params[INDEX_MAX_KEYS + 1];	/* its rows, a column an array, and how many times each counts */
 					int			nmarks;
@@ -19053,6 +19054,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					if (nrows == 0 && !(whole && kyber_delta_guarded(k->delta, s)))
 						continue;
 					moved_tables[ntables].table = s;
+					moved_tables[ntables].nrows = nrows;
 					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, false, &itypes, &iarrays) + 1;
 					column = palloc(sizeof(Datum) * Max(nrows, 1));
 					absent = palloc(sizeof(bool) * Max(nrows, 1));
@@ -19167,7 +19169,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 							mdest.ncols = kyber_image_params(k->delta, moved_tables[marking].table, true, &vtypes, &varrays) + 1;
 							for (t = 0; t < mdest.ncols; t++)
 								get_typlenbyval(t == mdest.ncols - 1 ? INT8OID : vtypes[t], &mdest.typlen[t], &mdest.typbyval[t]);
-							istmt = kyber_null_marks_stmt(k->delta, moved_tables[marking].table, k->plan, q->nptypes);
+							istmt = kyber_null_marks_stmt(k->delta, moved_tables[marking].table, k->plan, q->nptypes, moved_tables[marking].nrows);
 						}
 						else
 							istmt = kyber_image_stmt(k->delta, tables, nulls, k->plan, q->nptypes);

@@ -529,7 +529,7 @@ where g.net <> 0 and not exists (
 
 Each customer this returns gives up a null row (`-1`) or gains one (`1`). If it returns any, a second statement joins them to `customers` to say which groups they move. No customer is read to find them, and `orders` is read only as it is after the turn.
 
-- **Cost of the check:** through an index on the join column, it stops at most one matching row past those the turn added under each value. With no such index, it reads the table once, however many values changed.
+- **Cost of the check:** through an index that begins with the join column, it stops at most one matching row past those the turn added under each value. Where the column comes later in an index, as `tag_id` does in a primary key of `(post_id, tag_id)`, it walks the index for each value of up to 8 changed rows. Past that, or with no index on the column, it reads the table once, however many values changed.
 - **Which joins:** a `LEFT JOIN`, or a `RIGHT JOIN` mirrored, onto one table, beside any inner joins and other left joins. Each condition in its `ON` compares a value of that table to one of the other side with `=`, or reads one side alone (`and o.status = 'open'`).
 - **Reading the joined table elsewhere:** `WHERE` and the grouping columns may read it, so `where o.id is null` counts the customers with no orders. Nothing names the groups a change to it reaches in such a query, so a turn that can't move states runs.
 - **`min` and `max`:** a first match puts back the values its null row takes away, as `max(c.name)` would show. A value that leaves a group and returns in the same turn costs no re-read.

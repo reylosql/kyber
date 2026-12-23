@@ -898,7 +898,7 @@ extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, Kyber
 #define KYBER_IMAGE_TABLE(table)	((uint32) 1 << ((table) + 1))
 extern int kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out);
 extern int	kyber_image_params(DeltaPlan *plan, int table, bool filled, const Oid **types, const Oid **arrays);
-extern struct PlannedStmt *kyber_null_marks_stmt(DeltaPlan *plan, int table, SPIPlanPtr spi, int nparams);
+extern struct PlannedStmt *kyber_null_marks_stmt(DeltaPlan *plan, int table, SPIPlanPtr spi, int nparams, int nrows);
 extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, uint32 filled, SPIPlanPtr spi, int nparams);
 extern bool kyber_delta_executed(DeltaPlan *plan);
 extern bool kyber_delta_guarded(DeltaPlan *plan, int table);

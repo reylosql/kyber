@@ -1845,11 +1845,11 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     });
   });
 
-  test("the first matches of many rows are found by reading their table once where no index finds them, and one by one where one does", (context) => {
+  test("the first matches of many rows are found by reading their table once where no index leads to them, and one by one where one does", (context) => {
     if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
     return steady(async () => {
       const { u, m } = await joined(db, "full");
-      await sql.query(`insert into ${u} select 200 + g, 'user ' || g, 1, true from generate_series(1, 80) g`);
+      await sql.query(`insert into ${u} select 200 + g, 'user ' || g, 1, true from generate_series(1, 130) g`);
       const text = `select u.team, count(*) as c, count(m.id) as n from ${u} u left join ${m} m on m.user_id = u.id group by u.team order by u.team`;
       // The worker's own counts reach the server a second or so late, each batch's together.
       const scans = async () => Number((await sql.query<{ n: string }>(`select seq_scan + (select sum(idx_scan) from pg_stat_all_indexes where relid = '${m}'::regclass) as n from pg_stat_all_tables where relid = '${m}'::regclass`))[0]!.n);
@@ -1858,18 +1858,21 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         await new Promise((done) => setTimeout(done, 2500));
         return scans();
       };
-      for (const index of [true, false]) {
-        if (!index) await sql.query(`drop index ${m}_user_id_idx`);
+      let user = 201;
+      // An index that begins with another column is walked whole for each user, which a few are worth.
+      for (const [i, [index, users, one]] of ([["user_id", 40, true], ["room, user_id", 40, false], ["room, user_id", 5, true], ["", 40, false]] as const).entries()) {
+        await sql.query(`drop index if exists ${m}_user_id_idx, ${m}_by_user`);
+        if (index) await sql.query(`create index ${m}_by_user on ${m} (${index})`);
         const live = (await sql.watch(text)) as Live;
-        await sql.query(`insert into ${m} values (${index ? 9100 : 9200}, 1, 1, 1, 'x')`); // the group is read once, and held
+        await sql.query(`insert into ${m} values (${9100 + i}, 1, 1, 1, 'x')`); // the group is read once, and held
         await live.sync();
         const before = await reach(0);
-        const from = index ? 201 : 241;
-        const costs = await cost(live, () => sql.query(`insert into ${m} select 9000 + u, 1, u, 1, 'x' from generate_series(${from}, ${from + 39}) u`));
+        const costs = await cost(live, () => sql.query(`insert into ${m} select 9000 + u, 1, u, 1, 'x' from generate_series(${user}, ${user + users - 1}) u`));
+        user += users;
         assert.deepEqual(costs, { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 });
         await sameAsRun(live.data, sql, text, []);
-        const read = (await reach(before + (index ? 40 : 1))) - before;
-        assert.ok(index ? read >= 40 : read > 0 && read < 10, `${read} scans of the messages for forty users`);
+        const read = (await reach(before + (one ? users : 1))) - before;
+        assert.ok(one ? read >= users : read > 0 && read < 5, `${read} scans of the messages for ${users} users, with an index on (${index})`);
         await closed(live);
       }
     });

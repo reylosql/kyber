@@ -163,7 +163,8 @@ typedef struct DeltaSecondary
 	Oid			valuetypes[INDEX_MAX_KEYS];
 	Oid			valuearrays[INDEX_MAX_KEYS];
 	MemoryContext marks_cxt;	/* that statement, once planned, in a memory of its own */
-	PlannedStmt *marks_stmt;
+	PlannedStmt *marks_stmt;	/* looking for each value by itself; NULL where no index finds one */
+	PlannedStmt *marks_counted;	/* reading the table once for all of them; NULL where an index finds each at once */
 	int			marks_generation;
 	int			marks_params;
 	bool		nameless;		/* its changes name no groups, and those that move none are a run's: it is guarded, or something above the join that fills it with nulls reads it (an anti-join's IS NULL), and shows a row for the very change that takes its join row away */
@@ -6189,7 +6190,7 @@ null_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
  *	from (select <value>, ..., sum(net) as net from <the changed rows> where <the table's own conditions> group by <value>, ...) g
  *	where g.net <> 0 and not exists (select 1 from <the table> where <value> = g.value and ... and <its own conditions> offset greatest(g.net, 0))
  *
- * That looks for each value by itself, which only an index makes cheap. `counted` is the same question with the table read once, however many values there are:
+ * That looks for each value by itself, which only an index that goes to it makes cheap. `counted` is the same question with the table read once, however many values there are:
  *
  *	select g.value, ..., case when g.net > 0 then -1 else 1 end
  *	from (...) g left join <the table> on <value> = g.value and ... and <its own conditions>
@@ -6371,7 +6372,18 @@ null_marks_query(DeltaPlan *p, const DeltaSecondary *sec, int nparams, bool coun
 	return marks;
 }
 
-/* Whether an index's condition is by a value the plan is handed from outside it: one of these parameters. */
+/* How a scan finds the rows under a value the plan is handed: by reading the table, by walking an index that has the value in a column past its first, or by going to its place in one. */
+typedef enum ValueRead
+{
+	VALUE_SCANNED,
+	VALUE_WALKED,
+	VALUE_FOUND
+} ValueRead;
+
+/* The most changed rows whose values are looked for one at a time where an index is walked whole for each. Past them the table is read once for all: a walk of an index took an eighth of the time. */
+#define MARKS_WALKED_MAX 8
+
+/* Whether an expression reads a value the plan is handed from outside it: one of these parameters. */
 static bool
 given_walker(Node *node, void *context)
 {
@@ -6382,78 +6394,111 @@ given_walker(Node *node, void *context)
 	return expression_tree_walker(node, given_walker, context);
 }
 
-/* Whether every scan of a plan, or of the partitions it reads, finds its rows by an index under a value it is handed. */
-static bool
-reads_by_value(Plan *plan, Bitmapset *given)
+/* How an index scan does, by its conditions: it goes to a value's place where an equality holds every column before the value's. */
+static ValueRead
+index_reads(List *conditions, Bitmapset *given)
 {
+	Bitmapset  *held = NULL;
+	Bitmapset  *valued = NULL;
+	ListCell   *lc;
+	int			column;
+
+	if (!given_walker((Node *) conditions, given))
+		return VALUE_SCANNED;
+	foreach(lc, conditions)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Var		   *v = IsA(op, OpExpr) && list_length(op->args) == 2 ? linitial(op->args) : NULL;
+
+		if (v == NULL || !IsA(v, Var) || v->varno != INDEX_VAR || get_mergejoin_opfamilies(op->opno) == NIL)
+			continue;
+		held = bms_add_member(held, v->varattno);
+		if (given_walker(lsecond(op->args), given))
+			valued = bms_add_member(valued, v->varattno);
+	}
+	for (column = 1; bms_is_member(column, held); column++)
+		if (bms_is_member(column, valued))
+			return VALUE_FOUND;
+	return VALUE_WALKED;
+}
+
+/* How a plan does, by the scan of it, or of a partition it reads, that does worst. */
+static ValueRead
+plan_reads(Plan *plan, Bitmapset *given)
+{
+	ValueRead	worst = VALUE_FOUND;
 	List	   *parts = NIL;
 	ListCell   *lc;
 
 	if (IsA(plan, IndexScan))
-		return given_walker((Node *) ((IndexScan *) plan)->indexqual, given);
+		return index_reads(((IndexScan *) plan)->indexqual, given);
 	if (IsA(plan, IndexOnlyScan))
-		return given_walker((Node *) ((IndexOnlyScan *) plan)->indexqual, given);
+		return index_reads(((IndexOnlyScan *) plan)->indexqual, given);
 	if (IsA(plan, Append))
 		parts = ((Append *) plan)->appendplans;
 	else if (IsA(plan, MergeAppend))
 		parts = ((MergeAppend *) plan)->mergeplans;
 	else if (outerPlan(plan) != NULL && innerPlan(plan) == NULL)
 		parts = list_make1(outerPlan(plan));
-	foreach(lc, parts)
-		if (!reads_by_value(lfirst(lc), given))
-			return false;
 	/* With no partition to read, or a condition that is never true, there is nothing to find. */
-	return parts != NIL || IsA(plan, Append) || IsA(plan, MergeAppend) || IsA(plan, Result);
+	else if (!IsA(plan, Result))
+		return VALUE_SCANNED;
+	foreach(lc, parts)
+		worst = Min(worst, plan_reads(lfirst(lc), given));
+	return worst;
 }
 
-/* That query planned: a value at a time where an index finds each, and otherwise with the table read once for all of them. */
+/* That query planned, for a turn that changed `nrows` rows of the table: a value at a time where an index finds each, and otherwise, past a few of them, with the table read once for all. */
 PlannedStmt *
-kyber_null_marks_stmt(DeltaPlan *p, int table, SPIPlanPtr plan, int nparams)
+kyber_null_marks_stmt(DeltaPlan *p, int table, SPIPlanPtr plan, int nparams, int nrows)
 {
 	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
 	DeltaSecondary *sec = &p->sec[table];
-	MemoryContext scratch;
-	MemoryContext old;
-	PlannedStmt *stmt;
-	ListCell   *lc;
-	bool		found = true;
-	int			level;
 
 	if (ps->gplan == NULL)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
-	if (sec->marks_stmt && sec->marks_generation == ps->gplan->generation && sec->marks_params == nparams)
-		return sec->marks_stmt;
-	if (sec->marks_cxt)
-		MemoryContextDelete(sec->marks_cxt);
-	sec->marks_cxt = NULL;
-	sec->marks_stmt = NULL;
-	(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
-	scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber null rows plan", ALLOCSET_DEFAULT_SIZES);
-	old = MemoryContextSwitchTo(scratch);
-	/* The planner takes a value for one the table has rows of, found soon by reading it from its start. The ones that matter here have just had their first, or lost their last, and only an index says so without reading the table whole: it is taken wherever there is one, for the rows in its order, no more of which are read than are asked for. */
-	level = NewGUCNestLevel();
-	(void) set_config_option("enable_seqscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
-	(void) set_config_option("enable_bitmapscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
-	stmt = plan_probe(null_marks_query(p, sec, nparams, false), ps->query_string);
-	AtEOXact_GUC(true, level);
-	/* The table's own is the one that skips the turn's rows: a policy's sub-selects are plans beside it. With no value to find, there is one question, and it reads the table once as it is. */
-	foreach(lc, stmt->subplans)
+	if (sec->marks_cxt == NULL || sec->marks_generation != ps->gplan->generation || sec->marks_params != nparams)
 	{
-		Plan	   *sub = lfirst(lc);
+		ValueRead	reads = VALUE_FOUND;
+		PlannedStmt *each;
+		PlannedStmt *counted;
+		MemoryContext scratch;
+		MemoryContext old;
+		ListCell   *lc;
+		int			level;
 
-		if (sec->nvalues > 0 && sub != NULL && IsA(sub, Limit) && ((Limit *) sub)->limitOffset != NULL && !reads_by_value(sub, sub->extParam))
-			found = false;
+		if (sec->marks_cxt)
+			MemoryContextDelete(sec->marks_cxt);
+		sec->marks_cxt = NULL;
+		sec->marks_stmt = sec->marks_counted = NULL;
+		(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+		scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber null rows plan", ALLOCSET_DEFAULT_SIZES);
+		old = MemoryContextSwitchTo(scratch);
+		/* The planner takes a value for one the table has rows of, found soon by reading it from its start. The ones that matter here have just had their first, or lost their last, and only an index says so without reading the table whole: it is taken wherever there is one, for the rows in its order, no more of which are read than are asked for. */
+		level = NewGUCNestLevel();
+		(void) set_config_option("enable_seqscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		(void) set_config_option("enable_bitmapscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		each = plan_probe(null_marks_query(p, sec, nparams, false), ps->query_string);
+		AtEOXact_GUC(true, level);
+		/* The table's own is the one that skips the turn's rows: a policy's sub-selects are plans beside it. With no value to find, there is one question, and it reads the table once as it is. */
+		foreach(lc, each->subplans)
+		{
+			Plan	   *sub = lfirst(lc);
+
+			if (sec->nvalues > 0 && sub != NULL && IsA(sub, Limit) && ((Limit *) sub)->limitOffset != NULL)
+				reads = Min(reads, plan_reads(sub, sub->extParam));
+		}
+		counted = reads == VALUE_FOUND ? NULL : plan_probe(null_marks_query(p, sec, nparams, true), ps->query_string);
+		sec->marks_cxt = AllocSetContextCreate(p->cxt, "kyber null rows", ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(sec->marks_cxt);
+		sec->marks_stmt = reads == VALUE_SCANNED ? NULL : copyObject(each);
+		sec->marks_counted = copyObject(counted);
+		sec->marks_generation = ps->gplan->generation;
+		sec->marks_params = nparams;
+		MemoryContextSwitchTo(old);
+		MemoryContextDelete(scratch);
 	}
-	if (!found)
-		stmt = plan_probe(null_marks_query(p, sec, nparams, true), ps->query_string);
-	sec->marks_cxt = AllocSetContextCreate(p->cxt, "kyber null rows", ALLOCSET_SMALL_SIZES);
-	MemoryContextSwitchTo(sec->marks_cxt);
-	sec->marks_stmt = copyObject(stmt);
-	sec->marks_generation = ps->gplan->generation;
-	sec->marks_params = nparams;
-	MemoryContextSwitchTo(old);
-	MemoryContextDelete(scratch);
-	return sec->marks_stmt;
+	return sec->marks_counted == NULL || (sec->marks_stmt != NULL && nrows <= MARKS_WALKED_MAX) ? sec->marks_stmt : sec->marks_counted;
 }
 
 /* Whether the statement's groups are kept by what the executor works out of its rows (maintain.c): every table of its FROM is followed, and a change that says its row whole moves the groups by the join rows that row is in. */
