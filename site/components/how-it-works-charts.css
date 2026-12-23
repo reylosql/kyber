@@ -598,7 +598,7 @@ button.kh-rw-mark[data-open] {
 }
 
 .kh-rw-mark.is-partial {
-  color: color-mix(in oklab, #b45309 80%, var(--color-fd-muted-foreground));
+  color: #b28400;
 }
 
 .dark .kh-rw-mark.is-partial {
