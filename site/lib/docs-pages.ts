@@ -59,6 +59,7 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'compare-zero', href: '/docs/compare/zero', title: 'Zero', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-convex', href: '/docs/compare/convex', title: 'Convex', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-neon', href: '/docs/compare/neon', title: 'Neon Realtime', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
+  { slug: 'compare-sql-connect', href: '/docs/compare/sql-connect', title: 'Firebase SQL Connect', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-drizzle-pulse', href: '/docs/compare/drizzle-pulse', title: 'Drizzle Pulse', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-ivm', href: '/docs/compare/ivm', title: 'Materialize & Feldera', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-listen-notify', href: '/docs/compare/listen-notify', title: 'LISTEN/NOTIFY & Polling', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },

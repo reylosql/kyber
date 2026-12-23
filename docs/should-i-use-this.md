@@ -30,6 +30,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | `LISTEN`/`NOTIFY` | A signal; your app queries again | Any, rerun by your app | Any Postgres | Yours | Yours |
 | [Supabase Realtime](https://supabase.com/docs/guides/realtime/postgres-changes) | Row changes on one table | Column filters | Supabase | Yes | Row-level security, checked per subscriber per change |
 | [Neon Realtime](https://neon.com/docs/realtime/overview) | Query results | Read-only, deterministic SQL | Neon | Yes | Your backend seals each query |
+| [Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) | Query results, on a timer or a mutation you name | GraphQL, or native SQL | Firebase, over Cloud SQL | Yes | Auth directives on each operation |
 | [Electric](https://electric.ax/docs/guides/shapes) | Rows of a shape | One table with a `WHERE` clause | A service beside any Postgres with logical replication | Yes | [A proxy you run](https://electric.ax/docs/guides/auth) |
 | [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) | Rows of one table that match a filter | Column filters | A library in your Node server, on any Postgres with logical replication | Yours | Yours |
 | [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Query results, in a client-side store | ZQL | A service with a replica, beside Postgres | Yes | Your backend's query and mutation endpoints |
@@ -55,6 +56,10 @@ On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgr
 ### Neon Realtime
 
 [Neon Realtime](https://neon.com/docs/realtime/overview), in public beta since October 2026, makes read-only deterministic SQL live and ships a browser client. Your backend seals each parameterized query into a short-lived capability that browsers subscribe with. Row-level security is not yet supported, and it runs only on Neon.
+
+### Firebase SQL Connect
+
+[Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) keeps GraphQL queries live over Cloud SQL and ships web, Android, iOS, and Flutter SDKs. Primary-key lookups refresh by themselves. Lists, joins, and aggregates refresh on a timer or after the mutations you name. In [our benchmarks](../benchmarks/README.md#firebase-sql-connect), each subscription refreshed about once a second at most.
 
 ### Electric
 

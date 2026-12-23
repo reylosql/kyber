@@ -9,7 +9,7 @@
 // Usage:
 //   node benchmarks/verify.mjs
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
@@ -580,7 +580,194 @@ for (const [label, key] of rttRows) {
   eq(row["8-writer sweep median / p95 (ms)"], rmw ? `${fmt(rmw.p50Ms)} / ${fmt(rmw.p95Ms)}` : "—", `RTT 8w ${key}`);
 }
 
-// 10. Homepage benchmark cards (site/components/home-benchmarks.tsx)
+// 10. Firebase SQL Connect (hosted, against Kyber alone)
+const scSystems = ["kyber", "sqlconnect"];
+const scLabels = { kyber: "Kyber (cloud VM, TLS)", sqlconnect: "Firebase SQL Connect" };
+const envSc = readJson("env-sql-connect.json");
+for (const db of [
+  { fsync: envSc.kyber.fsync, synchronousCommit: envSc.kyber.synchronousCommit },
+  { fsync: envSc.sqlConnect.cloudSql.fsync, synchronousCommit: envSc.sqlConnect.cloudSql.synchronousCommit },
+]) {
+  assert.deepEqual(db, { fsync: "on", synchronousCommit: "on" }, "SQL Connect run: durability settings");
+}
+const scIntro = readFileSync(README_PATH, "utf8");
+eq(
+  /TCP RTT was ([\d.]+) ms to Kyber and ([\d.]+) ms to SQL Connect/.exec(scIntro)?.slice(1).join(" / "),
+  `${fmt(envSc.tcpRtt.kyberPostgres.p50Ms)} / ${fmt(envSc.tcpRtt.sqlConnect.p50Ms)}`,
+  "SC RTTs",
+);
+
+const scGroups = new Map();
+for (const [file, kinds] of [
+  ["leaderboard-sql-connect.jsonl.gz", { isolated: { kyber: 50, sqlconnect: 15 } }],
+  ["leaderboard-sql-connect-idle.jsonl.gz", { isolated_paused_1250ms: { kyber: 15, sqlconnect: 15 } }],
+  ["multiwriter-sql-connect.jsonl.gz", {}],
+]) {
+  const rows = readJsonlGz(file);
+  assert.equal(checkRotation(rows, scSystems, file), 3, `${file}: expected 3 rounds`);
+  for (const row of rows) {
+    for (const t of row.trials) {
+      const key = `${row.writers}:${t.kind}:${t.rate ?? "iso"}:${row.mode}`;
+      if (!scGroups.has(key)) {
+        scGroups.set(key, { offered: 0, writes: 0, elapsed: 0, send: [], write: [], reply: [], gaps: [] });
+      }
+      const g = scGroups.get(key);
+      const seen = t.samples.filter((s) => s.seen !== null);
+      assert.ok(t.samples.length > 0 && t.samples.length <= t.offered, `${key}: invalid sample count`);
+      assert.ok(t.samples.at(-1).seen !== null, `${key}: final write not delivered`);
+      for (const s of t.samples) assert.ok(s.ack >= s.sent, `${key}: unanswered write`);
+      for (const s of seen) assert.ok(s.seen >= s.sent, `${key}: non-monotonic timestamp`);
+      if (t.kind === "paced") {
+        assert.equal(t.writeErrors, 0, `${key}: expected 0 write errors`);
+        const floor = (1000 * t.offered) / t.rate;
+        // One maximum over thousands of samples: a spread would overflow the stack.
+        const last = t.samples.reduce((m, s) => Math.max(m, s.ack, s.seen ?? 0), 0);
+        g.elapsed += Math.max(floor, last - t.start);
+        const arrivals = seen.map((s) => s.seen).sort((a, b) => a - b);
+        for (let i = 1; i < arrivals.length; i++) g.gaps.push(arrivals[i] - arrivals[i - 1]);
+      } else {
+        assert.equal(seen.length, kinds[t.kind][row.mode], `${key}: isolated sample count`);
+      }
+      g.offered += t.offered;
+      g.writes += t.samples.length;
+      g.send.push(...seen.map((s) => s.seen - s.sent));
+      g.write.push(...t.samples.map((s) => s.ack - s.sent));
+      g.reply.push(...seen.map((s) => s.seen - s.ack));
+    }
+  }
+}
+
+const tScIso = tables.get("Firebase SQL Connect > One write at a time")[0].rows;
+assert.equal(tScIso.length, 4);
+for (const [pause, kind] of [["1,250 ms", "isolated_paused_1250ms"], ["None", "isolated"]]) {
+  for (const mode of scSystems) {
+    const g = scGroups.get(`1:${kind}:iso:${mode}`);
+    const row = tScIso.find((r) => r.Pause === pause && r.System === scLabels[mode]);
+    assert.ok(row, `Missing SQL Connect isolated row: ${pause} ${mode}`);
+    eq(row.Writes, String(g.send.length), `SC iso ${pause} ${mode} writes`);
+    eq(row["Median (ms)"], fmtNum(percentiles(g.send).p50, 2), `SC iso ${pause} ${mode} median`);
+    eq(row["p95 (ms)"], fmtNum(percentiles(g.send).p95, 2), `SC iso ${pause} ${mode} p95`);
+    eq(row["Write reply (ms)"], fmtNum(percentiles(g.write).p50, 2), `SC iso ${pause} ${mode} write`);
+    eq(row["Reply to board (ms)"], fmtNum(percentiles(g.reply).p50, 2), `SC iso ${pause} ${mode} reply`);
+  }
+}
+
+const [tScPct, tScDet] = tables.get("Firebase SQL Connect > Writes on a schedule");
+assert.equal(tScPct.rows.length, 4);
+assert.equal(tScDet.rows.length, 2 * (shRates.length + mwRates.length));
+let scTopRate = 0;
+for (const w of [1, 8]) {
+  for (const mode of scSystems) {
+    const rp = tScPct.rows.find((r) => r.Writers === String(w) && r.System === scLabels[mode]);
+    assert.ok(rp, `Missing SQL Connect scheduled row: ${w} ${mode}`);
+    for (const rate of shRates) {
+      const g = scGroups.get(`${w}:paced:${rate}:${mode}`);
+      const tag = `SC scheduled ${w}w ${rate} ${mode}`;
+      eq(rp[`${fmtInt(rate)}/s`], g ? `${fmtNum(100 * g.send.length / g.offered, 1)}%` : "—", `${tag} delivered%`);
+      if (!g) continue;
+      const rd = tScDet.rows.find((r) => r.Writers === String(w) && r["Scheduled/s"] === fmtInt(rate) && r.System === scLabels[mode]);
+      assert.ok(rd, `${tag}: missing details row`);
+      const updates = g.send.length * 1000 / g.elapsed;
+      eq(rd["Writes sent"], `${Math.round(100 * g.writes / g.offered)}%`, `${tag} sent%`);
+      eq(rd["Updates/s"], fmtNum(updates, 1), `${tag} rate`);
+      eq(rd["Median from send (ms)"], fmtNum(percentiles(g.send).p50, 2), `${tag} p50`);
+      eq(rd["Reply to result (ms)"], fmtNum(percentiles(g.reply).p50, 2), `${tag} reply`);
+      eq(rd["Median gap (ms)"], fmtNum(percentiles(g.gaps).p50, 2), `${tag} gap`);
+      if (mode === "sqlconnect") {
+        scTopRate = Math.max(scTopRate, updates);
+        assert.ok(Math.min(...g.gaps) > 990, `${tag}: two refreshes less than a second apart`);
+      }
+    }
+  }
+}
+eq(/SQL Connect delivered at most ([\d.]+) updates a second/.exec(scIntro)?.[1], fmtNum(scTopRate, 1), "SC top rate");
+
+const scRooms = new Map();
+for (const r of readJsonlGz("rooms-sql-connect.jsonl.gz")) {
+  if (r.error) {
+    assert.match(r.error, /got 991\/1000/, "SC rooms: unexpected failure");
+    assert.equal(`${r.mode} ${r.round}`, "sqlconnect-routed 1");
+    continue;
+  }
+  assert.equal(r.rooms, 1000);
+  assert.equal(r.samples.length, r.writes, "SC rooms: sample count mismatch");
+  if (!scRooms.has(r.mode)) scRooms.set(r.mode, { send: [], write: [], ack: [], lookup: [], extra: [] });
+  const g = scRooms.get(r.mode);
+  for (const s of r.samples) {
+    assert.ok(s.ack >= s.sent && s.fromAck >= 0, "SC rooms: non-monotonic timestamp");
+    g.send.push(s.fromSend);
+    g.lookup.push(s.lookupMs);
+    g.write.push(s.ack - s.sent - s.lookupMs);
+    g.ack.push(s.fromAck);
+    g.extra.push(s.extraDuringRename);
+  }
+}
+const tScRooms = tables.get("Firebase SQL Connect > 1,000-room join")[0].rows;
+assert.equal(tScRooms.length, 3);
+for (const [mode, label] of [
+  ["kyber", scLabels.kyber],
+  ["sqlconnect-routed", `${scLabels.sqlconnect} (rooms looked up first)`],
+  ["sqlconnect-unrouted", `${scLabels.sqlconnect} (every room refreshed)`],
+]) {
+  const g = scRooms.get(mode);
+  const row = tScRooms.find((r) => r.System === label);
+  assert.ok(row, `Missing SQL Connect rooms row: ${label}`);
+  eq(row.Renames, String(g.send.length), `SC rooms ${mode} renames`);
+  eq(row["Median (ms)"], fmtNum(percentiles(g.send).p50, 2), `SC rooms ${mode} p50`);
+  eq(row["p95 (ms)"], fmtNum(percentiles(g.send).p95, 2), `SC rooms ${mode} p95`);
+  eq(row["Room lookup (ms)"], mode === "sqlconnect-routed" ? fmtNum(percentiles(g.lookup).p50, 2) : "—", `SC rooms ${mode} lookup`);
+  eq(row["Write reply (ms)"], fmtNum(percentiles(g.write).p50, 2), `SC rooms ${mode} write`);
+  eq(row["Reply to last room (ms)"], fmtNum(percentiles(g.ack).p50, 2), `SC rooms ${mode} ack`);
+  assert.equal(new Set(g.extra).size, 1, `SC rooms ${mode}: refreshes differ between renames`);
+  eq(row["Rooms refreshed"], fmtInt(3 + g.extra[0]), `SC rooms ${mode} refreshed`);
+}
+
+// Kyber's bytes are in the second pass's archive, and SQL Connect's in the first's, which timed both.
+const scWire = new Map();
+for (const r of readJsonlGz("wire-sql-connect.jsonl.gz")) {
+  assert.equal(r.samples.length, r.writes, "SC wire: sample count mismatch");
+  const key = `${r.operation}:${r.size}:${r.mode}`;
+  if (!scWire.has(key)) scWire.set(key, { rounds: 0, writes: 0, received: 0, send: [] });
+  const g = scWire.get(key);
+  g.rounds++;
+  g.send.push(...r.samples.map((s) => s.fromSend));
+  if (r.mode === "sqlconnect") {
+    g.writes += r.writes;
+    g.received += r.received;
+  }
+}
+const scWireChecks = new Map();
+for (const r of readJsonlGz("wire-sql-connect-bytes.jsonl.gz")) {
+  const key = `${r.operation}:${r.size}:${r.mode}`;
+  assert.ok(r.received > 0 && scWire.has(key), `SC wire bytes: unexpected cell ${key}`);
+  const g = r.mode === "kyber" ? scWire.get(key) : scWireChecks.get(key) ?? { writes: 0, received: 0 };
+  g.writes += r.writes;
+  g.received += r.received;
+  if (r.mode !== "kyber") scWireChecks.set(key, g);
+}
+const perChange = (g) => g.received / g.writes;
+for (const [key, g] of scWireChecks) {
+  assert.ok(Math.abs(perChange(g) / perChange(scWire.get(key)) - 1) < 0.01, `SC wire ${key}: the two passes disagree`);
+}
+const tScWire = tables.get("Firebase SQL Connect > Bytes on the wire")[0].rows;
+assert.equal(tScWire.length, 2);
+for (const mode of scSystems) {
+  const row = tScWire.find((r) => r.System === scLabels[mode]);
+  assert.ok(row, `Missing SQL Connect wire row: ${mode}`);
+  for (const [col, cell] of [
+    ["20 rows (B/change)", "demote:20"],
+    ["100 rows (B/change)", "demote:100"],
+    ["1,000 rows demote (B/change)", "demote:1000"],
+    ["1,000 rows rename (B/change)", "rename:1000"],
+  ]) {
+    const g = scWire.get(`${cell}:${mode}`);
+    assert.equal(g.rounds, 3, `SC wire ${cell} ${mode}: expected 3 rounds`);
+    eq(row[col], fmtNum(perChange(g), 1), `SC wire ${cell} ${mode}`);
+  }
+  eq(row["1,000-row demote p50 (ms)"], fmtNum(percentiles(scWire.get(`demote:1000:${mode}`).send).p50, 2), `SC wire p50 ${mode}`);
+}
+
+// 11. Homepage benchmark cards (site/components/home-benchmarks.tsx)
 const HOME_BENCH_PATH = join(BENCH_DIR, "..", "site", "components", "home-benchmarks.tsx");
 if (existsSync(HOME_BENCH_PATH)) {
   const src = readFileSync(HOME_BENCH_PATH, "utf8");
@@ -661,6 +848,36 @@ if (existsSync(HOME_BENCH_PATH)) {
   }
 }
 
+// 12. Comparison pages (site/content/docs/compare*.mdx), whose tables are copied from this README
+const DOCS_DIR = join(BENCH_DIR, "..", "site", "content", "docs");
+let pagesChecked = 0;
+if (existsSync(DOCS_DIR)) {
+  const isFigure = (cell) => /^[<>]?\s?[\d,]+(\.\d+)?(%|\/s)?$/.test(cell ?? "");
+  const systemOf = (row) => row[Object.keys(row).find((h) => h.startsWith("System"))];
+  const readmeRows = [...tables.values()].flat().flatMap((t) => t.rows);
+  for (const file of readdirSync(DOCS_DIR).filter((f) => /^compare.*\.mdx$/.test(f))) {
+    let figures = 0;
+    for (const { rows } of [...parseMarkdownTables(readFileSync(join(DOCS_DIR, file), "utf8")).values()].flat()) {
+      for (const row of rows) {
+        const system = systemOf(row);
+        if (!system) continue;
+        // A page may take some of a row's columns, so all its figures must come from one README row of that system.
+        const rtt = row["TCP RTT (ms)"];
+        const cells = Object.entries(row).filter(([h, cell]) => h !== "TCP RTT (ms)" && isFigure(cell)).map(([, cell]) => cell);
+        const same = readmeRows.filter((r) => systemOf(r) === system);
+        assert.ok(
+          same.some((r) => cells.every((cell) => Object.values(r).includes(cell))),
+          `${file}: no README row for ${system} holds ${cells.join(", ")}`,
+        );
+        if (rtt) assert.ok(same.some((r) => r["TCP RTT (ms)"] === rtt), `${file}: TCP RTT ${rtt} for ${system} is not in the README`);
+        figures += cells.length + (rtt ? 1 : 0);
+      }
+    }
+    if (figures) pagesChecked++;
+    cellsChecked += figures;
+  }
+}
+
 const totalTables = [...tables.values()].reduce((sum, list) => sum + list.length, 0);
-const homeSuffix = existsSync(HOME_BENCH_PATH) ? " and 3 homepage cards" : "";
-console.log(`PASS: verified ${cellsChecked} values across ${totalTables} tables${homeSuffix} and all raw archive invariants.`);
+const homeSuffix = existsSync(HOME_BENCH_PATH) ? `, 3 homepage cards, and ${pagesChecked} comparison pages` : "";
+console.log(`PASS: verified ${cellsChecked} values across ${totalTables} tables${homeSuffix}, and all raw archive invariants.`);

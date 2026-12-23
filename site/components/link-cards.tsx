@@ -13,6 +13,7 @@ export type CardIconName =
   | 'zero'
   | 'convex'
   | 'neon'
+  | 'firebase'
   | 'drizzle'
   | 'ivm'
   | 'postgres'
@@ -77,6 +78,10 @@ function CardIcon({ name }: { name: CardIconName }) {
         <svg viewBox="0 0 24 24" className="is-stroke">
           <rect x="4" y="4" width="16" height="16" rx="3" />
           <path d="M9 16V8l6 8V8" />
+        </svg>
+      ) : name === 'firebase' ? (
+        <svg viewBox="0 0 24 24" className="is-stroke">
+          <path d="M12 3.5c.6 3.4 6 5.7 6 11a6 6 0 0 1-12 0c0-2.4 1.2-4.1 2.6-5.5.3 1.6 1 2.5 1.9 2.9C10.2 8.9 10.7 5.9 12 3.5Z" />
         </svg>
       ) : name === 'drizzle' ? (
         <svg viewBox="0 0 24 24" className="is-stroke">

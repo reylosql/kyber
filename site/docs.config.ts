@@ -47,6 +47,7 @@ export default defineSite({
     'compare-zero',
     'compare-convex',
     'compare-neon',
+    'compare-sql-connect',
     'compare-drizzle-pulse',
     'compare-ivm',
     'compare-listen-notify',
