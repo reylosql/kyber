@@ -15,19 +15,25 @@ typedef enum TurnKind
 } TurnKind;
 
 /*
- * The kind that leads a batch: of those with a query that has waited long enough to, the one that has gone longest without a turn, the first of them where two have gone as long; TURN_KINDS where none has one. `came_up` is the last batch each kind led, or had a query run in.
+ * The kind that leads a batch: of those with a query that has waited long enough to (`waited`), the one that has gone longest without a turn, the first of them where two have gone as long; TURN_KINDS where none has one. `there` says which kinds have a query at all, and `came_up` is the last batch each kind led, or had a query run in.
  *
  * A batch can end after any of its runs, so only what it begins with is sure of a turn. This gives each kind that waits a batch in as many as there are kinds, whatever the others do. Within a kind the query that has waited longest is first, and one that has had its turn goes behind the others (go_behind), so every query that waits comes to the front of its kind.
+ *
+ * What a first run waits for is the queries known to be quick. With none there it leads as soon as its kind's turn comes: held to its wait then too, it waited while an expensive query that had just run had the next turn as well.
  */
 static inline TurnKind
-turn_leads(const bool *waiting, const uint64 *came_up)
+turn_leads(const bool *there, const bool *waited, const uint64 *came_up)
 {
 	TurnKind	leads = TURN_KINDS;
 	int			kind;
 
 	for (kind = 0; kind < TURN_KINDS; kind++)
-		if (waiting[kind] && (leads == TURN_KINDS || came_up[kind] < came_up[leads]))
+	{
+		bool		may = waited[kind] || (kind == TURN_FIRST && there[TURN_FIRST] && !there[TURN_CHEAP]);
+
+		if (may && (leads == TURN_KINDS || came_up[kind] < came_up[leads]))
 			leads = (TurnKind) kind;
+	}
 	return leads;
 }
 

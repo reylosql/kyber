@@ -20377,7 +20377,7 @@ turn_kind(LiveQuery *q)
 	return q->last_ms == 0 ? TURN_FIRST : TURN_CHEAP;
 }
 
-/* Whether a query has waited long enough for its kind to lead a batch. A first run of no known cost waits as long as a batch may take, and an expensive query a second past its time: until then each goes behind what is known to be quick. */
+/* Whether a query has waited long enough for its kind to lead a batch. A first run of no known cost waits as long as a batch may take, where a query known to be quick is there to go ahead of it (turn_leads), and an expensive query a second past its time. */
 static bool
 turn_waited(LiveQuery *q, TimestampTz now)
 {
@@ -20442,7 +20442,8 @@ run_batch(void)
 	List	   *dirty = NIL;
 	List	   *checks = NIL;
 	List	   *kinds[TURN_KINDS] = {NIL};
-	bool		waiting[TURN_KINDS] = {false};
+	bool		there[TURN_KINDS] = {false};
+	bool		waited[TURN_KINDS] = {false};
 	TurnKind	leads;
 	int			kind;
 	LiveQuery  *lead = NULL;
@@ -20502,14 +20503,15 @@ run_batch(void)
 			continue;
 		}
 		kinds[q->turn] = lappend(kinds[q->turn], q);
-		waiting[q->turn] |= turn_waited(q, now);
+		there[q->turn] = true;
+		waited[q->turn] |= turn_waited(q, now);
 	}
 	/*
 	 * The queries put back first, then the cheap, those that have not run yet, of no known cost, and the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. A batch ends before a query of no known cost once a cheap one has run, before an expensive one once any has, and at its 50 ms, so what comes last may not run in it at all: the kind that waited longest for a batch leads (turn_leads), the first of the expensive that has waited alone. Checks come last, and lead nothing.
 	 */
 	for (kind = 0; kind < TURN_KINDS; kind++)
 		order_by_place(kinds[kind]);
-	leads = turn_leads(waiting, came_up_in);
+	leads = turn_leads(there, waited, came_up_in);
 	if (leads == TURN_EXPENSIVE)
 	{
 		foreach(lc, kinds[leads])

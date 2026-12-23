@@ -715,7 +715,7 @@ Limit a role's work by whose it is, the owner of the table it is for, and not by
 
 ### Every kind of waiting query leads a batch in its turn
 
-A batch ends at its time, so only what it begins with is sure to run in it. So the kinds of waiting query take turns to begin one, and within a kind a query that has had its turn goes behind the others. An exception for one kind over another starves a third: the rule is one function (`turn_leads`), with no flag for a pair of them.
+A batch ends at its time, so only what it begins with is sure to run in it. So the kinds of waiting query take turns to begin one, and within a kind a query that has had its turn goes behind the others. An exception for one kind over another starves a third: the rule is one function (`turn_leads`), with no flag for a pair of them. A wait that lets one kind go ahead ends where that kind has no query: a new query once waited out its 50 ms behind an expensive one that had just run, and so waited for its next run too.
 
 - **Taught by:** four rules that each said which of two kinds goes first. Together they left three ways to wait for good, all in 0.3.0:
   - A query whose run came to nothing, the catalog having changed under it, led the next batch ahead of every other. While `ALTER TABLE` came every 20 ms, a slow server put some query back in every batch, so a new live query never had its first run. The database's position waits for a first run, so no `sync` or `awaitTxId` there ended either. The crash hunt's slowest runners found it, as a wait of 30 s.

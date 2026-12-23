@@ -20,7 +20,7 @@
 typedef struct Rule
 {
 	const char *what;
-	TurnKind	(*leads) (const bool *waiting, const uint64 *came_up);
+	TurnKind	(*leads) (const bool *there, const bool *waited, const uint64 *came_up);
 	bool		keeps_place;	/* a query put back keeps the place it had */
 	bool		counts_runs;	/* a kind's turn is counted only where one of it runs, not where it leads and none does */
 	bool		counts_passed;	/* it is counted where one is passed over too, though the kind does not lead */
@@ -46,6 +46,7 @@ typedef struct Ends
 typedef struct Batch
 {
 	const Rule *rule;
+	bool		is_new;			/* the one that waits is a first run that has not waited, and none of the others is known to be quick */
 	int			ahead;
 	int			nothers;
 	int			kinds[OTHERS + 1];
@@ -72,15 +73,19 @@ list_kind(Batch *b, int kind, int but)
 static void
 list_batch(Batch *b, const uint64 *came_up)
 {
-	bool		waiting[TURN_KINDS] = {false};
+	bool		there[TURN_KINDS] = {false};
+	bool		waited[TURN_KINDS] = {false};
 	int			lead = -1;
 	int			kind,
 				i;
 
 	for (i = 0; i <= OTHERS; i++)
-		if ((i < b->nothers || i == OTHERS) && b->waited[i])
-			waiting[b->kinds[i]] = true;
-	b->leads = b->rule->leads(waiting, came_up);
+		if (i < b->nothers || i == OTHERS)
+		{
+			there[b->kinds[i]] = true;
+			waited[b->kinds[i]] |= b->waited[i];
+		}
+	b->leads = b->rule->leads(there, waited, came_up);
 	b->nlisted = 0;
 	list_kind(b, b->leads, -1);
 	if (b->leads == TURN_EXPENSIVE)
@@ -132,6 +137,8 @@ every_batch(Batch *b, int from, const uint64 *came_up, Ends *ends)
 	}
 	for (kind = 0; kind < TURN_KINDS; kind++)
 	{
+		if (b->is_new && kind == TURN_CHEAP)
+			continue;
 		b->kinds[from] = kind;
 		b->waited[from] = true;
 		every_batch(b, from + 1, came_up, ends);
@@ -175,9 +182,9 @@ order_after(const uint64 *came_up, int had)
 	return order;
 }
 
-/* The most batches a query waits for its turn under a rule; 0 where it can wait for good, as `starved` does. */
+/* The most batches a query waits for its turn under a rule once it has waited long enough to lead, or, where it `is_new`, a first run from when it comes; 0 where it can wait for good, as `starved` does. */
 static int
-longest_wait(const Rule *rule, Wait *starved)
+longest_wait(const Rule *rule, bool is_new, Wait *starved)
 {
 	static Ends ends[TURN_KINDS][OTHERS + 1][ORDERS];
 	static int	within[TURN_KINDS][OTHERS + 1][ORDERS]; /* the batches it can take from each; 0 while that is not known */
@@ -185,7 +192,7 @@ longest_wait(const Rule *rule, Wait *starved)
 	Wait		w;
 
 #define EACH_WAIT(w) \
-	for ((w).mine = 0; (w).mine < TURN_KINDS; (w).mine++) \
+	for ((w).mine = is_new ? TURN_FIRST : 0; (w).mine < (is_new ? TURN_FIRST + 1 : TURN_KINDS); (w).mine++) \
 		for ((w).ahead = 0; (w).ahead <= OTHERS; (w).ahead++) \
 			for ((w).order = 0; (w).order < ORDERS; (w).order++)
 
@@ -193,11 +200,11 @@ longest_wait(const Rule *rule, Wait *starved)
 	memset(within, 0, sizeof(within));
 	EACH_WAIT(w)
 	{
-		Batch		b = {rule, w.ahead};
+		Batch		b = {rule, is_new, w.ahead};
 		uint64		came_up[TURN_KINDS];
 
 		b.kinds[OTHERS] = w.mine;
-		b.waited[OTHERS] = true;
+		b.waited[OTHERS] = !is_new;
 		came_up_of(w.order, came_up);
 		for (b.nothers = w.ahead; b.nothers <= OTHERS; b.nothers++)
 			every_batch(&b, 0, came_up, &ends[w.mine][w.ahead][w.order]);
@@ -245,13 +252,20 @@ longest_wait(const Rule *rule, Wait *starved)
 
 /* The first kind that waits, whichever led before. */
 static TurnKind
-first_that_waits(const bool *waiting, const uint64 *came_up)
+first_that_waits(const bool *there, const bool *waited, const uint64 *came_up)
 {
 	int			kind;
 
-	for (kind = 0; kind < TURN_KINDS && !waiting[kind]; kind++)
+	for (kind = 0; kind < TURN_KINDS && !waited[kind]; kind++)
 		;
 	return (TurnKind) kind;
+}
+
+/* The worker's, but a first run waits as long with no quick query there. */
+static TurnKind
+waits_for_none(const bool *there, const bool *waited, const uint64 *came_up)
+{
+	return turn_leads(waited, waited, came_up);
 }
 
 int
@@ -266,26 +280,38 @@ main(void)
 		{"a query passed over counts as its kind's turn", turn_leads, .counts_passed = true},
 	};
 	Wait		starved;
-	int			batches = longest_wait(&the_workers, &starved);
+	int			batches = longest_wait(&the_workers, false, &starved);
+	static const Rule waits = {"a first run waits out its time though no quick query is there", waits_for_none};
+	int			new_batches = longest_wait(&the_workers, true, &starved);
 	int			failures = 0;
 	int			i;
 
 	StaticAssertStmt(lengthof(kinds) == TURN_KINDS && ORDERS == TURN_KINDS * TURN_KINDS * TURN_KINDS * TURN_KINDS && TURN_KINDS == 4, "every kind is counted");
 	/* The check itself is checked: one that finds nobody waiting under these would find nobody under the worker's. */
-	for (i = 0; i < lengthof(broken); i++)
+	for (i = 0; i <= lengthof(broken); i++)
 	{
-		bool		caught = longest_wait(&broken[i], &starved) == 0;
+		bool		is_new = i == lengthof(broken);
+		const Rule *rule = is_new ? &waits : &broken[i];
+		bool		caught = longest_wait(rule, is_new, &starved) == 0;
 
-		printf("where %s, %s\n", broken[i].what, caught ? "a query waits for good" : "no query is found to wait for good");
+		printf("where %s, %s\n", rule->what, caught ? "a query waits for good" : "no query is found to wait for good");
 		failures += !caught;
 	}
 	if (batches > 0)
-		printf("the worker's rule: a query with %d others has its turn within %d batches, whatever they do; %d failures\n", OTHERS, batches, failures);
+		printf("the worker's rule: a query with %d others has its turn within %d batches, whatever they do\n", OTHERS, batches);
 	else
 	{
-		longest_wait(&the_workers, &starved);
+		longest_wait(&the_workers, false, &starved);
 		printf("the worker's rule: a query %s can wait for good behind %d others\n", kinds[starved.mine], starved.ahead);
 		failures++;
 	}
+	if (new_batches > 0)
+		printf("a new query with no quick one there has its turn within %d batches, however short its wait so far\n", new_batches);
+	else
+	{
+		printf("a new query with no quick one there can wait for good\n");
+		failures++;
+	}
+	printf("%d failures\n", failures);
 	return failures > 0 ? 1 : 0;
 }
