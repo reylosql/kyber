@@ -2927,7 +2927,7 @@ typedef struct DeltaQuery
 	bool		owed;			/* on the list of checks owed (owed_checks): due, waiting for a pass with nothing else to do */
 	dlist_node	owed_node;
 	TimestampTz check_since;	/* when the check owed, or under way, came due: what it may still give way to commits for is measured from here */
-	uint64		check_from;		/* a check stopped before its run could say what met it: the invalidations counted as it began, which its next check judges from; 0 for none */
+	uint64		check_from;		/* a check stopped before its run could say what met it: the invalidations counted as it began, those its next check's run answers for (check_stopped_before); 0 for none */
 	bool		scrub_had_check;	/* the scrub took it off the queue of checks to come, to which a scrub that gives way returns it */
 	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
@@ -15814,6 +15814,20 @@ same_rows(bool bag, int n, const RowHash *a, const RowHash *b, const uint64 *ad,
 }
 
 /*
+ * What a check stopped before this one left for this one's run to say (check_from): whether an invalidation of what the query reads came since that one began. It is counted, and changes nothing else, as one that a check's run meets after its last row is (run_outrun): this run's batch began after it, so its result is of the catalog as it left it, and is judged as any check's. A check costs its query no run for an invalidation that way either, whether it was stopped by a commit's coming or ended first, which a millisecond decides (CHECK_LOOK_MS).
+ */
+static void
+check_stopped_before(LiveQuery *q, LiveResult *result, uint64 before)
+{
+	uint64		from = q->delta->check_from;
+	Calls		calls = calls_of_kept(q->kept);
+
+	q->delta->check_from = 0;
+	if (from != 0 && result != NULL && run_invalidated(from, before, result->depends, result->depends_complete, &calls))
+		delta_revalidations++;
+}
+
+/*
  * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
  * so often a run says whether they agree. It is a run like any other and changes nothing: the read
  * set and the result stay as they are, and no client hears of it. Its snapshot can show a commit not
@@ -15828,11 +15842,10 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	StringInfoData readset;
 	ErrorData  *error = NULL;
 	LiveResult *result;
-	uint64		before;
+	uint64		before = batch_invalidations;
 	bool		may_yield = check_can_yield(q);	/* as it starts: the pause below stands for the time it reads */
 	Calls		calls = calls_of_kept(q->kept);
 
-	before = q->delta->check_from != 0 ? q->delta->check_from : batch_invalidations;
 #ifdef KYBER_FAULTS
 	fault_pause(kyber_check_pause, "kyber.check_pause");
 #endif
@@ -15851,7 +15864,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	in_delta_check = false;
 	/* A run the timeout cancelled after it ended is a check like any other. */
 	/*
-	 * A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). A run stopped can have stopped before its locks took in what came while it began, and has no result to say what it read: its next check judges from the count this one began with.
+	 * A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). A run stopped can have stopped before its locks took in what came while it began, and has no result to say what it read: its next check answers for what came since this one began (check_stopped_before).
 	 */
 	if (check_stopped || (result == NULL && check_cancelled))
 	{
@@ -15860,6 +15873,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 		check_gave_way(q);
 		return;
 	}
+	check_stopped_before(q, result, before);
 	if (may_yield && result != NULL && check_should_yield() && !run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete, &calls))
 	{
 		check_gave_way(q);
@@ -16024,7 +16038,6 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	Calls		calls = calls_of_kept(q->kept);
 
 	d->check = false;
-	d->check_from = 0;
 	d->scrub_turn = false;
 	d->scrub_had_check = false;
 	/* A check that ran whole answers one owed: what it read is the state now. */
@@ -20886,7 +20899,8 @@ again:
 					m->last_batch = batch_number;
 					clear_dirty(m);
 					m->pending = InvalidXLogRecPtr;
-					delta_check_judge(m, members[i].result, m->delta->check_from != 0 ? m->delta->check_from : before);
+					check_stopped_before(m, members[i].result, before);
+					delta_check_judge(m, members[i].result, before);
 				}
 				if (done > 0)
 				{
