@@ -269,7 +269,7 @@ async function joined(db: ReturnType<typeof database>, identity: "full" | "defau
     [`select distinct u.team from ${u} u join ${m} m on m.user_id = u.id where m.n is null order by u.team`, []], // DISTINCT, and a null the WHERE reads
     [`select r.id, count(*) filter (where u.active) as c, min(m.n) as lo from ${r} r join ${m} m on m.room = r.id left join ${u} u on u.id = m.user_id group by r.id having count(*) > 2 order by r.id`, []],
     [`select r.title, count(*) as c from ${r} r join ${m} m on m.room = r.id and m.n between $1 and $2 group by r.title order by c desc, r.title limit 5`, [2, 9]],
-    [`select u.team, count(*) as c from ${u} u left join ${m} m on m.user_id = u.id where m.id is null group by u.team order by u.team`, []], // an anti-join: the joined table's changes run
+    [`select u.team, count(*) as c from ${u} u left join ${m} m on m.user_id = u.id where m.id is null group by u.team order by u.team`, []], // an anti-join
     [`select m.room, r.title, count(*) as c from ${m} m join ${r} r on r.id = m.room group by m.room, r.title order by m.room`, []], // a key of two tables
     [`select team, count(*) as c, sum(n) as s from ${j}_v group by team order by team`, []], // a view that joins
     [`select title, team, count(*) as c, min(n) as lo from ${j}_vv group by title, team order by title, team`, []], // and one over it
@@ -281,21 +281,41 @@ async function joined(db: ReturnType<typeof database>, identity: "full" | "defau
     [`select distinct u.team * 10 + coalesce(m.n, 0) as mark, r.open from ${m} m join ${u} u on u.id = m.user_id join ${r} r on r.id = m.room where u.active order by 1, 2`, []],
     [`select (select r.title from ${r} r where r.id = m.room) as t, count(*) as c from ${m} m group by 1 order by 1`, []], // a key another table's row says
   ];
-  return { u, r, m, statements };
+  /** Over left joins: the rows a join keeps with no match count too, and a change to the side it fills with nulls takes that row away or brings it back. */
+  const outer: [string, unknown[]][] = [
+    [`select u.team, count(*) as c, count(m.id) as n, sum(m.n) as s, min(m.n) as lo, max(u.name) as hi from ${u} u left join ${m} m on m.user_id = u.id group by u.team order by u.team`, []],
+    [`select u.team, count(*) as c, max(u.name) as hi from ${u} u left join ${m} m on m.user_id = u.id where m.id is null group by u.team order by u.team`, []], // the rows with no match alone
+    [`select count(*) as c, count(m.id) as n, sum(m.n) as s from ${u} u left join ${m} m on m.user_id = u.id and m.n > $1 where u.active`, [6]], // one group, and a condition of the null side's own
+    [`select r.title, count(*) as c, count(m.id) as n, count(u.id) as known, max(u.name) as hi from ${r} r left join ${m} m on m.room = r.id left join ${u} u on u.id = m.user_id group by r.title order by r.title`, []], // one through the other
+    [`select u.team, count(*) as c, count(r.id) as rooms, count(m.id) as n, sum(m.n) as s from ${u} u left join ${r} r on r.owner = u.id left join ${m} m on m.user_id = u.id group by u.team order by u.team`, []], // one beside the other
+    [`select u.team, r.open, count(*) as c, sum(m.n) as s from ${m} m join ${u} u on u.id = m.user_id left join ${r} r on r.id = m.room and r.open group by u.team, r.open order by u.team, r.open nulls first`, []], // a key of the null side's
+    [`select u.active, count(*) as c, count(m.id) as n, min(m.n) as lo from ${m} m right join ${u} u on u.id = m.user_id and m.n between 2 and 9 and u.active group by u.active order by u.active`, []], // written the other way round, with a condition of each side's
+    [`select u.team, count(*) as c, sum(m.id) as s from ${u} u left join ${m} m on (m.n + 1)::bigint = u.id - 1 group by u.team order by u.team`, []], // an equality of two expressions, of two types
+    [`select u.team, count(*) as c, count(r.id) as n from ${u} u left join ${r} r on r.open and r.title = 'lobby' group by u.team order by u.team`, []], // no equality: every user matches, or none
+    [`select r.title, count(*) as c, count(u.id) as n from ${r} r left join ${u} u on r.title = replace(u.name, 'user', 'room') and u.active group by r.title order by r.title`, []],
+    [`select u.team, count(*) as c, max(m.n) as hi from ${u} u left join ${m} m on m.user_id = u.id where m.n is null or m.n > 3 group by u.team having count(m.id) < 200 order by u.team`, []],
+    [`select u.team, count(*) as c, count(m.id) as n from ${u} u left join ${m} m on m.user_id = u.id and m.id > u.id * 20 group by u.team order by u.team`, []], // a condition of the pair's: its groups are read again
+    [`select distinct u.team from ${u} u left join ${m} m on m.user_id = u.id where m.id is null order by u.team`, []],
+    [`select count(*) as c from ${r} r left join ${m} m on m.room = r.id and m.n = 5 left join ${u} u on u.id = r.owner and u.active where m.id is null and u.id is null`, []],
+    [`select u.id, u.name, u.active, count(m.id) as n, sum(m.n) as s from ${u} u left join ${m} m on m.user_id = u.id group by u.id order by u.id`, []],
+  ];
+  return { u, r, m, statements, outer };
 }
 
 /**
  * Writes to every table of a join, each reflected and compared with fresh runs before the next: a row of the many joining a group and leaving one, a parent renamed, moved, hidden by the WHERE and shown again, parents and children made and deleted, a delete that cascades from one joined table into another, nulls in the columns the joins read, and transactions that write several of the tables at once.
  */
-async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "default", rounds: number, seed: number) {
+async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "default", rounds: number, seed: number, over: "statements" | "outer" = "statements") {
   const { sql } = db;
-  const { u, r, m, statements } = await joined(db, identity);
+  const { u, r, m, [over]: statements } = await joined(db, identity);
   // Three that read the messages of a few users alone, by index once the messages fill more pages.
   await sql.query(`alter table ${m} set (fillfactor = 10)`);
   await sql.query(`vacuum (full, analyze) ${m}`);
   statements.push(
     [`select m.room, count(*) as c, sum(m.n) as s from ${m} m join ${u} u on u.id = m.user_id where u.name = $1 group by m.room order by m.room`, ["same"]],
-    [`select u.id, (select count(*) from ${m} m where m.user_id = u.id) as c from ${u} u where u.name = $1 order by u.id`, ["same"]],
+    over === "outer"
+      ? [`select u.team, count(*) as c, count(m.id) as n, sum(m.n) as s from ${u} u left join ${m} m on m.user_id = u.id where u.name = $1 group by u.team order by u.team`, ["same"]]
+      : [`select u.id, (select count(*) from ${m} m where m.user_id = u.id) as c from ${u} u where u.name = $1 order by u.id`, ["same"]],
     [`select u.id, m.id as message, m.n from ${u} u left join ${m} m on m.user_id = u.id where u.name = $1 order by u.id, m.id`, ["same"]],
   );
   const random = randomFrom(seed);
@@ -344,6 +364,8 @@ async function joinFuzz(db: ReturnType<typeof database>, identity: "full" | "def
     }
   };
   for (let round = 0; round < rounds; round++) {
+    // Halfway, no index finds a value's matches any more: what a left join's change asks of the table is asked of all of it at once.
+    if (over === "outer" && round === rounds >> 1) for (const index of [`${m}_user_id_idx`, `${m}_room_idx`, `${r}_owner_idx`]) await sql.query(`drop index ${index}`);
     // Every so often, what comes after every group was read at once: commits over every group, then every one of the many rows gone in commits the path takes, so that each group ends, and rows back for many groups in one commit.
     if (round % 50 === 49) {
       for (let k = 0; k < 6; k++) {
@@ -422,6 +444,9 @@ async function shared(db: ReturnType<typeof database>, identity: "full" | "defau
     [`select f.id, f.title, f.open, count(*) as c from ${f} f join ${d} d on d.folder = f.id group by f.id order by f.id`, []],
     [`select folder in (select folder from ${w} where usr = 1) as theirs, count(*) as c from ${d} group by 1 order by 1`, []], // a key a sub-select says
     [`select title, count(*) as c, max(n) as hi from ${s}_v group by title order by title`, []], // a view, its tables read as its owner reads them
+    [`select f.title, count(*) as c, count(d.id) as n, sum(d.n) as s from ${f} f left join ${d} d on d.folder = f.id group by f.title order by f.title`, []], // a folder whose every document is hidden is one with none
+    [`select count(*) as c from ${f} f left join ${d} d on d.folder = f.id and d.n > $1 where d.id is null`, [11]],
+    [`select d.owner, count(*) as c, count(f.id) as n from ${d} d left join ${f} f on f.id = d.folder left join ${g} g on g.doc = d.id and g.tag = 't2' group by d.owner order by d.owner`, []],
   ];
   return { f, d, g, w, me: `${s}_me`, statements };
 }
@@ -455,6 +480,8 @@ async function sharedFuzz(db: ReturnType<typeof database>, identity: "full" | "d
     return `update ${d} set owner = ${1 + random(3)}, folder = ${folder()}, n = ${random(14)} where id % 97 = ${random(97)}`;
   };
   for (let round = 0; round < rounds; round++) {
+    // Halfway, no index finds a folder's documents or a document's tags any more, as in joinFuzz.
+    if (round === rounds >> 1) for (const index of [`${d}_folder_idx`, `${g}_doc_idx`]) await sql.query(`drop index ${index}`);
     const writes = Array.from({ length: random(3) === 0 ? 2 + random(4) : 1 }, one);
     if (writes.length === 1) await sql.query(writes[0]!);
     else
@@ -1679,12 +1706,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         [`insert into ${m} select 9100 + g, 1, 9, g, 'x' from generate_series(1, 5) g`, { ...by, kept: 1 }], // five rows in one commit are five join rows of one group
         [`delete from ${m} where id > 9100`, { ...by, kept: 1 }],
       ]);
-      // On the side an outer join fills with nulls a group is not kept: it is read through the statement.
-      await each(statements[2]!, [
-        [`insert into ${m} values (9002, 1, 8, 5, 'x')`, { ...by, probes: 1 }],
-        [`update ${m} set user_id = 11 where id = 9002`, { ...by, probes: 2 }], // users 8 and 11 are of two teams
-        [`delete from ${m} where id = 9002`, { ...by, probes: 1 }],
-      ]);
       // Two joined tables, the groups a third's: user 8's messages are all in room 8, and room 9's are 125 users'.
       await each(statements[3]!, [
         [`update ${u} set active = false where id = 8`, { ...by, folds: 1 }],
@@ -1703,11 +1724,157 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         [`update ${u} set active = false where id = 9`, { ...by, kept: 1 }], // every join row of user 9 goes at once
         [`update ${u} set active = true where id = 9`, { ...by, kept: 1 }],
         [`update ${u} set name = 'aaa' where id = 9`, { ...by, kept: 1 }], // a lower minimum comes in
+        [`update ${m} set n = 5 where id = 9005`, { ...by, kept: 1 }], // one of its rows changes and keeps it: it is still there
         [`update ${u} set name = 'user 9' where id = 9`, { ...by, folds: 1 }], // and the minimum's own leaving is a read: nothing says what is next
         [`delete from ${m} where id = 9005`, { ...by, kept: 1 }],
       ]);
-      // An anti-join shows a row for the very insert that takes its join row away: the joined table's changes are a run's.
-      await each(statements[8]!, [[`insert into ${m} values (9004, 1, 9, 5, 'x')`, { ...by, reruns: 1, deltas: 0 }]]);
+    });
+  });
+
+  test("an aggregate over a left join: a first match takes away the row of nulls that stood for none, the last one gone brings it back, and neither reads a group that is held", (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
+    return steady(async () => {
+      const { u, r, m, outer } = await joined(db, "full");
+      const by = { reruns: 0, deltas: 1, probes: 0, kept: 0, folds: 0, seeds: 0 };
+      const each = async ([text, params]: [string, unknown[]], writes: [string | string[], object][]) => {
+        const live = (await sql.watch(text, params as never)) as Live;
+        for (const [write, costs] of writes) {
+          const commit = () => (typeof write === "string" ? sql.query(write) : sql.transaction(async (tx) => { for (const w of write) await tx.query(w); }));
+          assert.deepEqual(await cost(live, commit), costs, `${text}: ${write}`);
+          await sameAsRun(live.data, sql, text, params as never, `${text}, after ${write}`);
+        }
+        await closed(live);
+      };
+      await each(outer[0]!, [
+        [`insert into ${u} values (101, 'new', 9, true)`, { ...by, folds: 1 }], // a team of one user, who wrote nothing: one join row, of nulls
+        [`insert into ${m} values (9001, 1, 101, 5, 'x')`, { ...by, kept: 1 }], // the greatest name goes with the row of nulls, and comes with the message
+        [`insert into ${m} values (9002, 1, 101, 7, 'x')`, { ...by, kept: 1 }],
+        [`update ${m} set n = 6 where id = 9002`, { ...by, kept: 1 }],
+        [`delete from ${m} where id = 9002`, { ...by, folds: 1 }], // the greatest name leaves with it, and no state says that the other message has it too
+        [`delete from ${m} where id = 9001`, { ...by, kept: 1 }], // the last
+        [[`insert into ${m} values (9003, 1, 101, 5, 'x')`, `delete from ${m} where id = 9003`], by], // come and gone in one commit: there was no match, and there is none
+        [`insert into ${m} select 9010 + g, 1, 101, g, 'x' from generate_series(1, 3) g`, { ...by, kept: 1 }],
+        [[`delete from ${m} where user_id = 101`, `insert into ${m} values (9014, 1, 101, 1, 'x')`], { ...by, kept: 1 }], // every match gone, and another in their place
+        [`update ${m} set user_id = null where id = 9014`, { ...by, kept: 1 }],
+        [`update ${u} set team = 8 where id = 101`, { ...by, kept: 1, folds: 1 }], // the row of nulls moves with its user
+        [[`insert into ${u} values (102, 'newer', 8, true)`, `insert into ${m} values (9020, 1, 102, 5, 'x')`, `insert into ${m} values (9021, 1, 101, 5, 'x')`], { ...by, kept: 1 }],
+        [`delete from ${u} where id = 102`, { ...by, folds: 1 }], // the greatest name, and its message with it
+        [`delete from ${m} where id = 9021`, { ...by, kept: 1 }],
+      ]);
+      // The users with no message alone, counted by the null a WHERE asks for.
+      await each(outer[1]!, [
+        [`insert into ${u} values (103, 'other', 8, true)`, { ...by, folds: 1 }],
+        [`insert into ${m} values (9030, 1, 103, 5, 'x')`, { ...by, folds: 1 }], // the greatest name of the team leaves it
+        [`insert into ${m} values (9031, 1, 103, 5, 'x')`, by], // a second match takes nothing more away
+        [`delete from ${m} where id = 9030`, by],
+        [`delete from ${m} where id = 9031`, { ...by, kept: 1 }],
+        [`insert into ${m} values (9032, 1, 9, 5, 'x')`, by], // one more for a user with many
+      ]);
+      // One left join through another: a room's messages, and who wrote each.
+      await each(outer[3]!, [
+        [`insert into ${r} values (101, 'new', true, null)`, { ...by, folds: 1 }],
+        [`insert into ${m} values (9040, 101, 103, 4, 'x')`, { ...by, kept: 1 }],
+        [`insert into ${m} values (9041, 101, null, 4, 'x')`, { ...by, kept: 1 }], // a message with no writer
+        [`update ${m} set user_id = 103 where id = 9041`, { ...by, kept: 1 }],
+        [`update ${m} set user_id = null where id = 9040`, { ...by, folds: 1 }],
+        [`delete from ${u} where id = 103`, { ...by, kept: 1 }], // the writer goes, and the message with them
+        [`delete from ${m} where id = 9040`, { ...by, kept: 1 }],
+      ]);
+      // Two tables that fill with nulls beside each other: each of one's rows is beside each of the other's.
+      await each(outer[4]!, [
+        [`insert into ${u} values (104, 'last', 9, true)`, { ...by, folds: 1 }],
+        [[`insert into ${r} values (102, 'a', true, 104), (103, 'b', true, 104)`, `insert into ${m} values (9050, 1, 104, 1, 'x'), (9051, 1, 104, 2, 'x'), (9052, 1, 104, 3, 'x')`], { ...by, kept: 1 }],
+        [`delete from ${r} where id in (102, 103)`, { ...by, kept: 1 }],
+        [`delete from ${m} where user_id = 104`, { ...by, kept: 1 }],
+      ]);
+      // What a condition of the pair's own says of a user's matches only the user's row can: the group is read again.
+      await each(outer[11]!, [[`insert into ${m} values (9060, 1, 104, 5, 'x')`, { ...by, probes: 1 }]]);
+      assert.equal((await server()).delta_mismatches, 0);
+    });
+  });
+
+  test("a left join by values of any type finds a row's first match and its last by the join's own equality, in a partitioned table too", async () => {
+    await steady(async () => {
+      await sql.query("create type valued_mood as enum ('t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9')");
+      const word = (i: number) => `'t${i}'`;
+      // What each side holds, how each writes the value i, and the join: values that differ in their bytes and are equal, and types that differ.
+      const kinds: [string, string, (i: number) => string, (i: number) => string, string?][] = [
+        ["text", "varchar(9)", word, word],
+        ["char(4)", "char(9)", word, word],
+        ["valued_mood", "valued_mood", word, word],
+        ["numeric", "numeric", (i) => `${i}.0`, (i) => `${i}.00`],
+        ["int", "numeric", String, (i) => `${i}.0`],
+        ["date", "timestamp", (i) => `'2026-01-0${i}'`, (i) => `'2026-01-0${i}'`],
+        ["uuid", "uuid", (i) => `md5('${i}')::uuid`, (i) => `md5('${i}')::uuid`],
+        ["text", "text", (i) => `'T${i}'`, word, "lower(b.y) = lower(a.x) and a.x is not null"],
+      ];
+      for (const [i, [here, there, mine, its, on = "b.y = a.x"]] of kinds.entries()) {
+        const [a, b] = [`valued_a${i}`, `valued_b${i}`];
+        await sql.query(`create table ${a} (id int primary key, x ${here})`);
+        await sql.query(`create table ${b} (id int primary key, y ${there}) partition by range (id)`);
+        for (const [n, from, to] of [[0, 0, 100], [1, 100, 10_000]]) {
+          await sql.query(`create table ${b}_${n} partition of ${b} for values from (${from}) to (${to})`);
+          await sql.query(`alter table ${b}_${n} replica identity full`);
+        }
+        await sql.query(`alter table ${a} replica identity full`);
+        if (i % 2 === 0) await sql.query(`create index on ${b} (y)`);
+        await sql.query(`insert into ${a} values ${Array.from({ length: 27 }, (_, n) => `(${n}, ${mine(1 + (n % 9))})`).join()}`);
+        await sql.query(`insert into ${b} values ${Array.from({ length: 200 }, (_, n) => `(${n}, ${its(1 + (n % 4))})`).join()}`);
+        const text = `select a.id % 3 as g, count(*) as c, count(b.id) as n from ${a} a left join ${b} b on ${on} group by 1 order by 1`;
+        const live = (await sql.watch(text)) as Live;
+        const before = await server();
+        for (const write of [
+          `insert into ${b} values (1000, ${its(5)})`,
+          `insert into ${b} values (1001, ${its(5)}), (1002, ${its(6)}), (9000, ${its(6)})`,
+          `delete from ${b} where id = 1000`,
+          `update ${b} set y = ${its(7)} where id = 1002`,
+          `update ${b} set y = null where id = 1001`,
+          `insert into ${a} values (100, ${mine(8)}), (101, null)`,
+          `delete from ${b} where id > 1000`,
+        ]) {
+          await sql.query(write);
+          await live.sync();
+          await sameAsRun(live.data, sql, text, [], `${here} and ${there}, after ${write}`);
+        }
+        const after = await server();
+        // A patched Postgres runs a joined table's change.
+        if (!db.here.ring) assert.equal(after.reruns - before.reruns, 0, `${here} and ${there}: no run`);
+        if (!db.here.ring) assert.ok(after.maintained - before.maintained >= 5, `${here} and ${there}: its groups are moved`);
+        await closed(live);
+      }
+    });
+  });
+
+  test("the first matches of many rows are found by reading their table once where no index leads to them, and one by one where one does", (context) => {
+    if (db.here.ring) return context.skip("counted on logical decoding: a patched Postgres runs a joined table's change");
+    return steady(async () => {
+      const { u, m } = await joined(db, "full");
+      await sql.query(`insert into ${u} select 200 + g, 'user ' || g, 1, true from generate_series(1, 130) g`);
+      const text = `select u.team, count(*) as c, count(m.id) as n from ${u} u left join ${m} m on m.user_id = u.id group by u.team order by u.team`;
+      // The worker's own counts reach the server a second or so late, each batch's together.
+      const scans = async () => Number((await sql.query<{ n: string }>(`select seq_scan + (select sum(idx_scan) from pg_stat_all_indexes where relid = '${m}'::regclass) as n from pg_stat_all_tables where relid = '${m}'::regclass`))[0]!.n);
+      const reach = async (least: number) => {
+        for (const until = Date.now() + 30_000; (await scans()) < least && Date.now() < until; ) await new Promise((done) => setTimeout(done, 100));
+        await new Promise((done) => setTimeout(done, 2500));
+        return scans();
+      };
+      let user = 201;
+      // An index that begins with another column is walked whole for each user, which a few are worth.
+      for (const [i, [index, users, one]] of ([["user_id", 40, true], ["room, user_id", 40, false], ["room, user_id", 5, true], ["", 40, false]] as const).entries()) {
+        await sql.query(`drop index if exists ${m}_user_id_idx, ${m}_by_user`);
+        if (index) await sql.query(`create index ${m}_by_user on ${m} (${index})`);
+        const live = (await sql.watch(text)) as Live;
+        await sql.query(`insert into ${m} values (${9100 + i}, 1, 1, 1, 'x')`); // the group is read once, and held
+        await live.sync();
+        const before = await reach(0);
+        const costs = await cost(live, () => sql.query(`insert into ${m} select 9000 + u, 1, u, 1, 'x' from generate_series(${user}, ${user + users - 1}) u`));
+        user += users;
+        assert.deepEqual(costs, { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 });
+        await sameAsRun(live.data, sql, text, []);
+        const read = (await reach(before + (one ? users : 1))) - before;
+        assert.ok(one ? read >= users : read > 0 && read < 5, `${read} scans of the messages for ${users} users, with an index on (${index})`);
+        await closed(live);
+      }
     });
   });
 
@@ -1902,6 +2069,16 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       if (identity === "full" && !db.here.ring) assert.ok(b.whole_folds > a.whole_folds, "with every group read at once along the way");
       if (identity === "default" && !db.here.ring) assert.ok(b.member_seeds > a.member_seeds, "with the columns the joins read remembered for each row");
       if (identity === "full" || db.here.ring) assert.equal(b.member_seeds, a.member_seeds, "which a row logged whole has no need of");
+    });
+
+  for (const identity of ["full", "default"] as const)
+    test(`aggregates over left joins, write after write to every table, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
+      const a = await server();
+      await joinFuzz(db, identity, Number(process.env.KYBER_AGG_ROUNDS ?? 150), Number(process.env.KYBER_AGG_SEED ?? identity.length + 90), "outer");
+      const b = await server();
+      assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
+      assert.deepEqual(b.off_path_statements, [], "no statement left the path");
+      if (!db.here.ring) assert.ok(b.maintained > a.maintained && b.folds > a.folds, "by groups moved by join rows, null rows among them, and read where they were not held");
     });
 
   for (const identity of ["full", "default", "index"] as const)

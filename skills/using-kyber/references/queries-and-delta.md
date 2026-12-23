@@ -128,19 +128,19 @@ const board = await sql<Score[]>`
 `.watch({ key: (row) => row.player });
 ```
 
-For single-row ungrouped KPI queries (such as `select count(*)::int as n, coalesce(sum(points), 0)::bigint as total from scores`), plain SQL still returns a 1-element array: pass `key: () => 0` so count updates emit `changed` instead of `removed` plus `added`. Ungrouped aggregates stay maintained on 1 table or 2–5 inner-joined tables, under RLS too, and fall back to full reruns when combined with outer joins, `DISTINCT`, or a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`).
+For single-row ungrouped KPI queries (such as `select count(*)::int as n, coalesce(sum(points), 0)::bigint as total from scores`), plain SQL still returns a 1-element array: pass `key: () => 0` so count updates emit `changed` instead of `removed` plus `added`. Ungrouped aggregates stay maintained on 1 table, or 2–5 under inner and left joins, under RLS too, and fall back to full reruns when combined with a full join, a left join onto several tables, `DISTINCT`, or a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`).
 
 ### Aggregate paths
 
 | Pattern | Worker path | Notes |
 | --- | --- | --- |
-| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances on 1 table or 2–5 inner-joined tables | **Maintained in memory** via Postgres transition and inverse functions | Only changed groups update; no group scan on writes. Works under RLS and through views, `FROM` subqueries, and CTEs that only join and filter |
+| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances on 1 table, or 2–5 under inner joins and left joins onto one table | **Maintained in memory** via Postgres transition and inverse functions | Only changed groups update; no group scan on writes. Works under RLS and through views, `FROM` subqueries, and CTEs that only join and filter |
 | `min`, `max` on byte-equal types (`int`, `text`, `uuid`, `timestamptz`, `numeric(p,s)`) | **Maintained** while extremum stays; re-reads group only when current extremum leaves | Fast for monotonic appends |
-| Aggregates over outer joins, with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types, or under a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`) | **Probed by group** (re-reads only groups the commit touched) | Up to 4 secondary joined tables (5 tables total) |
+| Aggregates over a left join onto several tables or with an `ON` beyond `=` between the two sides, with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types, or under a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`) | **Probed by group** (re-reads only groups the commit touched) | Up to 4 secondary joined tables (5 tables total) |
 | `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on a single table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
-| Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, or `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
+| Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, `FULL JOIN`, or `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
 
-Grouping keys can be columns, expressions such as `date_trunc('day', at)`, or columns of several joined tables, as long as equal values are the same bytes. An expression or several tables' columns rerun the query whole when combined with an outer join, `count(DISTINCT ...)`, or an ordered `string_agg`. Subqueries in `WHERE`, join conditions, or policies stay maintained too, but a change to a table that only a subquery or policy reads reruns the query.
+Grouping keys can be columns, expressions such as `date_trunc('day', at)`, or columns of several joined tables, as long as equal values are the same bytes. An expression or several tables' columns rerun the query whole when combined with a left join onto several tables, `count(DISTINCT ...)`, or an ordered `string_agg`. Subqueries in `WHERE`, join conditions, or policies stay maintained too, but a change to a table that only a subquery or policy reads reruns the query.
 
 ### Replica identity and `kyber.delta_members`
 

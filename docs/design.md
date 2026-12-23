@@ -446,7 +446,7 @@ Aggregate and `DISTINCT` queries take the delta path by keying on their groups i
 
 ### Maintained aggregate states and whole folds
 
-Probing a group re-reads every row in that group. When a statement reads one table, partitioned or not, or [joins 2 to 5 by inner joins](#aggregates-kept-over-inner-joins), and uses plain aggregates (no `DISTINCT`, `ORDER BY`, or `WITHIN GROUP`), the worker maintains each group's transition states directly (`extension/src/maintain.c`). Over one table with no policy or subquery, only immutable built-in functions, and plain grouping columns, a changed row says by itself what it brings its group. Elsewhere [the executor works that out](#policies-subqueries-and-expressions-in-aggregates). The states behave the same in both:
+Probing a group re-reads every row in that group. When a statement reads one table, partitioned or not, or [joins 2 to 5](#aggregates-kept-over-joins), and uses plain aggregates (no `DISTINCT`, `ORDER BY`, or `WITHIN GROUP`), the worker maintains each group's transition states directly (`extension/src/maintain.c`). Over one table with no policy or subquery, only immutable built-in functions, and plain grouping columns, a changed row says by itself what it brings its group. Elsewhere [the executor works that out](#policies-subqueries-and-expressions-in-aggregates). The states behave the same in both:
 
 - **Native Postgres transition functions:** the worker stores one transition state per aggregate per group—exactly as Postgres maintains window frames—advancing it on added and removed rows via `pg_aggregate.aggmtransfn` and `aggminvtransfn` and reading results via the aggregate's final function. Kyber performs no arithmetic or rounding itself: a numeric sum is whatever `numeric_avg_accum`, `numeric_accum_inv`, and `numeric_sum` produce, matching Postgres scale and overflow exactly.
 - **Inverse decline and `min`/`max`:** when an inverse cannot determine the remaining state—such as numeric losing the value with the most decimal digits (`1.10 + 2.0 = 3.10`, leaving `2.0` instead of `2.00`)—or when the current `min` or `max` leaves (non-extremum changes touch nothing), the group's states are rebuilt from its rows via a restricted scan. An update that changes no column the statement reads moves no state, even on the row that holds the `min` or `max`.
@@ -469,13 +469,13 @@ join users u on u.id = m.user_id
 Because Postgres plans that lookup query, it handles arbitrary join graphs under these rules:
 
 - **Supported join shapes:** works across up to 4 joined tables (changes to additional tables run), chained joins, non-equality join conditions, and nullable sides of outer joins (where strict tests isolate matching join rows). `NULL` values pass through as `NULL`. A changed table under row security for the query's role is not looked up this way: its `VALUES` row would carry none of its policies, so the statement's joins and `WHERE` would be evaluated on a row hidden from the subscriber, and which groups that reached, or whether an expression raised an error on it, shows in the counts `kyber.server()` gives any role. A change to it runs unless it [moves kept states](#policies-subqueries-and-expressions-in-aggregates).
-- **Old-row tracking:** old values come from WAL when covered by the replica identity (such as a primary-key join) or `REPLICA IDENTITY FULL`, and otherwise from [the query's row maps](#old-rows-the-log-leaves-out), one for each joined table. For groups kept over inner joins, a map holds every column the statement reads of its table, and for others, the join and `WHERE` columns. The grouping table's own map holds the rows the query has read, with or without a join partner.
-- **Concurrent deletions across joins:** this lookup evaluates each changed row against the batch snapshot's other tables, which misses a former join row if another joined table also lost or changed its partner in the same turn (including cascading deletes). A turn that finds its groups this way therefore falls back to a run when two joined tables lose or change rows. Groups [kept over inner joins](#aggregates-kept-over-inner-joins) skip the lookup when every changed row is known whole, from the log or a row map.
-- **Exclusions:** joined-table changes stay on runs if the table is read twice, is not a plain table in `FROM`, sits on the nullable side of an outer join referenced above the join (an anti-join's `IS NULL` exposes a row when an insert removes its partner), is referenced whole-row, uses a user-defined column type, or runs on a patched Postgres commit ring.
+- **Old-row tracking:** old values come from WAL when covered by the replica identity (such as a primary-key join) or `REPLICA IDENTITY FULL`, and otherwise from [the query's row maps](#old-rows-the-log-leaves-out), one for each joined table. For groups kept over joins, a map holds every column the statement reads of its table, and for others, the join and `WHERE` columns. The grouping table's own map holds the rows the query has read, with or without a join partner.
+- **Concurrent deletions across joins:** this lookup evaluates each changed row against the batch snapshot's other tables, which misses a former join row if another joined table also lost or changed its partner in the same turn (including cascading deletes). A turn that finds its groups this way therefore falls back to a run when two joined tables lose or change rows. Groups [kept over joins](#aggregates-kept-over-joins) skip the lookup when every changed row is known whole, from the log or a row map.
+- **Exclusions:** joined-table changes stay on runs if the table is read twice, is not a plain table in `FROM`, sits on the nullable side of an outer join referenced above the join (an anti-join's `IS NULL` exposes a row when an insert removes its partner) in a statement whose groups aren't [kept](#left-joins), is referenced whole-row, uses a user-defined column type, or runs on a patched Postgres commit ring.
 
-### Aggregates kept over inner joins
+### Aggregates kept over joins
 
-When a query joins 2 to 5 plain tables by inner joins alone and uses plain aggregates, the worker keeps per-group transition states across all joined tables just as it does over one table. Instead of reading groups, a turn replaces each table it changed with all of that table's added and removed rows via `unnest`, returning each affected join row's group columns, aggregate inputs, and signed count (`+1` added, `-1` removed).
+When a query joins 2 to 5 plain tables and uses plain aggregates, the worker keeps per-group transition states across all joined tables just as it does over one table. Its joins are inner ones, or [left joins](#left-joins) onto one table. Instead of reading groups, a turn replaces each table it changed with all of that table's added and removed rows via `unnest`, returning each affected join row's group columns, aggregate inputs, and signed count (`+1` added, `-1` removed).
 
 For the query above, a batch of new messages runs a single planned join equivalent to:
 
@@ -493,13 +493,56 @@ When a turn changes several of the tables, such as a parent inserted with its ch
 
 The formula follows from writing each table before the turn as the table now less its changes. Nothing is read as it was before the commit, and the worker keeps no copy of the inputs indexed for joining. Its [row maps](#old-rows-the-log-leaves-out) say only what a changed row was. The join rows feed into Postgres's transition and inverse functions with no group re-reads:
 
-- **Statements per turn:** two changed tables take 3 statements, three take 7, and five take 31, each planned once and kept. Within a statement, a join row's count is the product of its changed rows' counts.
+- **Statements per turn:** two changed tables take 3 statements, three take 7, and five take 31, each planned once and kept. A left-joined table whose null rows move takes one more for each set it is in. Within a statement, a join row's count is the product of its changed rows' counts.
 - **Summed before moving:** one statement can add a join row that another takes away. When a commit deletes a child and moves its parent to another group, the child was never in the new group, yet one statement removes it from there and another puts it back. The worker sums alike join rows before it moves any state, so such a row counts zero and never reaches a `min` or `max`, which would have to re-read its group to give it up.
 - **Emptied groups:** when a turn takes away a group's last row, the group's states are reset with no read, even under `min` or `max`.
 - **When moves apply:** used when each row the turn changed is known whole in the columns the statement reads, however many of the joined tables changed. An insert always is. For an update or a delete, the old row comes from WAL (`REPLICA IDENTITY FULL`, or an identity covering those columns) or from [a row map](#old-rows-the-log-leaves-out). Rows unchanged in every read column cancel out and query nothing, except in a table under row-level security. Any other turn, including one with more join rows than it may take, identifies affected groups as above and re-reads them into states, or runs where [nothing names them](#policies-subqueries-and-expressions-in-aggregates).
-- **Whole folds and keyless joins:** unheld groups are read on first touch and count toward a whole fold, which reads all join rows into group states so subsequent multi-thousand-row commits on any joined table become pure moves. Inner-joined aggregates with no `GROUP BY` work identically as one group.
-- **Read-set accounting and exclusions:** partner rows read during moves join the query's read set just like probe reads; if the read set runs out of room, those tables switch to whole-table watching (so unmatched rows trigger empty turns). Outer joins, repeated tables, and the patched Postgres commit ring fall back to group reads.
+- **Whole folds and keyless joins:** unheld groups are read on first touch and count toward a whole fold, which reads all join rows into group states so subsequent multi-thousand-row commits on any joined table become pure moves. Joined aggregates with no `GROUP BY` work identically as one group.
+- **Read-set accounting and exclusions:** partner rows read during moves join the query's read set just like probe reads; if the read set runs out of room, those tables switch to whole-table watching (so unmatched rows trigger empty turns). Repeated tables, [other outer joins](#left-joins), and the patched Postgres commit ring fall back to group reads.
 - **Verification and metrics:** probation, periodic checks, and scrubbing verify maintained states like any delta result, reverting to runs on mismatch. The `kyber.server()` function reports `maintained` (group rows built from kept states), `folds` (groups re-read), `whole_folds` (full-table folds), and `member_seeds` (row maps made).
+
+### Left joins
+
+A left join adds a row of nulls for each row that matches nothing in the table it joins. Count those null rows as that table's own, and the formula above holds for a left join too:
+
+```sql
+select c.region, count(*), count(o.id)
+from customers c
+left join orders o on o.customer = c.id
+group by c.region
+```
+
+A change to `orders` moves the groups by its changed rows, as in an inner join, and by the null rows that come and go with them. So the worker first asks which customers got their first order or lost their last:
+
+```sql
+select g.customer, case when g.net > 0 then -1 else 1 end as net
+from (
+  select customer, sum(net) as net
+  from unnest($1, $2) as o (customer, net)
+  group by customer
+) g
+where g.net <> 0 and not exists (
+  select 1 from orders o where o.customer = g.customer
+  offset greatest(g.net, 0)
+)
+```
+
+Each customer this returns gives up a null row (`-1`) or gains one (`1`). If it returns any, a second statement joins them to `customers` to say which groups they move. No customer is read to find them, and `orders` is read only as it is after the turn.
+
+- **Cost of the check:** through an index that begins with the join column, it stops at most one matching row past those the turn added under each value. Where the column comes later in an index, as `tag_id` does in a primary key of `(post_id, tag_id)`, it walks the index for each value of up to 8 changed rows. Past that, or with no index on the column, it reads the table once, however many values changed.
+- **Which joins:** a `LEFT JOIN`, or a `RIGHT JOIN` mirrored, onto one table, beside any inner joins and other left joins. Each condition in its `ON` compares a value of that table to one of the other side with `=`, or reads one side alone (`and o.status = 'open'`).
+- **Reading the joined table elsewhere:** `WHERE` and the grouping columns may read it, so `where o.id is null` counts the customers with no orders. Nothing names the groups a change to it reaches in such a query, so a turn that can't move states runs.
+- **`min` and `max`:** a first match puts back the values its null row takes away, as `max(c.name)` would show. A value that leaves a group and returns in the same turn costs no re-read.
+- **Everything else:** a left join onto another join, one with a subquery in its `ON`, and one that compares the two sides any other way (`o.at > c.since`) keep no states and [re-read the groups](#a-joined-tables-change-reaches-groups) a change reaches. A `FULL JOIN` runs, as does a change to a view or a subquery that a left join reads.
+
+Measured on Postgres 18.7 (M1 Max under a load average of 25 to 60), with 10,000 customers in 8 regions, 90,000 orders under the default replica identity, and an index on `orders(customer)`. Each time runs from the start of the write to its delivered result, a median of 60 writes, before left joins kept their groups and after. The query also sums `o.amount`:
+
+| Each write | The query above | With `where o.id is null` |
+| --- | ---: | ---: |
+| Adds an order to a customer with some | 73 → 0.67 ms | 112 → 0.47 ms |
+| Edits an order | 73 → 0.69 ms | 131 → 1.35 ms |
+| Adds a customer's first order | 73 → 0.62 ms | 147 → 1.61 ms |
+| Deletes a customer's only order | 74 → 0.65 ms | 144 → 1.82 ms |
 
 ### Policies, subqueries, and expressions in aggregates
 
@@ -1446,7 +1489,7 @@ Kyber's test suites cover Postgres 14 through 19 across extension regression tes
 
 ### Delta path, aggregate, and oracle tests
 
-- **`kybersql/test/aggregates.test.ts`:** covers maintained vs. probed vs. full-run classification across `REPLICA IDENTITY FULL`, default, and grouping-column identities; the same writes to a table that logs whole rows and a copy that logs its key alone, held to the same cost and the same result (over one table, partitions, and joins); tables past `kyber.delta_members`; numeric sum scale and NULL recovery; NULL groups; oversized group keys; whole-fold caps; TOAST, RLS, partitions, and DDL; joined aggregates (inner-join moves, commits that change several joined tables, outer-join/unlogged-row group reads, whole folds); groups kept through views, subqueries, and `WITH` queries, and by expressions and several tables' columns; policies, with each state compared to a fresh run by the tables' owner and two other users; rolled-back upsert rows on logged and tracked tables; and seeded fuzzers across single-table and multi-table cascading writes under `maintain`, `probe`, checks, scrubbing, and the commit ring.
+- **`kybersql/test/aggregates.test.ts`:** covers maintained vs. probed vs. full-run classification across `REPLICA IDENTITY FULL`, default, and grouping-column identities; the same writes to a table that logs whole rows and a copy that logs its key alone, held to the same cost and the same result (over one table, partitions, and joins); tables past `kyber.delta_members`; numeric sum scale and NULL recovery; NULL groups; oversized group keys; whole-fold caps; TOAST, RLS, partitions, and DDL; joined aggregates (inner-join moves, the null rows of left joins, commits that change several joined tables, unlogged-row group reads, whole folds); groups kept through views, subqueries, and `WITH` queries, and by expressions and several tables' columns; policies, with each state compared to a fresh run by the tables' owner and two other users; rolled-back upsert rows on logged and tracked tables; and seeded fuzzers across single-table and multi-table cascading writes under `maintain`, `probe`, checks, scrubbing, and the commit ring.
 - **`kybersql/test/delta.test.ts`:** verifies delta-path eligibility, rerun/delta counts, and every hazard: filter/order transitions, key updates and deferrable key swaps, oversized URL keys, joined partners, sublink equalities (`NOT IN` and target `IN` with empty sets and nulls), `UNION`/`UNION ALL`, tables also read inside functions (across re-creation, grants, `ANALYZE`, reloads, rests), window partitions, partitioned and keyless tables, multi-change transactions, TOAST, virtual generated columns, RLS families, `LIMIT` edge ties (including divide-by-zero lookahead), cost rules (including custom-plan functions), resting on full-replacement ticks and returning, migration locks, probation/check/scrub mismatches, post-snapshot `TRUNCATE`/table-rewrite/composite-type invalidations vs. harmless unrelated `ANALYZE`, family probes (multi-type/NULL/array params, isolated per-query errors, probation faults, >5 ms turns), and user-defined function isolation (`SET`/`SET LOCAL`/`PREPARE`/`NOTIFY`/writes/raises across three identities sharing one plan).
 - **`kybersql/test/hidden.test.ts`:** verifies that a write to a row a subscriber can't see (behind a policy, a `security_barrier` view, or a `SECURITY DEFINER` function) costs the worker the same whatever the row holds, including where the worker keeps the groups of the rows a policy shows.
 - **`kybersql/test/hazards.test.ts`:** isolates individual probe hazards with probation, checks, and scrubbing disabled (new join partners, policy/correlated subqueries, key reuse in one transaction, windows under joins, self-joins, window partitions across null keys/views/partitions/RLS/TOAST/dropped indexes, long-lived concurrent xids, read-set growth caps, policy toggling) plus two seeds of `kybersql/bench/probe-fuzz.ts`.

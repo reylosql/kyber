@@ -637,6 +637,11 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
       "select secret % 5, count(*) from tallies group by 1",
       "select 1000 / (secret - 7), count(*) from tallies where secret > 1000 group by 1",
       "select b.name, t.bucket % 2, count(*) from tallies t join buckets b on b.id = t.bucket group by 1, 2",
+      // A bucket's first row, or its last one gone, is one alice sees: neither a hidden row nor how many share its bucket says so.
+      "select b.name, count(*), sum(t.secret) from buckets b left join tallies t on t.bucket = b.id group by b.name",
+      "select b.name, count(t.id) from buckets b left join tallies t on t.bucket = b.id and 10 / (t.secret - 7) < 5 group by b.name",
+      "select b.name, count(*) from buckets b left join tallies t on t.bucket = b.id where t.id is null group by b.name",
+      "select t.bucket, count(b.id) from tallies t left join buckets b on b.id = t.bucket group by t.bucket",
     ];
     for (const text of statements) await subscribe(text);
     const hers = (v: number) => sql.query("update tallies set secret = $1 where id = 4", [v]);

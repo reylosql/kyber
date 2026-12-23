@@ -17787,6 +17787,64 @@ typedef struct SecKeyDest
 	bool		less;
 } SecKeyDest;
 
+/* The rows a statement returns, a column an array: what kyber_null_marks_stmt found, for the statements that take it as parameters. */
+typedef struct ColumnsDest
+{
+	DestReceiver pub;
+	MemoryContext cxt;
+	int			ncols;
+	int			nrows;
+	int			cap;
+	Datum	   *values[INDEX_MAX_KEYS + 1];
+	bool	   *nulls[INDEX_MAX_KEYS + 1];
+	int16		typlen[INDEX_MAX_KEYS + 1];
+	bool		typbyval[INDEX_MAX_KEYS + 1];
+} ColumnsDest;
+
+static bool
+columns_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	ColumnsDest *d = (ColumnsDest *) self;
+	MemoryContext old = MemoryContextSwitchTo(d->cxt);
+	int			i;
+
+	slot_getallattrs(slot);
+	if (d->nrows == d->cap)
+	{
+		d->cap = Max(d->cap * 2, 16);
+		for (i = 0; i < d->ncols; i++)
+		{
+			d->values[i] = d->values[i] ? repalloc(d->values[i], sizeof(Datum) * d->cap) : palloc(sizeof(Datum) * d->cap);
+			d->nulls[i] = d->nulls[i] ? repalloc(d->nulls[i], sizeof(bool) * d->cap) : palloc(sizeof(bool) * d->cap);
+		}
+	}
+	for (i = 0; i < d->ncols; i++)
+	{
+		d->nulls[i][d->nrows] = slot->tts_isnull[i];
+		d->values[i][d->nrows] = slot->tts_isnull[i] ? (Datum) 0 :
+			d->typlen[i] == -1 ? PointerGetDatum(PG_DETOAST_DATUM_COPY(slot->tts_values[i])) : datumCopy(slot->tts_values[i], d->typbyval[i], d->typlen[i]);
+	}
+	d->nrows++;
+	MemoryContextSwitchTo(old);
+	return true;
+}
+
+/* A column of rows as a parameter: an array of its values. */
+static void
+array_param(ParamExternData *param, Oid type, Oid array, Datum *values, bool *nulls, int n)
+{
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	int			lower = 1;
+
+	get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
+	param->ptype = array;
+	param->pflags = PARAM_FLAG_CONST;
+	param->isnull = false;
+	param->value = PointerGetDatum(construct_md_array(values, nulls, 1, &n, &lower, type, typlen, typbyval, typalign));
+}
+
 static void
 seckey_startup(DestReceiver *self, int operation, TupleDesc desc)
 {
@@ -18966,7 +19024,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			if (nprobed < 0)
 				answered = false;
 			/*
-			 * Groups kept over joins, and changes that each say their row whole: the groups are moved by the join rows the changed rows were in and are in, which the statement says with the tables that changed the distinct rows the changes take away and add (kyber_image_stmt), run once for each set of those tables. Anything less (an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
+			 * Groups kept over joins, and changes that each say their row whole: the groups are moved by the join rows the changed rows were in and are in, which the statement says with the tables that changed the distinct rows the changes take away and add (kyber_image_stmt), run once for each set of those tables, and for one a left join fills with nulls once more, for the null rows that come and go. Anything less (an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
 			 */
 			if (joins)
 				kyber_maintain_delta_reset(kept);
@@ -18975,10 +19033,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				struct
 				{
 					int			table;	/* a joined table's place, or -1 for the driving table */
+					int			nrows;	/* its changed rows */
 					int			nparams;
 					ParamExternData params[INDEX_MAX_KEYS + 1];	/* its rows, a column an array, and how many times each counts */
+					int			nmarks;
+					ParamExternData marks[INDEX_MAX_KEYS + 1];	/* the null rows they bring and take away, as those are, for a table a left join fills with nulls */
 				}			moved_tables[KYBER_DELTA_MAX_SEC + 1];
 				int			ntables = 0;
+				uint32		nullable = 0;	/* those with such null rows, a bit for each of moved_tables; before those are found, those that can have any */
 				bool		whole = true;
 				instr_time	rows_started;
 
@@ -18994,7 +19056,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					bool	   *absent;
 					int			nsets;
 					int			nrows = 0;
-					int			lower = 1;
 
 					if (changed == NIL)
 						continue;
@@ -19006,28 +19067,23 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					if (nrows == 0 && !(whole && kyber_delta_guarded(k->delta, s)))
 						continue;
 					moved_tables[ntables].table = s;
-					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, &itypes, &iarrays) + 1;
+					moved_tables[ntables].nrows = nrows;
+					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, false, &itypes, &iarrays) + 1;
 					column = palloc(sizeof(Datum) * Max(nrows, 1));
 					absent = palloc(sizeof(bool) * Max(nrows, 1));
 					for (j = 0; j < moved_tables[ntables].nparams; j++)
 					{
 						bool		net = j == moved_tables[ntables].nparams - 1;
-						Oid			type = net ? INT8OID : itypes[j];
-						int16		typlen;
-						bool		typbyval;
-						char		typalign;
 
 						for (i = 0; i < nrows; i++)
 						{
 							column[i] = net ? Int64GetDatum((int64) sets[i].net) : sets[i].values[j];
 							absent[i] = !net && ((sets[i].nulls >> j) & 1);
 						}
-						get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
-						moved_tables[ntables].params[j].ptype = net ? INT8ARRAYOID : iarrays[j];
-						moved_tables[ntables].params[j].pflags = PARAM_FLAG_CONST;
-						moved_tables[ntables].params[j].isnull = false;
-						moved_tables[ntables].params[j].value = PointerGetDatum(construct_md_array(column, absent, 1, &nrows, &lower, type, typlen, typbyval, typalign));
+						array_param(&moved_tables[ntables].params[j], net ? INT8OID : itypes[j], net ? INT8ARRAYOID : iarrays[j], column, absent, nrows);
 					}
+					if (kyber_delta_nullable(k->delta, s))
+						nullable |= (uint32) 1 << ntables;
 					ntables++;
 				}
 				if (whole)
@@ -19035,7 +19091,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					SecKeyDest	jdest;
 					instr_time	rows_ended;
 					bool		ok = true;
-					uint32		chosen;
+					uint32		chosen = 1;
+					uint32		filled = 0;
+					int			marking = 0;
 					int			kidx;
 
 					memset(&jdest, 0, sizeof(jdest));
@@ -19061,38 +19119,78 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						fmgr_info_cxt(fn, &jdest.send[kidx], cxt);
 						get_typlenbyval(keytypes[kidx], &jdest.typlen[kidx], &jdest.typbyval[kidx]);
 					}
-					/* Each set of the tables that changed, those of an even number taken away: `chosen` has a bit for each of moved_tables. */
-					for (chosen = 1; ok && chosen < (uint32) 1 << ntables; chosen++)
+					/*
+					 * First, for each that a left join fills with nulls (`marking`), the null rows its changes bring and take away. Then each set of the tables that changed, those of an even number taken away: `chosen` has a bit for each of moved_tables. And of each, every set of those with such null rows, to stand for them: `filled` counts through them, back to none, where the next set of tables begins.
+					 */
+					while (ok && chosen < (uint32) 1 << ntables)
 					{
 						ParamListInfo iparams;
 						PlannedStmt *istmt;
 						QueryDesc  *iqd;
+						ColumnsDest mdest;
+						bool		finds;	/* the null rows of a table, not join rows */
+						uint32		rows_of;	/* the tables whose changed rows it reads, */
+						uint32		nulls_of;	/* and those whose null rows */
 						uint32		tables = 0;
+						uint32		nulls = 0;
 						int			n = q->nptypes;
 						int			t;
 
+						while (marking < ntables && !(nullable & ((uint32) 1 << marking)))
+							marking++;
+						finds = marking < ntables;
+						rows_of = finds ? (uint32) 1 << marking : chosen & ~filled;
+						nulls_of = finds ? 0 : filled;
 						for (t = 0; t < ntables; t++)
-							if (chosen & ((uint32) 1 << t))
-							{
-								tables |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+						{
+							if (rows_of & ((uint32) 1 << t))
 								n += moved_tables[t].nparams;
+							if (nulls_of & ((uint32) 1 << t))
+							{
+								nulls |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+								n += moved_tables[t].nmarks;
 							}
+							if ((rows_of | nulls_of) & ((uint32) 1 << t))
+								tables |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+						}
 						iparams = makeParamList(n);
 						iparams->numParams = n;
 						for (n = 0; n < q->nptypes; n++)
 							iparams->params[n] = params->params[n];
 						for (t = 0; t < ntables; t++)
-							if (chosen & ((uint32) 1 << t))
+						{
+							if (rows_of & ((uint32) 1 << t))
 							{
 								memcpy(&iparams->params[n], moved_tables[t].params, sizeof(ParamExternData) * moved_tables[t].nparams);
 								n += moved_tables[t].nparams;
 							}
+							if (nulls_of & ((uint32) 1 << t))
+							{
+								memcpy(&iparams->params[n], moved_tables[t].marks, sizeof(ParamExternData) * moved_tables[t].nmarks);
+								n += moved_tables[t].nmarks;
+							}
+						}
+						if (finds)
+						{
+							const Oid  *vtypes;
+							const Oid  *varrays;
+
+							memset(&mdest, 0, sizeof(mdest));
+							mdest.pub = jdest.pub;
+							mdest.pub.receiveSlot = columns_receive;
+							mdest.cxt = cxt;
+							mdest.ncols = kyber_image_params(k->delta, moved_tables[marking].table, true, &vtypes, &varrays) + 1;
+							for (t = 0; t < mdest.ncols; t++)
+								get_typlenbyval(t == mdest.ncols - 1 ? INT8OID : vtypes[t], &mdest.typlen[t], &mdest.typbyval[t]);
+							istmt = kyber_null_marks_stmt(k->delta, moved_tables[marking].table, k->plan, q->nptypes, moved_tables[marking].nrows);
+						}
+						else
+							istmt = kyber_image_stmt(k->delta, tables, nulls, k->plan, q->nptypes);
 						jdest.less = pg_popcount32(chosen) % 2 == 0;
-						istmt = kyber_image_stmt(k->delta, tables, k->plan, q->nptypes);
 						kyber_capture_push();
 						if (noting)
 							kyber_capture_note(&notes.pub);
-						iqd = CreateQueryDesc(istmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &jdest.pub, iparams, NULL, 0);
+						iqd = CreateQueryDesc(istmt, q->query, GetActiveSnapshot(), InvalidSnapshot, finds ? &mdest.pub : &jdest.pub, iparams, NULL, 0);
 						ExecutorStart(iqd, 0);
 						ExecutorRun(iqd, ForwardScanDirection, (uint64) jdest.max_keys + 1
 #if PG_VERSION_NUM < 180000
@@ -19127,6 +19225,24 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						if (ok && !note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len))
 							ok = false;
 						kyber_capture_pop();
+						if (finds)
+						{
+							const Oid  *vtypes;
+							const Oid  *varrays;
+
+							(void) kyber_image_params(k->delta, moved_tables[marking].table, true, &vtypes, &varrays);
+							moved_tables[marking].nmarks = mdest.ncols;
+							for (t = 0; t < mdest.ncols; t++)
+								array_param(&moved_tables[marking].marks[t], t == mdest.ncols - 1 ? INT8OID : vtypes[t], t == mdest.ncols - 1 ? INT8ARRAYOID : varrays[t], mdest.values[t], mdest.nulls[t], mdest.nrows);
+							if (mdest.nrows == 0)
+								nullable &= ~((uint32) 1 << marking);
+							marking++;
+						}
+						else
+						{
+							filled = (filled - (chosen & nullable)) & chosen & nullable;
+							chosen += filled == 0;
+						}
 					}
 					INSTR_TIME_SET_CURRENT(rows_ended);
 					if (ok)
@@ -19209,8 +19325,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 					if (sec_visible[s] == NIL)
 						continue;
-					/* A table under row security names no groups (classify_images). */
-					if (kyber_delta_guarded(k->delta, s))
+					/* A table under row security names no groups, nor does one read above the join that fills it with nulls (classify_images). */
+					if (kyber_delta_nameless(k->delta, s))
 					{
 						answered = false;
 						break;
