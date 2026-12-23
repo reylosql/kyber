@@ -1,0 +1,23 @@
+type Score @table(key: "id") @index(fields: ["league", "score", "id"]) {
+  id: Int!
+  league: Int!
+  score: Int!
+}
+
+type BoardPlayer @table(key: "id") @index(fields: ["points", "id"]) {
+  id: Int!
+  name: String!
+  points: Int!
+}
+
+type Author @table(key: "id") {
+  id: Int!
+  name: String!
+}
+
+type Message @table(key: "id") @index(fields: ["room", "id"]) {
+  id: Int!
+  room: Int!
+  author: Author!
+  body: String!
+}

@@ -19,11 +19,11 @@ Every benchmark in this directory follows five rules:
 
 - **Real queries, not row pushes.** Demotions force the backend to pull the eleventh-place player back onto the board. Kyber, Convex, Neon Realtime, and Cloud Firestore keep the query result current on the server. Supabase Postgres Changes streams changed rows without triggers, and self-hosted tables also include Supabase Broadcast (a database trigger calling `realtime.send` paired with hand-written client-side top-K patching and an in-memory room join) for reference. Local-first sync engines (Electric, Zero) are excluded as a separate category.
 - **Isolated environments and fresh storage.** Self-hosted trials use two dedicated `c3-standard-4` Linux VMs over private VPC (one client VM and one database VM, `0.79 ms` median TCP RTT) so no database shares CPU with the benchmark client or another engine. Only one database service runs per trial, and every service starts from a fresh storage snapshot, including self-hosted Convex. Hosted runs execute from the same Northern Virginia client VM over TLS and stay in separate tables.
-- **Explicit clocks, durability, and RTT.** Separate writer and reader clients share one monotonic clock. Every table separates `Write reply` from `Reply to board` so single-AZ `fsync` commits stay distinct from multi-AZ managed quorums. Hosted tables show baseline TCP round-trip times beside the numbers.
+- **Explicit clocks, durability, and RTT.** Separate writer and reader clients share one monotonic clock. Every table separates `Write reply` from `Reply to board` so single-AZ `fsync` commits stay distinct from multi-AZ managed quorums. Kyber's times and bytes end at `kybersql` in a backend, which forwards updates to browsers. The other systems' end at their own client SDKs. Hosted tables show baseline TCP round-trip times beside the numbers.
 - **Full verification.** Every delivered result is checked in full (every row, value, and order) before stopping the clock. Cold startup is kept out of cross-system tables because subscription concurrency differs across clients.
 - **Rotated rounds and offline audit.** System order and rate order rotate together across every round. Every table cell can be verified offline with zero dependencies by running `node benchmarks/verify.mjs`.
 
-Self-hosted and hosted numbers never share a table. Self-hosted sweeps cover the four configurations that run locally (`Kyber`, `Convex`, `Supabase Postgres Changes`, and `Supabase Broadcast`); hosted sweeps cover `Kyber`, `Neon Realtime`, `Cloud Firestore`, `Convex Cloud`, and `Hosted Supabase`.
+Self-hosted and hosted numbers never share a table. Self-hosted sweeps cover the four configurations that run locally (`Kyber`, `Convex`, `Supabase Postgres Changes`, and `Supabase Broadcast`); hosted sweeps cover `Kyber`, `Neon Realtime`, `Cloud Firestore`, `Convex Cloud`, and `Hosted Supabase`. [Firebase SQL Connect](#firebase-sql-connect) ran against Kyber separately.
 
 ## Self-hosted leaderboard
 
@@ -492,7 +492,7 @@ Network traffic is independent of RTT and write durability. On a 5,000-player ta
 - **Supabase Postgres Changes and Broadcast:** Both hosted and self-hosted runs use the smart top-K client in [leaderboard.mjs](../kybersql/bench/rooms/leaderboard.mjs), patching renames and promotions locally in zero extra round trips and issuing a single prepared keyset `LIMIT 1` lookup on demotions. Broadcast trims WebSocket framing below Postgres Changes because `realtime.send` omits Postgres Changes metadata (`columns`, `commit_timestamp`, and `schema`), while both still require custom client logic and a second hop on demotions.
 - **Convex:** Resends the full JSON board on every update over WebSocket `permessage-deflate`. Smaller boards fit inside zlib's 32 KB sliding window, but a 1,000-row board (~45 KB uncompressed) outgrows the window and spikes sharply.
 - **Cloud Firestore:** Sends a single-document delta on an in-place rename, but resets the watch target and re-streams all 1,000 documents when a `limit(1000)` rank shift changes the matched count.
-- **Neon Realtime:** Transfers full `rows` replacement events on every ordered query change (`ORDER BY` disables incremental diff mode in `@neon/realtime` 0.2.3; an unordered `WHERE` query on the same table receives 405.4 B `upsert` diffs).
+- **Neon Realtime:** Re-sends the full `rows` result on each change to every ordered query tested, with or without `LIMIT`. The hosted server did this for both `@neon/realtime` 0.2.3 and 0.3.0 (re-checked 2026-12-22), although the SDK can apply ordered diffs. An unordered `WHERE` query on the same table receives 405.4 B `upsert` diffs.
 
 ## Supabase Broadcast with query refetch
 
@@ -531,6 +531,115 @@ On the 5,000-player leaderboard, [leaderboard.mjs](../kybersql/bench/rooms/leade
 
 - **Routing code vs. fan-out:** Without a hand-written reverse-lookup query, refetching all 1,000 rooms raises median latency roughly ninefold.
 - **Full-result wire traffic:** Re-running a 1,000-row query on every change transfers 36.1 KB per update, compared with 195.9 B for Kyber's server-side diff.
+
+## Firebase SQL Connect
+
+[Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) keeps GraphQL queries live over Cloud SQL for Postgres. It ran against Kyber alone on 2026-12-22, a week after the hosted sweeps above, so its results stay in their own tables.
+
+- **Machines:** both databases had 4 vCPUs, Postgres 18.7, and `fsync` on in `us-east4`. One `c3-standard-4` client VM in `us-east4-a` reached both over TLS.
+- **Distance:** median TCP RTT was 0.54 ms to Kyber and 0.94 ms to SQL Connect's API ([env-sql-connect.json](./data/env-sql-connect.json)).
+- **Rounds:** three rotated rounds of each workload, except where the text under a table says otherwise.
+- **Endpoints:** Kyber's times and bytes end at `kybersql` in a backend, and SQL Connect's at the Firebase web SDK.
+
+### Queries
+
+A list or a join in SQL Connect names the mutations that refresh it:
+
+```graphql
+query TopScores($league: Int!)
+@auth(level: PUBLIC)
+@refresh(onMutationExecuted: { operation: "SetScore", condition: "request.variables.league == mutation.variables.league" }) {
+  scores(where: { league: { eq: $league } }, orderBy: [{ score: DESC }, { id: ASC }], limit: 10) {
+    id
+    score
+  }
+}
+```
+
+A primary-key lookup also refreshes after a mutation that writes that row by its key. The full schema and operations are in [sql-connect/](../kybersql/bench/rooms/sql-connect/dataconnect).
+
+Three things about SQL Connect's tables differed from Kyber's:
+
+- **Indexes:** two descending indexes were added by hand to match Kyber's, beside the ascending ones the schema declares.
+- **Reuse:** its tables were reset between rounds, and Kyber's were new each time.
+- **Statistics:** Kyber's tables were analyzed after loading, and SQL Connect's were not.
+
+### One write at a time
+
+The writer sends a write, waits for the verified board, then either pauses 1,250 ms or sends the next write at once:
+
+| Pause | System | Writes | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,250 ms | Kyber (cloud VM, TLS) | 45 | **2.11** | **2.31** | **1.71** | **0.37** |
+| 1,250 ms | Firebase SQL Connect | 45 | 12.55 | 15.86 | 8.81 | 3.74 |
+| None | Kyber (cloud VM, TLS) | 150 | **1.15** | **1.41** | **0.95** | **0.19** |
+| None | Firebase SQL Connect | 45 | 1,005.99 | 1,008.37 | 7.40 | 998.60 |
+
+With no pause, each SQL Connect refresh came about a second after the last. Firebase's docs don't list a limit. The 1,250 ms pause keeps that wait out of the first two rows.
+
+### Writes on a schedule
+
+Percentage of offered writes delivered as distinct verified boards (four seconds per rate):
+
+| System | Writers | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 1 | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **99.9%** | **99.8%** |
+| Firebase SQL Connect | 1 | 2.1% | 1.0% | 0.5% | 0.3% | 0.1% | 0.1% |
+| Kyber (cloud VM, TLS) | 8 | — | — | **100.0%** | **100.0%** | **99.5%** | **88.7%** |
+| Firebase SQL Connect | 8 | — | — | 0.5% | 0.3% | 0.1% | 0.1% |
+
+<details>
+<summary>Full SQL Connect scheduled breakdown (writes sent, updates/s, post-commit lag, and median gap)</summary>
+
+| Writers | Scheduled/s | System | Writes sent | Updates/s | Median from send (ms) | Reply to result (ms) | Median gap (ms) |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 60 | Kyber (cloud VM, TLS) | 100% | 60.0 | 1.29 | 0.21 | 16.48 |
+| 1 | 60 | Firebase SQL Connect | 100% | 1.2 | 14.75 | 6.95 | 1,005.87 |
+| 1 | 120 | Kyber (cloud VM, TLS) | 100% | 120.0 | 1.20 | 0.19 | 8.30 |
+| 1 | 120 | Firebase SQL Connect | 100% | 1.2 | 18.52 | 11.45 | 1,005.39 |
+| 1 | 240 | Kyber (cloud VM, TLS) | 100% | 240.0 | 1.12 | 0.17 | 4.22 |
+| 1 | 240 | Firebase SQL Connect | 100% | 1.2 | 12.13 | 4.98 | 1,006.48 |
+| 1 | 480 | Kyber (cloud VM, TLS) | 100% | 479.4 | 1.08 | 0.17 | 2.17 |
+| 1 | 480 | Firebase SQL Connect | 100% | 1.2 | 14.79 | 4.75 | 1,009.19 |
+| 1 | 960 | Kyber (cloud VM, TLS) | 100% | 958.5 | 1.07 | 0.18 | 0.94 |
+| 1 | 960 | Firebase SQL Connect | 98% | 1.2 | 13.83 | 2.94 | 1,010.90 |
+| 1 | 1,920 | Kyber (cloud VM, TLS) | 100% | 1,915.3 | 1.47 | 0.26 | 0.51 |
+| 1 | 1,920 | Firebase SQL Connect | 49% | 1.2 | 47.38 | 7.10 | 1,026.03 |
+| 8 | 240 | Kyber (cloud VM, TLS) | 100% | 239.9 | 1.12 | 0.11 | 4.21 |
+| 8 | 240 | Firebase SQL Connect | 100% | 1.2 | 13.72 | 4.75 | 1,005.46 |
+| 8 | 480 | Kyber (cloud VM, TLS) | 100% | 480.0 | 1.11 | 0.12 | 2.20 |
+| 8 | 480 | Firebase SQL Connect | 100% | 1.2 | 9.91 | 2.83 | 1,006.75 |
+| 8 | 960 | Kyber (cloud VM, TLS) | 100% | 954.9 | 1.10 | 0.12 | 0.97 |
+| 8 | 960 | Firebase SQL Connect | 83% | 1.1 | 13.23 | 4.35 | 1,009.32 |
+| 8 | 1,920 | Kyber (cloud VM, TLS) | 100% | 1,701.7 | 1.30 | 0.20 | 0.53 |
+| 8 | 1,920 | Firebase SQL Connect | 40% | 0.5 | 50.05 | 9.67 | 1,063.85 |
+
+</details>
+
+SQL Connect delivered at most 1.2 updates a second at any rate, and always ended on the right board. No write failed on either system. In one eight-writer round at 1,920 writes a second, a SQL Connect write took 22.3 s to reply, which lowers that row's updates a second.
+
+### 1,000-room join
+
+A `@refresh` condition sees the variables of the query and the mutation, not the tables. With `@refresh`, a rename can refresh every room, or the writer can look up the author's three rooms first and pass them to the mutation:
+
+| System | Renames | Median (ms) | p95 (ms) | Room lookup (ms) | Write reply (ms) | Reply to last room (ms) | Rooms refreshed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 150 | **1.59** | **1.90** | — | **1.16** | **0.42** | **3** |
+| Firebase SQL Connect (rooms looked up first) | 100 | 38.38 | 76.66 | 9.10 | 21.10 | 8.30 | **3** |
+| Firebase SQL Connect (every room refreshed) | 5 | 1,037.28 | 1,352.68 | — | 36.83 | 995.76 | 1,000 |
+
+Kyber watched all 1,000 rooms over one connection, and SQL Connect over 20 WebSockets. The looked-up rooms have two rounds instead of three: in one, Cloud SQL refused more connections with 991 rooms loaded, and the harness doesn't retry. Refreshing every room ran for one round.
+
+### Bytes on the wire
+
+Inbound bytes on the observer's socket when the leader of a 5,000-player table is demoted or renamed:
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **227.9** | **229.4** | **235.3** | **228.9** | **1.50** |
+| Firebase SQL Connect | 1,803.8 | 8,776.8 | 88,895.8 | 88,864.0 | 38.59 |
+
+SQL Connect re-sends the whole result on each change. Kyber's bytes come from a second pass, because the first could not count bytes on a TLS socket. The committed harness counts both in one pass. These runs checked the top row and the row count after each change, not every row.
 
 ## Unwatched-table Postgres overhead
 
@@ -613,6 +722,8 @@ gzip -dc benchmarks/data/wire-hosted.jsonl.gz | node kybersql/bench/rooms/wire-s
 gzip -dc benchmarks/data/broadcast-refetch-multiwriter.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
 gzip -dc benchmarks/data/broadcast-refetch-rooms.jsonl.gz | node kybersql/bench/rooms/summary.mjs
 gzip -dc benchmarks/data/broadcast-refetch-wire.jsonl.gz | node kybersql/bench/rooms/wire-summary.mjs
+gzip -dc benchmarks/data/leaderboard-sql-connect.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
+gzip -dc benchmarks/data/multiwriter-sql-connect.jsonl.gz | node kybersql/bench/rooms/speed-summary.mjs
 ```
 
 Re-run the two-VM isolated self-hosted suite across two Linux machines with Docker (or use `./benchmarks/run-self-hosted.sh ./bench-out` on a single machine):
@@ -644,6 +755,7 @@ See [kybersql/bench/rooms](../kybersql/bench/rooms/README.md) for individual wor
 - **Cloud Firestore:** Standard edition (Native mode) in GCP `us-east4` on the Firebase Blaze plan, `@google-cloud/firestore` 9.4.1 over gRPC/TLS. Separate `Firestore` client instances handled writes and listeners.
 - **Convex Cloud:** Production deployment in `US East (N. Virginia)`, class S16, JS 1.51.2 over WSS. Separate `ConvexClient` WebSocket connections handled mutations and queries.
 - **Hosted Supabase:** Free-tier project in AWS `us-east-1`, Postgres 17.12, Realtime `2.190.13` (100 events/s and 100 KB/s limits), JS 2.119.0. Postgres traffic used the IPv4 Supavisor session pooler on port 5432 (`sslmode=require`). Auto-enabled RLS was disabled on temporary tables to match other backends, and an anchor table kept the `wal2json` slot active during the run.
+- **Firebase SQL Connect:** Cloud SQL Enterprise in GCP `us-east4` (`db-custom-4-16384`, zonal), Postgres 18.7, `firebase` JS 13.5.1. Its separate run used Node 26.13.1 and Kyber [`89fa810d`](https://github.com/reylosql/kyber/commit/89fa810dacb0d683d76085394276cd5a1b0c83a8). Separate clients wrote and listened, each over its own WebSocket.
 
 Before each hosted sweep, 50 TCP probes measured baseline round-trip times ([env-hosted.json](./data/env-hosted.json)):
 

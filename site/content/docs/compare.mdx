@@ -1,6 +1,6 @@
 ---
 title: Compare
-description: How Kyber compares with polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Electric, Drizzle Pulse, Zero, Streamgres, Convex, Hasura, and streaming IVM engines.
+description: How Kyber compares with polling, LISTEN/NOTIFY, Supabase Realtime, Neon Realtime, Firebase SQL Connect, Electric, Drizzle Pulse, Zero, Streamgres, Convex, Hasura, and streaming IVM engines.
 ---
 
 
@@ -64,6 +64,14 @@ Where each tool runs, what it delivers, and how access control works:
     meta="Push · Query results · Read-only SQL · Capability tokens · Browser WS"
   >
     Managed live SQL built into Neon with backend-sealed short-lived capability tokens and `@neon/realtime`.
+  </CompareEntry>
+  <CompareEntry
+    name="Firebase SQL Connect"
+    href="/docs/compare/sql-connect"
+    where="Managed Firebase service"
+    meta="Mutation or timer refresh · Query results · GraphQL · Auth directives · Client SDKs"
+  >
+    Live GraphQL queries over Cloud SQL, refreshed by the mutations you name or on a timer, with web and mobile SDKs.
   </CompareEntry>
   <CompareEntry
     name="Electric"
@@ -157,6 +165,12 @@ Guides for individual tools:
     title="Neon Realtime"
     href="/docs/compare/neon"
     description="Managed live SQL with capability tokens on Neon beside native Postgres roles and RLS."
+  />
+  <LinkCard
+    icon="firebase"
+    title="Firebase SQL Connect"
+    href="/docs/compare/sql-connect"
+    description="Live GraphQL queries refreshed by named mutations on Cloud SQL beside SQL that updates on any commit."
   />
   <LinkCard
     icon="drizzle"

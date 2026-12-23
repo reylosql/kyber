@@ -1,0 +1,11 @@
+specVersion: "v1"
+serviceId: "live-bench"
+location: "us-east4"
+schema:
+  source: "./schema"
+  datasource:
+    postgresql:
+      database: "fdcdb"
+      cloudSql:
+        instanceId: "live-bench-pg"
+connectorDirs: ["./connector"]

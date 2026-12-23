@@ -24,6 +24,7 @@ Set the environment variables for whichever backends you run:
 | `broadcast` | Same as `changes`, with public channels and database broadcasts enabled (used by `run.mjs` and `leaderboard.mjs`). |
 | `convex` | `CONVEX_BENCH_URL` pointing to a self-hosted or disposable Convex deployment with [convex/](convex/) deployed. Keep unauthenticated deployments off the public network. |
 | `firestore` | `FIRESTORE_BENCH_PROJECT` with `GOOGLE_APPLICATION_CREDENTIALS` for real Cloud Firestore runs, or `FIRESTORE_EMULATOR_HOST` for local correctness checks only. |
+| `sqlconnect` (in `sql-connect.mjs`) | `KYBER_HOSTED_PG`, `SQL_CONNECT_PROJECT`, `SQL_CONNECT_API_KEY`, and `SQL_CONNECT_APP_ID`, or `SQL_CONNECT_EMULATOR=127.0.0.1:9399` for local correctness checks only. |
 
 ## Top-10 leaderboard
 
@@ -75,6 +76,40 @@ node leaderboard.mjs kyber 1000 50 rename | node wire-summary.mjs
 ```
 
 The runner hooks `net.client.socket` after seeding so the writer's socket is excluded, then measures total bytes read on the observer's sockets after five warmups (`bytesPerChange = received / writes`). This reflects each transport's real wire bytes including TLS and default framing or compression, not billed cloud egress.
+
+## Firebase SQL Connect
+
+Use `sql-connect.mjs` to run Kyber and Firebase SQL Connect through the leaderboard, eight-writer, wire, and room workloads in rotated rounds. Deploy [sql-connect/](sql-connect/) with Firebase CLI 16 first, over a Cloud SQL instance named `live-bench-pg`:
+
+```sh
+(cd sql-connect && firebase deploy --only dataconnect --project <project>)
+```
+
+Then add the descending indexes SQL Connect's schema doesn't declare:
+
+```sql
+create index on score (league, score desc, id);
+create index on board_player (points desc, id);
+```
+
+Raw results go to `sql-connect-out/` as JSONL:
+
+```sh
+node sql-connect.mjs --workloads leaderboard,multiwriter,wire,rooms --rounds 3
+```
+
+To check the harness without a project, start the emulator:
+
+```sh
+(cd sql-connect && firebase emulators:start --only dataconnect --project demo-live-bench)
+```
+
+Then point the harness at it and at any Postgres with `kyber`:
+
+```sh
+export KYBER_HOSTED_PG=postgres://postgres@127.0.0.1:58742/postgres
+SQL_CONNECT_EMULATOR=127.0.0.1:9399 node sql-connect.mjs --rounds 1 --workloads wire
+```
 
 ## Unwatched-table overhead
 
