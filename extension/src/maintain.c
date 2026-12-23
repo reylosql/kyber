@@ -3,7 +3,7 @@
  *
  * On the delta path an aggregate statement's key is its group (delta.c, classify_group), and a group's row comes from the statement run for that group, which reads every row of it. Where the statement is simple enough, the worker instead holds each group's aggregates as Postgres holds a window frame's: one transition state an aggregate, moved by the row a change adds and the row it takes away, by the aggregate's own transition function and its inverse (pg_aggregate.aggmtransfn, aggminvtransfn), and read by its own final function. Nothing here adds, compares or rounds: a sum is what numeric_avg_accum and numeric_accum_inv leave and numeric_sum reads, so its value, its scale and its overflow are Postgres's. An inverse that cannot say what is left, as numeric's cannot when the value with the most decimal digits goes, says so, and the group's states are made again from its rows (a fold), which the statement's own scan returns. min and max have no inverse: their state is the extremum, a row past it changes nothing, and the extremum's own leaving is a fold.
  *
- * A statement is kept (kyber_maintain_analyze) when it reads one table, or tables joined by inner joins alone, and each of its aggregates is a plain one, with no DISTINCT or ORDER BY of its own, that has an inverse or is a min or max. Everything else stays with the group's probe, or a run.
+ * A statement is kept (kyber_maintain_analyze) when it reads one table, or tables joined by inner joins and by left ones whose far side is one table (kept_joins), and each of its aggregates is a plain one, with no DISTINCT or ORDER BY of its own, that has an inverse or is a min or max. Everything else stays with the group's probe, or a run.
  *
  * Where a statement reads one table with no policy and no sub-select, and its functions are all built in and immutable, a change's row says everything, and the worker works out what it brings its group. Elsewhere a row does not say it alone: a group's inputs are its join rows', a policy says which rows the query's role sees, a sub-select reads another table, and a function that is only stable reads the query's settings. So the executor works them out, as the query's role and under its settings: each aggregate's filter and arguments are columns of the statements that read a group's join rows (a fold's), and of the statements that say which join rows a turn's changed rows are in (delta.c, kyber_image_stmt), whichever of the tables they are in, and the worker only hands those columns to the transition functions, added for each join row the turn put in the group and taken away for each it took out (kyber_maintain_delta_row, kyber_maintain_apply_join).
  *
@@ -131,6 +131,7 @@ struct KyberMaintEval
 	FmgrInfo   *invfn;
 	FmgrInfo   *finalfn;
 	SortSupport cmp;
+	bool	   *topped;			/* while a group is moved by its turn's join rows, for each extremum: a row the turn adds has it (kyber_maintain_apply_join); NULL at any other time */
 	WindowAggState *window;		/* what the transition functions take their memory from */
 	/* The fold under way */
 	KyberGroups *fold_groups;
@@ -538,10 +539,10 @@ analyze_agg(MaintAgg *am, Aggref *ref)
 }
 
 /*
- * Whether a FROM is one plain table, or several joined by inner joins alone, none of them sampled: what a statement's must be for its groups to be kept. Its conditions are gathered in `quals`, the policies of its tables among them, and its tables counted.
+ * Whether a FROM is one plain table, or several joined, none of them sampled, by joins whose rows a change's rows say: what a statement's must be for its groups to be kept. An inner join is one. So is a left join (or a right one, its mirror) that fills one plain table with nulls, by conditions that say which rows of the other side gained their first match or lost their last (kyber_null_side). What a left join keeps can be any of these; what it fills with nulls is a table alone, and a full join fills both its sides. Its conditions are gathered in `quals`, the policies of its tables among them, and its tables counted.
  */
 static bool
-inner_joins(Query *query, Node *node, List **quals, int *tables)
+kept_joins(Query *query, Node *node, List **quals, int *tables)
 {
 	ListCell   *lc;
 
@@ -559,7 +560,7 @@ inner_joins(Query *query, Node *node, List **quals, int *tables)
 	if (IsA(node, FromExpr))
 	{
 		foreach(lc, ((FromExpr *) node)->fromlist)
-			if (!inner_joins(query, lfirst(lc), quals, tables))
+			if (!kept_joins(query, lfirst(lc), quals, tables))
 				return false;
 		if (((FromExpr *) node)->quals != NULL)
 			*quals = lappend(*quals, ((FromExpr *) node)->quals);
@@ -569,7 +570,7 @@ inner_joins(Query *query, Node *node, List **quals, int *tables)
 	{
 		JoinExpr   *j = (JoinExpr *) node;
 
-		if (j->jointype != JOIN_INNER || !inner_joins(query, j->larg, quals, tables) || !inner_joins(query, j->rarg, quals, tables))
+		if ((j->jointype != JOIN_INNER && !kyber_null_side(j, NULL)) || !kept_joins(query, j->larg, quals, tables) || !kept_joins(query, j->rarg, quals, tables))
 			return false;
 		if (j->quals != NULL)
 			*quals = lappend(*quals, j->quals);
@@ -579,7 +580,7 @@ inner_joins(Query *query, Node *node, List **quals, int *tables)
 }
 
 /*
- * What keeping this statement's groups takes, in the current memory, or NULL for a statement that is not kept. `query` is the rewritten query the delta path classified, `rtindex` its driving table, or 0 where its groups are no one table's, and `keys` its grouping columns (kyber_flat_expr); `extra_targets` are the hidden columns its probe shows after its own. The driving table is the only thing in its FROM, or one of the tables its FROM joins, by inner joins alone. Where the executor is to work out what each row brings, the delta path must follow every one of those tables (delta.c, classify_images), or the statement is not kept after all.
+ * What keeping this statement's groups takes, in the current memory, or NULL for a statement that is not kept. `query` is the rewritten query the delta path classified, `rtindex` its driving table, or 0 where its groups are no one table's, and `keys` its grouping columns (kyber_flat_expr); `extra_targets` are the hidden columns its probe shows after its own. The driving table is the only thing in its FROM, or one of the tables its FROM joins (kept_joins). Where the executor is to work out what each row brings, the delta path must follow every one of those tables (delta.c, classify_images), or the statement is not kept after all.
  */
 KyberMaintain *
 kyber_maintain_analyze(Query *query, int rtindex, List *keys, List *extra_targets)
@@ -600,7 +601,7 @@ kyber_maintain_analyze(Query *query, int rtindex, List *keys, List *extra_target
 	int			x;
 
 	if (kyber_delta_aggregates < KYBER_AGGREGATES_MAINTAIN || query->cteList != NIL || query->setOperations != NULL || query->hasWindowFuncs || query->hasTargetSRFs || query->groupingSets != NIL ||
-		query->jointree == NULL || !inner_joins(query, (Node *) query->jointree, &quals, &tables) || tables > KYBER_DELTA_MAX_SEC + 1)
+		query->jointree == NULL || !kept_joins(query, (Node *) query->jointree, &quals, &tables) || tables > KYBER_DELTA_MAX_SEC + 1)
 		return NULL;
 	foreach(lc, query->targetList)
 	{
@@ -1066,8 +1067,8 @@ retreat(KyberMaintEval *ev, KyberGroups *g, int a, MaintVal *st, Datum *args, bo
 		return false;
 	if (am->extremum)
 	{
-		/* The extremum itself leaving: the next one is among the rows. Another row's leaving changes nothing. */
-		if (ApplySortComparator(args[0], false, st->v, false, &ev->cmp[a]) == 0)
+		/* The extremum itself leaving: the next one is among the rows, unless a row that came in its place has it too. Another row's leaving changes nothing. */
+		if (!(ev->topped != NULL && ev->topped[a]) && ApplySortComparator(args[0], false, st->v, false, &ev->cmp[a]) == 0)
 			return false;
 		st->n--;
 		return true;
@@ -1314,7 +1315,11 @@ contribute(KyberMaintEval *ev, KyberGroups *g, MaintGroup *grp, TupleTableSlot *
 		for (x = 0; x < m->aggs[i].nargs; x++)
 			args[x] = ExecEvalExpr(ev->args[i * MAINTAIN_MAX_ARGS + x], ev->econtext, &nulls[x]);
 		if (add)
+		{
 			advance(ev, g, i, &grp->vals[i], args, nulls);
+			if (ev->topped != NULL && m->aggs[i].extremum && !nulls[0] && ApplySortComparator(args[0], false, grp->vals[i].v, false, &ev->cmp[i]) == 0)
+				ev->topped[i] = true;
+		}
 		else
 			ok = retreat(ev, g, i, &grp->vals[i], args, nulls);
 	}
@@ -1580,7 +1585,7 @@ kyber_maintain_delta_reaches(KyberMaintEval *ev, const char *key)
 }
 
 /*
- * Moves a group's states by the turn's join rows of it: true when the states are then that group's at the turn's snapshot, false when they are not held or could not be moved, and a fold must make them. The rows added go first and the rows taken away after: what is left is the same either way for a state that has an inverse, and an extremum is then only ever asked to give back a value that is in it, which it answers by a fold where that value is the extremum.
+ * Moves a group's states by the turn's join rows of it: true when the states are then that group's at the turn's snapshot, false when they are not held or could not be moved, and a fold must make them. The rows added go first and the rows taken away after: what is left is the same either way for a state that has an inverse, and an extremum is then only ever asked to give back a value that is in it, which it answers by a fold where that value is the extremum. But not where the turn adds a row of that value too: the rows taken away were all there before, so what it adds is left. A row's update that leaves the value alone is such a turn, and so is a left join's null row that gives way to a match, for a value of the side the join keeps.
  */
 bool
 kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *g, const char *key)
@@ -1588,6 +1593,8 @@ kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *g, const char *key)
 	KyberMaintain *m = ev->m;
 	MaintGroup *grp = group_to_move(ev, g, key);
 	uint64		hash = group_hash(key);
+	bool	   *topped;
+	bool		ok = true;
 	int64		left;
 	int			first;
 	int			pass;
@@ -1612,29 +1619,31 @@ kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *g, const char *key)
 		grp->rows = 0;
 		return true;
 	}
-	for (pass = 0; pass < 2; pass++)
-		for (at = first; at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
+	topped = palloc0(sizeof(bool) * Max(m->naggs, 1));
+	ev->topped = topped;
+	for (pass = 0; ok && pass < 2; pass++)
+		for (at = first; ok && at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
 		{
 			MaintDelta *d = &ev->deltas[at];
 			int64		times = pass == 0 ? d->net : -d->net;
 
 			if (strcmp(d->key, key) != 0)
 				continue;
-			for (; times > 0; times--)
+			for (; ok && times > 0; times--)
 			{
 				ExecClearTuple(ev->row);
 				memcpy(ev->row->tts_values, d->values, sizeof(Datum) * m->nin);
 				memcpy(ev->row->tts_isnull, d->nulls, sizeof(bool) * m->nin);
 				ExecStoreVirtualTuple(ev->row);
-				if (!contribute(ev, g, grp, ev->row, pass == 0, false))
-				{
-					/* Its states are no longer its own: the fold the caller begins makes them again. */
-					grp->stale = true;
-					return false;
-				}
+				ok = contribute(ev, g, grp, ev->row, pass == 0, false);
 			}
 		}
-	return true;
+	ev->topped = NULL;
+	pfree(topped);
+	/* Its states are no longer its own: the fold the caller begins makes them again. */
+	if (!ok)
+		grp->stale = true;
+	return ok;
 }
 
 /* A fold begins: the group's states as they are before any row, in place of whatever was held. */

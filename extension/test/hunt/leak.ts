@@ -825,6 +825,7 @@ const workloads: Workload[] = [
         st.h.add("select u.team, count(*)::int as c, sum(m.v)::int as s, sum(m.amt) as a, max(u.name) as hi from lk_jm m join lk_ju u on u.id = m.usr group by u.team order by u.team", []);
         st.h.add("select u.name, sum(m.amt) filter (where m.v > 2) as a from lk_ju u join lk_jm m on m.usr = u.id where u.team < $1 group by u.name order by u.name", [300]);
         st.h.add("select count(*)::int as c, avg(m.amt) as a from lk_jm m join lk_ju u on u.id = m.usr where u.team < $1", [200]);
+        st.h.add("select u.team, count(*)::int as c, count(m.id)::int as n, sum(m.amt) as a from lk_ju u left join lk_jm m on m.usr = u.id group by u.team order by u.team", []);
       }
       await st.h.ensure(st.c);
       // More changes in one commit than the path takes: a run, which lets every state go.
@@ -845,6 +846,15 @@ const workloads: Workload[] = [
         await st.w.query(`update lk_ju set team = ${(1 + i) % 400}, name = 'u' || ${(1 + i) % 9} where id = ${1 + i}`);
         await st.h.sync();
       }
+      // A user with no row of the many, and then with one: the row of nulls a left join has for them goes, and comes back.
+      await st.w.query("insert into lk_ju values (5000, 1, 'u1')");
+      for (let i = 0; i < 10; i++) {
+        await st.w.query(`insert into lk_jm values (${200000 + i}, 5000, 1, 0.0625)`);
+        await st.h.sync();
+        await st.w.query(`delete from lk_jm where id = ${200000 + i}`);
+        await st.h.sync();
+      }
+      await st.w.query("delete from lk_ju where id = 5000");
       // Both tables in one commit: the groups reached are read again.
       await st.w.query("with a as (update lk_ju set name = name where id < 20 returning 1) update lk_jm set v = v where id < 20");
       await st.h.sync();
