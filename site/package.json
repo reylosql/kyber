@@ -6,7 +6,8 @@
     "dev": "vite",
     "build": "tsc && vite build && node scripts/build-section-cards.mjs && darjeeling-check-links build/client && darjeeling-check-headings build/client && node darjeeling/sync.mjs . --check",
     "start": "vite preview --outDir build/client --port 3411",
-    "sync": "node darjeeling/sync.mjs . --check"
+    "sync": "node darjeeling/sync.mjs . --check",
+    "test": "node --test \"components/**/*.test.ts\""
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",

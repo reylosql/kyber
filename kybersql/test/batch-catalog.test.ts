@@ -563,8 +563,15 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     // Past the bound its plans' functions hold it back at every run, though it leads with its table locked, and this database's kyber.rerun_max_share of 100 puts none of its runs off: leading every batch, it left the cheap query no batch of its own, and the expensive one no turn.
     const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
     await setUp([...notes, ...[0, 1].map(readable), "create policy own on notes using (readable_0(owner) and readable_1(owner))", "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
-    // Well past the 50 ms a batch takes, on any machine.
-    const text = "select id, owner, (select count(*) from generate_series(1, 3000000))::int as slow from notes order by id";
+    // Well past the 50 ms a batch takes, on any machine, and two of its runs well inside the wait below: 3,000,000 rows take 250 ms on a release build and up to 3.4 s on a sanitized one.
+    const counted = async (rows: number) => {
+      const from = performance.now();
+      await sql.query(`select count(*) from generate_series(1, ${rows})`);
+      return performance.now() - from;
+    };
+    await counted(1);
+    const rows = Math.min(3000000, Math.round((300000 * 300) / (await counted(300000))));
+    const text = `select id, owner, (select count(*) from generate_series(1, ${rows}))::int as slow from notes order by id`;
     const live = await reader.watch<Row>(text, []);
     const quick = await sql.watch<Row>("select n from elsewhere", []);
     const other = await sql.watch<Row>(slow("n", "from elsewhere"), []);

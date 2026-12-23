@@ -5318,6 +5318,13 @@ kyber_plan_probes_alone(PlannedStmt *stmt)
 	return stmt->commandType == CMD_SELECT && !stmt->hasModifyingCTE && stmt->rowMarks == NIL && !plan_verdict(stmt)->cannot_probe;
 }
 
+/* Whether the plan runs code of the database's own, or anything else that could leave the session other than it found it (may_set): what a value worked out by it depends on is then not the query's settings and the tables it reads alone. */
+bool
+kyber_plan_calls_own(PlannedStmt *stmt)
+{
+	return plan_verdict(stmt)->may_set;
+}
+
 /* Those relations for every type a plan's values have (made_type) and every type in `ptypes`, a statement's parameters: a value bound to one is read as its type is then, whether or not the plan kept it. */
 List *
 kyber_plan_type_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)

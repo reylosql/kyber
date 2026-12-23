@@ -33,7 +33,7 @@ Kyber is a Postgres extension designed to make any `SELECT` live, including join
 
 Everything runs inside Postgres, with no sidecar or sync engine. A background worker decodes the write-ahead log, matches commits against read sets, and streams row edits as each subscriber's role.
 
-On the [delta path](docs/design.md#the-delta-path), Kyber probes changed keys for keyed rows, `LIMIT` windows, and partitioned windows. Single-table and 2–5 table inner-join aggregates advance via Postgres's own transition and inverse functions. Full runs verify delta states continuously and repair any mismatch, since Postgres did not return them whole. Read the [whitepaper](https://kybersql.com/whitepaper) for architecture and benchmarks.
+On the [delta path](docs/design.md#the-delta-path), Kyber probes changed keys for keyed rows, `LIMIT` windows, and partitioned windows. Aggregates over one table or 2–5 inner-joined tables advance via Postgres's own transition and inverse functions, with row-level security applied for each subscriber. Full runs verify delta states continuously and repair any mismatch, since Postgres did not return them whole. Read the [whitepaper](https://kybersql.com/whitepaper) for architecture and benchmarks.
 
 ## Install
 

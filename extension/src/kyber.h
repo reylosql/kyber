@@ -193,6 +193,7 @@ extern bool kyber_capture_hidden(void);
 extern char *kyber_capture_refusal(void);
 struct PlannedStmt;
 extern bool kyber_plan_shares_a_run(struct PlannedStmt *stmt);
+extern bool kyber_plan_calls_own(struct PlannedStmt *stmt);
 extern bool kyber_type_runs_own(Oid type);
 extern void kyber_verdicts_moved(void);
 /* On a standby's worker: whether an executor started in the turn's transaction ran a plan that does not share a run, so that the next query takes a transaction of its own. */
@@ -639,7 +640,7 @@ typedef struct KyberChange
 	bool		insert;
 	HeapTuple	newt;			/* whole but for unchanged TOASTed values, which stay pointers; NULL for a deletion */
 	HeapTuple	oldt;			/* the replica identity of the row it replaced; NULL when that is the new row's */
-	bool		whole_old;		/* oldt is the row whole, by REPLICA IDENTITY FULL or a tracked table's trigger */
+	bool		whole_old;		/* oldt is the row whole, by REPLICA IDENTITY FULL or a tracked table's trigger; or, of a change a turn completed from what its query remembers, whole in the columns the statement reads (kyber_changes_complete) */
 	bool		stored;			/* its rows are as the heap stores them, the commit ring's: a value out of line is a pointer, changed or not (kyber_change_kept) */
 	Size		size;
 } KyberChange;
@@ -690,7 +691,8 @@ extern KyberChange *kyber_change_make(TupleDesc desc, HeapTuple newt, HeapTuple 
 extern bool kyber_change_kept(const KyberChange *change, TupleDesc desc, AttrNumber att, Datum *value);
 extern void kyber_change_release(KyberChange *change);
 extern Size kyber_change_bytes(void);
-extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent);
+extern DeltaPlan *kyber_delta_classify(SPIPlanPtr plan, MemoryContext parent, bool ring, bool remembers);
+extern bool kyber_delta_outgrown(DeltaPlan *plan);
 extern bool kyber_delta_current(DeltaPlan *plan, SPIPlanPtr spi);
 extern void kyber_delta_untie(DeltaPlan *plan);
 extern bool kyber_delta_tie(DeltaPlan *plan, SPIPlanPtr spi);
@@ -748,7 +750,7 @@ kyber_att_never_null(TupleDesc desc, int i)
 }
 
 /* Which group each of a change's rows is of, for a statement whose key is its group (delta.c, kyber_delta_change_keys). */
-#define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the members do not hold */
+#define KYBER_OLD_NONE 'n'		/* no old row in the statement's rows: an insert, or a row the query never read */
 #define KYBER_OLD_KEY 'k'		/* its key is known, its values are not */
 #define KYBER_OLD_WHOLE 'w'		/* the change holds it whole */
 #define KYBER_OLD_UNKNOWN 'u'	/* nothing says which group it was in */
@@ -759,29 +761,40 @@ typedef struct KyberChangeKeys
 	char	  **oldkey;			/* NULL but for KEY and WHOLE */
 	char	  **newkey;			/* NULL for a change with no new row, or one whose key cannot be made */
 } KyberChangeKeys;
-typedef struct KyberMembers KyberMembers;
 extern int	kyber_delta_members;
 extern const KyberChangeKeys *kyber_delta_change_keys(DeltaEval *ev, List *changes);
-extern void kyber_delta_eval_members(DeltaEval *ev, KyberMembers *members);
-extern bool kyber_delta_eval_missed(DeltaEval *ev);
-extern bool kyber_delta_remembers(DeltaPlan *plan);
-struct TupleTableSlot;
-extern bool kyber_delta_notable(DeltaPlan *plan, int sec_idx);
-extern bool kyber_delta_row_noted(DeltaPlan *plan, int sec_idx, struct TupleTableSlot *slot, StringInfo row, StringInfo value);
-extern bool kyber_members_change(DeltaPlan *plan, KyberMembers *members, KyberChange *change);
-extern void kyber_delta_eval_corr(DeltaEval *ev, KyberMembers **corr);
-extern bool kyber_delta_eval_corr_missed(DeltaEval *ev);
+extern void kyber_delta_eval_turn(DeltaEval *ev);
 extern bool kyber_delta_eval_image_moved(DeltaEval *ev);
-extern bool kyber_delta_sec_mappable(DeltaPlan *plan, int sec_idx);
-extern bool kyber_corr_change(DeltaPlan *plan, int sec_idx, KyberMembers *map, KyberChange *change);
-extern KyberMembers *kyber_members_make(MemoryContext parent);
-extern void kyber_members_free(KyberMembers *members);
-extern void kyber_members_move(KyberMembers *members, MemoryContext parent);
-extern bool kyber_members_merge(KyberMembers *members, KyberMembers *from);
-extern long kyber_members_count(KyberMembers *members);
-extern void kyber_members_take(KyberMembers *members, const char *row);
-extern bool kyber_members_put(KyberMembers *members, const char *row, const char *group);
-extern const char *kyber_members_group(KyberMembers *members, const char *row);
+
+/* The rows a query remembers of a table whose log does not say what an old row was (rows.c), and what they are for (delta.c, RowShape). `table` is a joined table's place, or -1 for the driving table. */
+typedef struct KyberRowCol
+{
+	int16		len;			/* the column's attlen: a fixed length, or -1 */
+	bool		byval;
+} KyberRowCol;
+typedef enum KyberRowState
+{
+	KYBER_ROW_UNREAD,			/* no row the map holds */
+	KYBER_ROW_HELD,
+	KYBER_ROW_GONE				/* one a change of the turn the map is of deleted, or gave another key */
+} KyberRowState;
+typedef struct KyberRows KyberRows;
+struct TupleTableSlot;
+extern KyberRows *kyber_rows_make(MemoryContext parent, int ncols, const KyberRowCol *cols, bool limited);
+extern void kyber_rows_free(KyberRows *rows);
+extern void kyber_rows_move(KyberRows *rows, MemoryContext parent);
+extern long kyber_rows_count(KyberRows *rows);
+extern Size kyber_rows_bytes(KyberRows *rows);
+extern bool kyber_rows_put(KyberRows *rows, const KyberRowHash *row, const Datum *values, const bool *nulls);
+extern void kyber_rows_put_gone(KyberRows *rows, const KyberRowHash *row);
+extern KyberRowState kyber_rows_get(KyberRows *rows, const KyberRowHash *row, Datum *values, bool *nulls);
+extern bool kyber_rows_merge(KyberRows *rows, KyberRows *from);
+extern void kyber_rows_fetch(KyberRows *rows, Datum (*fetch) (Datum pointer, void *context), void *context);
+extern bool kyber_delta_notable(DeltaPlan *plan, int table);
+extern KyberRows *kyber_delta_rows_make(DeltaPlan *plan, int table, MemoryContext parent);
+extern bool kyber_delta_row_noted(DeltaPlan *plan, int table, struct TupleTableSlot *slot, KyberRows *rows);
+extern bool kyber_changes_whole(DeltaPlan *plan, int table, List *changes, bool mapped);
+extern bool kyber_changes_complete(DeltaPlan *plan, int table, KyberRows *map, List **changes, KyberRows **moved);
 
 /* Aggregates kept for a statement's groups (maintain.c). */
 typedef struct KyberMaintain KyberMaintain;
@@ -790,7 +803,8 @@ typedef struct KyberGroups KyberGroups;
 struct Query;
 struct TupleTableSlot;
 struct ParamListInfoData;
-extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc);
+extern KyberMaintain *kyber_maintain_analyze(struct Query *query, int rtindex, List *keys, List *extra_targets);
+extern Node *kyber_flat_expr(struct Query *q, Node *node);
 extern List *kyber_maintain_input(KyberMaintain *m, TupleDesc desc);
 extern KyberMaintain *kyber_delta_maintain(DeltaPlan *plan);
 extern struct PlannedStmt *kyber_maintain_stmt(DeltaPlan *plan, SPIPlanPtr spi, int nparams, uint32 nulls);
@@ -801,6 +815,7 @@ extern bool kyber_whole_fold_row(KyberWholeFold *fold, struct TupleTableSlot *sl
 extern bool kyber_whole_fold_end(KyberWholeFold *fold);
 extern uint32 kyber_key_nulls(const char *key);
 extern bool kyber_agg_order_free(Oid fnoid, List *args, bool distinct);
+extern bool kyber_aggs_order_free(struct Query *q);
 extern KyberGroups *kyber_groups_make(MemoryContext parent);
 extern void kyber_groups_free(KyberGroups *groups);
 extern void kyber_groups_reset(KyberGroups *groups);
@@ -816,9 +831,11 @@ extern KyberMaintEval *kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, T
 extern void kyber_maintain_end(KyberMaintEval *ev);
 extern bool kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *groups, const char *key, List *changes, const KyberChangeKeys *keys);
 /* A statement that joins (maintain.c): its groups are moved by the join rows a turn's changes add and take away */
-extern bool kyber_maintain_joins(KyberMaintain *m);
+extern bool kyber_maintain_executed(KyberMaintain *m);
+extern Bitmapset *kyber_maintain_used(KyberMaintain *m);
 extern void kyber_maintain_delta_reset(KyberMaintEval *ev);
 extern void kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, struct TupleTableSlot *slot, int skip, int64 net);
+extern bool kyber_maintain_delta_reaches(KyberMaintEval *ev, const char *key);
 extern bool kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_begin(KyberMaintEval *ev, KyberGroups *groups, const char *key);
 extern void kyber_maintain_fold_row(KyberMaintEval *ev, struct TupleTableSlot *slot);
@@ -832,9 +849,9 @@ extern int kyber_delta_key(DeltaPlan *plan, const AttrNumber **atts, const Oid *
 extern bool kyber_delta_seed_row(DeltaPlan *plan, TupleTableSlot *slot, char **key, Datum *sort, bool *sortnull, char **sec_keys);
 extern bool kyber_delta_rows_ordered(DeltaPlan *plan, int nrows, Datum *sort, bool *sortnull);
 extern int kyber_delta_nsort(DeltaPlan *plan);
-extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes);
-extern int kyber_delta_count_keys_unheld(DeltaPlan *plan, List *changes, KyberGroups *groups);
-extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes, bool mapped);
+extern int kyber_delta_count_keys(DeltaPlan *plan, List *changes, KyberRows *map);
+extern int kyber_delta_count_keys_unheld(DeltaPlan *plan, List *changes, KyberRows *map, KyberGroups *groups);
+extern int kyber_delta_sec_count_keys(DeltaPlan *plan, int sec_idx, List *changes, KyberRows *map);
 extern Size kyber_delta_bytes(DeltaPlan *plan);
 extern void kyber_delta_copy_seed(DeltaPlan *p, int nrows, char **keys, Datum *sort, bool *sortnull, char **sec_keys, DeltaKeys **keys_out, Datum **sort_out, bool **sortnull_out, char ***sec_keys_out);
 extern bool kyber_delta_key_held(const DeltaKeys *keys, int slot);
@@ -877,13 +894,16 @@ extern struct PlannedStmt *kyber_family_probe_stmt(DeltaPlan *plan, SPIPlanPtr s
 extern Oid	kyber_delta_batch_type(DeltaPlan *plan);
 extern int kyber_probe_keys(DeltaEval *ev, List *changes, KyberProbed **out);
 extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, KyberProbed **out);
-/* The join rows a change to one table of a kept statement that joins adds and takes away (delta.c): `table` is a joined table's place, or -1 for the driving table */
+/* The join rows a turn's changes add to a kept statement that joins, and take away (delta.c): `table` is a joined table's place, or -1 for the driving table, and a set of them has each one's bit */
+#define KYBER_IMAGE_TABLE(table)	((uint32) 1 << ((table) + 1))
 extern int kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out);
 extern int	kyber_image_params(DeltaPlan *plan, int table, const Oid **types, const Oid **arrays);
-extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, int table, SPIPlanPtr spi, int nparams);
-extern bool kyber_delta_keeps_joins(DeltaPlan *plan);
+extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, SPIPlanPtr spi, int nparams);
+extern bool kyber_delta_executed(DeltaPlan *plan);
+extern bool kyber_delta_guarded(DeltaPlan *plan, int table);
 extern int	kyber_delta_grouped_keys(DeltaPlan *plan);
-extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes);
+extern bool kyber_delta_computed(DeltaPlan *plan);
+extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes, bool mapped);
 /* A row a merge adds: where it goes in the result as merged, and what it is, in the probe's memory. */
 typedef struct DeltaAdd
 {
@@ -961,6 +981,8 @@ extern bool kyber_delta_captures(DeltaPlan *plan);
 
 /* a row key, one length-prefixed column at a time, each its binary form in hex (observer.c) */
 extern void kyber_append_key_part(StringInfo key, const char *hex);
+/* In place of a part, where a group's key has no value in this column: GROUP BY's group of its NULLs. No value's part begins so, each beginning with its length. */
+#define KYBER_KEY_NULL 'n'
 extern bool kyber_append_key_datum(StringInfo key, Oid send, Datum value);
 /* Numbers as text, as appendStringInfo's %lld, %llu, %X and %016llx write them, with no format to parse: the worker writes them for every key, commit and edit. */
 extern void kyber_append_int(StringInfo s, int64 value);

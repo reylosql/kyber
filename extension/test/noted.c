@@ -28,18 +28,18 @@ static uint8
 due(const MapState *maps, int n, uint8 left)
 {
 	static char map;			/* it looks only at whether one is there */
-	KyberMembers *held[NOTE_TARGETS] = {NULL};
+	KyberRows  *held[NOTE_TARGETS] = {NULL};
 	uint8		whole = left;
 	int			t;
 
 	for (t = 0; t < n; t++)
 	{
 		if (maps[t] != ABSENT)
-			held[t] = (KyberMembers *) &map;
+			held[t] = (KyberRows *) &map;
 		if (maps[t] == WHOLE)
 			whole |= 1 << t;
 	}
-	return notes_due(held[0], held + 1, n - 1, whole);
+	return notes_due(held, n, whole);
 }
 
 static uint8
