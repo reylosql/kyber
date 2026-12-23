@@ -20251,10 +20251,13 @@ run_batch(void)
 	List	   *expensive = NIL;
 	List	   *checks = NIL;
 	List	   *outrun = NIL;
+	List	   *fresh = NIL;
 	LiveQuery  *lead = NULL;
 	static bool expensive_led = false;
 	/* The last batch was led by a first run that took EXPENSIVE_RERUN_MS or more: this one serves the cheap queries before any first run that waited. */
 	static bool first_led = false;
+	/* Of the batches no waiting expensive query led, the last was led by a first run, however long it took: in the next, the queries put back go first. */
+	static bool fresh_led = false;
 	bool		led_by_first = false;
 	instr_time	lead_ended;
 	bool		ran_cheap = false;
@@ -20312,7 +20315,7 @@ run_batch(void)
 			continue;
 		}
 		/*
-		 * One whose last run came to nothing leads, behind only an expensive query whose turn to lead this is (below), with the relations it held locked before the snapshot: the less of the batch comes between its snapshot and that query's run, the less can change the catalog there. An expensive one too, past its bound as well: taking its turn to lead as any expensive query does, every other batch and after a second's wait where a lock had put it off, six slow queries under an ALTER TABLE every 20 ms, past their bound, were put back at nearly every run, and their clients waited for good. But not one whose run was put back though it led with all it held locked: leading again changes nothing, and one put back at every run so, a function it calls replaced over and over, at kyber.rerun_max_share 100, which charges it nothing that puts it off, took the start of every batch, so that no other expensive query ran, and no cheap one when it took 50 ms. A query shown since leads nothing, at the bound or not: one at the bound that still led took the whole of every batch on a slower machine, so no other query ran while DDL kept coming.
+		 * One whose last run came to nothing leads, behind only an expensive query or a first run whose turn to lead this is (below), with the relations it held locked before the snapshot: the less of the batch comes between its snapshot and that query's run, the less can change the catalog there. An expensive one too, past its bound as well: taking its turn to lead as any expensive query does, every other batch and after a second's wait where a lock had put it off, six slow queries under an ALTER TABLE every 20 ms, past their bound, were put back at nearly every run, and their clients waited for good. But not one whose run was put back though it led with all it held locked: leading again changes nothing, and one put back at every run so, a function it calls replaced over and over, at kyber.rerun_max_share 100, which charges it nothing that puts it off, took the start of every batch, so that no other expensive query ran, and no cheap one when it took 50 ms. A query shown since leads nothing, at the bound or not: one at the bound that still led took the whole of every batch on a slower machine, so no other query ran while DDL kept coming.
 		 */
 		if (q->outran && !q->outran_locked)
 			outrun = lappend(outrun, q);
@@ -20327,12 +20330,16 @@ run_batch(void)
 	}
 	/*
 	 * A first run that has waited a batch's time leads, once: but each new subscription brings one, and a client that subscribes another whenever the last has run, each of them as slow as its limits allow, would lead every batch, and no cheap query would run while it went on. So after a batch that such a run led and that took long, the cheap queries lead the next, and a cheap query waits for one first run at most.
+	 *
+	 * It leads the queries put back too, every other time: while changes to the catalog put some query back in every batch, those led each one, and a batch ends before a first run once a cheap query has run, so a new subscription waited for as long as the changes came, and every position with it (publish_progress).
 	 */
 	if (first_led)
 	{
 		dirty = list_concat(dirty, waited);
 		list_free(waited);
 	}
+	else if (outrun != NIL && !fresh_led)
+		fresh = waited;
 	else
 	{
 		waited = list_concat(waited, dirty);
@@ -20369,11 +20376,17 @@ run_batch(void)
 	if (outrun != dirty)
 		list_free(dirty);
 	dirty = outrun;
+	if (fresh != NIL)
+	{
+		fresh = list_concat(fresh, dirty);
+		list_free(dirty);
+		dirty = fresh;
+	}
 	if (lead != NULL)
 		dirty = lcons(lead, dirty);
 	if (dirty == NIL)
 		return false;
-	/* The relations the runs put back that lead the batch held: locked before its snapshot, until those queries have had their turns. An expensive query that leads stands for them alone: the others wait behind its whole run, and rarely run in its batch. */
+	/* The relations the runs put back that lead the batch held: locked before its snapshot, until those queries have had their turns. An expensive query that leads stands for them alone: the others wait behind its whole run, and rarely run in its batch. Nor are any locked behind a first run, which can take as long. */
 	batch_lead = 0;
 	if (!in_recovery)
 	{
@@ -20389,7 +20402,7 @@ run_batch(void)
 			batch_lead++;
 			for (i = 0; i < q->noutrun_rels && list_length(batch_locks) < PRELOCK_MAX; i++)
 				batch_locks = list_append_unique_oid(batch_locks, q->outrun_rels[i]);
-			if (q == lead)
+			if (q == lead || q->last_ms == 0)
 				break;
 		}
 		MemoryContextSwitchTo(old);
@@ -20775,6 +20788,8 @@ again:
 		{
 			expensive_led = turn_expensive(q);
 			led_by_first = q->last_ms == 0;
+			if (q != lead)
+				fresh_led = led_by_first;
 		}
 		else if (runs == 1 && led_by_first)
 			INSTR_TIME_SET_CURRENT(lead_ended);

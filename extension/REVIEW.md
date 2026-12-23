@@ -713,6 +713,16 @@ Limit a role's work by whose it is, the owner of the table it is for, and not by
   - What is tried again waits longer each time, and is tried after what was never tried.
   - A wait for a lock in a shared process is bounded by what the rest of it can wait.
 
+### Every kind of waiting query leads a batch in its turn
+
+A batch ends at its time, so what it puts last may not run in it. Where one kind of query is put first, and there can be one of that kind in every batch, whatever comes after it waits for as long as they keep coming. So each kind that waits (an expensive query, a first run, a run put back, a cheap query) leads some batches, however many of the others wait.
+
+- **Taught by:** a query whose run came to nothing, the catalog having changed under it, led the next batch ahead of every other. While `ALTER TABLE` came every 20 ms, a slow server put some query back in every batch, so a new live query never had its first run. The worker's position waits for a first run, so no `sync` or `awaitTxId` in the database ended either. The crash hunt's slowest runners found it, as a wait of 30 s.
+- **Check:**
+  - A change to the order in `run_batch` says, for each kind of query, which batches it leads when there is one of every other kind in each batch.
+  - `kybersql/test/batch-catalog.test.ts` and `kybersql/test/limits.test.ts` hold each kind waiting behind the others, and a new kind gets a case there.
+  - A wait that times out on a slow machine is read as a query that never had its turn, until the log says it had one.
+
 ### A turn that is cut leaves the next one less to do
 
 Work that does not fit its turn is thrown away when the turn is cut. Done the same way again, it never ends, however many turns it gets. Each statement in a turn either keeps what it did, or is tried smaller next time, and none needs more than a turn before its first row.

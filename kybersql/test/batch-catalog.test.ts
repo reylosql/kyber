@@ -562,6 +562,33 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     await other.close();
   });
 
+  faultsTest("a new live query has its first result in a few batches, while a change to the catalog puts a run back in every one", { timeout: 60_000 }, async () => {
+    // Each batch replaces one of the two functions once its snapshot is taken: the query that calls it is put back, and leads the next batch, which shows it and puts the other back. So a run put back led every batch, and a query that had run came before any that had not.
+    const readable = (n: number) => `create or replace function readable_${n}(who text) returns boolean stable language plpgsql as $$ begin return who <> ''; end $$`;
+    await setUp([...notes, ...[0, 1].map(readable)]);
+    const held = await Promise.all([0, 1].map((n) => sql.watch<Row>(`select id, body from notes where readable_${n}(owner) order by id`, [])));
+    let fresh: { sync(): Promise<void>; close(): Promise<void> } | undefined;
+    let batches = 0;
+    let opening: Promise<unknown> | undefined;
+    await everyTime(
+      gate.batch,
+      () => sql.query(wake),
+      async () => {
+        await commit([readable(batches % 2), wake]);
+        if (++batches === 4) opening = later(sql.watch<Row>("select count(*)::int as n from notes", []).then((l) => (fresh = l)));
+        // As long as a batch may take, so that a first run has waited for one by the next.
+        await sleep(60);
+      },
+      () => fresh !== undefined,
+    );
+    await opening;
+    assert.ok(batches < 12, `its first result came after ${batches - 4} batches`);
+    for (const l of [...held, fresh!]) {
+      await l.sync();
+      await l.close();
+    }
+  });
+
   test("an expensive query whose function is replaced over and over holds back no other query, cheap or expensive", { timeout: 60_000 }, async () => {
     // Past the bound its plans' functions hold it back at every run, though it leads with its table locked, and this database's kyber.rerun_max_share of 100 puts none of its runs off: leading every batch, it left the cheap query no batch of its own, and the expensive one no turn.
     const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
