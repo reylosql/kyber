@@ -7,7 +7,7 @@ A live query re-reads its statement after every commit that can change the resul
 - **Who reruns:** the worker inside Postgres, using one snapshot per batch and one subtransaction per subscription under its own role.
 - **What reaches the client:** only the edits for results that actually changed.
 - **Runs on:** Postgres 14 to 19 in preview (some hosted providers disallow arbitrary extensions), and on a physical standby from Postgres 16 onward ([On a standby](#on-a-standby)).
-- **Where it stops:** at the server. The application holds each live query in its own process and serves results to clients ([Server-side by design](#server-side-by-design)).
+- **How it reaches a browser:** through the application's server, which holds each live query in its own process and serves results to clients ([Server-side by design](#server-side-by-design)).
 
 Every state a live query delivers comes from Postgres in one of two ways, so any SQL Postgres runs can be live except for the cases explicitly [refused below](#refused-with-the-reason):
 
@@ -1471,7 +1471,12 @@ Kyber's test suites cover Postgres 14 through 19 across extension regression tes
 
 ## Server-side by design
 
-Kyber stops at the server. An application server holds live queries over an ordinary Postgres connection and fans results out to browsers or other clients through its existing API—leaving Kyber with no browser client, no auth layer, and no API framework. Authorization stays with the application and Postgres roles/row-level security (`sql.as()`), and serverless functions that cannot hold open connections read live state through that server.
+The application's server holds each live query over an ordinary Postgres connection. Browsers talk to that server and never to Postgres:
+
+- **Sending results:** kybersql serves a live query from the app's own route with `sse()`, over a WebSocket the app has accepted with `websocket()`, or as a tRPC or oRPC subscription with `generator()`.
+- **Reading them in a browser:** `useLive()` from `kybersql/react` and `live()` from `kybersql/browser` connect to an `sse()` or `websocket()` endpoint and keep its result current.
+- **Authorization:** the app authenticates each request in its own API framework. With `sql.as()`, Postgres roles and row-level security decide which rows each user's live query returns.
+- **Serverless functions:** one that can't hold a connection open reads live state through that server.
 
 ## Not built yet
 
