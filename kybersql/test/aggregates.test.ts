@@ -1854,7 +1854,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
       // The worker's own counts reach the server a second or so late, each batch's together.
       const scans = async () => Number((await sql.query<{ n: string }>(`select seq_scan + (select sum(idx_scan) from pg_stat_all_indexes where relid = '${m}'::regclass) as n from pg_stat_all_tables where relid = '${m}'::regclass`))[0]!.n);
       const reach = async (least: number) => {
-        while ((await scans()) < least) await new Promise((done) => setTimeout(done, 100));
+        for (const until = Date.now() + 30_000; (await scans()) < least && Date.now() < until; ) await new Promise((done) => setTimeout(done, 100));
         await new Promise((done) => setTimeout(done, 2500));
         return scans();
       };
@@ -1867,9 +1867,9 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         const from = index ? 201 : 241;
         const costs = await cost(live, () => sql.query(`insert into ${m} select 9000 + u, 1, u, 1, 'x' from generate_series(${from}, ${from + 39}) u`));
         assert.deepEqual(costs, { reruns: 0, deltas: 1, probes: 0, kept: 1, folds: 0, seeds: 0 });
-        const read = (await reach(before + (index ? 40 : 1))) - before;
-        assert.ok(index ? read >= 40 : read < 10, `${read} scans of the messages for forty users`);
         await sameAsRun(live.data, sql, text, []);
+        const read = (await reach(before + (index ? 40 : 1))) - before;
+        assert.ok(index ? read >= 40 : read > 0 && read < 10, `${read} scans of the messages for forty users`);
         await closed(live);
       }
     });
