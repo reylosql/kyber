@@ -99,6 +99,8 @@ You keep your Postgres schema, constraints, triggers, extensions, and SQL toolin
 
 Results below are from [`benchmarks/README.md`](https://github.com/reylosql/kyber/blob/main/benchmarks/README.md). Self-hosted and hosted results stay in separate tables because they differ in hardware, cross-cloud RTT, and durability.
 
+Kyber's times and bytes are measured at your backend, which forwards updates to browsers. Convex's are measured at its JavaScript client.
+
 ### Self-hosted leaderboard and multi-writer scaling
 
 Self-hosted trials ran across two GCP `c3-standard-4` VMs over private VPC (0.79 ms median TCP RTT). Kyber ran on Postgres 18.7 (`fsync = on`, `synchronous_commit = on`). Convex ran its self-hosted SQLite backend (`convex` JS 1.51.2), restored from a fresh storage snapshot before each trial.

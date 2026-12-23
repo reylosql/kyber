@@ -806,7 +806,7 @@ if (existsSync(CHARTS_PATH)) {
     throughput: lineup(updates, hoMw.groups, shMw.groups),
     latency: lineup(rename, hoRm.byMode, shRm.byMode),
     bandwidth: { ...bytesLineup, Convex: convexBytes },
-    "60hz": lineup(intervals, hoLb.groups, shLb.groups),
+    "60hz": { ...lineup(intervals, hoLb.groups, shLb.groups), "Supabase (Free tier)": intervals(hoLb.groups, "changes") },
     "listen-notify": { "Kyber (1,000 live queries)": commits("kyber"), "NOTIFY trigger (no refetch)": commits("notify") },
   };
   assert.deepEqual(Object.keys(BENCH_CHARTS).sort(), Object.keys(expected).sort(), "bench-data.ts: a chart nothing checks, or one that is gone");
@@ -890,6 +890,13 @@ if (existsSync(DOCS_DIR)) {
   eq(prose(sqlConnect, /TCP RTT was ([\d.]+) ms to Kyber and ([\d.]+) ms to SQL Connect/), `${fmt(envSc.tcpRtt.kyberPostgres.p50Ms)} ${fmt(envSc.tcpRtt.sqlConnect.p50Ms)}`, "SQL Connect page RTTs");
   eq(prose(sqlConnect, /1,000-row result took ([\d.]+) KB/), fmtNum(wire("sqlconnect") / 1000, 1), "SQL Connect page KB");
   eq(prose(sqlConnect, /same change took ([\d.]+) bytes/), fmtInt(wire("kyber")), "SQL Connect page bytes");
+  const join1000 = tables.get("Self-hosted 1,000-room join > Warm renames")[0].rows;
+  const median = (system) => Number(join1000.find((row) => systemOf(row) === system)["Median (ms)"].replaceAll("*", ""));
+  const behind = fmt(median("Kyber") - median("Supabase Broadcast"));
+  eq(prose(pages.get("benchmarks-latency.mdx"), /Supabase Broadcast was ([\d.]+) ms faster/), behind, "latency page Broadcast lead");
+  eq(prose(pages.get("compare-supabase.mdx"), /Broadcast edges Kyber by ([\d.]+) ms/), behind, "Supabase page Broadcast lead");
+  const [plain, kyber] = tables.get("Postgres LISTEN/NOTIFY concurrency")[0].rows.map((row) => Number(row["64 writers"].replaceAll(",", "")));
+  eq(prose(pages.get("benchmarks-listen-notify.mdx"), /With 64, Kyber committed (\d+)% fewer/), fmtInt(100 * (1 - kyber / plain)), "LISTEN/NOTIFY page write cost");
 }
 
 // The Neon page's delivery ceilings, one system a column.

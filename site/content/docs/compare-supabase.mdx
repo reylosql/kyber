@@ -113,6 +113,8 @@ Subscribers that share the same query, parameters, role, and settings share one 
 
 Results below are from [`benchmarks/README.md`](https://github.com/reylosql/kyber/blob/main/benchmarks/README.md). Self-hosted and hosted tables stay separate because they differ in hardware, TLS, and tier quotas.
 
+Kyber's times and bytes are measured at your backend, which forwards updates to browsers. Supabase's are measured at its Realtime client.
+
 ### Self-hosted leaderboard
 
 Self-hosted trials ran across two GCP `c3-standard-4` VMs over private VPC (0.79 ms median TCP RTT) on Postgres 18.7 and Realtime `v2.143.4`, with public channels, no RLS, and tenant limits raised to 10,000 events/s and 10 MB/s. Broadcast used an `AFTER UPDATE` trigger (`realtime.send`) with client-side promotion patching and a coalesced `pg_current_snapshot()` `LIMIT 10` refetch on demotions.

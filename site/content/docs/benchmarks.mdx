@@ -56,6 +56,7 @@ Firebase SQL Connect ran beside Kyber in a separate session, so it isn't on the 
 ## How they ran
 
 - **Checked results:** the client compares every row, value, and position before the clock stops.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. The others are measured at their SDKs, which connect to each service directly.
 - **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
 - **Separate tables:** hosted and self-hosted results never share a table. Where a chart mixes them, the row says so.
 

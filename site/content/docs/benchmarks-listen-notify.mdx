@@ -8,7 +8,7 @@ Postgres sends notifications in commit order, so a transaction that calls `NOTIF
 
 <BenchChart id="listen-notify" />
 
-Kyber reads each commit from the write-ahead log afterwards, so writers never wait for it.
+Kyber reads commits from the write-ahead log afterwards, so it adds no lock.
 
 ## The trigger
 
@@ -38,6 +38,8 @@ Each writer updates its own rows, as fast as Postgres accepts them:
 | Bare `NOTIFY` trigger (no refetch) | 1,611 | 1,767 | 1,654 | 1,520 |
 
 With one writer there's no lock to wait for, and the trigger was slightly faster than Kyber.
+
+With 64, Kyber committed 40% fewer writes than plain Postgres. Its work runs on the same server here, and a [read replica](/docs/replicas) takes it off the primary.
 
 ## Commit latency
 

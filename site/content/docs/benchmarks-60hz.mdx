@@ -35,6 +35,7 @@ Supabase Postgres Changes polls for changes, and sleeps longer when a poll finds
 
 - **Hosted:** one client VM in Northern Virginia reached every service over TLS. Kyber ran on Postgres 18.7 on a 4 vCPU VM in the next zone.
 - **Self-hosted:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **Endpoints:** Kyber's times end at `kybersql` in your backend, which forwards updates to browsers. The others' end at their SDKs, which connect to each service directly.
 - **What's counted:** results arriving in JavaScript, not frames a browser drew.
 - **Samples:** 60 writes a second for four seconds, over five rounds.
 

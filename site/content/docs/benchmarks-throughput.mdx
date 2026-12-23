@@ -85,6 +85,7 @@ The highest write rate, with one writer, where each hosted system still delivere
 
 - **Hosted:** one client VM in Northern Virginia reached every service over TLS. Kyber ran on Postgres 18.7 on a 4 vCPU VM in the next zone.
 - **Self-hosted:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **Endpoints:** Kyber's times end at `kybersql` in your backend, which forwards updates to browsers. The others' end at their SDKs, which connect to each service directly.
 - **Rounds:** four seconds at each rate, over three rounds with eight writers and five with one.
 - **Supabase on the chart:** self-hosted with raised limits, because the hosted Free tier caps Realtime at 100 events a second.
 

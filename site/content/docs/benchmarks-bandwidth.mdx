@@ -44,7 +44,8 @@ On 20 and 100 rows, Convex sends less than Kyber. Its WebSocket compresses each 
 ## How it ran
 
 - **What's counted:** every byte the watching client's sockets received, after setup.
+- **Endpoints:** Kyber's bytes are the ones your backend receives and forwards to browsers. The others' go straight to their SDKs.
 - **Samples:** 75 changes per cell, over three rounds.
-- **TLS:** the hosted table includes it, which adds about 26 bytes to each Kyber update.
+- **TLS:** the hosted table includes it, which adds about 25 bytes to each Kyber update.
 
 The full setup, every version, and the raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

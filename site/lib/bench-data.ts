@@ -86,6 +86,7 @@ export const BENCH_CHARTS = {
       { name: 'Neon Realtime', value: 99.7 },
       { name: 'Convex', detail: 'self-hosted', value: 98.3 },
       { name: 'Convex Cloud', value: 89.8 },
+      { ...SUPABASE, detail: 'Free tier', value: 50.3 },
       { name: 'Cloud Firestore', value: 49.8 },
       { ...SUPABASE, value: 4.1 },
     ],

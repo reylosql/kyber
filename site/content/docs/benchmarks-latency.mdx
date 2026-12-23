@@ -69,6 +69,7 @@ One write at a time to a 1,000-player league, until the client holds the new top
 
 - **Hosted:** one client VM in Northern Virginia reached every service over TLS. Kyber ran on Postgres 18.7 on a 4 vCPU VM in the next zone.
 - **Self-hosted:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **Endpoints:** Kyber's times end at `kybersql` in your backend, which forwards updates to browsers. The others' end at their SDKs, which connect to each service directly.
 - **Distance:** Neon, Convex Cloud, and hosted Supabase run on AWS, and the client ran on Google Cloud. The TCP RTT column shows what that adds.
 - **Durability:** Kyber wrote to one disk with `fsync` on. Neon, Firestore, and Convex Cloud commit across several zones, which shows up in the write reply.
 - **Samples:** 500 writes per system, over five rounds.
