@@ -3,6 +3,7 @@ import type { Route } from 'darjeeling/route';
 import orbitron from '../../assets/fonts/orbitron.woff2?url';
 import { HomeLanding } from '@/components/home-landing';
 import site from '@/docs.config';
+import { earlyPlayScript } from '@/lib/early-play';
 import { pageOgImage } from '@/lib/og-url.server';
 
 export const links: Route.LinksFunction = () => [
@@ -37,6 +38,7 @@ export default function Home({ loaderData }: Route.ComponentProps<typeof loader>
   return (
     <>
       {json ? <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: json }} /> : null}
+      <script dangerouslySetInnerHTML={{ __html: earlyPlayScript }} />
       <HomeLanding />
     </>
   );

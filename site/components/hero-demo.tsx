@@ -1,4 +1,5 @@
 import { useEffect, useReducer, useRef, useState, type ReactNode } from 'react';
+import { consumeEarlyPlay } from '@/lib/early-play';
 import { COLORS, WIDTHS, swatchStops, useSharedCanvas, type EventData, type LogRow, type SharedCanvas, type Status } from './shared-canvas.ts';
 
 export type { Status as DemoStatus } from './shared-canvas.ts';
@@ -96,6 +97,11 @@ export function HeroDemo({ onStatus }: { onStatus?: (status: Status) => void }) 
   // Nothing is asked of draw.kybersql.com until Play, so a visitor who only reads the page isn't one of its viewers.
   const [playing, setPlaying] = useState(false);
   const colorsRef = useRef<HTMLDivElement | null>(null);
+
+  // Honor a click or Enter/Space on Play that landed before the async homepage bundle hydrated.
+  useEffect(() => {
+    if (consumeEarlyPlay()) setPlaying(true);
+  }, []);
 
   // Play goes once it's pressed: whoever pressed it from the keyboard carries on at the pens.
   useEffect(() => {
