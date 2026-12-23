@@ -1719,9 +1719,9 @@ describe("the delta path", { skip }, () => {
     await sql.query("analyze delta_items, delta_tags");
     const text = "select i.id, t.name from delta_items i join delta_tags t on t.item = i.id order by i.id, t.name limit 3";
     const live = await sql.watch(text, []);
-    // A change to the other table runs, so that the last run's cost is a kept plan's.
+    // A change to the other table runs. The first such run plans the kept plan, which costs nearly what a probe here does, and is not measured; the second is, at a fortieth of a probe, so the rule has that to weigh and not the query's first run, which planned too.
     // On the commit ring the change reaches nothing: item 2's tag is past the window, on no page the run read, and its old row is whole. The first change to the driving row is probed, and the rule weighs that probe against the subscription's own run.
-    await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), ring ? nothing : rerun, "the other table's change");
+    for (const which of ["first", "second"]) await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), ring ? nothing : rerun, `the other table's ${which} change`);
     // Each change to the driving row takes one turn, which the worker's counters name: a probe (P), a run the cost rule chose, which it counts as a break (B), or a run for another reason (R): an invalidation that made the classification stale, a probe that gave way, or the run after one that met an invalidation and left the path, from which the query measures its probes again. What the rule did is read off the turns between two R, never off how long anything took.
     let turns = "";
     let seen = await server();
