@@ -111,15 +111,12 @@ describe("awaitTxId's oracle", { skip }, () => {
         }
       })().catch(fail);
       // A worker that ends: every client subscribes again to the next, under a new epoch. Every other one ends wherever it
-      // is, and the ones between once they have answered an await of each writer still at work: on a server under sanitizers
-      // a worker takes longer than this to start and run every query, and were each ended before it had, the awaits it
-      // comes to last would starve.
-      const answered = new Map<number, number>();
+      // is, and the ones between once they have caught a query up: on a server under sanitizers a worker takes longer than
+      // this to start and run every query, and were each ended before it had, the writers' awaits would starve.
       const restarts = (async () => {
         for (let round = 0; options.restarts && !stop; round++) {
-          const before = new Map(answered);
           await sleep(700);
-          while (round % 2 === 1 && !stop && [...answered].some(([w, n]) => n === before.get(w))) await sleep(20);
+          if (round % 2 === 1) await shared.sync({ timeout: 60_000 });
           await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
         }
       })().catch(fail);
@@ -145,7 +142,6 @@ describe("awaitTxId's oracle", { skip }, () => {
       twoPhase = postgres(db, { max: options.writers, onnotice: () => {} });
       const prepare = twoPhase;
       const writer = async (w: number) => {
-        answered.set(w, 0);
         const random = randomFrom(options.seed * 1000 + w);
         type Row = { k: number; v: number };
         const model = new Map<number, number>();
@@ -175,7 +171,6 @@ describe("awaitTxId's oracle", { skip }, () => {
           for (const [handle, ok, label] of handles) {
             awaits++;
             await handle.awaitTxId(txid, { timeout: 30_000 });
-            answered.set(w, (answered.get(w) ?? 0) + 1);
             if (!ok(handle.data)) violations.push(`writer ${w}, ${what} ${txid}: ${label} shows ${JSON.stringify(handle.data)}`);
           }
           if (handles.length > 4) await handles[4]![0].close();
@@ -242,7 +237,6 @@ describe("awaitTxId's oracle", { skip }, () => {
           });
           await check(txid, `op ${op}${async ? " async" : ""}`);
         }
-        answered.delete(w);
         await Promise.all([own.close(), slow.close(), both.close(), mine.close()]);
       };
       await Promise.all(Array.from({ length: options.writers }, (_, i) => writer(i + 1).catch(fail)));
