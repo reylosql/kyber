@@ -112,7 +112,15 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     standby = new Postgres(standbyUrl, { max: 4 });
     replayed = async () => {
       const [{ lsn }] = (await primary.query<{ lsn: string }>("select pg_current_wal_lsn()::text as lsn")) as [{ lsn: string }];
-      await until("the standby replays", async () => (await standby.query("select 1 where pg_last_wal_replay_lsn() >= $1::pg_lsn", [lsn])).length > 0);
+      try {
+        await until("the standby replays", async () => (await standby.query("select 1 where pg_last_wal_replay_lsn() >= $1::pg_lsn", [lsn])).length > 0);
+      } catch (e) {
+        // On Postgres 19 replay has stopped here for over 30 s, twice in CI (2026-12-21 and 2026-12-23) and in none of 500 runs made to see why.
+        const waits = await standby.query("select backend_type, state, wait_event_type, wait_event from pg_stat_activity where backend_type in ('startup', 'walreceiver', 'kyber worker')");
+        const received = await standby.query("select pg_last_wal_receive_lsn()::text as received, pg_last_wal_replay_lsn()::text as replayed");
+        const sent = await primary.query("select state, sent_lsn::text, flush_lsn::text, replay_lsn::text, reply_time::text from pg_stat_replication");
+        throw new Error(`${(e as Error).message} ${lsn}: ${JSON.stringify({ waits, received, sent })}`);
+      }
     };
     await replayed();
   });
