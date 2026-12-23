@@ -1,0 +1,69 @@
+---
+title: Benchmarks
+description: Live-query throughput, latency, bandwidth, and overhead for Kyber beside Neon Realtime, Convex, Supabase Realtime, Cloud Firestore, and LISTEN/NOTIFY.
+---
+
+
+Kyber beside other ways to keep a query live. Each chart links to its full results:
+
+## Throughput
+
+<BenchChart id="throughput" />
+
+[Every write rate, with one writer and with eight](/benchmarks/throughput).
+
+## Latency
+
+<BenchChart id="latency" />
+
+[The room join and the leaderboard, with 95th percentiles](/benchmarks/latency).
+
+## Bandwidth
+
+<BenchChart id="bandwidth" />
+
+[Results of 20, 100, and 1,000 rows](/benchmarks/bandwidth).
+
+## 60 Hz delivery
+
+<BenchChart id="60hz" />
+
+[Hosted and self-hosted results](/benchmarks/60hz).
+
+## LISTEN/NOTIFY
+
+<BenchChart id="listen-notify" />
+
+[Writes and commit latency from 1 to 64 writers](/benchmarks/listen-notify).
+
+## Write overhead
+
+A write to a table no live query reads, with and without Kyber:
+
+| Configuration | Sustained writes/s | Sustained p50 (ms) |
+| --- | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 1,000.0 | 0.63 |
+| Plain Postgres (`wal_level = logical`) | 1,000.0 | 0.62 |
+| Kyber preloaded, 0 live queries | 1,000.0 | 0.65 |
+| Kyber preloaded, 1,000 live room-join queries | 998.3 | 0.63 |
+
+[The setup and single-write latency](/benchmarks/overhead).
+
+## Firebase SQL Connect
+
+Firebase SQL Connect ran beside Kyber in a separate session, so it isn't on the charts above. Its results are in [Kyber vs. Firebase SQL Connect](/docs/compare/sql-connect).
+
+## How they ran
+
+- **Checked results:** the client compares every row, value, and position before the clock stops.
+- **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
+- **Separate tables:** hosted and self-hosted results never share a table. Where a chart mixes them, the row says so.
+
+To check every figure on these pages against the raw samples, run:
+
+```sh
+git clone https://github.com/reylosql/kyber && cd kyber
+node benchmarks/verify.mjs
+```
+
+The full setup, every version, and the raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

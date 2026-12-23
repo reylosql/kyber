@@ -102,7 +102,7 @@ function blogPostsFor(command: 'build' | 'serve'): string[] {
 }
 
 const subHrefs = (prefix: string) => DOC_PAGES.filter((p) => p.href.startsWith(prefix)).map((p) => p.href);
-const topLevelDocHrefs = DOC_PAGES.filter((p) => p.href !== '/docs' && p.href.split('/').length === 3).map((p) => p.href);
+const topLevelDocHrefs = DOC_PAGES.filter((p) => p.href.startsWith('/docs/') && p.href.split('/').length === 3).map((p) => p.href);
 
 const routesFor = (command: 'build' | 'serve') => {
   const blogPosts = blogPostsFor(command);
@@ -114,6 +114,8 @@ const routesFor = (command: 'build' | 'serve') => {
     route('docs/deploy/:sub', 'routes/docs.tsx', { id: 'routes/docs-deploy-sub', prerender: subHrefs('/docs/deploy/') }),
     route('docs/compare/:sub', 'routes/docs.tsx', { id: 'routes/docs-compare-sub', prerender: subHrefs('/docs/compare/') }),
     route('docs/:slug', 'routes/docs.tsx', { id: 'routes/docs-slug', prerender: topLevelDocHrefs }),
+    route('benchmarks', 'routes/docs.tsx', { id: 'routes/benchmarks' }),
+    route('benchmarks/:sub', 'routes/docs.tsx', { id: 'routes/benchmarks-sub', prerender: subHrefs('/benchmarks/') }),
     route('whitepaper', 'routes/whitepaper.tsx'),
     route('blog', 'routes/blog.tsx'),
     route('blog.md', 'routes/blog-markdown.ts', { id: 'markdown/blog.md' }),

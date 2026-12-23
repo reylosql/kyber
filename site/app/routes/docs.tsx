@@ -9,6 +9,7 @@ import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
 import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
+import { benchClaim } from '@/lib/bench-data';
 import { docsPages, ogSlugFor, pageByHref } from '@/lib/docs-pages';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 
@@ -23,9 +24,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     fetchGitHubStars(site.repo),
   ]);
   const ogSlug = ogSlugFor(def.slug);
+  const ogTitle = benchClaim(def.href) ?? data.title;
   const hash = createHash('sha256')
     .update(ogRenderer)
-    .update(data.title)
+    .update(ogTitle)
     .update(def.breadcrumbs.join('/'))
     .digest('hex')
     .slice(0, 16);
@@ -35,6 +37,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     href: def.href,
     navTitle: def.title,
     breadcrumbs: def.breadcrumbs,
+    ogTitle,
     image: `${site.url}/og/${ogSlug}.png?${hash}`,
     stars,
   };
@@ -44,7 +47,7 @@ export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaD
   if (!loaderData) return [];
   const isIntro = loaderData.slug === '';
   const title = isIntro ? `Docs — ${site.name}` : `${loaderData.title} — ${site.name}`;
-  const ogAlt = isIntro ? 'Kyber: Documentation' : `Kyber: ${loaderData.title}`;
+  const ogAlt = isIntro ? 'Kyber: Documentation' : `Kyber: ${loaderData.ogTitle}`;
   return siteMeta(
     { ...site, ogAlt },
     {

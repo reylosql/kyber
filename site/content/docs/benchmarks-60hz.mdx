@@ -1,0 +1,41 @@
+---
+title: 60 live updates a second
+description: Whether a live query keeps up with a 60 Hz display in Kyber, Neon Realtime, Convex, Supabase Realtime, and Cloud Firestore, with one write due in each frame.
+---
+
+
+A 60 Hz display draws a frame every 1/60 of a second. This test sends one write per frame and counts the frames with something new to show:
+
+<BenchChart id="60hz" />
+
+The query is a live top 10, checked in full on every update.
+
+## Hosted
+
+| System | 60 Hz intervals hit | Updates/s |
+| --- | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **60.0** |
+| Neon Realtime (4 CU, PG 18) | 99.7% | 59.8 |
+| Cloud Firestore (`us-east4`) | 49.8% | 29.9 |
+| Convex Cloud (Production S16) | 89.8% | 53.9 |
+| Hosted Supabase (Free tier) | 50.3% | 30.1 |
+
+## Self-hosted
+
+| System | 60 Hz intervals hit | Updates/s |
+| --- | ---: | ---: |
+| Kyber | **100.0%** | **60.0** |
+| Convex | 98.3% | 59.0 |
+| Supabase Postgres Changes | 4.1% | 2.5 |
+| Supabase Broadcast | **100.0%** | **60.0** |
+
+Supabase Postgres Changes polls for changes, and sleeps longer when a poll finds none.
+
+## How it ran
+
+- **Hosted:** one client VM in Northern Virginia reached every service over TLS. Kyber ran on Postgres 18.7 on a 4 vCPU VM in the next zone.
+- **Self-hosted:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **What's counted:** results arriving in JavaScript, not frames a browser drew.
+- **Samples:** 60 writes a second for four seconds, over five rounds.
+
+The full setup, every version, and the raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

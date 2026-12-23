@@ -64,6 +64,15 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'compare-ivm', href: '/docs/compare/ivm', title: 'Materialize & Feldera', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-listen-notify', href: '/docs/compare/listen-notify', title: 'LISTEN/NOTIFY & Polling', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
 
+  // Benchmarks (auto-expanding section, at short addresses of its own)
+  { slug: 'benchmarks', href: '/benchmarks', title: 'Benchmarks', breadcrumbs: ['Benchmarks'] },
+  { slug: 'benchmarks-throughput', href: '/benchmarks/throughput', title: 'Throughput', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-latency', href: '/benchmarks/latency', title: 'Latency', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-bandwidth', href: '/benchmarks/bandwidth', title: 'Bandwidth', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-60hz', href: '/benchmarks/60hz', title: '60 Hz delivery', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-listen-notify', href: '/benchmarks/listen-notify', title: 'LISTEN/NOTIFY', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-overhead', href: '/benchmarks/overhead', title: 'Write overhead', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+
   { slug: 'how-it-works', href: '/docs/how-it-works', title: 'How it works', breadcrumbs: ['Docs', 'How it works'] },
   { slug: 'faq', href: '/docs/faq', title: 'FAQ', breadcrumbs: ['Docs', 'FAQ'] },
 ];
@@ -95,7 +104,6 @@ export function slugFromOgParam(param: string): string | undefined {
 
 export const DOC_LINKS = [
   { title: 'Whitepaper', href: '/whitepaper' },
-  { title: 'Benchmarks', href: 'https://github.com/reylosql/kyber/tree/main/benchmarks' },
   { title: 'npm', href: 'https://www.npmjs.com/package/kybersql' },
   { title: 'Reylo', href: 'https://reylo.dev' },
 ] as const;

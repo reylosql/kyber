@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Zero-dependency offline verifier for benchmarks/README.md and
-// site/components/home-benchmarks.tsx.
-// Recomputes every table cell and homepage figure directly from
+// Zero-dependency offline verifier for benchmarks/README.md, the site's
+// charts (site/lib/bench-data.ts) and the site pages that copy its tables.
+// Recomputes every table cell and chart value directly from
 // benchmarks/data/*.jsonl.gz and env*.json, checks raw sample invariants
 // (monotonic timestamps, full sample counts, round rotation, and zero spurious
 // updates), and exits nonzero on any discrepancy.
@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { freshFrames } from "../kybersql/bench/rooms/refresh.mjs";
 import { percentiles } from "../kybersql/bench/rooms/workload.mjs";
@@ -773,89 +773,56 @@ for (const mode of scSystems) {
   eq(row["1,000-row demote p50 (ms)"], fmtNum(percentiles(scWire.get(`demote:1000:${mode}`).send).p50, 2), `SC wire p50 ${mode}`);
 }
 
-// 11. Homepage benchmark cards (site/components/home-benchmarks.tsx)
-const HOME_BENCH_PATH = join(BENCH_DIR, "..", "site", "components", "home-benchmarks.tsx");
-if (existsSync(HOME_BENCH_PATH)) {
-  const src = readFileSync(HOME_BENCH_PATH, "utf8");
-  const parseBand = (id) => {
-    const start = src.indexOf(`id: '${id}'`);
-    assert.ok(start >= 0, `home-benchmarks.tsx: missing band ${id}`);
-    const next = src.indexOf("\n  {\n    id:", start + 1);
-    const block = src.slice(start, next >= 0 ? next : src.indexOf("\n];", start));
-    const kpi = /kpi:\s*'([^']+)'/.exec(block)?.[1];
-    const max = Number(/max:\s*([0-9.]+)/.exec(block)?.[1]);
-    const rows = new Map();
-    for (const m of block.matchAll(/\{\s*name:\s*'([^']+)'(?:,\s*detail:\s*'([^']+)')?[^}]*?\bvalue:\s*([0-9.]+),\s*label:\s*'([^']+)'/g)) {
-      const key = m[2] ? `${m[1]} (${m[2]})` : m[1];
-      rows.set(key, { value: Number(m[3]), label: m[4] });
-    }
-    return { kpi, max, rows };
-  };
-
-  const mwRate = (groups, mode) => {
+// 11. The site's charts (site/lib/bench-data.ts), on the homepage and under /benchmarks
+const CHARTS_PATH = join(BENCH_DIR, "..", "site", "lib", "bench-data.ts");
+let chartsChecked = 0;
+if (existsSync(CHARTS_PATH)) {
+  const { BENCH_CHARTS, benchRowKey } = await import(pathToFileURL(CHARTS_PATH));
+  const updates = (groups, mode) => {
     const g = groups.get(`paced:8:1920:${mode}`);
     return Number((g.send.length * 1000 / g.duration).toFixed(1));
   };
-  const rmP50 = (byMode, mode) => Number(percentiles(byMode.get(mode).send).p50.toFixed(2));
-  const wireBytes = (map, mode) => {
+  const rename = (byMode, mode) => Number(percentiles(byMode.get(mode).send).p50.toFixed(2));
+  const bytes = (map, mode) => {
     const g = map.get(`demote:1000:${mode}`);
     return Number((g.received / g.writes).toFixed(1));
   };
-
-  const bSus = parseBand("sustained");
-  const susExpected = {
-    Kyber: mwRate(hoMw.groups, "kyber"),
-    "Neon Realtime": mwRate(hoMw.groups, "neon"),
-    "Convex Cloud": mwRate(hoMw.groups, "convex"),
-    "Supabase (self-hosted)": mwRate(shMw.groups, "changes"),
-    "Convex (self-hosted)": mwRate(shMw.groups, "convex"),
+  const intervals = (groups, mode) => {
+    const g = groups.get(`paced:1:60:${mode}`);
+    return Number((100 * g.frames / (g.seconds * 60)).toFixed(1));
   };
-  eq(String(bSus.rows.size), String(Object.keys(susExpected).length), "home sustained row count");
-  eq(String(bSus.max), String(susExpected.Kyber), "home sustained max");
-  eq(bSus.kpi, `${(susExpected.Kyber / susExpected["Neon Realtime"]).toFixed(1)}×`, "home sustained kpi");
-  for (const [key, val] of Object.entries(susExpected)) {
-    const row = bSus.rows.get(key);
-    assert.ok(row, `home sustained: missing row ${key}`);
-    eq(String(row.value), String(val), `home sustained ${key} value`);
-    eq(row.label, `${fmtInt(val)}/s`, `home sustained ${key} label`);
-  }
-
-  const bLat = parseBand("latency");
-  const latExpected = {
-    Kyber: rmP50(hoRm.byMode, "kyber"),
-    "Neon Realtime": rmP50(hoRm.byMode, "neon"),
-    "Convex (self-hosted)": rmP50(shRm.byMode, "convex"),
-    "Convex Cloud": rmP50(hoRm.byMode, "convex"),
-    "Supabase (self-hosted)": rmP50(shRm.byMode, "changes"),
+  const commits = (mode) => Math.round(percentiles(nfy.byKey.get(`64:${mode}`).wps).p50);
+  // Hosted unless the row says self-hosted. Convex sends the same bytes either way, so its one row there is self-hosted.
+  const lineup = (figure, hosted, selfHosted) => ({
+    Kyber: figure(hosted, "kyber"),
+    "Neon Realtime": figure(hosted, "neon"),
+    "Cloud Firestore": figure(hosted, "firestore"),
+    "Convex Cloud": figure(hosted, "convex"),
+    "Convex (self-hosted)": figure(selfHosted, "convex"),
+    "Supabase (self-hosted)": figure(selfHosted, "changes"),
+  });
+  const { "Convex Cloud": _, "Convex (self-hosted)": convexBytes, ...bytesLineup } = lineup(bytes, hoWire, shWire);
+  const expected = {
+    throughput: lineup(updates, hoMw.groups, shMw.groups),
+    latency: lineup(rename, hoRm.byMode, shRm.byMode),
+    bandwidth: { ...bytesLineup, Convex: convexBytes },
+    "60hz": lineup(intervals, hoLb.groups, shLb.groups),
+    "listen-notify": { "Kyber (1,000 live queries)": commits("kyber"), "NOTIFY trigger (no refetch)": commits("notify") },
   };
-  eq(String(bLat.rows.size), String(Object.keys(latExpected).length), "home latency row count");
-  eq(bLat.kpi, `${(latExpected["Convex (self-hosted)"] / latExpected.Kyber).toFixed(1)}×`, "home latency kpi");
-  for (const [key, val] of Object.entries(latExpected)) {
-    const row = bLat.rows.get(key);
-    assert.ok(row, `home latency: missing row ${key}`);
-    eq(String(row.value), String(val), `home latency ${key} value`);
-    eq(row.label, `${fmt(val)} ms`, `home latency ${key} label`);
-  }
-
-  const bBytes = parseBand("bytes");
-  const bytesExpected = {
-    Kyber: wireBytes(hoWire, "kyber"),
-    "Supabase (self-hosted)": wireBytes(shWire, "changes"),
-    Convex: wireBytes(shWire, "convex"),
-    "Neon Realtime": wireBytes(hoWire, "neon"),
-  };
-  eq(String(bBytes.rows.size), String(Object.keys(bytesExpected).length), "home bytes row count");
-  eq(bBytes.kpi, `${(bytesExpected["Supabase (self-hosted)"] / bytesExpected.Kyber).toFixed(1)}×`, "home bytes kpi");
-  for (const [key, val] of Object.entries(bytesExpected)) {
-    const row = bBytes.rows.get(key);
-    assert.ok(row, `home bytes: missing row ${key}`);
-    eq(String(row.value), String(val), `home bytes ${key} value`);
-    eq(row.label, val >= 1000 ? `${fmtNum(val / 1000, 1)} KB` : `${fmtInt(val)} B`, `home bytes ${key} label`);
+  assert.deepEqual(Object.keys(BENCH_CHARTS).sort(), Object.keys(expected).sort(), "bench-data.ts: a chart nothing checks, or one that is gone");
+  for (const [id, chart] of Object.entries(BENCH_CHARTS)) {
+    eq(chart.rows.map(benchRowKey).sort().join(), Object.keys(expected[id]).sort().join(), `chart ${id} rows`);
+    for (const row of chart.rows) eq(String(row.value), String(expected[id][benchRowKey(row)]), `chart ${id} ${benchRowKey(row)}`);
+    const lowerIsBetter = chart.unit === "ms" || chart.unit === "bytes";
+    const ranked = chart.rows.map((r) => r.value).sort((a, b) => (lowerIsBetter ? a - b : b - a));
+    assert.deepEqual(chart.rows.map((r) => r.value), ranked, `chart ${id}: rows out of order`);
+    assert.equal(chart.rows[0].name, "Kyber", `chart ${id}: Kyber is not first`);
+    chartsChecked++;
   }
 }
 
-// 12. Comparison pages (site/content/docs/compare*.mdx), whose tables are copied from this README: every table that holds
-// figures must be some of one README table's rows and columns, cell for cell.
+// 12. The site's comparison and benchmark pages (site/content/docs), whose tables are copied from this README: every table
+// that holds figures must be some of one README table's rows and columns, cell for cell.
 const DOCS_DIR = join(BENCH_DIR, "..", "site", "content", "docs");
 const ISOLATED = "Hosted leaderboard > One write at a time";
 // A README table's name for a column a page heads differently.
@@ -900,7 +867,7 @@ function checkPageTable(file, { headers, rows }) {
 let pagesChecked = 0;
 if (existsSync(DOCS_DIR)) {
   const pages = new Map(
-    readdirSync(DOCS_DIR).filter((f) => /^compare.*\.mdx$/.test(f)).map((f) => [f, readFileSync(join(DOCS_DIR, f), "utf8")]),
+    readdirSync(DOCS_DIR).filter((f) => /^(compare|benchmarks).*\.mdx$/.test(f)).map((f) => [f, readFileSync(join(DOCS_DIR, f), "utf8")]),
   );
   for (const [file, text] of pages) {
     const before = cellsChecked;
@@ -941,5 +908,5 @@ function checkMetricTable(file, { headers, rows }) {
 }
 
 const totalTables = [...tables.values()].reduce((sum, list) => sum + list.length, 0);
-const homeSuffix = existsSync(HOME_BENCH_PATH) ? `, 3 homepage cards, and ${pagesChecked} comparison pages` : "";
-console.log(`PASS: verified ${cellsChecked} values across ${totalTables} tables${homeSuffix}, and all raw archive invariants.`);
+const siteSuffix = chartsChecked ? `, ${chartsChecked} charts, and ${pagesChecked} site pages` : "";
+console.log(`PASS: verified ${cellsChecked} values across ${totalTables} tables${siteSuffix}, and all raw archive invariants.`);

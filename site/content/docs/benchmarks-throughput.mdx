@@ -1,0 +1,91 @@
+---
+title: Live-query throughput
+description: How many live-query updates a second Kyber, Neon Realtime, Convex, Supabase Realtime, and Cloud Firestore deliver while up to eight writers update a leaderboard.
+---
+
+
+One client watches a live top 10 while eight writers move players up and down the league:
+
+<BenchChart id="throughput" />
+
+An update counts once the client holds the exact top 10 that one write produced.
+
+## The query
+
+Kyber and Neon Realtime run the same SQL:
+
+```sql
+select id, score from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+Every third write drops second place off the board, so the server has to find the player in eleventh.
+
+## Eight writers, hosted
+
+Share of writes that reached the client as their own top 10:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **99.9%** | **99.8%** | **99.2%** | **86.8%** |
+| Neon Realtime (4 CU, PG 18) | 99.9% | 98.8% | 47.1% | 17.0% |
+| Cloud Firestore (`us-east4`) | 27.5% | 15.8% | 26.1% | 45.0% |
+| Convex Cloud (Production S16) | 33.0% | 13.7% | 5.4% | 3.8% |
+| Hosted Supabase (Free tier) | 16.2% | 7.8% | 1.5% | 0.8% |
+
+## Eight writers, self-hosted
+
+The same test with each database alone on its own machine:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | 99.4% | **98.2%** | **87.9%** |
+| Convex | 21.6% | 11.2% | 5.2% | 2.8% |
+| Supabase Postgres Changes | 78.5% | 38.9% | 11.7% | 3.1% |
+| Supabase Broadcast | **100.0%** | **99.7%** | 94.8% | 60.3% |
+
+Supabase Broadcast needs a trigger on the table and client code that patches the top 10 by hand.
+
+## One writer, hosted
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **100.0%** | **97.9%** |
+| Neon Realtime (4 CU, PG 18) | 100.0% | 100.0% | 99.9% | 98.6% | 48.6% | 15.8% |
+| Cloud Firestore (`us-east4`) | 81.3% | 43.4% | 27.9% | 14.9% | 37.2% | 36.0% |
+| Convex Cloud (Production S16) | 99.7% | 63.5% | 28.6% | 14.6% | 7.5% | 3.8% |
+| Hosted Supabase (Free tier) | 56.7% | 60.2% | 35.8% | 11.9% | 1.7% | 0.9% |
+
+## One writer, self-hosted
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **91.5%** |
+| Convex | **100.0%** | **100.0%** | 52.7% | 26.6% | 13.3% | 6.7% |
+| Supabase Postgres Changes | 4.8% | 49.9% | 45.0% | 23.5% | 9.4% | 3.2% |
+| Supabase Broadcast | **100.0%** | **100.0%** | **100.0%** | 99.8% | 96.4% | 54.9% |
+
+One Convex client sends its mutations one after another, so eight writers is the fairer test of Convex.
+
+## Highest rate delivered
+
+The highest write rate, with one writer, where each hosted system still delivered this share of writes:
+
+| System | ≥99% delivered | ≥95% delivered | ≥50% delivered |
+| --- | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **960/s** | **1,920/s** | **> 1,920/s** |
+| Neon Realtime (4 CU, PG 18) | 240/s | 480/s | 480/s |
+| Cloud Firestore (`us-east4`) | < 60/s | < 60/s | 60/s |
+| Convex Cloud (Production S16) | 60/s | 60/s | 120/s |
+| Hosted Supabase (Free tier) | < 60/s | < 60/s | 120/s |
+
+## How it ran
+
+- **Hosted:** one client VM in Northern Virginia reached every service over TLS. Kyber ran on Postgres 18.7 on a 4 vCPU VM in the next zone.
+- **Self-hosted:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **Rounds:** four seconds at each rate, over three rounds with eight writers and five with one.
+- **Supabase on the chart:** self-hosted with raised limits, because the hosted Free tier caps Realtime at 100 events a second.
+
+The full setup, every version, and the raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

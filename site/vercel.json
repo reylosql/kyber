@@ -18,14 +18,6 @@
       }
     },
     {
-      "src": "^/benchmarks/?$",
-      "status": 302,
-      "headers": {
-        "Location": "https://github.com/reylosql/kyber/tree/main/benchmarks",
-        "Cache-Control": "public, max-age=300"
-      }
-    },
-    {
       "src": "^/patterns/?$",
       "status": 301,
       "headers": {
