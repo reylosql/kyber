@@ -24,8 +24,9 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { type Catalog, callText, declarations, type Fn, type PgType, readCatalog } from "./catalog.ts";
+import { baseOf, type Catalog, callText, declarations, type Fn, type PgType, readCatalog } from "./catalog.ts";
 import { exact, postgres, type Sql } from "./compat.ts";
+import { parseArray } from "./values.ts";
 import { type Authenticator, authenticators, type Caller, Invalid, type SessionEvent, Unavailable } from "./auth.ts";
 
 export interface ServeOptions {
@@ -76,27 +77,36 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export async function serve(options: ServeOptions): Promise<FunctionServer> {
   const schema = options.schema ?? "api";
-  // Values as the server writes them in JSON: dates in ISO 8601 to the microsecond, and int8, numeric and bytea as their text.
+  // Values as the server writes them in JSON: dates in ISO 8601 to the microsecond, int8, numeric and
+  // bytea as their text, and so a float JSON has no number for, `NaN` or an infinity.
+  const text = (x: string) => x;
   const sql = postgres(options.url, {
-    types: { ...exact, int8: { ...exact.int8, parse: (x: string) => x }, bytea: { ...exact.bytea, parse: (x: string) => x } },
+    types: {
+      ...exact,
+      int8: { ...exact.int8, parse: text },
+      bytea: { ...exact.bytea, parse: text },
+      float: { to: 701, from: [700, 701], serialize: String, parse: (x: string) => (Number.isFinite(Number(x)) ? Number(x) : x) },
+    },
     onnotice: () => {},
   }) as unknown as Sql;
   let auth: ReturnType<typeof authenticators> | undefined;
-  let catalog: Catalog;
+  let catalog!: Catalog;
+  let types!: string;
+  let readers!: Readers;
+  const reload = async () => {
+    catalog = await readCatalog(sql, options.url, schema);
+    types = declarations(catalog);
+    readers = readersOf(catalog.types, sql.options.parsers);
+  };
   try {
     auth = authenticators(options.auth, options.anon === undefined ? "anon" : options.anon, sql);
-    catalog = await readCatalog(sql, options.url, schema);
+    await reload();
   } catch (e) {
     await auth?.close();
     await sql.end();
     throw e;
   }
   const authenticated = auth;
-  let types = declarations(catalog);
-  const reload = async () => {
-    catalog = await readCatalog(sql, options.url, schema);
-    types = declarations(catalog);
-  };
   const listening = await sql.listen("kyber_serve", (payload) => {
     if (payload === "reload") void reload().catch((e) => process.emitWarning(`kyber serve: reading ${schema} again failed: ${e}`));
   });
@@ -154,7 +164,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
         const have = req.headers["kyber-have"];
         return void (await live(fn, as, text, values, caller, typeof have === "string" ? have : undefined, direct(res)));
       }
-      const rows = await as.unsafe(text, values);
+      const rows = await as.unsafe(text, values).parsers(readers);
       return send(res, 200, shape(fn, rows));
     }
     if (url.pathname === "/live" && req.method === "POST") return lives(req, res);
@@ -200,7 +210,7 @@ export async function serve(options: ServeOptions): Promise<FunctionServer> {
    */
   async function live(fn: Fn, as: Sql, text: string, values: (string | null)[], caller: Caller, have: string | undefined, out: Out): Promise<(error?: unknown) => void> {
     if (!fn.live) throw new HttpError(405, "KY405", `${schema}.${fn.name} is VOLATILE: a live call reruns a function, so it takes one that is STABLE or IMMUTABLE`);
-    const handle = await as.unsafe(text, values).watch();
+    const handle = await as.unsafe(text, values).parsers(readers).watch();
     // The reader starts before anything is awaited, so that it misses no change.
     const batches = handle.batches()[Symbol.asyncIterator]();
     out.open();
@@ -402,17 +412,16 @@ function statement(c: Catalog, fn: Fn, args: Record<string, unknown>): { text: s
 /** A JSON value as the text of a parameter of that type. */
 function encode(types: Map<number, PgType>, oid: number, v: unknown, name: string): string | null {
   if (v === null || v === undefined) return null;
-  let t = types.get(oid);
-  while (t?.typtype === "d") t = types.get(t.base);
+  const t = baseOf(types, oid);
   if (t?.oid === 114 || t?.oid === 3802) return JSON.stringify(v);
-  if (t?.category === "A") {
+  if (t?.elem) {
     if (!Array.isArray(v)) throw new HttpError(400, "KY400", `${name} is an array`);
-    return `{${v.map((x) => (x === null ? "NULL" : quote(encode(types, t!.elem, x, name)!))).join(",")}}`;
+    return `{${v.map((x) => (x === null ? "NULL" : quote(encode(types, t.elem, x, name)!))).join(t.delim)}}`;
   }
-  if (t?.typtype === "c") {
+  if (t?.columns) {
     if (typeof v !== "object" || Array.isArray(v)) throw new HttpError(400, "KY400", `${name} is an object`);
     const o = v as Record<string, unknown>;
-    return `(${t.columns!.map((col) => (o[col.name] === null || o[col.name] === undefined ? "" : quote(encode(types, col.type, o[col.name], name)!))).join(",")})`;
+    return `(${t.columns.map((col) => (o[col.name] === null || o[col.name] === undefined ? "" : quote(encode(types, col.type, o[col.name], name)!))).join(",")})`;
   }
   if (typeof v === "object") throw new HttpError(400, "KY400", `${name} is a ${t?.name ?? "value"}, not ${Array.isArray(v) ? "an array" : "an object"}`);
   return String(v);
@@ -420,6 +429,53 @@ function encode(types: Map<number, PgType>, oid: number, v: unknown, name: strin
 
 function quote(s: string): string {
   return `"${s.replace(/[\\"]/g, "\\$&")}"`;
+}
+
+type Reader = (text: string) => unknown;
+/** Readers by type oid, as a query's `.parsers()` takes them. */
+type Readers = Record<number, Reader>;
+
+/**
+ * A reader for each of `types`, `encode`'s inverse: an array is an array, a composite an object of its
+ * fields, and any other type what `parsers` makes of it. A field reads as a column of its type does,
+ * so an int8 in a composite is its text too, where `to_jsonb` would write a number JSON.parse rounds.
+ */
+function readersOf(types: Map<number, PgType>, parsers: Partial<Readers>): Readers {
+  const reader = (oid: number): Reader => {
+    const t = baseOf(types, oid);
+    if (t?.elem) {
+      const element = reader(t.elem);
+      return (text) => parseArray(text, element, t.delim);
+    }
+    if (t?.columns) {
+      const fields = t.columns.map((c) => ({ name: c.name, read: reader(c.type) }));
+      return (text) => {
+        const texts = fieldsOf(text);
+        if (texts.length !== Math.max(1, fields.length)) throw new Error(`The type ${t.name} has changed since the server read it: NOTIFY kyber_serve, 'reload'`);
+        return Object.fromEntries(fields.map(({ name, read }, i) => [name, texts[i] === null ? null : read(texts[i]!)]));
+      };
+    }
+    return parsers[t?.oid ?? oid] ?? ((text) => text);
+  };
+  return Object.fromEntries([...types.keys()].map((oid) => [oid, reader(oid)]));
+}
+
+/** The text of each field in a composite's, `(1,"a ""b""",)`: one with nothing in it is NULL, and quotes and backslashes are doubled inside quotes. */
+function fieldsOf(text: string): (string | null)[] {
+  const out: (string | null)[] = [];
+  let i = 0;
+  do {
+    const from = ++i;
+    if (text[i] === '"') {
+      do i = text.indexOf('"', i + 1) + 1;
+      while (text[i] === '"');
+      out.push(text.slice(from + 1, i - 1).replace(/(["\\])\1/g, "$1"));
+    } else {
+      while (i < text.length && text[i] !== "," && text[i] !== ")") i++;
+      out.push(i === from ? null : text.slice(from, i));
+    }
+  } while (text[i] === ",");
+  return out;
 }
 
 /** A result's name for `ok`: the SHA-256 of the JSON it is written as. */

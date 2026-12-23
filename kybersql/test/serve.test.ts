@@ -426,20 +426,30 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
       create type api.mood as enum ('sad', 'ok');
       create type api.place as (street text, n int);
       create domain api.positive as int check (value > 0);
+      create domain api.here as api.place;
+      create type api."Odd one" as ("a ""b""" text);
+      create type api.visit as (
+        big int8, num numeric, score float8, ok boolean, mood api.mood, pos api.positive, at timestamptz, wait interval, by bytea, note text, "Its note" text,
+        doc jsonb, pt point, texts text[], i8s int8[], positives api.positive[], place api.place, places api.place[], here api.here, odd api."Odd one");
+      create table stops (id int primary key, place api.place not null, score float8);
+      insert into stops values (1, row('main', 1), 1.5);
+      grant select on stops to kyber_serve_user;
       create function api.kinds() returns table (
         b boolean, i2 int2, i4 int4, i8 int8, o oid, f4 real, f8 float8, num numeric(6, 2), t text, ch char(2), u uuid, by bytea,
         d date, tm time, ts timestamp, tz timestamptz, iv interval, ttz timetz,
         mood api.mood, moods api.mood[], place api.place, places api.place[], pos api.positive, positives api.positive[],
         r int4range, mr int4multirange, ints int[], i8s int8[], nums numeric[], texts text[],
         pt point, bx box, ip inet, x xml, vb varbit, m money, tsv tsvector, i2v int2vector,
-        js json, jb jsonb, jbs jsonb[], nothing text
+        js json, jb jsonb, jbs jsonb[], nothing text,
+        nan float8, inf real, floats float8[], boxes box[], bits bit(2)[], here api.here, stop stops
       ) language sql stable begin atomic
         select true, 1::int2, 2, 3::int8, 4::oid, 1.5::real, 2.5::float8, 3.25, 'text', 'ab', '00000000-0000-0000-0000-000000000001'::uuid, '\\x0102'::bytea,
           '2026-01-02'::date, '03:04:05.678'::time, '2026-01-02 03:04:05.678'::timestamp, '2026-01-02 03:04:05.678+00'::timestamptz, '1 day 2 hours'::interval, '03:04:05+01'::timetz,
           'ok'::api.mood, array['sad', null]::api.mood[], row('main', 1)::api.place, array[row('side', 2)::api.place, null], 5::api.positive, array[6, null]::api.positive[],
           int4range(1, 3), '{[1,2), [5,6)}'::int4multirange, array[1, null], array[7::int8], array[1.5], array['a', null],
           point(1, 2), box(point(0, 0), point(1, 1)), '10.0.0.1'::inet, '<a/>'::xml, B'101', 1.5::money, 'a b'::tsvector, '1 2'::int2vector,
-          '{"a": [1, "b", null]}'::json, '{"a": {"b": true}}'::jsonb, array['{"c": 1}'::jsonb, null], null::text;
+          '{"a": [1, "b", null]}'::json, '{"a": {"b": true}}'::jsonb, array['{"c": 1}'::jsonb, null], null::text,
+          'NaN'::float8, '-Infinity'::real, array[1.5, 'NaN', 'Infinity', null]::float8[], array[box(point(0, 0), point(1, 1)), null], array[B'10', null], row('here', 3)::api.here, (select s from stops s where id = 1);
       end;
       create function api.doc(n int) returns jsonb language sql stable begin atomic
         select jsonb_build_object('n', n, 'big', 9007199254740993::int8, 'num', 1.5, 'tags', jsonb_build_array('a', 1), 'none', null::text,
@@ -451,11 +461,15 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
       create function api.none() returns setof int language sql stable begin atomic select 1 where false; end;
       create function api.take(p api.place, big int8, doc jsonb, ints int[], mood api.mood) returns table (p api.place, big int8, doc jsonb, ints int[], mood api.mood)
         language sql stable begin atomic select take.p, take.big, take.doc, take.ints, take.mood; end;
+      create function api.visit(v api.visit) returns api.visit language sql stable begin atomic select v; end;
+      create function api.visits(vs api.visit[]) returns api.visit[] language sql stable begin atomic select vs; end;
+      create function api.heres(hs api.here[]) returns setof api.here language sql stable begin atomic select unnest(hs); end;
+      create function api.all_stops() returns setof stops language sql stable begin atomic select * from stops order by id; end;
       create function api.first(x anyelement, out a int, out b int) language sql immutable as 'select 1, 2';
       grant execute on all functions in schema api to kyber_serve_user;
     `);
     await db.unsafe("notify kyber_serve, 'reload'");
-    await until("the reload", () => server.catalog.functions.has("take"));
+    await until("the reload", () => server.catalog.functions.has("take"), 60_000);
     assert.ok(server.catalog.refused.some((r) => r.startsWith("first: could not determine polymorphic type")), "a function whose call has no type is refused, with Postgres's reason");
     const types = await (await fetch(`${base}/api.d.ts`)).text();
     assert.ok(types.includes("moods: { args: { }; result: (\"sad\" | \"ok\")[]; live: true };"), types);
@@ -463,7 +477,18 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
     // The JSON a function builds, by its shape.
     assert.ok(types.includes("tags: [string, number]; none: string | null; nested: { ok: boolean }; list: { i: number }[] | null }; live: true };"), types);
 
+    assert.ok(types.includes('all_stops: { args: { }; result: { id: number; place: { street: string | null; n: number | null }; score: number | "NaN" | "Infinity" | "-Infinity" | null }[]; live: true };'), types);
+
+    // A composite whose fields are each written as a column of their type is, and which a call takes as it answers it.
+    const visit = {
+      big: "9007199254740993", num: "1.50", score: "NaN", ok: false, mood: "ok", pos: 5, at: "2026-01-02T03:04:05.678901Z", wait: "P1DT2H", by: "\\x0102", note: 'a "b", (c) \\ d\n', "Its note": "",
+      doc: { a: ['"', null, { b: "\\" }] }, pt: "(1,2)", texts: ["", null, "NULL", '{"x"}'], i8s: ["9007199254740993"], positives: [6, null],
+      place: { street: 'x"y', n: null }, places: [{ street: null, n: null }, null, { street: "\\", n: 2 }], here: { street: ",", n: 1 }, odd: { 'a "b"': null },
+    };
+    const empty = Object.fromEntries(Object.keys(visit).map((k) => [k, null]));
+    const same: Record<string, unknown> = { visit, visits: [visit, null, empty], heres: [visit.place, visit.here], all_stops: [{ id: 1, place: { street: "main", n: 1 }, score: 1.5 }] };
     const args: Record<string, Record<string, unknown>> = {
+      visit: { v: visit }, visits: { vs: same.visits }, heres: { hs: same.heres }, all_stops: {},
       kinds: {}, doc: { n: 1 }, moods: {}, pair: {}, nowhere: {}, none: {}, join_org: { org: 9 },
       take: { p: { street: "x", n: null }, big: "9007199254740993", doc: { any: ["json"] }, ints: [1, null], mood: "sad" },
     };
@@ -471,6 +496,7 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
     for (const [name, a] of Object.entries(args)) {
       const res = await post(name, a, tokenOf("ada"));
       assert.equal(res.status, 200, `${name}: ${await res.clone().text()}`);
+      if (name in same) assert.deepEqual(await res.clone().json(), same[name], name);
       lines.push(`export const ${name}_args: Api["${name}"]["args"] = ${JSON.stringify(a)};`, `export const ${name}: Api["${name}"]["result"] = ${await res.text()};`);
     }
     const dir = mkdtempSync(join(tmpdir(), "kyber-serve-types-"));
@@ -488,5 +514,23 @@ describe("KyberAPI", { skip, concurrency: false }, () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+
+    // A live call writes them as a call does, in its result and in its changes.
+    type Stop = { id: number; place: Record<string, unknown>; score: number | string | null };
+    const ada = connect<{ all_stops: { args: {}; result: Stop[]; live: true } }>(base, { token: () => tokenOf("ada") });
+    {
+      await using live = await ada.all_stops.watch();
+      assert.deepEqual(live.data, same.all_stops);
+      await db.unsafe(`update stops set place = row('a "b"', null), score = 'NaN'; insert into stops values (2, row(null, null), '-Infinity')`);
+      await until("the change", () => live.data.length === 2);
+      assert.deepEqual(live.data, [{ id: 1, place: { street: 'a "b"', n: null }, score: "NaN" }, { id: 2, place: { street: null, n: null }, score: "-Infinity" }]);
+    }
+
+    // A type changed since the server read it is refused, not read as the fields it had.
+    await db.unsafe("alter type api.place add attribute more text cascade");
+    await assert.rejects(ada.all_stops(), (e) => e instanceof ApiError && e.status === 500 && /^The type api\.place has changed .* NOTIFY kyber_serve, 'reload'/.test(e.message));
+    await db.unsafe("notify kyber_serve, 'reload'");
+    await until("the reload", () => server.declarations().includes("more: string | null"), 60_000);
+    assert.deepEqual((await ada.all_stops())[1]!.place, { street: null, n: null, more: null });
   });
 });
