@@ -183,6 +183,7 @@
 
 #include "kyber.h"
 #include "noted.h"
+#include "turns.h"
 
 #include "core.h"
 /* A patched Postgres that adds to a query's WatchLocks between its runs (KyberWatchAppendRecord), which its probes' reads take. */
@@ -238,7 +239,7 @@ typedef struct SubFloor
 /* For how long after a rerun met such a lock each rerun looks first (rerun_blocked), and waits for at most this long. */
 #define LOCK_WARY_MS 5000
 #define LOCK_WARY_TIMEOUT_MS 1
-/* A rerun this long or longer is an expensive query's: the cheap ones go first, and one that has waited this long past its time leads every other batch. */
+/* A rerun this long or longer is an expensive query's: the cheap ones go first, until one has waited EXPENSIVE_WAIT_MS past its time and its kind's turn to lead a batch comes (turn_leads). */
 #define EXPENSIVE_RERUN_MS 10
 /* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress), and has its own turn (hold_back): a shorter wait is no longer than a batch's. */
 #define PUT_OFF_MS 50
@@ -2796,6 +2797,8 @@ typedef struct LiveQuery
 	Size		need;			/* the size of a first result that found no room */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	uint64		queued;			/* when it joined the queue */
+	uint64		place;			/* its place among the queries of its kind that wait for a turn: behind those already there when it became dirty, and each time it comes up since (go_behind) */
+	TurnKind	turn;			/* the kind of turn its batch listed it for (turn_kind) */
 	bool		dead;
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	bool		wide;			/* its next run alone may be planned in parallel: its last read every table whole, or ran in parallel losing no keys (run_attempt) */
@@ -2815,10 +2818,9 @@ typedef struct LiveQuery
 	int			noutrun_rels;
 	int			reset_outruns;	/* of them, those past the bound in a row that only a reset, or a full ring, held back (run_outrun) */
 	int			calm;			/* the runs in a row since it was last put back that nothing came under: OUTRUN_MAX of them take it back to being held to everything (run_outrun) */
-	bool		outran;			/* its last run came to nothing and was put back (put_back), until a run reads its last row again (run_outrun) or ends otherwise (finish_run): it leads the next batch, its relations locked before the snapshot (run_batch) */
-	bool		outran_locked;	/* and the run put back had every relation it held locked before its batch's snapshot (prelocked): leading again would change nothing, so it takes its turn as any query of its cost does (run_batch) */
+	bool		outran;			/* its last run came to nothing and was put back (put_back), until a run reads its last row again (run_outrun) or ends otherwise (finish_run): it waits for a turn of its own kind, to lead a batch with its relations locked before the snapshot (turn_kind) */
+	bool		outran_locked;	/* and the run put back had every relation it held locked before its batch's snapshot (prelocked): leading again would change nothing, so it takes its turn as any query of its cost does (turn_kind) */
 	uint64		prelocked;		/* the batch that locked every relation it held before the snapshot (run_batch) */
-	TimestampTz led_at;			/* when it last led a batch as the expensive query that had waited (run_batch) */
 	bool		outran_bound;	/* its last run was put back past the bound: charged to its share (finish_run), and holding back its own subscriptions alone (query_put_off) */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
@@ -3080,6 +3082,8 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static uint64 dirty_queued = 0;
+/* The last place given out (go_behind). */
+static uint64 places = 0;
 static void prove_commit(uint64 x);
 #if HAVE_KYBER_CORE
 static bool commit_proven(uint64 x);
@@ -5299,6 +5303,13 @@ budget_walk_if_due(void)
 		budget_walk();
 }
 
+/* Puts a query behind the others that wait for a turn of its kind. */
+static void
+go_behind(LiveQuery *q)
+{
+	q->place = ++places;
+}
+
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
 static void
 mark_dirty(LiveQuery *q)
@@ -5308,6 +5319,7 @@ mark_dirty(LiveQuery *q)
 	q->dirty = true;
 	q->dirty_since = GetCurrentTimestamp();
 	q->queued = ++dirty_queued;
+	go_behind(q);
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
 
@@ -10099,6 +10111,7 @@ put_back(LiveQuery *q, List *locked)
 	q->outran_bound = q->outrun >= OUTRUN_MAX;
 	q->outrun = Min(q->outrun + 1, OUTRUN_MAX);
 	q->calm = 0;
+	go_behind(q);
 	if (locked != NIL)
 	{
 		rels = MemoryContextAlloc(q->cxt, sizeof(Oid) * list_length(locked));
@@ -20236,6 +20249,71 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
 }
 
 /*
+ * The kind of turn a query waits for. One whose last run came to nothing has a kind of its own, cheap or expensive and at its bound too, for it is to lead: the less of a batch comes between its snapshot and that query's run, the less can change the catalog there, and the relations it held are locked before the snapshot. Waiting instead as any query of its cost does, a second where it is expensive, six slow queries under an ALTER TABLE every 20 ms were put back at nearly every run. But one put back though it led with all it held locked would lead for nothing, and takes the turn its cost gives it. A query shown since is put back no more, at the bound or not.
+ */
+static TurnKind
+turn_kind(LiveQuery *q)
+{
+	if (q->outran && !q->outran_locked)
+		return TURN_BACK;
+	if (turn_expensive(q))
+		return TURN_EXPENSIVE;
+	return q->last_ms == 0 ? TURN_FIRST : TURN_CHEAP;
+}
+
+/* Whether a query has waited long enough for its kind to lead a batch. A first run of no known cost waits as long as a batch may take, and an expensive query a second past its time: until then each goes behind what is known to be quick. */
+static bool
+turn_waited(LiveQuery *q, TimestampTz now)
+{
+	if (q->turn == TURN_FIRST)
+		return TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS);
+	if (q->turn == TURN_EXPENSIVE)
+		return TimestampDifferenceExceeds(q->not_before, now, EXPENSIVE_WAIT_MS);
+	return true;
+}
+
+/* The last batch each kind led, or had a query run in, in the batch's own order (turn_leads). */
+static uint64 came_up_in[TURN_KINDS];
+
+static int
+by_place(const ListCell *a, const ListCell *b)
+{
+	uint64		pa = ((LiveQuery *) lfirst(a))->place;
+	uint64		pb = ((LiveQuery *) lfirst(b))->place;
+
+	return pa < pb ? -1 : pa > pb ? 1 : 0;
+}
+
+/* Queries in the dirty queue's order, put in the order of their places. Only one that came up and is still dirty is out of it, and most batches have none. */
+static void
+order_by_place(List *list)
+{
+	uint64		last = 0;
+	ListCell   *lc;
+
+	foreach(lc, list)
+	{
+		if (((LiveQuery *) lfirst(lc))->place < last)
+		{
+			list_sort(list, by_place);
+			return;
+		}
+		last = ((LiveQuery *) lfirst(lc))->place;
+	}
+}
+
+/* `list` with `more` behind it, whose cells it takes. */
+static List *
+and_then(List *list, List *more)
+{
+	if (list == NIL)
+		return more;
+	list = list_concat(list, more);
+	list_free(more);
+	return list;
+}
+
+/*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
  * has none yet, else the edits, or only the commits it saw when nothing changed. A query on the delta
@@ -20246,20 +20324,12 @@ static bool
 run_batch(void)
 {
 	List	   *dirty = NIL;
-	List	   *waited = NIL;
-	List	   *unknown = NIL;
-	List	   *expensive = NIL;
 	List	   *checks = NIL;
-	List	   *outrun = NIL;
-	List	   *fresh = NIL;
+	List	   *kinds[TURN_KINDS] = {NIL};
+	bool		waiting[TURN_KINDS] = {false};
+	TurnKind	leads;
+	int			kind;
 	LiveQuery  *lead = NULL;
-	static bool expensive_led = false;
-	/* The last batch was led by a first run that took EXPENSIVE_RERUN_MS or more: this one serves the cheap queries before any first run that waited. */
-	static bool first_led = false;
-	/* Of the batches no waiting expensive query led, the last was led by a first run, however long it took: in the next, the queries put back go first. */
-	static bool fresh_led = false;
-	bool		led_by_first = false;
-	instr_time	lead_ended;
 	bool		ran_cheap = false;
 	bool		others_wait = false;
 	ListCell   *lc;
@@ -20308,82 +20378,41 @@ run_batch(void)
 			warn_if_delayed(q, now);
 			continue;
 		}
+		q->turn = turn_kind(q);
 		/* A check that may still give way comes after every turn that delivers: it gives way to a commit decoding has not reached, not to one this batch is to apply. A batch that has ended passes it by, joining only the queries that keep a commit's results together (joins_turn), so a check never stands between them. */
 		if (check_turn(q) && check_can_yield(q))
 		{
 			checks = lappend(checks, q);
 			continue;
 		}
-		/*
-		 * One whose last run came to nothing leads, behind only an expensive query or a first run whose turn to lead this is (below), with the relations it held locked before the snapshot: the less of the batch comes between its snapshot and that query's run, the less can change the catalog there. An expensive one too, past its bound as well: taking its turn to lead as any expensive query does, every other batch and after a second's wait where a lock had put it off, six slow queries under an ALTER TABLE every 20 ms, past their bound, were put back at nearly every run, and their clients waited for good. But not one whose run was put back though it led with all it held locked: leading again changes nothing, and one put back at every run so, a function it calls replaced over and over, at kyber.rerun_max_share 100, which charges it nothing that puts it off, took the start of every batch, so that no other expensive query ran, and no cheap one when it took 50 ms. A query shown since leads nothing, at the bound or not: one at the bound that still led took the whole of every batch on a slower machine, so no other query ran while DDL kept coming.
-		 */
-		if (q->outran && !q->outran_locked)
-			outrun = lappend(outrun, q);
-		else if (turn_expensive(q))
-			expensive = lappend(expensive, q);
-		else if (q->last_ms == 0 && TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS))
-			waited = lappend(waited, q);
-		else if (q->last_ms == 0)
-			unknown = lappend(unknown, q);
-		else
-			dirty = lappend(dirty, q);
+		kinds[q->turn] = lappend(kinds[q->turn], q);
+		waiting[q->turn] |= turn_waited(q, now);
 	}
 	/*
-	 * A first run that has waited a batch's time leads, once: but each new subscription brings one, and a client that subscribes another whenever the last has run, each of them as slow as its limits allow, would lead every batch, and no cheap query would run while it went on. So after a batch that such a run led and that took long, the cheap queries lead the next, and a cheap query waits for one first run at most.
-	 *
-	 * It leads the queries put back too, every other time: while changes to the catalog put some query back in every batch, those led each one, and a batch ends before a first run once a cheap query has run, so a new subscription waited for as long as the changes came, and every position with it (publish_progress).
+	 * The queries put back first, then the cheap, those that have not run yet, of no known cost, and the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. A batch ends before a query of no known cost once a cheap one has run, before an expensive one once any has, and at its 50 ms, so what comes last may not run in it at all: the kind that waited longest for a batch leads (turn_leads), the first of the expensive that has waited alone. Checks come last, and lead nothing.
 	 */
-	if (first_led)
+	for (kind = 0; kind < TURN_KINDS; kind++)
+		order_by_place(kinds[kind]);
+	leads = turn_leads(waiting, came_up_in);
+	if (leads == TURN_EXPENSIVE)
 	{
-		dirty = list_concat(dirty, waited);
-		list_free(waited);
-	}
-	else if (outrun != NIL && !fresh_led)
-		fresh = waited;
-	else
-	{
-		waited = list_concat(waited, dirty);
-		list_free(dirty);
-		dirty = waited;
-	}
-	dirty = list_concat(dirty, unknown);
-	list_free(unknown);
-
-	/*
-	 * The cheap queries first, then those that have not run yet, of no known cost, then the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. A batch ends before a query of no known cost once a cheap one has run, and while commits go on a cheap one is dirty in every batch, so one that has waited a batch's time (a new subscription's first run) leads, which it does once. Each batch ends after an expensive one (the 50 ms), and cheap queries alone could fill every batch, so every other batch an expensive query that has waited leads: of those, the one that led longest ago, the first in the queue among any that never led. It leads the queries put back too. A query put back keeps its place in the queue (give_back_turn), and the first in it, put back again at each run while what it depends on kept changing, took every such turn, past its bound too, where kyber.rerun_max_share at 100 puts nothing off; and a cheap one put back at every run, leading, ended each batch before any expensive query.
-	 */
-	if (expensive != NIL)
-	{
-		if (!expensive_led)
-			foreach(lc, expensive)
+		foreach(lc, kinds[leads])
+			if (turn_waited(lfirst(lc), now))
 			{
-				LiveQuery  *q = lfirst(lc);
-
-				if (TimestampDifferenceExceeds(q->not_before, now, EXPENSIVE_WAIT_MS) && (lead == NULL || q->led_at < lead->led_at))
-					lead = q;
+				lead = lfirst(lc);
+				kinds[leads] = foreach_delete_current(kinds[leads], lc);
+				break;
 			}
-		if (lead != NULL)
-		{
-			lead->led_at = now;
-			expensive = list_delete_ptr(expensive, lead);
-		}
-		dirty = list_concat(dirty, expensive);
-		list_free(expensive);
+		dirty = list_make1(lead);
 	}
-	dirty = list_concat(dirty, checks);
-	list_free(checks);
-	outrun = list_concat(outrun, dirty);
-	if (outrun != dirty)
-		list_free(dirty);
-	dirty = outrun;
-	if (fresh != NIL)
+	else if (leads != TURN_KINDS)
 	{
-		fresh = list_concat(fresh, dirty);
-		list_free(dirty);
-		dirty = fresh;
+		dirty = kinds[leads];
+		kinds[leads] = NIL;
 	}
-	if (lead != NULL)
-		dirty = lcons(lead, dirty);
+	for (kind = 0; kind < TURN_KINDS; kind++)
+		dirty = and_then(dirty, kinds[kind]);
+	dirty = and_then(dirty, checks);
 	if (dirty == NIL)
 		return false;
 	/* The relations the runs put back that lead the batch held: locked before its snapshot, until those queries have had their turns. An expensive query that leads stands for them alone: the others wait behind its whole run, and rarely run in its batch. Nor are any locked behind a first run, which can take as long. */
@@ -20661,6 +20690,7 @@ run_batch(void)
 			if (q->dead || q->listed == batch_number || (!check_turn(q) && rerun_deferred(q, now)))
 				continue;
 			q->listed = batch_number;
+			q->turn = turn_kind(q);
 			/* Too late for this batch's families: it may join the closing stretch all the same (joins_turn). */
 			q->weighed = batch_number;
 			dirty = lappend(dirty, q);
@@ -20678,7 +20708,11 @@ run_batch(void)
 	 * the next catch-up longer still.
 	 */
 	INSTR_TIME_SET_CURRENT(started);
-	INSTR_TIME_SET_ZERO(lead_ended);
+	/* The kind that leads has its turn here, and so does the query that leads alone, though it may yet be passed over for what it waits for: held by a client that does not read, it would lead every batch. */
+	if (leads != TURN_KINDS)
+		came_up_in[leads] = batch_number;
+	if (lead != NULL)
+		go_behind(lead);
 again:
 	runs_before = runs;
 	foreach(lc, dirty)
@@ -20783,16 +20817,12 @@ again:
 			q->lock_deferred = true;
 			continue;
 		}
-		/* Count the turn only when a query takes it: a catalog change can make every other batch wait for decoding, always the expensive one's. */
-		if (runs == 0)
+		/* It has had its turn, whatever its run comes to. One that joins the batch's end takes it out of its kind's order, whose turn is still to come. */
+		if (!closing)
 		{
-			expensive_led = turn_expensive(q);
-			led_by_first = q->last_ms == 0;
-			if (q != lead)
-				fresh_led = led_by_first;
+			came_up_in[q->turn] = batch_number;
+			go_behind(q);
 		}
-		else if (runs == 1 && led_by_first)
-			INSTR_TIME_SET_CURRENT(lead_ended);
 		runs++;
 		ran = true;
 		MemoryContextReset(run);
@@ -21013,15 +21043,6 @@ again:
 	/* A query that joined can reach a client another left behind earlier in the list: once more, until a pass runs none. */
 	if (closing && !stopped && runs > runs_before)
 		goto again;
-	/* How long the first run that led took, to the next turn or the batch's end. */
-	if (runs > 0)
-	{
-		if (led_by_first && INSTR_TIME_IS_ZERO(lead_ended))
-			INSTR_TIME_SET_CURRENT(lead_ended);
-		if (led_by_first)
-			INSTR_TIME_SUBTRACT(lead_ended, started);
-		first_led = led_by_first && INSTR_TIME_GET_MILLISEC(lead_ended) >= EXPENSIVE_RERUN_MS;
-	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */
 	foreach(lc, dirty)
 	{

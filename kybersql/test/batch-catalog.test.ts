@@ -589,6 +589,41 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     }
   });
 
+  faultsTest("an expensive query has its turn in a few batches, while a change to the catalog puts another back in every one", { timeout: 60_000 }, async () => {
+    // No cheap query waits, so every batch begins with an expensive one. The one put back was first in the queue and kept its place there, so it began each batch, and since an expensive query had led the last batch none that had waited led the next.
+    const readable = "create or replace function readable(who text) returns boolean stable language plpgsql as $$ begin return who <> ''; end $$";
+    await setUp([...notes, readable, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    const counted = "(select count(*) from generate_series(1, 1000000))::int as slow";
+    const held = await sql.watch<Row>(`select id, ${counted} from notes where readable(owner) order by id`, []);
+    const other = await sql.watch<Row>(`select n, ${counted} from elsewhere`, []);
+    let batches = 0;
+    let shown: Promise<unknown> | undefined;
+    let over = false;
+    await everyTime(
+      gate.batch,
+      () => sql.query(wake),
+      async () => {
+        await commit([readable]);
+        if (++batches === 1) {
+          const x = await sql.transaction(async (tx) => {
+            await tx.query("update elsewhere set n = n + 1");
+            return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+          });
+          shown = later(other.awaitTxId(x).then(() => (over = true)));
+        }
+        // Twelve of these outlast the second after which an expensive query leads a batch.
+        await sleep(150);
+      },
+      () => over || batches === 12,
+    );
+    assert.ok(over, `it had no turn in ${batches} batches`);
+    await shown;
+    for (const l of [held, other]) {
+      await l.sync();
+      await l.close();
+    }
+  });
+
   test("an expensive query whose function is replaced over and over holds back no other query, cheap or expensive", { timeout: 60_000 }, async () => {
     // Past the bound its plans' functions hold it back at every run, though it leads with its table locked, and this database's kyber.rerun_max_share of 100 puts none of its runs off: leading every batch, it left the cheap query no batch of its own, and the expensive one no turn.
     const readable = (session: number) => `create or replace function readable_${session}(who text) returns boolean stable language plpgsql as $$ begin return who = 'ada'; end $$`;
