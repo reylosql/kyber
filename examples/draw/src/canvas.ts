@@ -385,8 +385,6 @@ export interface SharedCanvasOptions {
 
 /** The shared canvas on one `<canvas>`: its strokes, its connection to the server, and this visitor's pen. */
 export class SharedCanvas {
-  /** An embedded canvas leaves scrolling to the surrounding page, but still takes a pinch. */
-  readonly wheelPans: boolean;
   status: Status = { state: 'connecting' };
   /** Whether the strokes already on the canvas have arrived and been painted. */
   loaded = false;
@@ -492,7 +490,6 @@ export class SharedCanvas {
     this.#opts = opts;
     this.#dark = opts.dark ?? false;
     this.#shaped.roam = opts.roam ?? false;
-    this.wheelPans = !!opts.roam && window === window.parent;
 
     const on = <K extends keyof HTMLElementEventMap>(type: K, fn: (e: HTMLElementEventMap[K]) => void) => {
       canvas.addEventListener(type, fn);
@@ -554,12 +551,12 @@ export class SharedCanvas {
     });
 
     if (opts.roam) {
+      // In a post on X too, where the page loads only once somebody presses Play. A scroll that began outside the frame
+      // stays with the page around it.
       on('wheel', (e) => {
-        const pinch = e.ctrlKey || e.metaKey;
-        if (!this.wheelPans && !pinch) return;
         e.preventDefault();
         const unit = e.deltaMode === 0 ? 1 : 16;
-        if (pinch) this.#zoomAt(this.#at(e), this.#look.zoom * Math.exp(-Math.max(-25, Math.min(25, e.deltaY * unit)) * 0.01));
+        if (e.ctrlKey || e.metaKey) this.#zoomAt(this.#at(e), this.#look.zoom * Math.exp(-Math.max(-25, Math.min(25, e.deltaY * unit)) * 0.01));
         else this.#panBy(e.deltaX * unit, e.deltaY * unit);
       });
       // Safari reports a trackpad's pinch as gestures of its own, and a screen's too, which the fingers already handle.

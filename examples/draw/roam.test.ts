@@ -912,7 +912,6 @@ test('two fingers pan and zoom, with the canvas staying under them and nothing d
 test('one finger draws, and the wheel pans, or zooms with a pinch on a trackpad', async (t) => {
   const { board, sent, finger, wheel } = await page(true);
   t.after(() => board.destroy());
-  assert.equal(board.wheelPans, true);
   const { zoom } = board.view;
   wheel({ deltaX: 30, deltaY: 60 });
   near(board.view.x, 30 / zoom);
@@ -928,21 +927,20 @@ test('one finger draws, and the wheel pans, or zooms with a pinch on a trackpad'
   assert.deepEqual([board.view.x, board.view.y], [x, y]);
 });
 
-test('an embedded canvas leaves scrolling to the page and still takes a pinch', async (t) => {
+test('an embedded canvas, as in a post on X, pans with the wheel and zooms with a pinch', async (t) => {
   const { board, wheel } = await page(true, true);
   t.after(() => board.destroy());
-  const before = board.view;
-  assert.equal(board.wheelPans, false);
-  assert.equal(wheel({ deltaY: 60 }), true);
-  assert.deepEqual(board.view, before);
+  const { zoom } = board.view;
+  assert.equal(wheel({ deltaX: 30, deltaY: 60 }), false);
+  near(board.view.x, 30 / zoom);
+  near(board.view.y, 60 / zoom);
   assert.equal(wheel({ deltaY: -10, ctrlKey: true }), false);
-  assert.ok(board.view.zoom > before.zoom);
+  assert.ok(board.view.zoom > zoom);
 });
 
 test('a canvas that does not roam, as on the homepage, stays where it is', async (t) => {
   const { board, finger, wheel } = await page(false);
   t.after(() => board.destroy());
-  assert.equal(board.wheelPans, false);
   const before = board.view;
   wheel({ deltaX: 30, deltaY: 60 });
   wheel({ deltaY: -10, ctrlKey: true });
