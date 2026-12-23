@@ -857,6 +857,55 @@ const workloads: Workload[] = [
       b.whole_folds - a.whole_folds < 5 ? `only ${b.whole_folds - a.whole_folds} whole folds` : b.maintained - a.maintained < 1000 ? `only ${b.maintained - a.maintained} group rows from kept states` : b.folds - a.folds < 20 ? `only ${b.folds - a.folds} folds` : null,
   },
   {
+    name: "remembered",
+    decodingOnly: true,
+    // What the worker remembers of the rows a query read of a table that logs its key alone: made by a run, moved by each change with its values of a fixed length and those of none, one of them out of line, forgotten with their rows, and let go for a run's.
+    db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2", "kyber.delta_probation": "0" },
+    stateInQueries: true,
+    async setup(c) {
+      await c.admin.query("create table lk_r (id int primary key, g int not null, v int, amt numeric not null, who text not null, body text)");
+      await c.admin.query("alter table lk_r alter column body set storage external");
+      await c.admin.query("create table lk_rg (id int primary key, name text not null)");
+      await c.admin.query("insert into lk_rg select x, 'g' || x from generate_series(0, 1100) x");
+      await c.admin.query("insert into lk_r select x, x % 100, x % 7, (x % 5) + 0.5, 'u' || (x % 9), case when x <= 50 then repeat('b', 3000) end from generate_series(1, 5000) x");
+      await c.admin.query("create index on lk_r (g)");
+      await c.admin.query("analyze lk_r");
+    },
+    async round(c, st) {
+      st.c ??= c.client(4);
+      st.w ??= c.client(4);
+      if (!st.h) {
+        st.h = new Holds();
+        st.h.add("select g, count(*)::int as c, sum(v)::int as s, sum(amt) as a, max(who) as hi, sum(length(body))::int as b from lk_r group by g order by g", []);
+        st.h.add("select g % 10 as d, sum(v)::int as s, sum(length(who))::int as a from lk_r group by g % 10 order by 1", []);
+        st.h.add("select r.name, count(*)::int as c, sum(m.amt) as a from lk_r m join lk_rg r on r.id = m.g group by r.name order by r.name", []);
+        st.h.add("select count(*)::int as c, avg(amt) as a from lk_r where g < $1", [50]);
+      }
+      await st.h.ensure(st.c);
+      // More changes in one commit than the path takes: a run, whose maps take the place of the last's.
+      await st.w.query("update lk_r set v = v");
+      await st.h.sync();
+      for (let i = 0; i < 10; i++) {
+        await st.w.query(`update lk_r set v = (v + 1) % 7, who = who || 'x' where id between ${100 * i + 101} and ${100 * i + 120}`);
+        await st.w.query(`update lk_r set body = repeat('c', 4000) where id = ${i + 1}`);
+        await st.h.sync();
+        // Rows and groups come and go, a renamed group among them.
+        await st.w.query(`insert into lk_r select ${10000 + 20 * i} + x, ${1000 + i}, 1, 0.5, repeat('w', 100), repeat('d', 2500) from generate_series(1, 20) x`);
+        await st.h.sync();
+        await st.w.query(`update lk_rg set name = name || 'z' where id = ${1000 + i}`);
+        await st.h.sync();
+        await st.w.query(`delete from lk_r where id > 10000`);
+        await st.w.query(`update lk_rg set name = 'g' || id where id = ${1000 + i}`);
+        await st.w.query(`update lk_r set v = (v + 6) % 7, who = rtrim(who, 'x') where id between ${100 * i + 101} and ${100 * i + 120}`);
+        await st.w.query(`update lk_r set body = repeat('b', 3000) where id = ${i + 1}`);
+        await st.h.sync();
+      }
+      return 100;
+    },
+    covers: (a, b) =>
+      b.maintained - a.maintained < 1000 ? `only ${b.maintained - a.maintained} group rows from kept states` : b.member_seeds - a.member_seeds < 20 ? `only ${b.member_seeds - a.member_seeds} maps of rows made` : null,
+  },
+  {
     name: "tracked",
     db: { "kyber.rerun_max_share": "100", "kyber.delta_check_seconds": "2" },
     stateInQueries: true,

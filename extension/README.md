@@ -72,7 +72,7 @@ Families and the delta path run identically on a standby. Note that `hot_standby
 
 ### The delta path and batching
 
-Queries whose rows map 1:1 to one table's rows probe only the changed keys instead of rerunning whole ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#the-delta-path)). Statements whose commits repeatedly modify every row temporarily step off the path until commits become selective again. Aggregate queries grouped by table columns update only touched groups — maintaining states incrementally (including across inner joins) or probing changed groups via SQL.
+Queries whose rows map 1:1 to one table's rows probe only the changed keys instead of rerunning whole ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#the-delta-path)). Statements whose commits repeatedly modify every row temporarily step off the path until commits become selective again. Aggregate queries update only the groups a commit touched. The worker maintains their states incrementally, including across inner joins, through views, and under row-level security, or re-reads the changed groups via SQL.
 
 Worker settings for the delta path and batching (set via `ALTER DATABASE … SET` for the next worker, or `postgresql.conf` + reload):
 
@@ -80,7 +80,7 @@ Worker settings for the delta path and batching (set via `ALTER DATABASE … SET
 | --- | --- | --- |
 | `kyber.delta_path` | `on` | Enables/disables per-key delta probing. |
 | `kyber.delta_aggregates` | `maintain` | `maintain` updates kept group states; `probe` re-reads changed groups via SQL; `off` forces full runs. |
-| `kyber.delta_members` | `100000` (`0` = none) | Max rows of a table each query remembers the group (or join/sublink columns) of, out of those it has read, when the table's replica identity is neither `FULL` nor covers those columns. A query that reads more falls back to a full run on update/delete. |
+| `kyber.delta_members` | `100000` (`0` = none) | Max rows of a table each query remembers, out of those it has read, when the table's replica identity leaves out old values the query needs. A maintained aggregate remembers every column it reads, and other queries only their group, partition, join, or sublink columns. A query that reads more rows usually falls back to a full run on update/delete. |
 | `kyber.delta_check_seconds` | `60` (`0` = never) | Interval for verifying modified delta queries against a full run; mismatches log, increment counters, repair clients, and disable delta for that statement until restart. |
 | `kyber.delta_scrub_share` | `2`% (`0` = none) | Idle worker time spent running early verification checks on queries taking under 50 ms. Until checked, clients hold the delta-built state. |
 | `kyber.throttle` | `0` (none) | Max delivery rate of live queries subscribed under it: once per tick of this length, up to `60s`. Any role can set it, for a session or in `kyber.subscribe`'s `settings`. |

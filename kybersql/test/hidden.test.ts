@@ -235,6 +235,27 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
       await sql.query(`grant select on ${table} to ${ALICE}`);
       await sql.query(`create function ${table}_over(whose int, over int) returns bigint language sql stable as $$ select count(*) from ${table} where tenant = whose and secret > over $$`);
     }
+    // A policy of built-in functions alone that says no term the worker can weigh a decoded row by, on tables that log their rows whole: every write reaches the queries of them, whose groups the worker keeps by the rows the policy shows (maintain.c).
+    await sql.query("create table tallies (id int primary key, owner text not null, bucket int not null, secret int not null)");
+    await sql.query("create table buckets (id int primary key, owner text not null, name text not null)");
+    for (const table of ["tallies", "buckets"]) {
+      await sql.query(`alter table ${table} replica identity full`);
+      await sql.query(`alter table ${table} enable row level security`);
+      await sql.query(`create policy mine on ${table} using (upper(owner) = upper(current_user::text))`);
+    }
+    await sql.query(`insert into buckets select g, '${ALICE}', 'bucket ' || g from generate_series(1, 8) g`);
+    await sql.query(`insert into tallies select g, '${ALICE}', 1 + g % 4, 10 + g % 1000 from generate_series(1, 2000) g`);
+    await sql.query("insert into tallies values (0, 'nobody', 1, 500)");
+    await sql.query("insert into buckets values (0, 'nobody', 'hidden')");
+    // The same buckets, logging of an old row its key alone: two hidden, 3 with tallies of alice's in it and 9 with none.
+    await sql.query("create table labels (id int primary key, owner text not null, name text not null)");
+    await sql.query("alter table labels enable row level security");
+    await sql.query("create policy mine on labels using (upper(owner) = upper(current_user::text))");
+    await sql.query(`insert into labels select g, case when g in (3, 9) then 'nobody' else '${ALICE}' end, 'label ' || g % 2 from generate_series(1, 9) g`);
+    await sql.query(`grant select on labels to ${ALICE}`);
+    await sql.query("create index on tallies (bucket)");
+    await sql.query("analyze tallies, buckets");
+    await sql.query(`grant select on tallies, buckets to ${ALICE}`);
   });
   after(async () => {
     try {
@@ -288,12 +309,12 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
   });
 
   const server = async (on: Postgres) => JSON.parse(((await on.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Record<string, unknown>;
-  type Cost = { v: number; reruns: number; probes: number; deltas: number; breaks: number; stale: number };
+  type Cost = { v: number; reruns: number; probes: number; deltas: number; kept: number; folds: number; breaks: number; stale: number };
   /** What the worker did for each write, read as the superuser: its reruns, probes and the changes the delta path applied, the reruns it chose over the delta path as cheaper (`breaks`), and those a cache invalidation cost (`stale`). An invalidation sends a query to a run whatever was written, and comes when it will, most on a loaded machine: the writes are made again until none met one. */
   const costs = async (write: (v: number) => Promise<unknown>, values: number[]) => {
     const count = async () => {
       const s = (await server(sql)) as Record<string, number>;
-      return { reruns: s.reruns!, probes: s.probes!, deltas: s.deltas!, breaks: s.delta_breaks!, stale: s.delta_revalidations! };
+      return { reruns: s.reruns!, probes: s.probes!, deltas: s.deltas!, kept: s.maintained!, folds: s.folds! + s.whole_folds!, breaks: s.delta_breaks!, stale: s.delta_revalidations! };
     };
     await bodies();
     for (let attempt = 1; ; attempt++) {
@@ -303,7 +324,7 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
         await write(v);
         await bodies();
         const b = await count();
-        out.push({ v, reruns: b.reruns - a.reruns, probes: b.probes - a.probes, deltas: b.deltas - a.deltas, breaks: b.breaks - a.breaks, stale: b.stale - a.stale });
+        out.push({ v, reruns: b.reruns - a.reruns, probes: b.probes - a.probes, deltas: b.deltas - a.deltas, kept: b.kept - a.kept, folds: b.folds - a.folds, breaks: b.breaks - a.breaks, stale: b.stale - a.stale });
       }
       if (attempt === 10 || out.every((g) => g.stale === 0)) return out;
     }
@@ -311,7 +332,7 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
   /** That each write cost what the first did, whatever its value. */
   const same = (got: Cost[]) => {
     const [first] = got;
-    const of = (g: Cost) => ({ reruns: g.reruns, probes: g.probes, deltas: g.deltas });
+    const of = (g: Cost) => ({ reruns: g.reruns, probes: g.probes, deltas: g.deltas, kept: g.kept, folds: g.folds });
     for (const g of got) assert.deepEqual(of(g), of(first!), `secret = ${g.v} cost otherwise than secret = ${first!.v}: ${JSON.stringify(got)}`);
   };
   /** Where each turn holds one key: a run the worker found cheaper than probing it, by how long each took (`breaks`), counted as the probe it stood for. */
@@ -599,6 +620,52 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
     const mixed = await costs(many(true), [500, 600, 1500, 1600, 700, 800]);
     same(probed(mixed));
     assert.ok(mixed[0]!.probes + mixed[0]!.deltas > 0, `alice's rows reach them: ${JSON.stringify(mixed)}`);
+  });
+
+  test("a write to a hidden row costs the worker the same, whatever it holds, where the groups of what its policy shows are kept: held groups or not, a value an expression fails on, or a change of nothing the statements read", async (context) => {
+    if (ring) return context.skip("counted on logical decoding: on the commit ring no group under a policy is kept");
+    channel++;
+    // Alice's rows are in buckets 1 to 4, and a write of hers makes the states of bucket 1's group. Bucket 9 is no group of any statement's.
+    const statements = [
+      "select count(*), sum(secret), max(secret) from tallies",
+      "select bucket, count(*), sum(secret) from tallies group by bucket",
+      "select bucket, count(*) from tallies where secret > 1500 group by bucket",
+      "select bucket, sum(1000 / (secret - 7)) from tallies group by bucket",
+      "select b.name, count(*), min(t.secret) from tallies t join buckets b on b.id = t.bucket group by b.name",
+      "select t.bucket, count(*) from tallies t join buckets b on b.id = t.bucket and 10 / (t.secret - 7) < 5 group by t.bucket",
+      // Groups an expression says, one the hidden row's value would divide by zero in.
+      "select secret % 5, count(*) from tallies group by 1",
+      "select 1000 / (secret - 7), count(*) from tallies where secret > 1000 group by 1",
+      "select b.name, t.bucket % 2, count(*) from tallies t join buckets b on b.id = t.bucket group by 1, 2",
+    ];
+    for (const text of statements) await subscribe(text);
+    await sql.query("update tallies set secret = 20 where id = 4");
+    await bodies();
+    const mine = await costs((v) => sql.query("update tallies set secret = $1 where id = 4", [v]), [21, 22, 23]);
+    assert.ok(mine.every((g) => g.kept > 0 && g.reruns === 0), `her own writes move the groups: ${JSON.stringify(mine)}`);
+    // The hidden row's value: past a bound, under one, and the one two of the statements divide by zero on.
+    same(await costs((v) => sql.query("update tallies set secret = $1 where id = 0", [v]), [500, 1600, 7, 3000, 7, 8]));
+    // Its bucket: one whose group is held, one whose group is not, and none of alice's.
+    const moved = await costs((v) => sql.query("update tallies set bucket = $1 where id = 0", [v]), [2, 1, 9, 3, 1, 1]);
+    same(moved);
+    assert.deepEqual([moved[0]!.reruns, moved[0]!.kept, moved[0]!.folds], [0, 0, 0], "and no group is moved or read for it");
+    assert.ok(moved[0]!.deltas > 0, "though the write reached every statement");
+    // A change of what no statement reads, beside changes of what they do.
+    same(await costs((v) => sql.query("update tallies set owner = $1 where id = 0", [`nobody ${v}`]), [1, 1, 2, 2, 3]));
+    same(await costs((v) => sql.query("update buckets set id = $1 where owner = 'nobody'", [v]), [0, 9, 0, 0, 9]));
+    // Two tables' hidden rows in one commit, that would join each other, or alice's.
+    same(await costs((v) => sql.transaction(async (tx) => {
+      await tx.query("update buckets set id = $1 where owner = 'nobody'", [v]);
+      await tx.query("update tallies set bucket = $1 where id = 0", [v]);
+    }), [9, 10, 11, 11]));
+    // A table that logs no old row whole, of whose rows the worker remembers what the statement read: a hidden row's change moves no group and reads none, whether or not alice's rows would join it, and however large its value.
+    await subscribe("select t.bucket, count(*) from tallies t join labels l on l.id = t.bucket and l.name <> 'label 0' group by t.bucket");
+    const named = await costs((v) => sql.query("update labels set name = 'label ' || id % 4 where id = $1", [v]), [9, 3, 9, 3]);
+    same(named);
+    assert.deepEqual([named[0]!.reruns, named[0]!.probes, named[0]!.kept, named[0]!.folds], [0, 0, 0, 0], JSON.stringify(named));
+    const large = "(select string_agg(md5((g * $1)::text), '') from generate_series(1, $1) g)";
+    same(await costs((v) => sql.query(`update labels set name = ${large} where id = 9`, [v]), [1, 300, 2, 3000, 3000, 1]));
+    same(await costs((v) => sql.query("update labels set owner = $1 where id = 3", [`nobody ${v}`]), [1, 2, 3]));
   });
 
   test("where it reads no row its role cannot see, a commit that changed nothing is named as before", async () => {

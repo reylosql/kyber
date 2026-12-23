@@ -1446,6 +1446,13 @@
   top: calc(100% + 8px);
 }
 
+/* A note on the last column opens leftward: a centered one runs off a phone's screen. */
+.kh-cmp-tbl td:last-child .kh-cmp-tip {
+  left: auto;
+  right: -0.25rem;
+  transform: none;
+}
+
 .kh-cmp-caption {
   margin-top: 0.625rem;
   min-height: 1.25rem;

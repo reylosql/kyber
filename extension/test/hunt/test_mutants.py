@@ -19,7 +19,7 @@ def result(code=0, stdout=""):
 
 class Targets(unittest.TestCase):
     def test_every_target_in_this_checkout(self):
-        self.assertEqual(len(m.preflight()), 23)
+        self.assertEqual(len(m.preflight()), 25)
         self.assertEqual(len(m.preflight("^(delta|probe):")), 8)
 
     def test_missing_duplicate_and_unchanged(self):

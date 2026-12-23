@@ -335,6 +335,8 @@ describe("the delta path", { skip }, () => {
       [`select id, owner, n, row_number() over (partition by owner order by n desc, id) as rn from ${k} where owner <= 4`, []], // a window with no ORDER BY, as Neon writes it
       [`select id, owner, sum(n) over (partition by owner) as s from ${k} where owner <= 4`, []], // a partition's sum with no ORDER BY
     ];
+    // DISTINCT of what is no column: its groups are kept, which a patched Postgres does not for one no change names.
+    if (!ring) on.push([`select distinct owner % 2 from ${p} order by 1`, []]);
     // Each statement takes a write that reaches it, so that a classification a probe's plan cannot serve is found out.
     const touch = [`update ${p} set n = n where owner <= 4 or id in (3, 5, 6)`, `update ${k} set n = n where owner <= 4 or id <= 6`, `update ${k}_ri set owner = owner where owner <= 4`, `update ${k}_enum set owner = owner`, `update ${t} set n = n where owner = 1`, `update ${k}_nopk set owner = owner where owner = 1`, `update ${k}_custom set owner = owner`, `update ${k}_part set owner = owner where owner = 1 and id in (1, 1001)`];
     const onPath = async (text: string, params: unknown[] = []) => {
@@ -368,7 +370,7 @@ describe("the delta path", { skip }, () => {
       [`select id, owner from ${k}_v where id = $1 order by id`, [5]], // at most one row, by its key through a view
       [`select id, owner from ${k}_v7 order by id`, []], // and by the view's own
       [`select a.id from ${p} a join ${p} b on b.id = a.id + 1 where a.owner = 1 order by a.id`, []], // the table read twice
-      [`select distinct owner % 2 from ${p} order by 1`, []], // DISTINCT of what is no column
+      [`select distinct n / 2.0 from ${p} order by 1`, []], // DISTINCT of a type whose equal values can be other bytes
       [`select owner, sum(n::float8) from ${p} where owner = 1 group by owner order by owner`, []], // an aggregate that follows the order of its rows
       [`select id, row_number() over (order by id) from ${p} where owner = 1 order by id`, []], // a window over every row
       [`select id, row_number() over (partition by owner order by n) from ${k} where owner <= 4 order by id`, []], // a row number among peers

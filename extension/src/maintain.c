@@ -3,9 +3,9 @@
  *
  * On the delta path an aggregate statement's key is its group (delta.c, classify_group), and a group's row comes from the statement run for that group, which reads every row of it. Where the statement is simple enough, the worker instead holds each group's aggregates as Postgres holds a window frame's: one transition state an aggregate, moved by the row a change adds and the row it takes away, by the aggregate's own transition function and its inverse (pg_aggregate.aggmtransfn, aggminvtransfn), and read by its own final function. Nothing here adds, compares or rounds: a sum is what numeric_avg_accum and numeric_accum_inv leave and numeric_sum reads, so its value, its scale and its overflow are Postgres's. An inverse that cannot say what is left, as numeric's cannot when the value with the most decimal digits goes, says so, and the group's states are made again from its rows (a fold), which the statement's own scan returns. min and max have no inverse: their state is the extremum, a row past it changes nothing, and the extremum's own leaving is a fold.
  *
- * A statement is kept this way (kyber_maintain_analyze) when it reads one table and nothing else, with no policy, subquery or function that is not built in and immutable, and each of its aggregates is a plain one, with no DISTINCT or ORDER BY of its own, that has an inverse or is a min or max. Everything else stays with the group's probe, or a run.
+ * A statement is kept (kyber_maintain_analyze) when it reads one table, or tables joined by inner joins alone, and each of its aggregates is a plain one, with no DISTINCT or ORDER BY of its own, that has an inverse or is a min or max. Everything else stays with the group's probe, or a run.
  *
- * A statement that joins tables, by inner joins alone, is kept the same way, with one difference: a group's inputs are its join rows', which no one table's row says. So the executor works them out: each aggregate's filter and arguments are columns of the statements that read a group's join rows (a fold's), and of the statement that says which join rows a changed row is in (delta.c, kyber_image_stmt), and the worker only hands those columns to the transition functions, added for each join row the change's new row is in and taken away for each its old row was in (kyber_maintain_delta_row, kyber_maintain_apply_join).
+ * Where a statement reads one table with no policy and no sub-select, and its functions are all built in and immutable, a change's row says everything, and the worker works out what it brings its group. Elsewhere a row does not say it alone: a group's inputs are its join rows', a policy says which rows the query's role sees, a sub-select reads another table, and a function that is only stable reads the query's settings. So the executor works them out, as the query's role and under its settings: each aggregate's filter and arguments are columns of the statements that read a group's join rows (a fold's), and of the statements that say which join rows a turn's changed rows are in (delta.c, kyber_image_stmt), whichever of the tables they are in, and the worker only hands those columns to the transition functions, added for each join row the turn put in the group and taken away for each it took out (kyber_maintain_delta_row, kyber_maintain_apply_join).
  *
  * What is held is a claim about the rows, as every state the delta path builds is, and is held to the same account: at each check and by the scrub a run says whether it is so (worker.c). A state is only ever one a fold made at a batch's snapshot with every change since applied in commit order; a change it cannot apply (an old row the log does not hold whole, a value left in TOAST) drops the state, and the next change to the group folds it again.
  */
@@ -16,6 +16,7 @@
 #include "access/sysattr.h"
 #include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
@@ -67,7 +68,7 @@ struct KyberMaintain
 {
 	int			rtindex;
 	int			nkeys;
-	AttrNumber	keyatts[INDEX_MAX_KEYS];
+	List	   *keys;			/* the grouping columns, each an expression over the tables of the FROM */
 	int			naggs;
 	MaintAgg   *aggs;
 	List	   *where;			/* the statement's WHERE over the table's row, as an implicit AND; NIL for none */
@@ -76,8 +77,7 @@ struct KyberMaintain
 	Bitmapset  *used;			/* the table's columns a change's row is read for, by number */
 	int			nin;			/* the columns a fold reads, which the input statement returns in this order */
 	AttrNumber *inatts;
-	/* A statement that joins: what its aggregates take in is worked out by the executor, as columns */
-	bool		join;
+	bool		executed;		/* the executor works out what each row of the statement's FROM brings its group, which the statements that return them show as columns (delta.c, kyber_image_stmt): `contrib` are those columns, and `indesc` their row */
 	List	   *contrib;		/* each aggregate's filter, where it has one, and then its arguments: the statement's own expressions, in the order those columns come */
 	TupleDesc	indesc;			/* those columns' */
 };
@@ -160,6 +160,7 @@ typedef struct ChangeAt
 typedef struct MaintDelta
 {
 	uint64		hash;
+	uint64		vhash;			/* of the columns' values, by which alike join rows are found (sum_deltas) */
 	char	   *key;
 	int64		net;			/* above zero added, below taken away */
 	Datum	   *values;
@@ -257,6 +258,15 @@ flatten_groups(Node *node, Flatten *c)
 	return expression_tree_mutator(node, flatten_groups, c);
 }
 
+/* What an expression of the statement's targets is over the tables of its FROM, in the current memory. */
+Node *
+kyber_flat_expr(Query *q, Node *node)
+{
+	Flatten		flat = {q->rtable};
+
+	return flatten_groups(node, &flat);
+}
+
 static bool
 not_builtin(Oid fn, void *context)
 {
@@ -303,6 +313,87 @@ evaluable(Node *node, int rtindex)
 	return !not_plain(node, &plain) && !contain_mutable_functions(node);
 }
 
+/* A function whose body no plan holds: the database's own, but for one in SQL, which the planner may inline. Whether it did is the plan's to say (kyber_plan_calls_own). */
+static bool
+not_inlinable(Oid fn, void *context)
+{
+	HeapTuple	tp;
+	bool		sql;
+
+	if (fn < FirstNormalObjectId)
+		return false;
+	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	if (!HeapTupleIsValid(tp))
+		return true;
+	sql = ((Form_pg_proc) GETSTRUCT(tp))->prolang == SQLlanguageId;
+	ReleaseSysCache(tp);
+	return !sql;
+}
+
+/*
+ * Whether anything here keeps the executor from working out one value for a row each time it is asked, by whatever plan: a row is taken out of its group's states by the values worked out for it then, which have to be those it was added by. A statement reads no clock (observer.c) and is not volatile (delta.c, shape_allows), so its functions answer by their arguments, the query's settings and the tables they read, whose changes reach the query. What is left is a sub-select whose value follows the order its plan finds its rows in: one with a LIMIT, a window or an aggregate that does (kyber_aggs_order_free), and ARRAY().
+ */
+static bool
+not_settled(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query	   *q = (Query *) node;
+
+		return q->limitCount != NULL || q->limitOffset != NULL || q->hasDistinctOn || q->hasWindowFuncs || q->hasTargetSRFs || q->hasRecursive || q->rowMarks != NIL ||
+			!kyber_aggs_order_free(q) || query_tree_walker(q, not_settled, context, QTW_EXAMINE_RTES_BEFORE);
+	}
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) node;
+
+		return rte->tablesample != NULL || rte->rtekind == RTE_FUNCTION || rte->rtekind == RTE_TABLEFUNC || rte->rtekind == RTE_NAMEDTUPLESTORE;
+	}
+	if (IsA(node, SubLink) && ((SubLink *) node)->subLinkType == ARRAY_SUBLINK)
+		return true;
+	/* The statement's own, or what an IN compares with its sub-select's rows. */
+	if (IsA(node, Param))
+		return ((Param *) node)->paramkind != PARAM_EXTERN && ((Param *) node)->paramkind != PARAM_SUBLINK;
+	if (IsA(node, WindowFunc) || IsA(node, GroupingFunc) || IsA(node, CurrentOfExpr) || IsA(node, NextValueExpr) || IsA(node, SetToDefault) || IsA(node, CoerceToDomain) || IsA(node, CoerceToDomainValue))
+		return true;
+	if (check_functions_in_node(node, not_inlinable, NULL))
+		return true;
+	return expression_tree_walker(node, not_settled, context);
+}
+
+/* A built-in function that runs a query of its own, whose reads no capture would see of a row the worker makes: one in SQL that is not immutable. */
+static bool
+runs_query(Oid fn, void *context)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn));
+	bool		runs;
+
+	if (!HeapTupleIsValid(tp))
+		return true;
+	runs = ((Form_pg_proc) GETSTRUCT(tp))->prolang == SQLlanguageId && ((Form_pg_proc) GETSTRUCT(tp))->provolatile != PROVOLATILE_IMMUTABLE;
+	ReleaseSysCache(tp);
+	return runs;
+}
+
+static bool
+runs_query_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	return check_functions_in_node(node, runs_query, NULL) || expression_tree_walker(node, runs_query_walker, context);
+}
+
+/* Whether the worker can make a result column, or HAVING, from a group's key and aggregates (over_group): by functions built in, whose answers follow their arguments and the query's settings, which it makes the row under. */
+static bool
+makes_row(Node *e)
+{
+	Plain		plain = {1, false};
+
+	return !not_plain(e, &plain) && !contain_volatile_functions(e) && !runs_query_walker(e, NULL);
+}
+
 typedef struct Collect
 {
 	List	   *aggs;
@@ -329,7 +420,6 @@ collect_aggs(Node *node, Collect *c)
 typedef struct Rewrite
 {
 	KyberMaintain *m;
-	TupleDesc	desc;
 	bool		failed;
 } Rewrite;
 
@@ -337,10 +427,14 @@ typedef struct Rewrite
 static Node *
 over_group(Node *node, Rewrite *c)
 {
+	ListCell   *lc;
 	int			i;
 
 	if (node == NULL)
 		return NULL;
+	foreach(lc, c->m->keys)
+		if (equal(node, lfirst(lc)))
+			return (Node *) makeVar(1, foreach_current_index(lc) + 1, exprType(node), exprTypmod(node), exprCollation(node), 0);
 	if (IsA(node, Aggref))
 	{
 		for (i = 0; i < c->m->naggs; i++)
@@ -351,24 +445,29 @@ over_group(Node *node, Rewrite *c)
 	}
 	if (IsA(node, Var))
 	{
-		Var		   *var = (Var *) node;
-
-		for (i = 0; i < c->m->nkeys; i++)
-			if (var->varlevelsup == 0 && (int) var->varno == c->m->rtindex && var->varattno == c->m->keyatts[i])
-			{
-				Form_pg_attribute a = TupleDescAttr(c->desc, var->varattno - 1);
-
-				return (Node *) makeVar(1, i + 1, a->atttypid, a->atttypmod, a->attcollation, 0);
-			}
 		c->failed = true;
 		return node;
 	}
 	return expression_tree_mutator(node, over_group, c);
 }
 
+/* Whether the worker can work out what an aggregate takes in of a row of this table. */
+static bool
+agg_evaluable(Aggref *ref, int rtindex)
+{
+	ListCell   *lc;
+
+	if (ref->aggfilter != NULL && !evaluable((Node *) ref->aggfilter, rtindex))
+		return false;
+	foreach(lc, ref->args)
+		if (!evaluable((Node *) lfirst_node(TargetEntry, lc)->expr, rtindex))
+			return false;
+	return true;
+}
+
 /* What the worker needs of one aggregate, or false for one it cannot keep. */
 static bool
-analyze_agg(MaintAgg *am, Aggref *ref, int rtindex)
+analyze_agg(MaintAgg *am, Aggref *ref)
 {
 	HeapTuple	tup;
 	Form_pg_aggregate af;
@@ -380,15 +479,9 @@ analyze_agg(MaintAgg *am, Aggref *ref, int rtindex)
 	if (ref->aggfnoid >= FirstNormalObjectId || ref->agglevelsup != 0 || ref->aggdistinct != NIL || ref->aggorder != NIL || ref->aggdirectargs != NIL || ref->aggvariadic ||
 		list_length(ref->args) > MAINTAIN_MAX_ARGS)
 		return false;
-	if (ref->aggfilter != NULL && !evaluable((Node *) ref->aggfilter, rtindex))
-		return false;
 	foreach(lc, ref->args)
-	{
-		TargetEntry *tle = lfirst_node(TargetEntry, lc);
-
-		if (tle->resjunk || !evaluable((Node *) tle->expr, rtindex))
+		if (lfirst_node(TargetEntry, lc)->resjunk)
 			return false;
-	}
 	tup = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(ref->aggfnoid));
 	if (!HeapTupleIsValid(tup))
 		return false;
@@ -441,15 +534,11 @@ analyze_agg(MaintAgg *am, Aggref *ref, int rtindex)
 	ReleaseSysCache(tup);
 	if (!ok)
 		return false;
-	i = 0;
-	foreach(lc, ref->args)
-		am->args[i++] = expression_planner((Expr *) copyObject(lfirst_node(TargetEntry, lc)->expr));
-	am->filter = ref->aggfilter ? expression_planner((Expr *) copyObject(ref->aggfilter)) : NULL;
 	return true;
 }
 
 /*
- * Whether a FROM is plain tables joined by inner joins alone, each read as it is, with no policy and no sample: what a statement that joins must be for its groups to be kept. Its conditions are gathered in `quals`, and its tables counted.
+ * Whether a FROM is one plain table, or several joined by inner joins alone, none of them sampled: what a statement's must be for its groups to be kept. Its conditions are gathered in `quals`, the policies of its tables among them, and its tables counted.
  */
 static bool
 inner_joins(Query *query, Node *node, List **quals, int *tables)
@@ -463,7 +552,9 @@ inner_joins(Query *query, Node *node, List **quals, int *tables)
 		RangeTblEntry *rte = rt_fetch(((RangeTblRef *) node)->rtindex, query->rtable);
 
 		(*tables)++;
-		return rte->rtekind == RTE_RELATION && (rte->relkind == RELKIND_RELATION || rte->relkind == RELKIND_PARTITIONED_TABLE) && rte->securityQuals == NIL && rte->tablesample == NULL;
+		if (rte->securityQuals != NIL)
+			*quals = lappend(*quals, rte->securityQuals);
+		return rte->rtekind == RTE_RELATION && (rte->relkind == RELKIND_RELATION || rte->relkind == RELKIND_PARTITIONED_TABLE) && rte->tablesample == NULL;
 	}
 	if (IsA(node, FromExpr))
 	{
@@ -488,43 +579,29 @@ inner_joins(Query *query, Node *node, List **quals, int *tables)
 }
 
 /*
- * What keeping this statement's groups takes, in the current memory, or NULL for a statement that is not kept. `query` is the rewritten query the delta path classified, `rtindex` its driving table, and `keyatts` its grouping columns; `extra_targets` are the hidden columns its probe shows after its own. The driving table is the only thing in its FROM, or one of the tables its FROM joins, by inner joins alone: then the delta path must follow every one of them (delta.c, classify_images), or the statement is not kept after all.
+ * What keeping this statement's groups takes, in the current memory, or NULL for a statement that is not kept. `query` is the rewritten query the delta path classified, `rtindex` its driving table, or 0 where its groups are no one table's, and `keys` its grouping columns (kyber_flat_expr); `extra_targets` are the hidden columns its probe shows after its own. The driving table is the only thing in its FROM, or one of the tables its FROM joins, by inner joins alone. Where the executor is to work out what each row brings, the delta path must follow every one of those tables (delta.c, classify_images), or the statement is not kept after all.
  */
 KyberMaintain *
-kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *keyatts, List *extra_targets, TupleDesc desc)
+kyber_maintain_analyze(Query *query, int rtindex, List *keys, List *extra_targets)
 {
-	RangeTblEntry *rte = rt_fetch(rtindex, query->rtable);
 	KyberMaintain *m;
 	Flatten		flat = {query->rtable};
 	Collect		collect = {NIL};
 	Rewrite		rewrite;
 	List	   *targets = NIL;
+	List	   *quals = NIL;
 	Node	   *having;
 	Node	   *where;
 	Bitmapset  *in = NULL;
 	ListCell   *lc;
-	bool		join;
+	bool		executed;
+	int			tables = 0;
 	int			i;
 	int			x;
 
-	if (kyber_delta_aggregates < KYBER_AGGREGATES_MAINTAIN || query->hasSubLinks || query->cteList != NIL || query->jointree == NULL ||
-		rte->rtekind != RTE_RELATION || rte->securityQuals != NIL || rte->tablesample != NULL)
+	if (kyber_delta_aggregates < KYBER_AGGREGATES_MAINTAIN || query->cteList != NIL || query->setOperations != NULL || query->hasWindowFuncs || query->hasTargetSRFs || query->groupingSets != NIL ||
+		query->jointree == NULL || !inner_joins(query, (Node *) query->jointree, &quals, &tables) || tables > KYBER_DELTA_MAX_SEC + 1)
 		return NULL;
-	join = list_length(query->jointree->fromlist) != 1 || !IsA(linitial(query->jointree->fromlist), RangeTblRef);
-	if (!join && linitial_node(RangeTblRef, query->jointree->fromlist)->rtindex != rtindex)
-		return NULL;
-	if (join)
-	{
-		List	   *quals = NIL;
-		int			tables = 0;
-		Plain		plain = {0, false};
-
-		/* Its joins and WHERE are the executor's to work out, each time the same for the same rows: nothing in them that is not built in and immutable. */
-		if (query->setOperations != NULL || query->hasWindowFuncs || query->hasTargetSRFs || query->groupingSets != NIL ||
-			!inner_joins(query, (Node *) query->jointree, &quals, &tables) || tables < 2 || tables > KYBER_DELTA_MAX_SEC + 1 ||
-			not_plain((Node *) quals, &plain) || contain_mutable_functions((Node *) quals))
-			return NULL;
-	}
 	foreach(lc, query->targetList)
 	{
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
@@ -535,43 +612,51 @@ kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *k
 	foreach(lc, extra_targets)
 		targets = lappend(targets, flatten_groups((Node *) lfirst(lc), &flat));
 	having = flatten_groups(query->havingQual, &flat);
-	where = join ? NULL : flatten_groups(query->jointree->quals, &flat);
 	(void) collect_aggs((Node *) targets, &collect);
 	(void) collect_aggs(having, &collect);
-	if (where != NULL && !evaluable(where, rtindex))
-		return NULL;
+	/* One table, its rows whole in a change, and everything the statement asks of one the worker's to work out: it does, with no executor. */
+	executed = tables > 1 || rtindex == 0 || rt_fetch(rtindex, query->rtable)->securityQuals != NIL || list_length(query->jointree->fromlist) != 1 || !IsA(linitial(query->jointree->fromlist), RangeTblRef);
+	where = executed ? NULL : flatten_groups(query->jointree->quals, &flat);
+	executed |= where != NULL && !evaluable(where, rtindex);
+	foreach(lc, collect.aggs)
+		executed = executed || !agg_evaluable(lfirst_node(Aggref, lc), rtindex);
+	if (executed)
+	{
+		if (not_settled((Node *) quals, NULL) || not_settled((Node *) keys, NULL))
+			return NULL;
+		foreach(lc, collect.aggs)
+			if (not_settled((Node *) lfirst_node(Aggref, lc)->args, NULL) || not_settled((Node *) lfirst_node(Aggref, lc)->aggfilter, NULL))
+				return NULL;
+	}
 	m = palloc0(sizeof(KyberMaintain));
 	m->rtindex = rtindex;
-	m->nkeys = nkeys;
-	memcpy(m->keyatts, keyatts, sizeof(AttrNumber) * nkeys);
+	m->nkeys = list_length(keys);
+	m->keys = copyObject(keys);
 	m->naggs = list_length(collect.aggs);
 	m->aggs = palloc0(sizeof(MaintAgg) * Max(m->naggs, 1));
-	m->join = join;
+	m->executed = executed;
 	foreach(lc, collect.aggs)
-		if (!analyze_agg(&m->aggs[foreach_current_index(lc)], lfirst_node(Aggref, lc), join ? 0 : rtindex))
+		if (!analyze_agg(&m->aggs[foreach_current_index(lc)], lfirst_node(Aggref, lc)))
 			return NULL;
 	rewrite.m = m;
-	rewrite.desc = desc;
 	rewrite.failed = false;
 	foreach(lc, targets)
 	{
 		Node	   *e = over_group(lfirst(lc), &rewrite);
-		Plain		plain = {1, false};
 
-		if (rewrite.failed || not_plain(e, &plain) || contain_mutable_functions(e))
+		if (rewrite.failed || !makes_row(e))
 			return NULL;
 		m->out = lappend(m->out, expression_planner((Expr *) e));
 	}
 	if (having != NULL)
 	{
 		Node	   *e = over_group(having, &rewrite);
-		Plain		plain = {1, false};
 
-		if (rewrite.failed || not_plain(e, &plain) || contain_mutable_functions(e))
+		if (rewrite.failed || !makes_row(e))
 			return NULL;
 		m->having = make_ands_implicit(expression_planner((Expr *) e));
 	}
-	if (join)
+	if (executed)
 	{
 		int			n = 0;
 		int			at = 0;
@@ -606,6 +691,15 @@ kyber_maintain_analyze(Query *query, int rtindex, int nkeys, const AttrNumber *k
 			m->inatts[i] = i + 1;
 		m->nin = n;
 		return m;
+	}
+	for (i = 0; i < m->naggs; i++)
+	{
+		Aggref	   *ref = m->aggs[i].ref;
+
+		x = 0;
+		foreach(lc, ref->args)
+			m->aggs[i].args[x++] = expression_planner((Expr *) copyObject(lfirst_node(TargetEntry, lc)->expr));
+		m->aggs[i].filter = ref->aggfilter ? expression_planner((Expr *) copyObject(ref->aggfilter)) : NULL;
 	}
 	if (where != NULL)
 		m->where = make_ands_implicit(expression_planner((Expr *) where));
@@ -643,7 +737,7 @@ kyber_maintain_input(KyberMaintain *m, TupleDesc desc)
 	ListCell   *lc;
 	int			i;
 
-	if (m->join)
+	if (m->executed)
 	{
 		foreach(lc, m->contrib)
 			tl = lappend(tl, makeTargetEntry((Expr *) copyObject(lfirst(lc)), foreach_current_index(lc) + 1, NULL, false));
@@ -1046,19 +1140,19 @@ kyber_maintain_begin(KyberMaintain *m, DeltaPlan *plan, TupleDesc desc, TupleDes
 
 	ev->m = m;
 	ev->plan = plan;
-	/* A row its expressions read: the table's, or for a statement that joins the columns its aggregates take in. */
-	ev->desc = m->join ? m->indesc : desc;
+	/* A row its expressions read: the table's, or the columns its aggregates take in, where the executor works them out. */
+	ev->desc = m->executed ? m->indesc : desc;
 	ev->econtext = CreateStandaloneExprContext();
 	ev->econtext->ecxt_param_list_info = params;
 	ev->row = MakeSingleTupleTableSlot(ev->desc, &TTSOpsVirtual);
 	ev->old = MakeSingleTupleTableSlot(ev->desc, &TTSOpsVirtual);
 	ev->delta_cxt = AllocSetContextCreate(CurrentMemoryContext, "kyber join rows", ALLOCSET_DEFAULT_SIZES);
-	for (i = 0; i < m->nkeys; i++)
+	foreach(lc, m->keys)
 	{
-		Form_pg_attribute a = TupleDescAttr(desc, m->keyatts[i] - 1);
+		Node	   *key = lfirst(lc);
 
-		TupleDescInitEntry(agg, i + 1, NULL, a->atttypid, a->atttypmod, 0);
-		TupleDescInitEntryCollation(agg, i + 1, a->attcollation);
+		TupleDescInitEntry(agg, foreach_current_index(lc) + 1, NULL, exprType(key), exprTypmod(key), 0);
+		TupleDescInitEntryCollation(agg, foreach_current_index(lc) + 1, exprCollation(key));
 	}
 	for (i = 0; i < m->naggs; i++)
 	{
@@ -1153,6 +1247,39 @@ load_row(KyberMaintEval *ev, TupleTableSlot *slot, const KyberChange *c, bool ne
 			return false;
 	}
 	ExecStoreVirtualTuple(slot);
+	return true;
+}
+
+/* Whether a change left every column the expressions read as it was, byte for byte: then it is no change to them. Taking its old row away to put the same back could cost its group a read, as an extremum's own row or a sum's longest value does. */
+static bool
+reads_unchanged(KyberMaintEval *ev, const KyberChange *c)
+{
+	int			natts = ev->desc->natts;
+	Datum	   *was = ev->old->tts_values;
+	bool	   *wasnull = ev->old->tts_isnull;
+	Datum	   *is = ev->row->tts_values;
+	bool	   *isnull = ev->row->tts_isnull;
+	int			x = -1;
+
+	ExecClearTuple(ev->old);
+	ExecClearTuple(ev->row);
+	heap_deform_tuple(c->oldt, ev->desc, was, wasnull);
+	heap_deform_tuple(c->newt, ev->desc, is, isnull);
+	while ((x = bms_next_member(ev->m->used, x)) >= 0)
+	{
+		AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
+		Form_pg_attribute a;
+
+		if (att > natts || wasnull[att - 1] != isnull[att - 1])
+			return false;
+		if (isnull[att - 1])
+			continue;
+		a = TupleDescAttr(ev->desc, att - 1);
+		if (a->attlen == -1 && VARATT_IS_EXTERNAL(DatumGetPointer(is[att - 1])))
+			(void) kyber_change_kept(c, ev->desc, att, &is[att - 1]);
+		if (!datumIsEqual(was[att - 1], is[att - 1], a->attbyval, a->attlen))
+			return false;
+	}
 	return true;
 }
 
@@ -1273,6 +1400,8 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 		KyberChange *c = list_nth(changes, i);
 		bool		ok = true;
 
+		if (keys->old[i] == KYBER_OLD_WHOLE && keys->newkey[i] != NULL && strcmp(keys->oldkey[i], keys->newkey[i]) == 0 && reads_unchanged(ev, c))
+			continue;
 		if (keys->old[i] == KYBER_OLD_UNKNOWN)
 			ok = false;
 		else if (keys->old[i] != KYBER_OLD_NONE && strcmp(keys->oldkey[i], key) == 0)
@@ -1294,11 +1423,18 @@ kyber_maintain_apply(KyberMaintEval *ev, KyberGroups *g, const char *key, List *
 	return true;
 }
 
-/* Whether the statement joins: its groups are moved by join rows (kyber_maintain_delta_row), and a turn's changes alone say nothing of them. */
-bool
-kyber_maintain_joins(KyberMaintain *m)
+/* The columns of its table a statement whose rows the worker evaluates reads, each offset as pull_varattnos has it; empty for one the executor does. */
+Bitmapset *
+kyber_maintain_used(KyberMaintain *m)
 {
-	return m != NULL && m->join;
+	return m->used;
+}
+
+/* Whether the executor works out what each row brings its group: the groups are moved by the rows it returns (kyber_maintain_delta_row), and a turn's changes alone say nothing of them. */
+bool
+kyber_maintain_executed(KyberMaintain *m)
+{
+	return m != NULL && m->executed;
 }
 
 /* A turn begins: the join rows of the last one are gone. */
@@ -1313,7 +1449,7 @@ kyber_maintain_delta_reset(KyberMaintEval *ev)
 }
 
 /*
- * A join row a change's row is in, of the group under `key`, as the statement that finds them returns it (delta.c, kyber_image_stmt): after its first `skip` columns, the columns the aggregates take in. `net` is how many more changes of the turn have that row as their new row than as their old one: the join row is added to the group that many times, or taken away.
+ * A join row a turn's changed rows are in, of the group under `key`, as the statement that finds them returns it (delta.c, kyber_image_stmt): after its first `skip` columns, the columns the aggregates take in. `net` is how many times it is added to the group, or below zero taken away.
  */
 void
 kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, TupleTableSlot *slot, int skip, int64 net)
@@ -1332,6 +1468,7 @@ kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, TupleTableSlot *sl
 	}
 	d = &ev->deltas[ev->ndeltas++];
 	d->hash = group_hash(key);
+	d->vhash = 0;
 	d->key = pstrdup(key);
 	d->net = net;
 	d->values = palloc(sizeof(Datum) * Max(m->nin, 1));
@@ -1348,6 +1485,7 @@ kyber_maintain_delta_row(KyberMaintEval *ev, const char *key, TupleTableSlot *sl
 			d->values[i] = PointerGetDatum(PG_DETOAST_DATUM_COPY(slot->tts_values[skip + i]));
 		else
 			d->values[i] = datumCopy(slot->tts_values[skip + i], a->attbyval, a->attlen);
+		d->vhash = hash_combine64(d->vhash, d->nulls[i] ? UINT64CONST(1) << 32 : datum_image_hash(d->values[i], a->attbyval, a->attlen));
 	}
 	ev->deltas_sorted = false;
 	MemoryContextSwitchTo(old);
@@ -1359,7 +1497,86 @@ delta_cmp(const void *a, const void *b)
 	const MaintDelta *x = a;
 	const MaintDelta *y = b;
 
-	return x->hash < y->hash ? -1 : x->hash > y->hash;
+	if (x->hash != y->hash)
+		return x->hash < y->hash ? -1 : 1;
+	return x->vhash < y->vhash ? -1 : x->vhash > y->vhash;
+}
+
+/* Whether two join rows are one group's and hand its aggregates the same values, byte for byte. */
+static bool
+delta_alike(KyberMaintain *m, const MaintDelta *a, const MaintDelta *b)
+{
+	int			i;
+
+	if (a->hash != b->hash || a->vhash != b->vhash || strcmp(a->key, b->key) != 0)
+		return false;
+	for (i = 0; i < m->nin; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(m->indesc, i);
+
+		if (a->nulls[i] != b->nulls[i] || (!a->nulls[i] && !datumIsEqual(a->values[i], b->values[i], att->attbyval, att->attlen)))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The turn's join rows in the order their groups are found by, alike ones summed into one. Where a turn changed several tables, one of its statements adds a join row that another takes away (kyber_image_stmt): a row one commit deleted beside a row another inserted, which were never there together. Summed, such a row counts nothing and no state meets it, where moved one by one it would be the extremum that a min or max has to read its group again to give back.
+ */
+static void
+sum_deltas(KyberMaintEval *ev)
+{
+	int			n = 0;
+	int			i;
+
+	if (ev->deltas_sorted)
+		return;
+	ev->deltas_sorted = true;
+	if (ev->ndeltas < 2)
+		return;
+	qsort(ev->deltas, ev->ndeltas, sizeof(MaintDelta), delta_cmp);
+	for (i = 1; i < ev->ndeltas; i++)
+	{
+		if (delta_alike(ev->m, &ev->deltas[n], &ev->deltas[i]))
+			ev->deltas[n].net += ev->deltas[i].net;
+		else
+			ev->deltas[++n] = ev->deltas[i];
+	}
+	ev->ndeltas = n + 1;
+}
+
+/* The first of the turn's join rows under a group's hash, summed. */
+static int
+first_delta(KyberMaintEval *ev, uint64 hash)
+{
+	int			lo = 0;
+	int			hi;
+
+	sum_deltas(ev);
+	hi = ev->ndeltas;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (ev->deltas[mid].hash < hash)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+/* Whether the turn adds a join row to the group, or takes one away. */
+bool
+kyber_maintain_delta_reaches(KyberMaintEval *ev, const char *key)
+{
+	uint64		hash = group_hash(key);
+	int			at;
+
+	for (at = first_delta(ev, hash); at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
+		if (ev->deltas[at].net != 0 && strcmp(ev->deltas[at].key, key) == 0)
+			return true;
+	return false;
 }
 
 /*
@@ -1371,27 +1588,32 @@ kyber_maintain_apply_join(KyberMaintEval *ev, KyberGroups *g, const char *key)
 	KyberMaintain *m = ev->m;
 	MaintGroup *grp = group_to_move(ev, g, key);
 	uint64		hash = group_hash(key);
-	int			lo = 0;
-	int			hi = ev->ndeltas;
+	int64		left;
+	int			first;
 	int			pass;
 	int			at;
+	int			a;
 
 	if (grp == NULL)
 		return false;
-	if (!ev->deltas_sorted && ev->ndeltas > 1)
-		qsort(ev->deltas, ev->ndeltas, sizeof(MaintDelta), delta_cmp);
-	ev->deltas_sorted = true;
-	while (lo < hi)
+	first = first_delta(ev, hash);
+	left = grp->rows;
+	for (at = first; at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
+		if (strcmp(ev->deltas[at].key, key) == 0)
+			left += ev->deltas[at].net;
+	/* Every row of the group goes: its states are those before any row, with no extremum's leaving to read the group for. */
+	if (left == 0)
 	{
-		int			mid = lo + (hi - lo) / 2;
-
-		if (ev->deltas[mid].hash < hash)
-			lo = mid + 1;
-		else
-			hi = mid;
+		for (a = 0; a < m->naggs; a++)
+		{
+			free_val(g, &m->aggs[a], &grp->vals[a]);
+			init_val(ev, g, a, &grp->vals[a]);
+		}
+		grp->rows = 0;
+		return true;
 	}
 	for (pass = 0; pass < 2; pass++)
-		for (at = lo; at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
+		for (at = first; at < ev->ndeltas && ev->deltas[at].hash == hash; at++)
 		{
 			MaintDelta *d = &ev->deltas[at];
 			int64		times = pass == 0 ? d->net : -d->net;
@@ -1556,165 +1778,4 @@ kyber_maintain_row(KyberMaintEval *ev, KyberGroups *g, const char *key, Datum *v
 		ev->result->tts_values[i] = ExecEvalExprSwitchContext(ev->out[i], ev->econtext, &ev->result->tts_isnull[i]);
 	ExecStoreVirtualTuple(ev->result);
 	return ev->result;
-}
-
-/* ---------------------------------------------------------------------------------------------
- * Members: which group each row is in
- *
- * Under a replica identity that is not FULL, an update or a delete says which row but not what the row was, so not which group it left, unless the grouping columns are the identity's. The worker can remember that: each row of the statement's driving table that its scans returned, by a keyed hash of its replica identity, with its group's key. A run leaves them as it reads (kyber_capture_note), a probe adds the rows it read that another table's change can have brought in, and they follow every change the result takes. So they hold every row the result came of as it was read last, and a row they do not hold was in no group; one they hold that has left the result since names a group to read again for nothing. They cost memory by the row, so they are kept up to kyber.delta_members rows.
- */
-
-typedef struct MemberGroup
-{
-	uint64		hash;
-	char	   *key;
-	int64		rows;
-} MemberGroup;
-
-typedef struct Member
-{
-	KyberRowHash row;
-	MemberGroup *group;
-} Member;
-
-struct KyberMembers
-{
-	MemoryContext cxt;
-	HTAB	   *rows;
-	HTAB	   *groups;
-	MemberGroup *last;			/* the group a row went into last: rows read together are often one group's */
-};
-
-KyberMembers *
-kyber_members_make(MemoryContext parent)
-{
-	MemoryContext cxt = AllocSetContextCreate(parent, "kyber members", ALLOCSET_SMALL_SIZES);
-	KyberMembers *m = MemoryContextAllocZero(cxt, sizeof(KyberMembers));
-	HASHCTL		ctl;
-
-	m->cxt = cxt;
-	memset(&ctl, 0, sizeof(ctl));
-	ctl.keysize = sizeof(KyberRowHash);
-	ctl.entrysize = sizeof(Member);
-	ctl.hcxt = m->cxt;
-	m->rows = hash_create("kyber members", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	memset(&ctl, 0, sizeof(ctl));
-	ctl.keysize = sizeof(uint64);
-	ctl.entrysize = sizeof(MemberGroup);
-	ctl.hcxt = m->cxt;
-	m->groups = hash_create("kyber member groups", 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	return m;
-}
-
-void
-kyber_members_free(KyberMembers *m)
-{
-	if (m != NULL)
-		MemoryContextDelete(m->cxt);
-}
-
-/* They live as long as this memory from here on. */
-void
-kyber_members_move(KyberMembers *m, MemoryContext parent)
-{
-	MemoryContextSetParent(m->cxt, parent);
-}
-
-long
-kyber_members_count(KyberMembers *m)
-{
-	return m ? hash_get_num_entries(m->rows) : 0;
-}
-
-static void
-take_hashed(KyberMembers *m, const KyberRowHash *h)
-{
-	Member	   *e = hash_search(m->rows, h, HASH_FIND, NULL);
-
-	if (e == NULL)
-		return;
-	if (--e->group->rows == 0)
-	{
-		if (m->last == e->group)
-			m->last = NULL;
-		pfree(e->group->key);
-		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
-	}
-	(void) hash_search(m->rows, h, HASH_REMOVE, NULL);
-}
-
-static bool
-put_hashed(KyberMembers *m, const KyberRowHash *h, const char *group, uint64 gh)
-{
-	MemberGroup *g = m->last;
-	Member	   *e;
-	bool		found;
-
-	if (g == NULL || g->hash != gh || strcmp(g->key, group) != 0)
-	{
-		g = hash_search(m->groups, &gh, HASH_ENTER, &found);
-		if (!found)
-		{
-			g->key = MemoryContextStrdup(m->cxt, group);
-			g->rows = 0;
-		}
-		else if (strcmp(g->key, group) != 0)
-			return false;
-	}
-	/* Held by this row from here on, whatever group it leaves. */
-	m->last = g;
-	g->rows++;
-	e = hash_search(m->rows, h, HASH_ENTER, &found);
-	if (found && --e->group->rows == 0)
-	{
-		pfree(e->group->key);
-		(void) hash_search(m->groups, &e->group->hash, HASH_REMOVE, NULL);
-	}
-	e->group = g;
-	return hash_get_num_entries(m->rows) <= kyber_delta_members;
-}
-
-/* The row leaves whatever group it was in. */
-void
-kyber_members_take(KyberMembers *m, const char *row)
-{
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-
-	take_hashed(m, &h);
-}
-
-/* The row is in this group from here on; false when the members are full, or two groups' keys share a hash. */
-bool
-kyber_members_put(KyberMembers *m, const char *row, const char *group)
-{
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-
-	return put_hashed(m, &h, group, hash_bytes_extended((const unsigned char *) group, strlen(group), 0));
-}
-
-/* Every row of `from` is in the group it is in there from here on; false as a put's. */
-bool
-kyber_members_merge(KyberMembers *m, KyberMembers *from)
-{
-	HASH_SEQ_STATUS seq;
-	Member	   *e;
-
-	hash_seq_init(&seq, from->rows);
-	while ((e = hash_seq_search(&seq)) != NULL)
-		if (!put_hashed(m, &e->row, e->group->key, e->group->hash))
-		{
-			hash_seq_term(&seq);
-			return false;
-		}
-	return true;
-}
-
-/* The key of the group the row is in, or NULL for a row in none. */
-const char *
-kyber_members_group(KyberMembers *m, const char *row)
-{
-	KyberRowHash h = kyber_row_hash(row, strlen(row));
-	Member	   *e = hash_search(m->rows, &h, HASH_FIND, NULL);
-
-	return e ? e->group->key : NULL;
 }

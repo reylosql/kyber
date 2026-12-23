@@ -110,10 +110,13 @@ describe("awaitTxId's oracle", { skip }, () => {
           await sleep(20);
         }
       })().catch(fail);
-      // A worker that ends: every client subscribes again to the next, under a new epoch.
+      // A worker that ends: every client subscribes again to the next, under a new epoch. Every other one ends wherever it
+      // is, and the ones between once they have caught a query up: on a server under sanitizers a worker takes longer than
+      // this to start and run every query, and were each ended before it had, the writers' awaits would starve.
       const restarts = (async () => {
-        while (options.restarts && !stop) {
+        for (let round = 0; options.restarts && !stop; round++) {
           await sleep(700);
+          if (round % 2 === 1) await shared.sync({ timeout: 60_000 });
           await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
         }
       })().catch(fail);
