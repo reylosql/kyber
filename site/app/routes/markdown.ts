@@ -3,6 +3,7 @@
 // as clean CommonMark instead of raw JSX.
 import { markdownOf } from 'darjeeling/page.server';
 import site from '@/docs.config';
+import { relatedWorkMarkdown } from '@/components/related-work';
 
 const WHITEPAPER_BLOCKS: Record<string, string> = {
   '<ArchitectureDiagram />': [
@@ -41,22 +42,7 @@ const WHITEPAPER_BLOCKS: Record<string, string> = {
     '| 800 | 60.1 KB | 0.40 KB | 149x |',
     '| 1,000 | 75.2 KB | 0.40 KB | 186x |',
   ].join('\n'),
-  '<RelatedWorkTable />': [
-    '| System | In PG | Any SQL | Row diffs | PG RLS | Browser |',
-    '| --- | --- | --- | --- | --- | --- |',
-    '| Oracle CQN / SQL Server QN | N/A | No | No | N/A | No |',
-    '| Postgres LISTEN / NOTIFY | Yes | Yes (manual refetch) | No | Yes (on refetch) | No |',
-    '| `pg_ivm` | Yes | No | No | No | N/A |',
-    '| Materialize / Feldera | No | Yes (streaming SQL) | Yes | No | No |',
-    '| ReadySet / Noria | No | Partial | No | Partial | N/A |',
-    '| Convex | N/A | No (TypeScript) | Yes | N/A | Yes |',
-    '| Supabase Postgres Changes | No | No (column filters) | Partial | Yes | Yes |',
-    '| Electric | No | No (HTTP Shapes) | Partial (shape row changes) | No | Yes (HTTP shapes; often paired with TanStack DB) |',
-    '| Rocicorp Zero | No | No (ZQL) | Yes (ZQL diffs) | No | Yes (built-in client store & optimistic mutators) |',
-    '| Hasura Live Queries | No | No (GraphQL) | Yes (1 s poll) | No | Yes |',
-    '| Neon Realtime | No | Yes | Yes | No | Yes |',
-    '| **Kyber** | Yes | Yes | Yes | Yes | No (server-side) |',
-  ].join('\n'),
+  '<RelatedWorkTable />': relatedWorkMarkdown(),
 };
 
 function transformLinkCards(source: string): string {
