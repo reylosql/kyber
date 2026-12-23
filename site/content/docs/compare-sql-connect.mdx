@@ -1,0 +1,160 @@
+---
+title: Kyber vs. Firebase SQL Connect
+description: Compare Kyber and Firebase SQL Connect for live queries on Postgres, including what triggers an update, access control, hosting, and hosted benchmarks.
+---
+
+
+Kyber and [Firebase SQL Connect](https://firebase.google.com/docs/sql-connect) both keep queries over Postgres live. The main split is what triggers an update:
+
+<Compare
+  columns={[
+    { name: 'Firebase SQL Connect', sub: 'Managed Firebase service' },
+    { name: 'Kyber', sub: 'In-Postgres C worker & driver', accent: true },
+  ]}
+>
+  <CompareRow label="What triggers an update?">
+    <CompareCell lead="A timer or a mutation you name">
+      Lists, joins, aggregates, and native SQL need an `@refresh` directive. A primary-key lookup also refreshes after a mutation that writes that row by its key.
+    </CompareCell>
+    <CompareCell lead="Any commit that changes the result">
+      Kyber tracks what each query read and checks every commit against it.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How do you write queries?">
+    <CompareCell lead="GraphQL operations">
+      You deploy a GraphQL schema and named operations. Native SQL is available and returns untyped JSON.
+    </CompareCell>
+    <CompareCell lead="Any deterministic Postgres SELECT">
+      Standard SQL over the tables you already have.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How do updates reach the client?">
+    <CompareCell lead="Generated client SDKs">
+      Web, Android, iOS, and Flutter apps subscribe to SQL Connect directly.
+    </CompareCell>
+    <CompareCell lead="Your backend pushes row diffs">
+      Your server streams diffs with [`sse()`, `websocket()`, and `useLive()`](/docs/server-sent-events) (or your own layer); your backend stays in the path for auth.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="How is access controlled?">
+    <CompareCell lead="Directives on each operation">
+      Firebase Auth levels, CEL expressions, and lookups with `@auth` and `@check`.
+    </CompareCell>
+    <CompareCell lead="Postgres roles and native RLS">
+      Enforced inside Postgres per subscriber via `sql.as()`.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="What travels over the wire on each update?">
+    <CompareCell lead="The full result">
+      A 1,000-row result took 88.9 KB for each one-row change.
+    </CompareCell>
+    <CompareCell lead="Row-level diffs">
+      The same change took 235 bytes. Only changed rows are sent, whatever the result size.
+    </CompareCell>
+  </CompareRow>
+  <CompareRow label="Where does it run?">
+    <CompareCell lead="Firebase and Cloud SQL">
+      A managed service over Cloud SQL for PostgreSQL.
+    </CompareCell>
+    <CompareCell lead="Any Postgres 14–19 you control">
+      Self-hosted Postgres, Docker (`ghcr.io/reylosql/kyber:18`), Kubernetes, or a Postgres 16+ physical standby.
+    </CompareCell>
+  </CompareRow>
+</Compare>
+
+## What triggers an update
+
+In SQL Connect, a list names the mutations that [refresh it](https://firebase.google.com/docs/sql-connect/realtime):
+
+```graphql
+query TopScores($league: Int!)
+@auth(level: PUBLIC)
+@refresh(onMutationExecuted: {
+  operation: "SetScore"
+  condition: "request.variables.league == mutation.variables.league"
+}) {
+  scores(where: { league: { eq: $league } }, orderBy: [{ score: DESC }, { id: ASC }], limit: 10) {
+    id
+    score
+  }
+}
+```
+
+With Kyber, the query is all you write:
+
+```ts
+await using live = await sql.watch`
+  select id, score from scores
+  where league = ${league}
+  order by score desc, id
+  limit 10
+`;
+```
+
+It updates after any commit that changes the top 10, including one from a cron job or `psql`.
+
+## Joins
+
+A SQL Connect condition can compare variables and auth claims, but it can't read tables. Say an author in three chat rooms changes their name. With `@refresh`, you can refresh every room, or look up the author's rooms and pass them to the mutation:
+
+```graphql
+mutation RenameAuthor($id: Int!, $name: String!, $rooms: [Int!]!) @auth(level: PUBLIC) {
+  author_update(id: $id, data: { name: $name })
+}
+```
+
+Kyber updates the three rooms that show the author, with no list to pass.
+
+## Access control
+
+SQL Connect [authorizes each operation](https://firebase.google.com/docs/sql-connect/authorization-and-security) you deploy, using Firebase Auth levels, CEL expressions, and `@check` lookups. Clients can only call the operations you deployed.
+
+Kyber runs each live query as the subscriber's Postgres role with [`sql.as()`](/docs/identities). Your existing RLS policies apply to live queries too.
+
+## Benchmarks
+
+Both ran on Postgres 18.7 with 4 vCPUs in `us-east4`, in rotated rounds from one client VM over TLS. Median TCP RTT was 0.54 ms to Kyber and 0.94 ms to SQL Connect's API.
+
+Kyber's times and bytes are measured at your backend, which forwards updates to browsers. SQL Connect's are measured at the Firebase web SDK.
+
+### Latency
+
+Each workload times one write until the client holds the new result:
+
+| Workload | System | Samples | Median (ms) | Write reply (ms) | Reply to result (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Top 10, 1,250 ms between writes | Kyber (cloud VM, TLS) | 45 | **2.11** | **1.71** | **0.37** |
+| Top 10, 1,250 ms between writes | Firebase SQL Connect | 45 | 12.55 | 8.81 | 3.74 |
+| Top 10, no pause | Kyber (cloud VM, TLS) | 150 | **1.15** | **0.95** | **0.19** |
+| Top 10, no pause | Firebase SQL Connect | 45 | 1,005.99 | 7.40 | 998.60 |
+| 1,000-room join | Kyber (cloud VM, TLS) | 150 | **1.59** | **1.16** | **0.42** |
+| 1,000-room join | Firebase SQL Connect (rooms looked up first) | 100 | 38.38 | 21.10 | 8.30 |
+| 1,000-room join | Firebase SQL Connect (every room refreshed) | 5 | 1,037.28 | 36.83 | 995.76 |
+
+With no pause, each SQL Connect refresh came about a second after the last. Firebase's docs don't list a limit. The last row re-runs all 1,000 rooms on each rename.
+
+### Sustained updates
+
+The share of writes that reached the client as their own top 10, with one writer:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **99.9%** | **99.8%** |
+| Firebase SQL Connect | 2.1% | 1.0% | 0.5% | 0.3% | 0.1% | 0.1% |
+
+SQL Connect skips to the newest result, so it always ended on the right top 10.
+
+### Bytes on the wire
+
+Bytes received per change on a 5,000-player table, when the leader drops off the board or changes name:
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **227.9** | **229.4** | **235.3** | **228.9** | **1.50** |
+| Firebase SQL Connect | 1,803.8 | 8,776.8 | 88,895.8 | 88,864.0 | 38.59 |
+
+The setup, scripts, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks#firebase-sql-connect).
+
+## Choosing
+
+Pick SQL Connect if you're building on Firebase and want its mobile and web SDKs, Firebase Auth, and a managed database. Pick Kyber if you want to write SQL, use Postgres RLS, or show results that change many times a second.

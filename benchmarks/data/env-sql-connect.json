@@ -1,0 +1,56 @@
+{
+  "measuredAt": "2026-12-22T20:02:37.720Z",
+  "node": "v26.13.1",
+  "rounds": 3,
+  "maxPending": 64,
+  "pacedSeconds": 4,
+  "client": {
+    "provider": "GCP",
+    "machine": "c3-standard-4",
+    "zone": "us-east4-a"
+  },
+  "tcpRtt": {
+    "kyberPostgres": {
+      "samples": 50,
+      "p50Ms": 0.54,
+      "p95Ms": 0.68
+    },
+    "sqlConnect": {
+      "samples": 50,
+      "p50Ms": 0.94,
+      "p95Ms": 1.18
+    }
+  },
+  "kyber": {
+    "commit": "89fa810dacb0d683d76085394276cd5a1b0c83a8",
+    "machine": "c3-standard-4",
+    "zone": "us-east4-b",
+    "version": "PostgreSQL 18.7 (Ubuntu 18.7-1.pgdg24.04+5) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+    "ssl": "on",
+    "fsync": "on",
+    "synchronousCommit": "on",
+    "walLevel": "logical",
+    "readAhead": "on"
+  },
+  "sqlConnect": {
+    "region": "us-east4",
+    "sdk": "firebase 13.5.1 (@firebase/data-connect 0.7.5)",
+    "cloudSql": {
+      "edition": "ENTERPRISE",
+      "tier": "db-custom-4-16384",
+      "availability": "ZONAL",
+      "version": "18.7",
+      "fsync": "on",
+      "synchronousCommit": "on",
+      "addedIndexes": [
+        "score (league, score desc, id)",
+        "board_player (points desc, id)"
+      ]
+    },
+    "tcpEndpoint": "firebasedataconnect.googleapis.com:443",
+    "roomsRound1": {
+      "loaded": 991,
+      "error": "Too many connections, remaining connection slots are reserved for non-replication superuser connections"
+    }
+  }
+}

@@ -1,0 +1,29 @@
+name: benchmarks
+
+# Recomputes the tables in benchmarks/README.md and the homepage's cards from the raw samples, and holds the comparison pages' tables to the README's, cell for cell. No other check reads those numbers.
+on:
+  pull_request:
+    paths: &paths
+      - "benchmarks/**"
+      - "kybersql/bench/rooms/refresh.mjs"
+      - "kybersql/bench/rooms/workload.mjs"
+      - "site/components/home-benchmarks.tsx"
+      - "site/content/docs/compare*.mdx"
+      - ".github/workflows/benchmarks.yml"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Published figures match the raw samples
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node benchmarks/verify.mjs

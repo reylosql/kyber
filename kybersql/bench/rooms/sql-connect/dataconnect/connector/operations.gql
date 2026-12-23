@@ -1,0 +1,96 @@
+# The top 10 of one league, refreshed by each score written to that league.
+query TopScores($league: Int!)
+@auth(level: PUBLIC)
+@refresh(onMutationExecuted: { operation: "SetScore", condition: "request.variables.league == mutation.variables.league" }) {
+  scores(where: { league: { eq: $league } }, orderBy: [{ score: DESC }, { id: ASC }], limit: 10) {
+    id
+    score
+  }
+}
+
+mutation SetScore($id: Int!, $league: Int!, $score: Int!) @auth(level: PUBLIC) {
+  score_update(id: $id, data: { score: $score })
+}
+
+# Holds a writer's WebSocket open, so its mutations skip HTTPS.
+query OneScore($id: Int!) @auth(level: PUBLIC) {
+  score(id: $id) {
+    id
+    league
+    score
+  }
+}
+
+query TopBoard($limit: Int!)
+@auth(level: PUBLIC)
+@refresh(onMutationExecuted: [{ operation: "SetBoardPoints" }, { operation: "SetBoardName" }]) {
+  boardPlayers(orderBy: [{ points: DESC }, { id: ASC }], limit: $limit) {
+    id
+    name
+    points
+  }
+}
+
+mutation SetBoardPoints($id: Int!, $points: Int!) @auth(level: PUBLIC) {
+  boardPlayer_update(id: $id, data: { points: $points })
+}
+
+mutation SetBoardName($id: Int!, $name: String!) @auth(level: PUBLIC) {
+  boardPlayer_update(id: $id, data: { name: $name })
+}
+
+# Refreshes every subscribed room on every rename.
+query RoomMessages($room: Int!) @auth(level: PUBLIC) @refresh(onMutationExecuted: { operation: "RenameAuthor" }) {
+  messages(where: { room: { eq: $room } }, orderBy: [{ id: ASC }]) {
+    id
+    body
+    author {
+      id
+      name
+    }
+  }
+}
+
+mutation RenameAuthor($id: Int!, $name: String!) @auth(level: PUBLIC) {
+  author_update(id: $id, data: { name: $name })
+}
+
+# Refreshes only the rooms the writer names, which it looks up with AuthorRooms first.
+query RoomMessagesRouted($room: Int!)
+@auth(level: PUBLIC)
+@refresh(onMutationExecuted: { operation: "RenameAuthorRouted", condition: "request.variables.room in mutation.variables.rooms" }) {
+  messages(where: { room: { eq: $room } }, orderBy: [{ id: ASC }]) {
+    id
+    body
+    author {
+      id
+      name
+    }
+  }
+}
+
+mutation RenameAuthorRouted($id: Int!, $name: String!, $rooms: [Int!]!) @auth(level: PUBLIC) {
+  author_update(id: $id, data: { name: $name })
+}
+
+query AuthorRooms($authorId: Int!) @auth(level: PUBLIC) {
+  messages(where: { authorId: { eq: $authorId } }) {
+    room
+  }
+}
+
+mutation SeedScores($rows: [Score_Data!]! @allow(fields: "id league score", maxCount: 100)) @auth(level: PUBLIC) {
+  score_upsertMany(data: $rows)
+}
+
+mutation SeedBoard($rows: [BoardPlayer_Data!]! @allow(fields: "id name points", maxCount: 100)) @auth(level: PUBLIC) {
+  boardPlayer_upsertMany(data: $rows)
+}
+
+mutation SeedAuthors($rows: [Author_Data!]! @allow(fields: "id name", maxCount: 100)) @auth(level: PUBLIC) {
+  author_upsertMany(data: $rows)
+}
+
+mutation SeedMessages($rows: [Message_Data!]! @allow(fields: "id room authorId body", maxCount: 100)) @auth(level: PUBLIC) {
+  message_upsertMany(data: $rows)
+}

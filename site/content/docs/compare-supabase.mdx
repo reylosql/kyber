@@ -94,7 +94,7 @@ Joins show the same split. Kyber runs a `message JOIN author` query inside Postg
 
 ## Row-level security and fan-out
 
-Postgres Changes checks RLS per subscriber per change on a single thread to preserve event ordering. At higher subscriber counts, that serial check caps throughput, so Supabase steers scale workloads to Broadcast with channel authorization rules.
+Postgres Changes checks RLS per subscriber for each insert and update, on a single thread to preserve event ordering. Deletes skip the check and carry only the primary key. At higher subscriber counts, that serial check caps throughput, so Supabase steers scale workloads to Broadcast with channel authorization rules.
 
 Kyber runs each live query inside Postgres under the subscriber's role and settings:
 

@@ -28,8 +28,9 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | --- | --- | --- | --- | --- | --- |
 | Polling | The whole result, on a timer | Any | Your app | Yours | Yours |
 | `LISTEN`/`NOTIFY` | A signal; your app queries again | Any, rerun by your app | Any Postgres | Yours | Yours |
-| [Supabase Realtime](https://supabase.com/docs/guides/realtime/postgres-changes) | Row changes on one table | Column filters | Supabase | Yes | Row-level security, checked per subscriber per change |
+| [Supabase Realtime](https://supabase.com/docs/guides/realtime/postgres-changes) | Row changes on one table | Column filters | Supabase | Yes | Row-level security, checked per subscriber for each insert and update |
 | [Neon Realtime](https://neon.com/docs/realtime/overview) | Query results | Read-only, deterministic SQL | Neon | Yes | Your backend seals each query |
+| [Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) | Query results, on a timer or a mutation you name | GraphQL, or native SQL | Firebase, over Cloud SQL | Yes | Auth directives on each operation |
 | [Electric](https://electric.ax/docs/guides/shapes) | Rows of a shape | One table with a `WHERE` clause | A service beside any Postgres with logical replication | Yes | [A proxy you run](https://electric.ax/docs/guides/auth) |
 | [Drizzle Pulse](https://orm.drizzle.team/docs/realtime-overview) | Rows of one table that match a filter | Column filters | A library in your Node server, on any Postgres with logical replication | Yours | Yours |
 | [Zero](https://zero.rocicorp.dev/docs/when-to-use) | Query results, in a client-side store | ZQL | A service with a replica, beside Postgres | Yes | Your backend's query and mutation endpoints |
@@ -50,11 +51,15 @@ A trigger calls `pg_notify`, and your app refetches when the signal arrives. Pay
 
 ### Supabase Realtime
 
-On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgres-changes) streams single-table inserts, updates, and deletes to browsers using `AND`-combined column filters. It checks each change against each subscriber's row-level security on a single thread to preserve ordering. Supabase [recommends Broadcast](https://supabase.com/docs/guides/realtime/subscribing-to-database-changes) from a trigger for most workloads. Both deliver raw row changes rather than query results.
+On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgres-changes) streams single-table inserts, updates, and deletes to browsers using `AND`-combined column filters. It checks each insert and update against each subscriber's row-level security, on a single thread to preserve ordering. Deletes skip that check and carry only the primary key. Supabase [recommends Broadcast](https://supabase.com/docs/guides/realtime/subscribing-to-database-changes) from a trigger for most workloads. Both deliver raw row changes rather than query results.
 
 ### Neon Realtime
 
 [Neon Realtime](https://neon.com/docs/realtime/overview), in public beta since October 2026, makes read-only deterministic SQL live and ships a browser client. Your backend seals each parameterized query into a short-lived capability that browsers subscribe with. Row-level security is not yet supported, and it runs only on Neon.
+
+### Firebase SQL Connect
+
+[Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) keeps GraphQL queries live over Cloud SQL and ships web, Android, iOS, and Flutter SDKs. Lists, joins, and aggregates refresh on a timer or after the mutations you name. A primary-key lookup also refreshes after a mutation that writes that row by its key. In [our benchmarks](../benchmarks/README.md#firebase-sql-connect), back-to-back writes refreshed a subscription about once a second.
 
 ### Electric
 
