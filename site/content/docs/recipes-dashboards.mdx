@@ -229,11 +229,11 @@ Aggregate shapes follow three worker paths:
 
 | Query shape | Worker path | Design note |
 | --- | --- | --- |
-| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances over 1 table or 2–5 inner-joined tables | **Maintained in memory** | Updates only touched groups without scanning them, under RLS and through views too |
+| `count`, `sum`, `avg` (integers and numerics), `bool_and`, `bool_or`, variances over 1 table, or 2–5 under inner and left joins | **Maintained in memory** | Updates only touched groups without scanning them, under RLS and through views too |
 | `min` and `max` over byte-equal types (`int`, `text`, `uuid`, `timestamptz`, `numeric(p,s)`) | **Maintained** while extremum stays | Re-reads the group only when the current min or max leaves |
-| Aggregates over outer joins, with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types, or under a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`) | **Probed by group** | Re-reads only the groups touched by the commit (up to 4 secondary joined tables, 5 total) |
+| Aggregates over a left join onto several tables or with an `ON` beyond `=` between the two sides, with `count(DISTINCT ...)` / `DISTINCT` on byte-equal types, or under a policy that calls a function Postgres can't inline (PL/pgSQL, `SECURITY DEFINER`) | **Probed by group** | Re-reads only the groups touched by the commit (up to 4 secondary joined tables, 5 total) |
 | `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on one table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
-| Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
+| Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, `FULL JOIN`, `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
 
 Group by expressions, or by columns of several joined tables:
 
@@ -244,7 +244,7 @@ JOIN rooms r ON r.id = m.room
 GROUP BY 1, 2;
 ```
 
-Combined with an outer join or `count(DISTINCT ...)`, such a key reruns the query whole.
+Combined with `count(DISTINCT ...)` or a left join onto several tables, such a key reruns the query whole.
 
 Subqueries in `WHERE`, join conditions, and RLS policies stay maintained too. A change to a table that only a subquery or a policy reads reruns the query.
 
