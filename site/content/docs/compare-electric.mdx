@@ -33,7 +33,7 @@ Where state lives and where queries execute separates the two designs:
     </CompareCell>
   </CompareRow>
   <CompareRow label="How do updates reach the browser?">
-    <CompareCell lead="CDN-cached HTTP long-polling">
+    <CompareCell lead="CDN-cached HTTP, long-polling or SSE">
       Browsers subscribe directly to Electric over HTTP, and CDNs collapse identical shape polls at the edge.
     </CompareCell>
     <CompareCell lead="Your backend pushes row diffs">
@@ -42,7 +42,7 @@ Where state lives and where queries execute separates the two designs:
   </CompareRow>
   <CompareRow label="Does it handle offline and optimistic UI?">
     <CompareCell lead="Yes, through a local client store">
-      Synced rows live in browser storage, enabling offline reads and optimistic mutations.
+      Synced rows live in a client store such as TanStack DB, with optimistic mutations. Offline reads need a store that persists.
     </CompareCell>
     <CompareCell lead="Your app owns browser state">
       Kyber is a server-side database driver; browser caching and optimistic updates stay in your client layer.
@@ -89,7 +89,7 @@ When a commit updates `tasks`, Kyber matches the change against executor read se
 Electric's HTTP shape logs enable patterns outside a database driver's scope:
 
 - **CDN-collapsed fan-out:** Cloudflare, Fastly, or CloudFront collapse identical long-poll requests at the edge when thousands of browsers watch the same shape.
-- **Local-first UX:** Synced rows live in browser storage, so view switches are instant, reads survive offline periods, and optimistic mutations render immediately.
+- **Local-first UX:** Synced rows live in a client store, so view switches are instant and optimistic mutations render immediately. Reads survive offline periods when that store persists.
 
 Kyber runs inside your backend like any Postgres driver. Your server opens live queries over normal Postgres connections and pushes updates to browsers over your existing WebSocket, SSE, or RPC layer (see [Scaling & fan-out](/docs/scaling)).
 

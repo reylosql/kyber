@@ -26,7 +26,7 @@ Zero and Kyber make opposite choices on where data is replicated and where queri
   </CompareRow>
   <CompareRow label="What queries work?">
     <CompareCell lead="ZQL (TypeScript query builder)">
-      Filters, relationships, ordering, and limits written in ZQL so the same query runs in browser memory and `zero-cache`.
+      Filters, relationships, ordering, limits, grouping, and basic aggregates written in ZQL so the same query runs in browser memory and `zero-cache`.
     </CompareCell>
     <CompareCell lead="Any deterministic Postgres SELECT">
       Full SQL joins, aggregates, window functions, CTEs, views, and Postgres extensions run on Postgres's executor.
@@ -66,7 +66,7 @@ Kyber keeps one database and runs every live query inside Postgres. There is no 
 
 ## Query language
 
-To run the same query in the browser and in `zero-cache`, Zero defines **ZQL**, a TypeScript query builder for filters, relationships, ordering, and limits.
+To run the same query in the browser and in `zero-cache`, Zero defines **ZQL**, a TypeScript query builder for filters, relationships, ordering, limits, grouping, and basic aggregates such as `count()` and `sum()`.
 
 Kyber runs Postgres's own SQL engine, so live queries use everything already in your database:
 

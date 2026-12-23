@@ -1,118 +1,6 @@
+import { ROWS, TOOLS } from './compare-rows';
 import { useTapNote } from './tap-note';
 import { Wordmark } from './wordmark';
-
-type Cell = true | { ok: true; note: string } | { ok: false; note: string };
-
-interface ToolCol {
-  id: string;
-  name: string;
-  lines?: [string, string];
-  self?: boolean;
-}
-
-interface FeatureRow {
-  label: string;
-  cells: Record<string, Cell>;
-}
-
-const TOOLS: ToolCol[] = [
-  { id: 'kyber', name: 'Kyber', self: true },
-  { id: 'polling', name: 'Polling' },
-  { id: 'notify', name: 'LISTEN / NOTIFY', lines: ['LISTEN /', 'NOTIFY'] },
-  { id: 'supabase', name: 'Supabase' },
-  { id: 'neon', name: 'Neon' },
-  { id: 'electric', name: 'Electric' },
-  { id: 'zero', name: 'Zero' },
-  { id: 'convex', name: 'Convex' },
-  { id: 'hasura', name: 'Hasura' },
-];
-
-const ROWS: FeatureRow[] = [
-  {
-    label: 'No polling',
-    cells: {
-      kyber: true,
-      polling: { ok: false, note: 'Refetches the whole query on a timer.' },
-      notify: true,
-      supabase: true,
-      neon: true,
-      electric: { ok: false, note: 'Clients long-poll HTTP shape logs from the Electric service.' },
-      zero: { ok: true, note: 'Reads Postgres WAL into zero-cache and pushes diffs over WebSocket.' },
-      convex: true,
-      hasura: { ok: false, note: 'Polls Postgres on a timer (every second by default).' },
-    },
-  },
-  {
-    label: 'No manual triggers',
-    cells: {
-      kyber: true,
-      polling: true,
-      notify: { ok: false, note: 'Requires manual triggers and pg_notify calls on every watched table.' },
-      supabase: true,
-      neon: true,
-      electric: true,
-      zero: true,
-      convex: true,
-      hasura: true,
-    },
-  },
-  {
-    label: 'Any Postgres SELECT',
-    cells: {
-      kyber: true,
-      polling: true,
-      notify: { ok: true, note: 'App code decides which SQL to rerun on each signal.' },
-      supabase: { ok: false, note: 'Limited to single-table column filters combined by AND.' },
-      neon: { ok: true, note: 'Read-only, deterministic SQL queries.' },
-      electric: { ok: false, note: 'Single-table shapes with a WHERE clause; joins run client-side.' },
-      zero: { ok: false, note: 'Queries are written in ZQL rather than SQL.' },
-      convex: { ok: false, note: 'Queries are TypeScript functions over Convex’s own database.' },
-      hasura: { ok: false, note: 'Queries are written in GraphQL.' },
-    },
-  },
-  {
-    label: 'Query results as row diffs',
-    cells: {
-      kyber: true,
-      polling: { ok: false, note: 'Returns the entire result set on every tick.' },
-      notify: { ok: false, note: 'Delivers only a notification signal (8,000-byte payload cap).' },
-      supabase: { ok: false, note: 'Streams table row changes rather than query results.' },
-      neon: { ok: true, note: 'Sends row diffs, except with ORDER BY, where every change resends the full result.' },
-      electric: { ok: false, note: 'Syncs rows of a shape rather than arbitrary query results.' },
-      zero: true,
-      convex: { ok: false, note: 'Re-sends the full query result, compressed, on each update.' },
-      hasura: { ok: false, note: 'Live queries push the full latest result whenever it changes.' },
-    },
-  },
-  {
-    label: 'Runs inside vanilla Postgres',
-    cells: {
-      kyber: true,
-      polling: true,
-      notify: true,
-      supabase: { ok: false, note: 'Runs on Supabase’s managed Realtime cluster.' },
-      neon: { ok: false, note: 'Runs on Neon’s managed Realtime service.' },
-      electric: { ok: false, note: 'Runs as a separate sync service beside Postgres.' },
-      zero: { ok: false, note: 'Runs a separate zero-cache service with a SQLite replica.' },
-      convex: { ok: false, note: 'Runs on Convex’s own database and backend.' },
-      hasura: { ok: false, note: 'Runs as a separate GraphQL service beside Postgres.' },
-    },
-  },
-  {
-    label: 'Postgres roles & RLS',
-    cells: {
-      kyber: true,
-      polling: true,
-      notify: true,
-      supabase: true,
-      neon: { ok: false, note: 'Row-level security is not supported on Neon Realtime.' },
-      electric: { ok: false, note: 'Access control lives in a proxy you run, not Postgres RLS.' },
-      zero: { ok: false, note: 'Access control lives in backend endpoints, not Postgres RLS.' },
-      convex: { ok: false, note: 'Access control lives in TypeScript functions, not Postgres.' },
-      hasura: { ok: false, note: 'Uses Hasura’s own permission rules.' },
-    },
-  },
-];
 
 function CheckIcon() {
   return (
@@ -210,7 +98,7 @@ export function CompareTable() {
       </div>
       <div className="kh-cmp-caption">
         <span className="kh-hover-only">Hover</span>
-        <span className="kh-touch-only">Tap</span> any × to see why.
+        <span className="kh-touch-only">Tap</span> any × to see why. Some checkmarks have notes too.
       </div>
     </div>
   );

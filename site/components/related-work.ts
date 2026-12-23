@@ -16,25 +16,34 @@ export interface RwRow {
 
 export const RW_COLS = ['In PG', 'Any SQL', 'Row diffs', 'PG RLS', 'Browser'] as const;
 
+// Every row is judged by the same rule, whoever it favors:
+//   In PG      the live-query engine runs inside Postgres. Partial: inside one host's Postgres only.
+//   Any SQL    general SELECTs. Partial: a subset with joins and aggregates, or SQL through another layer.
+//              No: one table, or a language that isn't SQL.
+//   Row diffs  a query's changed rows, however limited the query language is. Partial: a table's changes,
+//              or diffs for some queries only. No: whole results, or a signal.
+//   PG RLS     Postgres policies decide what each subscriber sees.
+//   Browser    ships or documents a browser client.
+// N/A is only for a Postgres column on a system that isn't Postgres. An exception goes in the note.
 export const RW_ROWS: RwRow[] = [
   {
     name: 'Oracle CQN / SQL Server QN',
     cells: [
-      { s: 'na', note: 'In-database inside Oracle or SQL Server, not Postgres' },
-      { s: 'no', note: 'Restricted query subsets (indexed-view rules in SQL Server)' },
-      { s: 'no', note: 'Invalidation signal only; the application refetches' },
-      { s: 'na', note: 'Oracle VPD or SQL Server RLS, not Postgres' },
-      { s: 'no', note: 'Server-side refetch' },
+      { s: 'na', note: 'Built into Oracle and SQL Server, not Postgres' },
+      { s: 'partial', note: 'Ordinary SQL with limits; SQL Server refuses subqueries, outer joins, and most aggregates' },
+      { s: 'no', note: 'A signal, with changed ROWIDs as an option in Oracle; the app reruns the query' },
+      { s: 'na', note: 'Not Postgres; Oracle and SQL Server have row-level security of their own' },
+      { s: 'no', note: 'Notifications go to server-side callbacks and listeners' },
     ],
   },
   {
     name: 'Postgres LISTEN / NOTIFY',
     cells: [
       { s: 'yes', note: 'Built into Postgres' },
-      { s: 'yes', note: 'Application chooses which SQL to rerun on each signal' },
-      { s: 'no', note: 'Commit-locked signal only (8 KB payload cap)' },
-      { s: 'yes', note: 'Evaluated when the application refetches' },
-      { s: 'no', note: 'Server-side listener' },
+      { s: 'yes', note: 'The app picks the query to rerun on each signal' },
+      { s: 'no', note: 'Sends a text payload under 8,000 bytes, not a query’s rows' },
+      { s: 'yes', note: 'Policies apply when the app reruns the query' },
+      { s: 'no', note: 'Listening takes a Postgres connection, which a browser can’t open' },
     ],
   },
   {
@@ -42,101 +51,101 @@ export const RW_ROWS: RwRow[] = [
     code: true,
     cells: [
       { s: 'yes', note: 'Postgres C extension' },
-      { s: 'no', note: 'Restricted SELECT subset for static materialized views' },
-      { s: 'no', note: 'Updates a materialized table synchronously via triggers; no client push' },
-      { s: 'no', note: 'Not supported on IVM views' },
-      { s: 'na', note: 'In-database materialized view queried via SQL, not a client transport' },
+      { s: 'partial', note: 'Joins, five aggregates, and simple subqueries and CTEs; no windows, HAVING, or LIMIT' },
+      { s: 'no', note: 'Updates a table inside the writing transaction; nothing is pushed to clients' },
+      { s: 'partial', note: 'Base tables are read as the view’s owner; the view can carry policies for its readers' },
+      { s: 'no', note: 'The result is a table to query with SQL; no browser client' },
     ],
   },
   {
     name: 'Materialize / Feldera',
     cells: [
-      { s: 'no', note: 'Separate stateful streaming cluster' },
-      { s: 'yes', note: 'Streaming SQL with full algebraic IVM (Z-sets)' },
-      { s: 'yes', note: 'Streams incremental Z-set diffs via SUBSCRIBE' },
-      { s: 'no', note: 'No native Postgres RLS evaluation' },
-      { s: 'no', note: 'Server-side streams' },
+      { s: 'no', note: 'Separate streaming engines, fed from Postgres or other sources' },
+      { s: 'yes', note: 'Most SQL, in each engine’s own dialect, kept up to date incrementally' },
+      { s: 'yes', note: 'Materialize streams changed rows through SUBSCRIBE, Feldera over HTTP or a connector' },
+      { s: 'no', note: 'Neither applies Postgres policies to the rows it streams' },
+      { s: 'no', note: 'Neither publishes a browser client' },
     ],
   },
   {
-    name: 'ReadySet / Noria',
+    name: 'Readyset',
     cells: [
-      { s: 'no', note: 'External read-cache proxy' },
-      { s: 'partial', note: 'Cached SQL subset over partially stateful WAL dataflow' },
-      { s: 'no', note: 'Accelerates cached reads rather than pushing live diffs' },
-      { s: 'partial', note: 'Limited Postgres RLS support' },
-      { s: 'na', note: 'Server-side SQL read-cache proxy, not a browser client' },
+      { s: 'no', note: 'Caching proxy in front of Postgres' },
+      { s: 'partial', note: 'Caches a subset of SQL and passes other queries through to Postgres' },
+      { s: 'no', note: 'Answers from its cache when the app asks; nothing is pushed' },
+      { s: 'partial', note: 'Works with simple policies in its timed caches; its WAL-fed caches refuse RLS tables' },
+      { s: 'no', note: 'Apps connect to it as they would to Postgres; no browser client' },
     ],
   },
   {
     name: 'Convex',
     cells: [
       { s: 'na', note: 'Own database and TypeScript runtime, not Postgres' },
-      { s: 'no', note: 'TypeScript query functions with runtime index-range read sets' },
+      { s: 'no', note: 'Queries are TypeScript functions, not SQL' },
       { s: 'no', note: 'Re-sends the full query result, compressed, on each update' },
-      { s: 'na', note: 'Own database; authorization lives in TypeScript functions' },
-      { s: 'yes', note: 'Browser WebSocket client with optimistic updates' },
+      { s: 'na', note: 'Not Postgres; access checks are written in TypeScript functions' },
+      { s: 'yes', note: 'Browser client over WebSocket, with optimistic updates' },
     ],
   },
   {
     name: 'Supabase Postgres Changes',
     cells: [
-      { s: 'no', note: 'External Elixir Realtime cluster' },
-      { s: 'no', note: 'Single-table column filters' },
-      { s: 'partial', note: 'Streams single-table row changes rather than query diffs' },
-      { s: 'yes', note: 'Evaluates RLS per subscriber per event on one thread' },
-      { s: 'yes', note: 'Browser WebSocket client' },
+      { s: 'no', note: 'Separate Elixir service that polls Postgres and runs its filters and RLS checks there' },
+      { s: 'no', note: 'Subscribes to tables with column filters, not to queries' },
+      { s: 'partial', note: 'Sends changes to a table’s rows; a row that stops matching the filter sends nothing' },
+      { s: 'yes', note: 'Policies are checked for inserts and updates; deletes skip them and send only the key' },
+      { s: 'yes', note: 'Browser client over WebSocket' },
     ],
   },
   {
     name: 'Electric',
     cells: [
-      { s: 'no', note: 'External Elixir service serving CDN-cacheable HTTP shape logs' },
-      { s: 'no', note: 'Single-table Shapes (WHERE + subqueries); joins run client-side (e.g. TanStack DB)' },
-      { s: 'partial', note: 'Streams incremental shape row changes rather than arbitrary query diffs' },
-      { s: 'no', note: 'Access control lives in an auth proxy in front of shape endpoints' },
-      { s: 'yes', note: 'HTTP shape sync into browser stores (often paired with TanStack DB for local queries and optimistic UI)' },
+      { s: 'no', note: 'Separate Elixir service that serves changes over cacheable HTTP' },
+      { s: 'no', note: 'One table per shape, with a WHERE clause that can hold subqueries; clients do the joins' },
+      { s: 'yes', note: 'Sends inserts, updates, and deletes as rows enter, change in, or leave a shape' },
+      { s: 'no', note: 'Access control goes in the app’s proxy or API, not in Postgres policies' },
+      { s: 'yes', note: 'TypeScript client, often paired with TanStack DB for local queries and optimistic writes' },
     ],
   },
   {
     name: 'Rocicorp Zero',
     cells: [
-      { s: 'no', note: 'External zero-cache service with a SQLite replica beside Postgres' },
-      { s: 'no', note: 'Queries are written in ZQL (TypeScript query builder), not SQL' },
-      { s: 'yes', note: 'Streams incremental ZQL query diffs from zero-cache over WebSocket' },
-      { s: 'no', note: 'Access control lives in backend query and mutator endpoints' },
-      { s: 'yes', note: 'Built-in client store with local ZQL queries and optimistic mutators' },
+      { s: 'no', note: 'Separate zero-cache service that keeps a SQLite replica' },
+      { s: 'no', note: 'Queries are written in ZQL, a TypeScript query builder, not SQL' },
+      { s: 'yes', note: 'Sends the changed rows a client’s queries need, over WebSocket' },
+      { s: 'no', note: 'Access control goes in the app’s query and mutator endpoints, not in Postgres policies' },
+      { s: 'yes', note: 'Client store that runs ZQL locally, with optimistic mutators' },
     ],
   },
   {
     name: 'Hasura Live Queries',
     cells: [
-      { s: 'no', note: 'External GraphQL server' },
-      { s: 'no', note: 'GraphQL subscriptions (cohort-batched 1 s poll default)' },
-      { s: 'no', note: 'Pushes the full latest result whenever a poll finds it changed' },
-      { s: 'no', note: 'Uses Hasura permission rules' },
-      { s: 'yes', note: 'Browser GraphQL WebSocket client' },
+      { s: 'no', note: 'Separate GraphQL server' },
+      { s: 'partial', note: 'Clients send GraphQL; a Native Query can put raw read-only SQL behind a field' },
+      { s: 'no', note: 'Reruns the query every second by default and pushes the whole result when it changes' },
+      { s: 'no', note: 'Access control is Hasura’s own permission rules' },
+      { s: 'yes', note: 'Works in the browser through GraphQL clients such as Apollo Client' },
     ],
   },
   {
     name: 'Neon Realtime',
     cells: [
-      { s: 'no', note: 'Managed live-query service on Neon' },
-      { s: 'yes', note: 'Deterministic read-only SQL' },
-      { s: 'partial', note: 'Sends row diffs, except with ORDER BY, where every change resends the full result' },
-      { s: 'no', note: 'Server-sealed capability tokens; Postgres RLS unsupported' },
-      { s: 'yes', note: 'Browser client with optimistic UI' },
+      { s: 'partial', note: 'The engine runs inside Neon’s own Postgres, behind a separate WebSocket API' },
+      { s: 'yes', note: 'Deterministic, read-only SELECTs, except on tables with RLS enabled' },
+      { s: 'partial', note: 'Sends changed rows; in testing, ORDER BY queries got the full result on every change' },
+      { s: 'no', note: 'Not supported; the backend seals each query into a short-lived token' },
+      { s: 'yes', note: 'Browser client with optimistic mutations' },
     ],
   },
   {
     name: 'Kyber',
     self: true,
     cells: [
-      { s: 'yes', note: 'Standard C extension inside Postgres 14–19' },
-      { s: 'yes', note: 'Any deterministic SELECT (joins, aggregates, CTEs, windows)' },
-      { s: 'yes', note: 'Runtime read sets + checked probes; row-level diffs over SQL' },
-      { s: 'yes', note: 'Per-subscriber role, session settings, and RLS inside Postgres' },
-      { s: 'no', note: 'Server-side by design (SQL / kybersql); backend fans out to clients' },
+      { s: 'yes', note: 'Standard C extension for Postgres 14–19' },
+      { s: 'yes', note: 'Deterministic, read-only SELECTs, up to 100,000 rows by default' },
+      { s: 'yes', note: 'Sends the full result first, then the rows that changed' },
+      { s: 'yes', note: 'Each query runs with its subscriber’s role, settings, and policies' },
+      { s: 'no', note: 'kybersql runs on a server, and the app passes updates on to browsers' },
     ],
   },
 ];
