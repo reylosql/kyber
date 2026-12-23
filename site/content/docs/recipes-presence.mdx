@@ -30,7 +30,15 @@ CREATE UNLOGGED TABLE cursors (
 SELECT kyber.track('cursors');
 ```
 
-Watch `cursors` (`SELECT client, x, y, t, color, width, no, stroke, trail FROM cursors ORDER BY client`) on one subscription per room and fan updates out to connected viewers. See [Ephemeral state](/docs/ephemeral-state) for `kyber.track()`, `kyber.loss_window()`, and `kyber.expiry()`.
+Watch `cursors` on one subscription per room and fan updates out to connected viewers:
+
+```sql
+SELECT client, x, y, t, color, width, no, stroke, trail
+FROM cursors
+ORDER BY client;
+```
+
+See [Ephemeral state](/docs/ephemeral-state) for `kyber.track()`, `kyber.loss_window()`, and `kyber.expiry()`.
 
 ## Batched server writes
 
