@@ -115,5 +115,6 @@ All other TanStack DB collection options work too, except `sync`, `syncMode`, `s
 
 - The route must serve one list whose rows have unique keys.
 - The whole result lives in browser memory, so bound a long list with `LIMIT`.
+- Serve a list under row-level security with `sse()`. Over a WebSocket, every write to it sends the whole list again.
 - A `4xx` response from the route, or a WebSocket closed with code 1008, ends the collection. Other failures retry and appear in TanStack DB's `health.failureReason`.
 - Nothing is stored offline.

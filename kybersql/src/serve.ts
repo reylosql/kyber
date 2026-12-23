@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import type { AdaptedQuery } from "./adapted.ts";
 import { asked, type Foreign, type Open, type Own, type Queries, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
 import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
-import { type Changes, type Edit, type Events, HASH, type LiveResponse, type LiveSent } from "./wire.ts";
+import { type Changes, type Edit, type Events, HAVE, type LiveResponse, type LiveSent } from "./wire.ts";
 import { type Deadline, type LiveBatch, type LiveQuery, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
 
 /** A `Response` for a `Request`, and nothing where it writes to what it was given. */
@@ -83,7 +83,7 @@ class Frame {
   }
   /** What a browser that holds this result names it by, when it connects again. */
   get hash(): string {
-    return (this.#hash ??= HASH + createHash("sha256").update(this.data).digest("hex"));
+    return (this.#hash ??= createHash("sha256").update(this.data).digest("hex"));
   }
 }
 
@@ -329,6 +329,9 @@ class Viewer {
   }
 }
 
+/** The hash of the result that a browser which connects again still holds, by its `Accept`. */
+const held = (accept: string | string[] | null | undefined): string | undefined => String(accept).split(HAVE)[1]?.slice(0, 64);
+
 function errorFrame(error: unknown): Frame {
   const code = (error as { code?: unknown } | null)?.code;
   return new Frame("error", JSON.stringify({ code: typeof code === "string" ? code : "" }));
@@ -375,8 +378,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
-  const have = to.req?.headers["last-event-id"];
-  await begin(nodeViewer(to, options), queries, options, undefined, typeof have === "string" ? have : undefined, () => {
+  await begin(nodeViewer(to, options), queries, options, undefined, held(to.req?.headers.accept), () => {
     if (!to.headersSent) to.writeHead(500, {});
     to.end();
   });
@@ -453,7 +455,7 @@ async function respond(request: Request, queries: Queries, options: ServeOptions
   if (request.signal.aborted) abort();
   else request.signal.addEventListener("abort", abort, { once: true });
   // A failure before the first result is the handler's: its framework answers it as any other.
-  viewer.start(await join(viewer, queries, options), request.headers.get("last-event-id"));
+  viewer.start(await join(viewer, queries, options), held(request.headers.get("accept")));
   return new Response(body, { headers: SSE });
 }
 

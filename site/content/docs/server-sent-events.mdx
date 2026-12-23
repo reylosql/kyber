@@ -282,7 +282,7 @@ The stream is standard server-sent events, so `EventSource` or any other client 
 | `ok` | `{}`: the result the browser already holds is current |
 | `error` | `{ code }`: the live query ended, with its SQLSTATE |
 
-With several queries on one connection, `changes` also has `at`, the name of the query that changed. A result that is a single value arrives as `{ value, txids }`.
+With several queries on one connection, `changes` also has `at`, the name of the query that changed. A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.
 
 Over a [WebSocket](/docs/websockets), each event is one JSON message:
 

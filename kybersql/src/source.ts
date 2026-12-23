@@ -1,7 +1,7 @@
 // What a page reads of `sse()`'s or `websocket()`'s, by its URL: one connection each, made again by itself, however much
 // of the page reads it. browser.ts and react.ts are what an app imports; this is what they share. It
 // imports nothing of Node's, and nothing else of kybersql's but types and a constant.
-import { type Changes, type Events, HASH } from "./wire.ts";
+import { type Changes, type Events, HAVE } from "./wire.ts";
 
 /**
  * `live`: `data` follows every commit. `connecting`: no result yet, or the connection was lost and is
@@ -215,9 +215,9 @@ class Source {
       };
     } else
       (async () => {
-        const have = this.state.data !== undefined && (await hashOf(this.#url, this.state.data));
+        const have = this.state.data !== undefined && (await hashOf(this.state.data));
         const response = await fetch(this.#url, {
-          headers: { ...(typeof headers === "function" ? await headers() : headers), accept: "text/event-stream", ...(have && { "last-event-id": have }) },
+          headers: { ...(typeof headers === "function" ? await headers() : headers), accept: `text/event-stream${have ? `, ${HAVE}${have}` : ""}` },
           ...(credentials && { credentials }),
           cache: "no-store",
           signal,
@@ -266,10 +266,9 @@ function edited(data: any, changes: Changes, owned: boolean): unknown {
   return rows;
 }
 
-/** What names the result held, so that a server whose result is still the same need not send it: to this page's own server, since another's would have to allow the header. */
-async function hashOf(url: string, data: unknown): Promise<string | undefined> {
-  const { location, crypto } = globalThis as { location?: { href: string; origin: string }; crypto?: { subtle?: { digest(name: string, data: Uint8Array): Promise<ArrayBuffer> } } };
-  if (!crypto?.subtle || !location || new URL(url, location.href).origin !== location.origin) return;
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
-  return HASH + [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+/** What names the result held, so that a server whose result is still the same need not send it. */
+async function hashOf(data: unknown): Promise<string | undefined> {
+  const { crypto } = globalThis as { crypto?: { subtle?: { digest(name: string, data: Uint8Array): Promise<ArrayBuffer> } } };
+  const bytes = await crypto?.subtle?.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
+  return bytes && [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

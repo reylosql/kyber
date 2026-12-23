@@ -34,12 +34,17 @@ export type KyberCollectionUtils = {
 
 /** A change arrives within milliseconds of its commit. After this long, the transaction changed nothing the query shows, and the server is asked. */
 const ASK_MS = 250;
+/** The same where changes name no transaction: the write's own has most likely come already, and is not known for it. */
+const ASK_UNNAMED_MS = 50;
+/** A timer that runs this late says that the page was busy, and that what arrived meanwhile is still to be read. */
+const LATE_MS = 50;
 const TIMEOUT_MS = 5_000;
 /** Transactions remembered for a handler that answers after their rows have arrived. */
 const SEEN = 1024;
 
 interface Waiter {
   readonly txid: string | undefined;
+  ask(): void;
   settle(error?: Error): void;
 }
 
@@ -50,6 +55,8 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
   const waiters = new Set<Waiter>();
   /** Whether the collection holds rows from this run of its sync, so that what is in `seen` is in them. */
   let loaded = false;
+  /** Whether changes come that name no transaction, as all of a query's do under row-level security. */
+  let unnamed = false;
   /** Why the collection is not kept current any more. */
   let ended: Error | undefined;
 
@@ -60,6 +67,10 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
       if (ended) return reject(ended);
       const waiter: Waiter = {
         txid,
+        ask() {
+          clearTimeout(ask);
+          void confirm(url)?.then(() => waiter.settle());
+        },
         settle(error) {
           clearTimeout(ask);
           clearTimeout(late);
@@ -68,7 +79,14 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
         },
       };
       waiters.add(waiter);
-      const ask = setTimeout(() => void confirm(url)?.then(() => waiter.settle()), txid === undefined ? 0 : ASK_MS);
+      let ask: ReturnType<typeof setTimeout> | undefined;
+      /** The time to hear of it counts once there is a result, on a page free to read what follows. */
+      const wait = () => {
+        const ms = unnamed ? ASK_UNNAMED_MS : ASK_MS;
+        const due = Date.now() + ms;
+        ask = setTimeout(() => (!loaded || Date.now() - due > LATE_MS ? wait() : waiter.ask()), ms);
+      };
+      txid === undefined ? (ask = setTimeout(waiter.ask)) : wait();
       const late = setTimeout(() => waiter.settle(new ServedError(`What was written had not arrived after ${timeout} ms`)), timeout);
     });
 
@@ -138,13 +156,19 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
               return over(e as Error), fail(e);
             }
             loaded = true;
-            for (const { txids } of changes ?? [])
+            for (const { txids } of changes ?? []) {
+              if (!txids.length) unnamed = true;
               for (const txid of txids) {
                 seen.add(txid);
                 if (seen.size > SEEN) seen.delete(seen.values().next().value!);
               }
+            }
             // Accepted is enough: TanStack DB shows it as the write that waits for it settles, so waiting to see it would wait on itself.
-            for (const waiter of [...waiters]) if (waiter.txid !== undefined && seen.has(waiter.txid)) waiter.settle();
+            for (const waiter of [...waiters]) {
+              if (waiter.txid === undefined) continue;
+              if (seen.has(waiter.txid)) waiter.settle();
+              else if (changes?.some(({ txids }) => !txids.length)) waiter.ask();
+            }
             if (failing) (failing = false), reportHealthy();
           },
           () => ({ ...(headers && { headers }), ...(credentials && { credentials }) }),

@@ -156,15 +156,15 @@ describe("serve", { skip }, () => {
 
   test("a browser that comes back with the result it holds is not sent it again", async () => {
     await sql`insert into todos values (1, 'a — ü', 'ada')`;
-    const { HASH } = await import("../src/wire.ts");
+    const { HAVE } = await import("../src/wire.ts");
     const { createHash } = await import("node:crypto");
-    const have = HASH + createHash("sha256").update(JSON.stringify(await fresh())).digest("hex");
-    const same = framesOf(await sse(request({ "last-event-id": have }), todos()));
+    const accept = `text/event-stream, ${HAVE}` + createHash("sha256").update(JSON.stringify(await fresh())).digest("hex");
+    const same = framesOf(await sse(request({ accept }), todos()));
     assert.deepEqual(await same.next(), ["ok", {}]);
     await sql`insert into todos values (2, 'b', 'ada')`;
     assert.equal((await same.next())![0], "changes");
     await same.cancel();
-    const changed = framesOf(await sse(request({ "last-event-id": have }), todos()));
+    const changed = framesOf(await sse(request({ accept }), todos()));
     assert.equal((await changed.next())![0], "value");
     await changed.cancel();
   });
@@ -416,8 +416,6 @@ describe("serve", { skip }, () => {
     };
     let { server, base } = await listen(handler);
     const port = (server.address() as AddressInfo).port;
-    // A page's own server, so that it names the result it holds when it comes back.
-    (globalThis as { location?: unknown }).location = { href: `${base}/`, origin: base };
     let rows: unknown;
     const states: string[] = [];
     const stop = live(base, (v) => (rows = v), { onStatus: (s) => states.push(s.status) });
@@ -457,7 +455,6 @@ describe("serve", { skip }, () => {
       assert.ok(!states.includes("error"));
     } finally {
       stop();
-      delete (globalThis as { location?: unknown }).location;
     }
   });
 

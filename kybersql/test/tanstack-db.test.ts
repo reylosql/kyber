@@ -34,12 +34,13 @@ describe("kyberCollectionOptions", { skip }, () => {
   let server: http.Server;
   let base = "";
   let asked = 0;
+  /** Bytes of events sent. */
+  let sent = 0;
   /** What every request is answered with, in place of the query. */
   let refuse = 0;
   const open = new Set<http.ServerResponse>();
   /** The todos still to do. */
   const todos = () => sql<Todo[]>`select id, title, done from todos where not done order by id`;
-  const page = globalThis as { location?: unknown };
 
   before(async () => {
     await dropWithWorker(admin, name);
@@ -47,11 +48,19 @@ describe("kyberCollectionOptions", { skip }, () => {
     sql = postgres(db, { onnotice: () => {} });
     await sql`create extension kyber`;
     await sql`create table todos (id int primary key, title text not null, done bool not null default false)`;
+    await sql`create table todos_mine (id int primary key, title text not null, done bool not null default false)`;
+    await sql`alter table todos_mine enable row level security`;
+    await sql`create policy mine on todos_mine using (not done)`;
+    await sql.unsafe("do $$ begin create role kyber_test_tanstack_user; exception when duplicate_object then null; end $$");
+    await sql`grant select on todos_mine to kyber_test_tanstack_user`;
     server = http.createServer((req, res) => {
       asked++;
       if (refuse) return void res.writeHead(refuse).end();
       open.add(res);
       res.on("close", () => open.delete(res));
+      const write = res.write.bind(res);
+      res.write = ((chunk: Uint8Array) => ((sent += chunk.byteLength), write(chunk))) as typeof res.write;
+      if (req.url === "/mine") return void sse(res, sql.as({ role: "kyber_test_tanstack_user" })<Todo[]>`select id, title, done from todos_mine order by id`);
       if (req.url === "/object") return void sse(res, { todos: todos() });
       if (req.url === "/twice") return void sse(res, sql<Todo[]>`select 1 as id, title, done from todos`);
       void sse(res, todos());
@@ -62,7 +71,6 @@ describe("kyberCollectionOptions", { skip }, () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    page.location = { href: `${base}/`, origin: base };
   });
   afterEach(async () => {
     refuse = 0;
@@ -71,11 +79,11 @@ describe("kyberCollectionOptions", { skip }, () => {
     await sql`delete from todos`;
   });
   after(async () => {
-    delete page.location;
     server?.closeAllConnections();
     server?.close();
     await sql?.end();
     await dropWithWorker(admin, name);
+    await admin.query("drop role if exists kyber_test_tanstack_user");
     await admin.end();
   });
 
@@ -149,6 +157,44 @@ describe("kyberCollectionOptions", { skip }, () => {
     assert.deepEqual([...sizes].sort(), [2, 3, 4], "none was gone while it was confirmed");
     assert.ok(asked - requests <= 3, `${asked - requests} requests for three writes`);
     counting.unsubscribe();
+  });
+
+  test("under row-level security, whose changes name no transaction, a write is confirmed by its change, and the list is not sent again", async () => {
+    await sql`insert into todos_mine select x, repeat('a', 100), false from generate_series(1, 100) x`;
+    const c = collect("/mine");
+    await c.preload();
+    const [requests, before] = [asked, sent];
+    const took: number[] = [];
+    for (let id = 101; id <= 105; id++) {
+      const start = performance.now();
+      const { txid } = await write(sql`insert into todos_mine values (${id}, 'b', false) returning pg_current_xact_id()::text as txid`);
+      await c.utils.awaitTxId(txid);
+      took.push(performance.now() - start);
+      assert.ok(c.has(id));
+    }
+    assert.ok(Math.min(...took) < 250, `each waited for the time a change that never comes is given: ${took.map(Math.round)} ms`);
+    assert.equal(asked - requests, 5);
+    assert.ok(sent - before < 2000, `${sent - before} bytes for five rows of a list of ${before}`);
+  });
+
+  test("a page too busy to have read a write's change reads it, and does not ask for the list again", async () => {
+    const c = collect();
+    await c.preload();
+    const requests = asked;
+    const writing = await sql.reserve();
+    await writing`begin`;
+    const [row] = await writing<{ txid: string }[]>`insert into todos values (1, 'a', false) returning pg_current_xact_id()::text as txid`;
+    const arrived = c.utils.awaitTxId(row!.txid);
+    // It commits, and its change arrives, while the page does nothing else for longer than it would wait.
+    const committed = writing.unsafe("select pg_sleep(0.1); commit").simple();
+    committed.catch(() => {});
+    await sleep(20);
+    for (const until = Date.now() + 500; Date.now() < until; );
+    await arrived;
+    assert.deepEqual(rows(c), [{ id: 1, title: "a", done: false }]);
+    assert.equal(asked, requests);
+    await committed;
+    writing.release();
   });
 
   test("it ends as Postgres has it after writes from everywhere and connections lost, publishing only what changed", async () => {
