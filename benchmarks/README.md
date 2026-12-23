@@ -492,7 +492,7 @@ Network traffic is independent of RTT and write durability. On a 5,000-player ta
 - **Supabase Postgres Changes and Broadcast:** Both hosted and self-hosted runs use the smart top-K client in [leaderboard.mjs](../kybersql/bench/rooms/leaderboard.mjs), patching renames and promotions locally in zero extra round trips and issuing a single prepared keyset `LIMIT 1` lookup on demotions. Broadcast trims WebSocket framing below Postgres Changes because `realtime.send` omits Postgres Changes metadata (`columns`, `commit_timestamp`, and `schema`), while both still require custom client logic and a second hop on demotions.
 - **Convex:** Resends the full JSON board on every update over WebSocket `permessage-deflate`. Smaller boards fit inside zlib's 32 KB sliding window, but a 1,000-row board (~45 KB uncompressed) outgrows the window and spikes sharply.
 - **Cloud Firestore:** Sends a single-document delta on an in-place rename, but resets the watch target and re-streams all 1,000 documents when a `limit(1000)` rank shift changes the matched count.
-- **Neon Realtime:** Transfers full `rows` replacement events on every ordered query change (`ORDER BY` disables incremental diff mode in `@neon/realtime` 0.2.3; an unordered `WHERE` query on the same table receives 405.4 B `upsert` diffs).
+- **Neon Realtime:** Re-sends the full `rows` result on each change to every ordered query tested, with or without `LIMIT`. The hosted server did this for both `@neon/realtime` 0.2.3 and 0.3.0 (re-checked 2026-12-22), although the SDK can apply ordered diffs. An unordered `WHERE` query on the same table receives 405.4 B `upsert` diffs.
 
 ## Supabase Broadcast with query refetch
 

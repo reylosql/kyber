@@ -38,7 +38,7 @@ Both Kyber and [Neon Realtime](https://neon.com/docs/realtime/overview) turn arb
   </CompareRow>
   <CompareRow label="What travels over the wire on ordered queries?">
     <CompareCell lead="Full result replacement">
-      In `@neon/realtime` 0.2.3, adding `ORDER BY` sends the full `rows` array on every change.
+      With `ORDER BY`, Neon's server re-sends the full result on every change (tested with `@neon/realtime` 0.2.3 and 0.3.0).
     </CompareCell>
     <CompareCell lead="O(1) row-level diffs">
       Streams only changed rows (`added`, `changed`, `removed`) whether the query has `ORDER BY` or not.
@@ -90,7 +90,7 @@ Network bytes per change are independent of peering RTT and commit durability. O
 | Kyber (cloud VM, TLS) | **211.6** | **216.9** | **221.5** | **214.8** | **2.95** |
 | Neon Realtime (4 CU, PG 18) | 2,896.1 | 12,053.2 | 116,820.2 | 116,731.5 | 12.26 |
 
-In `@neon/realtime` 0.2.3, adding `ORDER BY` disables incremental diff mode and sends a full `rows` replacement on each change. On an unordered `WHERE` query over the same table, Neon sends 405.4 B `upsert` diffs instead. Kyber sends O(1) row diffs whether the query is ordered or not.
+On every ordered query tested, with or without `LIMIT`, Neon's server re-sends the full result on each change. The SDK can apply ordered diffs, but the server sent none to `@neon/realtime` 0.2.3 or 0.3.0. On an unordered `WHERE` query over the same table, Neon sends 405.4 B `upsert` diffs instead. Kyber sends O(1) row diffs whether the query is ordered or not.
 
 ## Choosing
 
