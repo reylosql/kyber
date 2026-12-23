@@ -1,13 +1,16 @@
 /**
- * One canvas every visitor draws on. `server.ts` writes each stroke's events to Postgres, follows them with one
- * live query, and streams each commit to every page; this module turns those events into strokes and paints them,
+ * One canvas every visitor draws on. `server.ts` writes movements to Postgres, follows them with live queries
+ * and streams them to the pages; this module turns those events into strokes and paints them,
  * and sends this page's own. Points are in CSS pixels from the canvas's centre, which every page puts at its own
  * centre, so a wide window shows more of the drawing than a phone. A stroke fades out over the last 15 s of its 60.
  * Other visitors' pens play back a little behind, on the clock their own pages sampled them by.
  */
-import { COLOR_NAMES, EXTENT, LIFETIME_MS, MOVE_EVERY_MS, WIDTHS, isWidth, type ColorName, type DrawEventType, type EventData } from './world.ts';
+import { COLOR_NAMES, CROWDED, EXTENT, LIFETIME_MS, MAX_HOVERING, MOVE_EVERY_MS, PACKET, WIDTHS, isWidth, moves, type ColorName, type DrawEventType, type EventData } from './world.ts';
 import { FADE_MS, alphaAt, forgetUnpainted, paintStroke, shapes, type Point, type Stroke } from './paint.ts';
 import type { Refresh } from './paper.ts';
+import { WetInk, project, type Projection } from './wet.ts';
+import { Pace, type Status as Advice } from './pace.ts';
+import { MAX_SHEETS, assemble, earlierFades, lines, unpack, type Drawn, type Path } from './history.ts';
 
 export * from './world.ts';
 export { COLORS, swatchStops } from './paint.ts';
@@ -41,6 +44,16 @@ const DELAY_MEMORY_MS = 5000;
 const EASE_MS = 40;
 /** A gap between two positions this long is a pause: a moving pointer reports every frame. */
 const PAUSE_MS = 100;
+/** A few names plus the ink from every pen, rather than overlapping names covering the paper. */
+const CROWD_MARKERS = 8;
+/** At this many pens, refresh the other pens separately from the visitor's own. */
+const BUSY_PENS = 64;
+/** Back off only after several late frames, then stay there until the rush subsides. */
+const MISSED_FRAMES = 5;
+/** A minute with this much ink opens with a lighter brush. */
+const LARGE_PICTURE = 240;
+/** On crowded paper, keep fresh local ink visible a little longer. */
+const CROWDED_PAPER = 1800;
 /** After a pause, the pen sets off this long before its first new position, about a frame. */
 const SET_OFF_MS = 16;
 
@@ -71,7 +84,7 @@ const SHEET_MS = 1000;
 /** How long one frame may spend shaping strokes again after a zoom, behind the stretched sheet, until all are. */
 const SHAPE_MS = 8;
 /** On a busy canvas, refresh the finished ink separately. The ink under a moving pen still changes every frame. */
-const BUSY_STROKES = 24;
+const BUSY_STROKES = 8;
 const REFRESH_MS = 100;
 
 export interface LogRow {
@@ -133,6 +146,8 @@ interface Track {
   needs: Array<[number, number]>;
   /** How far behind playback must stay, on top of `offset`, for positions to arrive before it needs them. */
   delay: number;
+  /** Ignore the old, crowded cadence until the last of its long round trips ages out. */
+  recoveringUntil?: number;
   /** Where playback is, on that page's clock, and when this page put it there. */
   s?: number;
   at: number;
@@ -170,17 +185,12 @@ function penAt(path: Sample[], s: number): { x: number; y: number } {
   return { x: h00 * a.x + h10 * va[0]! + h01 * b.x + h11 * vb[0]!, y: h00 * a.y + h10 * va[1]! + h01 * b.y + h11 * vb[1]! };
 }
 
-interface Pen {
-  color: ColorName;
-  width: number;
-  stroke?: Stroke;
-}
-
 /** A stored event as the server sends it: `at` is when it was written, on the server's clock, `t` when its page sampled it. */
 interface Row {
   id: number;
   type: DrawEventType;
   data: EventData;
+  via?: number[];
   at: number;
   t?: number;
   client: string | null;
@@ -191,17 +201,17 @@ interface Replay {
   now: number;
   lastId: number;
   events?: Row[];
-  strokes?: Array<{ client: string; color: ColorName; width: number; at: number; points: number[]; ended: boolean }>;
+  strokes?: Drawn[];
+  paths?: Path[];
+  older?: number;
+  slots?: number[];
+  sheets?: string[];
 }
 
-interface Frame {
+interface Frame extends Advice {
   kind: 'status' | 'batch' | 'cursors';
-  now?: number;
   pg?: string;
   kyber?: string;
-  subscribers?: number;
-  /** How often a page should send what it has, in milliseconds: less often when many are drawing. */
-  every?: number;
   /** How many names the live files have, for pages to share between them. */
   copies?: number;
   txid?: string;
@@ -210,9 +220,11 @@ interface Frame {
   events?: Row[];
   /**
    * `[id, x, y, color, width, drawing, at, t, trail]`: `at` when the server got that position, `t` when its page
-   * sampled it, and `trail` every position since the last frame, as `[x, y, dt]`, `dt` milliseconds after `t`
+   * sampled it, and `trail` every position since the last frame, as `[x, y, dt]`, `dt` milliseconds after `t`.
+   * A lone timed position needs neither `at` nor `trail`. On busy canvases a final number gives the sender
+   * the trip to the server, including the difference between their clocks.
    */
-  cursors?: Array<[string, number, number, ColorName, number, 0 | 1, number?, (number | null)?, Array<[number, number, number]>?]>;
+  cursors?: Array<[string, number, number, ColorName, number, 0 | 1, (number | null)?, (number | null)?, (Array<[number, number, number]> | null)?, number?]>;
 }
 
 const RECONNECT_MS = 1500;
@@ -229,13 +241,21 @@ const QUIET_MS = 5000;
 const MAX_STOPPED = 2;
 /** A cursors frame this late is from before the page joined the file, and shows where pens no longer are. */
 const STALE_MS = 1000;
+/** Let the live file catch up to within one busy flush before requesting another sheet. */
+const CAUGHT_UP_MS = 200;
 const HIDDEN_GRACE_MS = 30_000;
-/**
- * A page sends what it has about once a frame, on a WebSocket, so its positions reach the server as steadily as they
- * were sampled. Without one, it posts them, a request at a time, at most this often.
- */
-const SOCKET_EVERY_MS = 16;
-const SEND_EVERY_MS = 50;
+
+/** Spread the retries. Keep the first four quick for brief interruptions, then wait up to ten seconds. */
+function retryIn(attempt: number) {
+  return (RECONNECT_MS + Math.random() * 1000) * 2 ** Math.min(2, Math.max(0, attempt - 3));
+}
+
+/** A busy server is not a broken shared feed. A private stream per reader would add to its load. */
+class Busy extends Error {}
+
+function busy(res: Response) {
+  return res.status === 429 || res.status >= 500;
+}
 
 interface Sheet {
   ctx: CanvasRenderingContext2D;
@@ -243,12 +263,16 @@ interface Sheet {
   at: number;
 }
 
-/** While the view stands still, keep the finished ink on a sheet. Its worker only needs the strokes added since. */
+/** Reuse the finished ink on a sheet. Its worker only needs the strokes added since. */
 interface Background extends Sheet {
-  view: string;
+  view?: string;
+  ready?: boolean;
   added: Stroke[];
   worker?: Worker;
   painting: boolean;
+  /** Ink finished while the next picture was painting. Add one layer, not every stroke again. */
+  top?: CanvasRenderingContext2D;
+  next?: { ctx: CanvasRenderingContext2D; at: number; strokes: Iterator<Stroke> };
 }
 
 /**
@@ -268,52 +292,81 @@ function played(stroke: Stroke, pen: Track): Point[] | undefined {
   return [...pts.slice(0, n), { x: pen.x, y: pen.y }];
 }
 
+/** The live preview and this visitor's older pen in a replay can both be open. */
+const LOCAL = Symbol('preview');
+
 /** Every visitor's strokes, built from their events in order. */
 class Scene {
+  /** While a background exists, walk just the strokes not yet on it. */
+  foreground?: Set<Stroke>;
+  /** How many strokes the last frame showed without a background. */
+  direct = 0;
   strokes: Stroke[] = [];
-  pens = new Map<string, Pen>();
+  /** Current tips only. A long-lived page must forget a visitor when their last stroke ends. */
+  pens = new Map<string | typeof LOCAL, Stroke>();
 
   /** Applies one event, sampled at `t` on its page's clock, and returns the stroke it started, if it started one. */
-  apply(client: string, type: string, d: EventData, born: number, t?: number): Stroke | undefined {
+  apply(client: string | typeof LOCAL, type: string, d: EventData, born: number, t?: number, via?: number[]): Stroke | undefined {
     if (type === 'canvas_cleared') {
       this.strokes = [];
-      for (const pen of this.pens.values()) pen.stroke = undefined;
+      this.pens.clear();
+      this.foreground?.clear();
       return;
     }
-    const pen = this.pens.get(client) ?? { color: 'purple', width: 8 };
-    this.pens.set(client, pen);
+    const current = this.pens.get(client);
     const x = Number(d.x);
     const y = Number(d.y);
-    if ((COLOR_NAMES as readonly string[]).includes(d.color as string)) pen.color = d.color as ColorName;
-    if (isWidth(d.width)) pen.width = d.width;
     if (type === 'clicked' || type === 'drag_started') {
-      if (pen.stroke) pen.stroke.ended = true;
-      const stroke: Stroke = { color: pen.color, width: pen.width, points: [{ x, y, t }], born, ended: type === 'clicked' };
+      if (current) current.ended = true;
+      // Every start carries the colour and width in effect on that page.
+      const color = (COLOR_NAMES as readonly string[]).includes(d.color as string) ? d.color as ColorName : 'purple';
+      const width = isWidth(d.width) ? d.width : 8;
+      const stroke: Stroke = { color, width, points: [{ x, y, t }], born, ended: type === 'clicked' };
       this.strokes.push(stroke);
-      pen.stroke = type === 'drag_started' ? stroke : undefined;
+      this.foreground?.add(stroke);
+      if (stroke.ended) this.pens.delete(client);
+      else this.pens.set(client, stroke);
       return stroke;
-    } else if ((type === 'drag_moved' || type === 'drag_ended') && pen.stroke) {
-      const last = pen.stroke.points[pen.stroke.points.length - 1]!;
-      if (x !== last.x || y !== last.y) pen.stroke.points.push({ x, y, t });
-      if (type === 'drag_ended') {
-        pen.stroke.ended = true;
-        pen.stroke = undefined;
-      }
+    }
+    if (!current || (type !== 'drag_moved' && type !== 'drag_ended')) return;
+    if (via) for (let i = 0; i < via.length; i += 3) current.points.push({ x: via[i]!, y: via[i + 1]!, t: via[i + 2] });
+    const last = current.points.at(-1)!;
+    if (x !== last.x || y !== last.y) current.points.push({ x, y, t });
+    if (type === 'drag_ended') {
+      current.ended = true;
+      this.pens.delete(client);
     }
   }
 
   /** Adds a stroke drawn before this page came, which its pen goes on with if it hasn't ended. */
-  add(client: string, { color, width, points, ended }: NonNullable<Replay['strokes']>[number], born: number) {
-    const stroke: Stroke = { color, width, points: [], born, ended };
+  add({ client, color, width, points, ended }: Drawn, born: number) {
+    const stroke: Stroke = { color: color as ColorName, width, points: [], born, ended };
     for (let i = 0; i + 1 < points.length; i += 2) stroke.points.push({ x: points[i]!, y: points[i + 1]! });
     this.strokes.push(stroke);
-    if (!ended) this.pens.set(client, { color, width, stroke });
+    if (!ended) this.pens.set(client, stroke);
   }
 
+  checked = 0;
+  fading = false;
+
   /** Drops faded strokes, and says whether any is fading, so the page keeps repainting. */
-  prune(now: number): boolean {
-    this.strokes = this.strokes.filter((s) => now - s.born < LIFETIME_MS);
-    return this.strokes.some((s) => now - s.born > LIFETIME_MS - FADE_MS);
+  prune(now: number, paper?: Background): boolean {
+    // The paper ages only when it refreshes, not at the speed of the moving pen.
+    if (this.strokes.length > CROWDED_PAPER && now - this.checked < 500) return this.fading;
+    this.checked = now;
+    const before = this.strokes.length;
+    this.strokes = this.strokes.filter((s) => {
+      if (now - s.born < LIFETIME_MS) return true;
+      this.foreground?.delete(s);
+      paper?.strokes.delete(s);
+      return false;
+    });
+    // Don't wait for a refresh to retire its inputs. A slow page can receive ink faster than it paints.
+    if (before !== this.strokes.length && paper?.added.length) {
+      paper.added = paper.added.filter((s) => paper.strokes.has(s));
+    }
+    this.fading = this.strokes.some((s) => now - s.born > LIFETIME_MS - FADE_MS);
+    return this.fading;
   }
 }
 
@@ -347,6 +400,10 @@ export class SharedCanvas {
   #opts: SharedCanvasOptions;
   #dark: boolean;
   #scene = new Scene();
+  /** Reopening the very same file must not erase local marks made since its starting picture. */
+  #boundary?: { at: number; last: number; missing?: Map<Stroke, number> };
+  /** Client time of the first local stroke still on this picture. Earlier echoes belong in the replay. */
+  #previewFrom = Infinity;
   #shaped = shapes();
   #clientId = `c_${Math.random().toString(36).slice(2, 10)}`;
   /** Where the canvas's centre is on the page, in CSS pixels, and the zoom. */
@@ -365,6 +422,14 @@ export class SharedCanvas {
   /** While the view moves: its finished strokes painted at once, at this transform, to be laid as one picture. */
   #sheet?: Sheet & { a: number; e: number; f: number };
   #background?: Background;
+  #wet?: WetInk;
+  #wetFailed = false;
+  #lastWork = 0;
+  #idleFrame = 0;
+  /** Briefly keep this page's own strokes over the other pens, even after the pen lifts. */
+  #mine = new WeakMap<Stroke, number>();
+  #expensive = 0;
+  #recoverBelow = 1;
   #canRefresh = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
     && typeof OffscreenCanvas.prototype.transferToImageBitmap === 'function';
   /** Fingers down, and the two a pinch started from; one that comes up from a pinch draws nothing until all are up. */
@@ -400,12 +465,14 @@ export class SharedCanvas {
   /** How far ahead this page's clock runs of the server's, from the quickest frames lately: their delay is least. */
   #skews: number[] = [];
   #skew = 0;
-  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false, last: 0, timer: 0 };
+  #out = { queue: [] as Array<{ type: string; data: EventData }>, sending: false, timer: 0 };
   /** How many names each live file has, and which of them this page asks for, from 0 to 1. */
   #copies = 1;
   #copy = Math.random();
   /** How often this page sends, as the server last asked. */
-  #sendEvery = SOCKET_EVERY_MS;
+  #pace = new Pace();
+  /** When only the last cursor position was sent, play the ink in its batch as the positions before it. */
+  #paths = new Map<string, Array<[number, number, number]>>();
   #socket?: WebSocket;
   #socketRetry = 0;
   #frame = 0;
@@ -415,6 +482,8 @@ export class SharedCanvas {
   #lastId = 0;
   #batchSeq = 0;
   #session?: AbortController;
+  #clockAttempts = 0;
+  #socketAttempts = 0;
   #retry = 0;
   #cleanup: Array<() => void> = [];
 
@@ -518,7 +587,9 @@ export class SharedCanvas {
     // A stroke starts fading 45 s in with nothing new to paint, and a cursor goes quiet: check once a second.
     const tick = setInterval(() => {
       this.#repaint();
-      const stale = Date.now() - CURSOR_TTL_MS;
+      const now = Date.now();
+      const stale = now - CURSOR_TTL_MS;
+      for (const [id, stroke] of this.#scene.pens) if (now - stroke.born >= LIFETIME_MS) this.#scene.pens.delete(id);
       let gone = false;
       for (const [id, p] of this.#peers) if (p.seen < stale) gone = this.#peers.delete(id);
       if (gone) this.#changed();
@@ -527,6 +598,7 @@ export class SharedCanvas {
       () => resize.disconnect(),
       () => clearInterval(tick),
       () => cancelAnimationFrame(this.#frame),
+      () => cancelAnimationFrame(this.#idleFrame),
       () => cancelAnimationFrame(this.#peerFrame),
     );
 
@@ -535,7 +607,7 @@ export class SharedCanvas {
     const visibility = () => {
       clearTimeout(pause);
       if (document.hidden) {
-        this.#end();
+        this.#leave();
         if (this.#session) {
           pause = window.setTimeout(() => {
             this.#disconnect();
@@ -555,12 +627,15 @@ export class SharedCanvas {
   }
 
   #resume() {
+    this.#clockAttempts = this.#socketAttempts = 0;
+    this.#stopped = 0;
     this.#session = new AbortController();
     void this.#connect();
     this.#openSocket();
   }
 
   #disconnect() {
+    this.#boundary = undefined;
     this.#forgetSheets();
     this.#session?.abort();
     this.#session = undefined;
@@ -571,6 +646,7 @@ export class SharedCanvas {
     this.#events?.close();
     this.#events = undefined;
     this.#peers.clear();
+    this.#paths.clear();
     this.#announced = false;
     this.loaded = false;
     this.status = { state: 'connecting' };
@@ -582,11 +658,15 @@ export class SharedCanvas {
     const url = new URL(`${this.#opts.api}/events`, location.href);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = (this.#socket = new WebSocket(url));
-    socket.onopen = () => void this.#flush();
+    socket.onopen = () => {
+      if (this.#socket !== socket) return;
+      this.#socketAttempts = 0;
+      void this.#flush();
+    };
     socket.onclose = () => {
       if (this.#socket !== socket) return;
       this.#socket = undefined;
-      this.#socketRetry = window.setTimeout(() => this.#openSocket(), RECONNECT_MS);
+      this.#socketRetry = window.setTimeout(() => this.#openSocket(), retryIn(this.#socketAttempts++));
     };
   }
 
@@ -595,21 +675,31 @@ export class SharedCanvas {
     const signal = this.#session?.signal;
     if (!signal) return;
     try {
+      this.#pace.forgetTrips();
       const asked = clock();
       const live = this.#stopped < MAX_STOPPED ? await fetch(`${this.#opts.api}/live`, { signal }) : undefined;
+      signal.throwIfAborted();
+      if (live && busy(live)) throw new Busy();
       if (live?.ok) {
-        const { now, every, copies } = (await live.json()) as { now: number; every: number; copies: number };
+        const { now, every, copies, status } = (await live.json()) as {
+          now: number; every: number; copies: number; status?: Advice & { entry?: number };
+        };
+        signal.throwIfAborted();
+        if (status) this.#pace.status(status, this.#clientId);
         this.#copies = copies;
         this.#skews = [(this.#skew = (asked + clock()) / 2 - now)];
-        await this.#follow(Math.floor(this.#serverNow() / every), every, signal);
+        const entry = status?.entry === undefined ? undefined : { start: Math.floor(now / every), group: status.entry };
+        await this.#follow(Math.floor(this.#serverNow() / every), every, signal, entry);
         return;
       }
+      this.#stopped = 0;
       const doc = await this.#askJson<Replay>('replay', signal);
       this.#skews = [(this.#skew = clock() - doc.now)];
       this.#start(doc);
+      this.#clockAttempts = 0;
       this.#stream();
-    } catch {
-      if (!signal.aborted) this.#reconnect();
+    } catch (err) {
+      if (!signal.aborted) this.#reconnect(err);
     }
   }
 
@@ -618,7 +708,8 @@ export class SharedCanvas {
     for (let again = 0; ; again++) {
       const res = await fetch(`${this.#opts.api}/${what}`, { signal, cache: 'no-store' });
       if (res.ok) return res;
-      if (res.status < 500 || again === ASK_AGAIN) throw new Error(String(res.status));
+      if (!busy(res)) throw new Error(String(res.status));
+      if (res.status === 429 || again === ASK_AGAIN) throw new Busy();
       await new Promise((resolve) => window.setTimeout(resolve, 200 + Math.random() * 400));
       signal.throwIfAborted();
     }
@@ -632,63 +723,156 @@ export class SharedCanvas {
 
   /** Paints the 60 s up to where a feed starts. */
   #start(doc: Replay) {
+    // A fresh picture replaces all previews. A pen held across the gap starts a new section at its tip.
+    const held = this.#pen.drawing;
+    if (held) this.#end();
+    this.#previewFrom = Infinity;
+    this.#boundary = undefined;
     this.#forgetSheets();
     this.#scene = new Scene();
-    for (const r of doc.events ?? []) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew);
-    for (const s of doc.strokes ?? []) this.#scene.add(s.client, s, s.at + this.#skew);
+    for (const r of doc.events ?? []) this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew, undefined, moves(r.data, r.t, r.via));
+    for (const s of doc.strokes ?? []) this.#scene.add(s, s.at + this.#skew);
+    for (const path of doc.paths ?? []) this.#scene.add(unpack(path), path[3] + this.#skew);
+    // Open pens have to move before the worker finishes painting the paper behind them.
+    const many = this.#pace.crowd || this.#scene.strokes.length + (doc.older ?? 0) >= LARGE_PICTURE;
+    if (many || this.#scene.strokes.length >= BUSY_STROKES) {
+      for (const s of this.#scene.strokes) s.light = many || !s.ended;
+    }
+    // Save object references, not indices: the oldest lines can fade while the rest downloads.
+    const open = new Map(doc.slots?.map((slot, i) => [this.#scene.strokes[i]!, slot]));
     this.#lastId = doc.lastId;
+    if (held) {
+      this.#pen.t = sampled(performance.now());
+      this.#begin(held);
+    }
     this.#paint();
     this.loaded = true;
     this.#changed();
+    return open;
+  }
+
+  /** Read the newest sheet first, giving the live feed a turn between requests. A clear wins. */
+  async *#earlier(scene: Scene, rest: AsyncIterable<string>, first: Replay, open: Map<Stroke, number>, signal: AbortSignal) {
+    const groups: Stroke[][] = [];
+    let expires = first.now + LIFETIME_MS;
+    let remaining = first.older!;
+    for (const key of first.sheets?.slice().reverse() ?? [undefined]) {
+      if (groups.length) yield;
+      if (signal.aborted || scene !== this.#scene) return;
+      if (key && this.#serverNow() >= expires) break;
+      const parts = key ? lines(await this.#ask(`start/${key}.bin`, signal)) : rest;
+      const past = new Scene();
+      for await (const line of parts) {
+        if (signal.aborted || scene !== this.#scene) return;
+        const doc = JSON.parse(line) as { key?: string; lastId?: number; paths: Path[] };
+        if (!doc.paths || (key ? doc.key !== key : doc.lastId !== first.lastId)) throw new Error('wrong starting picture');
+        for (const path of doc.paths) past.add(unpack(path), path[3] + this.#skew);
+        if (key) expires = earlierFades(doc.paths[0]![3]);
+      }
+      if (past.pens.size || !past.strokes.length) throw new Error('invalid earlier strokes');
+      remaining -= past.strokes.length;
+      groups.unshift(past.strokes);
+    }
+    if (signal.aborted || scene !== this.#scene) return;
+    if (remaining < 0 || (remaining && groups.length === (first.sheets?.length ?? 1))) {
+      throw new Error('incomplete starting picture');
+    }
+    const paper = groups.flat();
+    if (this.#pace.crowd || scene.strokes.length + paper.length >= LARGE_PICTURE) {
+      for (const stroke of paper) stroke.light = true;
+    }
+    // Keep the visible ink, including the moving pens, until a replacement is ready.
+    this.#sheet = undefined;
+    if (this.#background) this.#background.view = undefined;
+    scene.strokes = assemble(paper, scene.strokes, open, remaining);
+    if (this.#boundary) this.#boundary.missing = undefined;
+    this.#repaint();
   }
 
   /**
    * Follows the live feed, files of `every` milliseconds that arrive as the server writes them, each the same for every
    * page so a CDN can share it. The next is open before one ends, and read only then, so nothing is missed or early.
    */
-  async #follow(n: number, every: number, signal: AbortSignal) {
+  async #follow(n: number, every: number, signal: AbortSignal, entry?: { start: number; group: number }) {
     const ended = new AbortController();
-    const stop = () => ended.abort();
-    signal.addEventListener('abort', stop);
     let quiet = 0;
+    let ahead = 0;
+    const stop = () => {
+      clearTimeout(quiet);
+      clearTimeout(ahead);
+      ended.abort();
+    };
+    signal.addEventListener('abort', stop);
     const heard = () => {
       clearTimeout(quiet);
       quiet = window.setTimeout(stop, QUIET_MS);
     };
-    const open = async (file: number) => (await this.#ask(`live/${file}.bin${this.#copies > 1 ? `?${Math.floor(this.#copy * this.#copies)}` : ''}`, ended.signal)).body!.getReader();
+    const open = (file: number) => {
+      const suffix = entry && file <= entry.start + 1 ? `?join=${entry.start}-${entry.group}`
+        : this.#copies > 1 ? `?${Math.floor(this.#copy * this.#copies)}` : '';
+      return this.#ask(`live/${file}.bin${suffix}`, ended.signal);
+    };
     const [latest, earliest] = ASK_AHEAD_MS;
     try {
       let file = open(n);
       file.catch(() => {});
-      this.#start(await this.#askJson<Replay>(`start/${n}.bin`, ended.signal));
+      const paper = lines(await this.#ask(`start/${n}.bin?paths`, ended.signal));
+      const head = await paper.next();
+      ended.signal.throwIfAborted();
+      if (head.done) throw new Error('empty starting picture');
+      const first = JSON.parse(head.value) as Replay;
+      if (first.sheets && (!first.sheets.length || first.sheets.length > MAX_SHEETS ||
+        new Set(first.sheets).size !== first.sheets.length || !first.sheets.every((key) => /^[a-f0-9-]{36}$/.test(key)))) {
+        throw new Error('invalid starting picture keys');
+      }
+      if (this.#boundary?.at !== first.now || this.#boundary.last !== first.lastId) {
+        const open = this.#start(first);
+        this.#boundary = { at: first.now, last: first.lastId, missing: first.older ? open : undefined };
+      }
+      const missing = this.#boundary.missing;
+      let earlier = missing && this.#earlier(this.#scene, paper, first, missing, ended.signal);
+      const advance = () => {
+        if (!earlier) return;
+        const reader = earlier;
+        earlier = undefined;
+        void reader.next().then(({ done }) => { if (!done) earlier = reader; }, stop);
+      };
+      if (!missing || first.sheets) await paper.return();
+      else advance();
       heard();
       for (;;) {
-        const next = new Promise((resolve) => window.setTimeout(resolve, (n + 1) * every - latest - Math.random() * (earliest - latest) - this.#serverNow())).then(() => open(n + 1));
-        next.catch(() => {});
-        const reader = await file;
-        const text = new TextDecoder();
-        let rest = '';
+        const response = await file;
+        ended.signal.throwIfAborted();
+        const following = n + 1;
+        let next: Promise<Response> | undefined;
+        ahead = window.setTimeout(() => {
+          next = open(following);
+          next.catch(() => {});
+        }, following * every - latest - Math.random() * (earliest - latest) - this.#serverNow());
         let whole = false;
-        while (!whole) {
-          const { value, done } = await reader.read();
-          if (done) throw new Error('cut short');
-          heard();
-          const lines = (rest + text.decode(value, { stream: true })).split('\n');
-          rest = lines.pop()!;
-          for (const line of lines) {
-            if (line === '{"kind":"end"}') whole = true;
-            else if (line) this.#receive(line);
+        for await (const line of lines(response, heard)) {
+          ended.signal.throwIfAborted();
+          if (line === '{"kind":"end"}') {
+            whole = true;
+            break;
           }
+          this.#clockAttempts = 0;
+          // On a slow connection, give the live file time to catch up before
+          // asking for older sheets. Open tips already came in the first piece.
+          if (this.#receive(line)) advance();
         }
+        if (!whole) throw new Error('cut short');
+        // A slow join may have buffered this whole file. Ask now, not on a timer
+        // that could run after the reader has advanced to another file.
+        clearTimeout(ahead);
         this.#stopped = 0;
-        file = next;
-        n++;
+        file = next ?? open(following);
+        n = following;
       }
     } catch (err) {
-      if (!signal.aborted) this.#stopped++;
+      if (!signal.aborted && !(err instanceof Busy)) this.#stopped++;
       throw err;
     } finally {
-      clearTimeout(quiet);
       signal.removeEventListener('abort', stop);
       stop();
     }
@@ -709,18 +893,31 @@ export class SharedCanvas {
     };
   }
 
-  #reconnect() {
+  #reconnect(err?: unknown) {
     if (!this.#session) return;
     clearTimeout(this.#retry);
     this.status = { state: 'offline' };
     this.#changed();
-    this.#retry = window.setTimeout(() => void this.#connect(), RECONNECT_MS);
+    const wait = err instanceof Busy || err instanceof TypeError ? retryIn(this.#clockAttempts++) : RECONNECT_MS;
+    this.#retry = window.setTimeout(() => void this.#connect(), wait);
   }
 
   /** Other visitors' cursors, where playback has got to. */
   get peers(): Peer[] {
     const v = this.#view;
-    return [...this.#peers].map(([id, p]) => ({ id, x: v.ox + p.x * v.z, y: v.oy + p.y * v.z, size: p.width, color: p.color, drawing: p.drawing }));
+    // Old labels linger briefly after the rush. Don't bring hundreds back for their final second.
+    const crowd = this.#pace.crowd || this.#peers.size > MAX_HOVERING + CROWDED;
+    const peers: Peer[] = [];
+    const limit = this.#expensive >= MISSED_FRAMES ? CROWD_MARKERS / 2 : CROWD_MARKERS;
+    let outside = 0;
+    for (const [id, p] of this.#peers) {
+      const x = v.ox + p.x * v.z;
+      const y = v.oy + p.y * v.z;
+      if (crowd && (x < 0 || x > this.#size.w || y < 0 || y > this.#size.h) && ++outside > limit / 4) continue;
+      peers.push({ id, x, y, size: p.width, color: p.color, drawing: p.drawing });
+      if (crowd && peers.length === limit) break;
+    }
+    return peers;
   }
 
   /** Calls `fn` on every frame other visitors' cursors move, which is more often than `onChange`. */
@@ -890,7 +1087,7 @@ export class SharedCanvas {
     for (const [x, y, t] of samples) {
       const last = p.path[p.path.length - 1];
       if (last && t <= last.t) continue;
-      if (last && t - last.t >= PAUSE_MS) p.path.push({ x: last.x, y: last.y, t: t - SET_OFF_MS, rest: true });
+      if (last && t - last.t >= (this.#pace.crowd ? 450 : PAUSE_MS)) p.path.push({ x: last.x, y: last.y, t: t - SET_OFF_MS, rest: true });
       p.path.push({ x, y, t });
       // A later, quicker trip will outlast every slower one it beats. The longest wait works in reverse.
       const trip = arrived - t;
@@ -910,6 +1107,10 @@ export class SharedCanvas {
     while (p.needs.length > 1 && p.needs[0]![0] < old) p.needs.shift();
     p.offset = p.trips[0]![1];
     p.delay = p.needs.length ? (p.needs[0]![1] - p.offset) * DELAY_SCALE + DELAY_MARGIN_MS : DELAY_START_MS;
+    if (this.#pace.crowd) {
+      p.delay = this.#pace.interval + 130;
+      p.recoveringUntil = arrived + DELAY_MEMORY_MS + 2 * this.#pace.interval;
+    } else if (arrived < (p.recoveringUntil ?? 0)) p.delay = Math.min(p.delay, 180);
   }
 
   /**
@@ -930,7 +1131,9 @@ export class SharedCanvas {
       // The first frame, or the first in a while: a hidden page paints nothing.
       if (p.s === undefined || now - p.at > 250) p.s = target;
       else {
-        const step = (now - p.at) * (1 + PACE * Math.max(-1, Math.min(1, (target - p.s) / PACE_OFF_MS)));
+        const catchUp = now < (p.recoveringUntil ?? 0) && target - p.s > 100;
+        const pace = catchUp ? 0.5 : PACE;
+        const step = (now - p.at) * (1 + pace * Math.max(-1, Math.min(1, (target - p.s) / PACE_OFF_MS)));
         p.s += step * Math.min(1, Math.max(0, newest - p.s) / EASE_MS);
       }
       p.at = now;
@@ -939,8 +1142,9 @@ export class SharedCanvas {
       // A pen at rest has nothing to show until it moves, so playback can skip ahead to that, or to where it should be.
       const next = path[i + 1];
       if (next?.rest) p.s = Math.max(p.s, Math.min(target, next.t));
-      // Never past the newest position: the pen waits there for the next.
-      p.s = Math.min(p.s, newest);
+      // Stop at the last sample. A fraction of a tenth of a millisecond is smaller than
+      // the sampling clock, and easing alone can leave a pen forever a rounding error short.
+      if (newest - p.s < 0.1) p.s = newest;
       while (path.length > 3 && path[2]!.t <= p.s) path.shift();
       const at = penAt(path, p.s);
       p.x = at.x;
@@ -978,6 +1182,7 @@ export class SharedCanvas {
   }
 
   destroy() {
+    this.#leave();
     this.#disconnect();
     clearTimeout(this.#out.timer);
     clearTimeout(this.#pen.cursorTimer);
@@ -995,19 +1200,24 @@ export class SharedCanvas {
     } catch {
       return;
     }
-    // The server's clock, for how old each row already is.
-    if (typeof f.now === 'number') {
-      this.#skews.push(clock() - f.now);
+    // A single file can hold more than a window of old frames. Don't let a page
+    // catching up on them mistake the age of the file for a difference in clocks.
+    const stamp = f.now;
+    const fresh = typeof stamp === 'number' && this.#serverNow() - stamp <= STALE_MS;
+    if (fresh) {
+      this.#skews.push(clock() - stamp);
       if (this.#skews.length > 40) this.#skews.shift();
       this.#skew = Math.min(...this.#skews);
     }
     if (f.kind === 'status') {
+      if (f.now !== undefined && f.now < this.#pace.latest) return;
       this.status = { state: 'live', pg: f.pg, kyber: f.kyber, subscribers: f.subscribers };
-      if (f.every) this.#sendEvery = f.every;
+      this.#pace.status(f, this.#clientId);
       if (f.copies) this.#copies = f.copies;
     } else if (f.kind === 'batch' && f.events) {
       const sentAt = f.sent?.[this.#clientId];
       const batchId = ++this.#batchSeq;
+      this.#paths.clear();
       for (const r of f.events) {
         if (r.id <= this.#lastId) continue;
         this.#lastId = r.id;
@@ -1026,31 +1236,52 @@ export class SharedCanvas {
           rttMs,
         });
         // This page drew its own strokes as it sent them; another visitor's plays on their pen's clock, if it says.
-        if (mine && r.type !== 'canvas_cleared') continue;
-        if (r.type === 'canvas_cleared') this.#forgetSheets();
-        const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew, r.t);
+        if (mine && r.type !== 'canvas_cleared' && (r.t === undefined || r.t >= this.#previewFrom)) continue;
+        if (r.type === 'canvas_cleared') {
+          this.#scene = new Scene();
+          if (this.#boundary) this.#boundary.missing = undefined;
+          this.#forgetSheets();
+        }
+        const via = moves(r.data, r.t, r.via);
+        const started = this.#scene.apply(r.client ?? 'peer', r.type, r.data, r.at + this.#skew, r.t, via);
+        if (mine) continue;
         if (started && r.client && r.t !== undefined) started.peer = r.client;
+        if (started && (this.#pace.crowd || this.#expensive >= MISSED_FRAMES)) started.light = true;
+        if (this.#pace.crowd && r.client && r.t !== undefined && r.data.x !== undefined) {
+          const path = this.#paths.get(r.client) ?? [];
+          if (via) for (let i = 0; i < via.length; i += 3) path.push([via[i]!, via[i + 1]!, via[i + 2]!]);
+          path.push([+r.data.x, +r.data.y!, r.t]);
+          this.#paths.set(r.client, path);
+        }
       }
       if (this.log.length > MAX_LOG) this.log = this.log.slice(-MAX_LOG);
       this.#repaint();
     } else if (f.kind === 'cursors' && f.cursors) {
-      if (this.#serverNow() - f.now! > STALE_MS) return;
+      if (!fresh) return;
       const seen = Date.now();
-      for (const [id, x, y, color, width, drawing, got, t, trail] of f.cursors) {
-        if (id === this.#clientId) continue;
+      for (const [id, x, y, color, width, drawing, got, t, trail, trip] of f.cursors) {
+        if (id === this.#clientId) {
+          if (typeof trip === 'number') this.#pace.notice(trip);
+          continue;
+        }
         const peer: Track = this.#peers.get(id) ?? { path: [], timed: false, trips: [], offset: 0, needs: [], delay: DELAY_START_MS, at: 0, x, y, color, width, drawing: false, seen };
         Object.assign(peer, { color, width, drawing: drawing === 1, seen });
         // Each position at the time its page sampled it; until its page has timed one, when the server wrote it. The
         // two clocks can't be ordered against each other, so the first timed position starts the pen's path afresh.
         if (typeof t === 'number') {
           if (!peer.timed) Object.assign(peer, { path: [], timed: true, trips: [], needs: [], s: undefined });
-          this.#arrive(peer, trail?.length ? trail.map(([px, py, dt]) => [px, py, t + dt]) : [[x, y, t]]);
+          const path = this.#paths.get(id) ?? [];
+          if (trail?.length) for (const [px, py, dt] of trail) path.push([px, py, t + dt]);
+          else path.push([x, y, t]);
+          this.#arrive(peer, path);
         } else if (!peer.timed) this.#arrive(peer, [[x, y, got ?? f.now ?? this.#serverNow()]]);
         if (peer.path.length > 0) this.#peers.set(id, peer);
       }
+      this.#paths.clear();
       if (!this.#peerFrame) this.#peerFrame = requestAnimationFrame((frame) => this.#animatePeers(frame));
     }
     this.#changed();
+    return fresh && this.#serverNow() - stamp <= CAUGHT_UP_MS;
   }
 
   #repaint() {
@@ -1063,7 +1294,30 @@ export class SharedCanvas {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const rect = canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
+    const crowded = this.#scene.strokes.length > CROWDED_PAPER;
+    // A slow page can enlist the worker earlier and paint at CSS resolution. Keep the same view and input.
+    if (this.#pace.active < this.#recoverBelow && !crowded) {
+      this.#expensive = this.#lastWork = 0;
+      this.#recoverBelow = 1;
+    } else if (this.#expensive < MISSED_FRAMES && frame !== undefined) {
+      const gap = frame - this.#lastWork;
+      if (this.#lastWork && gap <= 500) {
+        // Eight on-time frames repay one late frame. Don't count a single long stall as a slow page.
+        const missed = gap < 20 ? -0.125 : Math.min(3, Math.floor(gap / 20));
+        this.#expensive = Math.max(0, this.#expensive + missed);
+        if (this.#expensive >= MISSED_FRAMES) {
+          // Try full detail again when the room empties or the load has at least halved.
+          this.#recoverBelow = Math.max(1, Math.min(CROWDED, Math.ceil(this.#pace.active / 2)));
+          for (const [id, s] of this.#scene.pens) if (id !== LOCAL) s.light = true;
+        }
+      }
+      this.#lastWork = frame;
+    }
+    const device = window.devicePixelRatio || 1;
+    const slow = this.#expensive >= MISSED_FRAMES;
+    const dpr = slow ? Math.min(device, 1) : device;
+    const fallback = slow || this.#pace.crowd || this.#scene.strokes.length >= LARGE_PICTURE
+      ? 2 * Math.max(1, dpr) : 1;
     const w = Math.max(1, Math.round(rect.width * dpr));
     const h = Math.max(1, Math.round(rect.height * dpr));
     if (canvas.width !== w || canvas.height !== h) {
@@ -1088,18 +1342,37 @@ export class SharedCanvas {
     const whole = this.#shaped.roam ? Math.round : (n: number) => n;
     ctx.setTransform(dpr * z, 0, 0, dpr * z, whole(dpr * ox), whole(dpr * oy));
     const now = Date.now();
-    const fading = this.#scene.prune(now);
+    const fading = this.#scene.prune(now, this.#background);
     // Other visitors' pens to this frame, the same frame their cursors are drawn at.
     this.#play(frame === undefined ? clock() : performance.timeOrigin + frame);
-    if (!this.#moving && this.#sheet && this.#sharpen(ctx, now)) this.#sheet = undefined;
+    const large = this.#scene.strokes.length >= BUSY_STROKES;
+    if (large || (!this.#moving && this.#sheet && this.#sharpen(ctx, now))) this.#sheet = undefined;
     this.#shaped.stretch = this.#moving;
-    let sheet: Set<Stroke> | undefined;
-    if (this.#moving || this.#sheet) sheet = this.#laySheet(ctx, now);
-    else if (this.#canRefresh && this.#session && this.#scene.strokes.length >= BUSY_STROKES) sheet = this.#layBackground(ctx, now);
-    if (!sheet || this.#sheet) this.#dropBackground();
-    let playing = false;
-    for (const s of this.#scene.strokes) {
-      if (sheet?.has(s)) continue;
+    if (this.#sheet || (this.#moving && !large)) {
+      this.#dropBackground();
+      this.#laySheet(ctx, now);
+    } else if (this.#session && large) {
+      this.#layBackground(ctx, now, fallback);
+    } else this.#dropBackground();
+    if (this.#background && (this.#pace.active >= BUSY_PENS || slow)) {
+      this.#wet ??= new WetInk(this.#canRefresh && !this.#wetFailed, () => this.#repaint(), () => { this.#wetFailed = true; });
+    } else {
+      this.#wet?.dispose();
+      this.#wet = undefined;
+    }
+    const live = this.#wet?.begin(ctx, now, this.#dark, fallback);
+    const named = live && this.#peerListeners.size && this.#pace.crowd
+      ? new Set(this.peers.map((p) => p.id)) : undefined;
+    const own = crowded ? this.#scene.pens.get(LOCAL) : undefined;
+    const lift = crowded ? Math.min(0.8, 1 - CROWDED_PAPER / this.#scene.strokes.length) : 0;
+    let playing = this.#wet?.showing ?? false;
+    for (const s of this.#scene.foreground ?? this.#scene.strokes) {
+      if (this.#sheet?.strokes.has(s)) continue;
+      const direct = s.peer !== undefined && this.#wet?.named?.has(s.peer);
+      if (this.#wet && s.light && !direct && !live && !s.ended) {
+        playing = true;
+        continue;
+      }
       const pen = s.peer === undefined ? undefined : this.#peers.get(s.peer);
       const shown = pen?.s === undefined ? s.points : played(s, pen);
       if (shown === undefined) {
@@ -1108,14 +1381,30 @@ export class SharedCanvas {
       }
       if (shown !== s.points) playing = true;
       else if (s.ended) s.peer = undefined;
-      paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
+      if (this.#wet && s.light) {
+        if (live && (s.peer === undefined ? !s.ended : !named?.has(s.peer))) live.strokes.push({ ...s, points: shown });
+        if (direct) paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now));
+        // Show the picture just prepared on the next frame, including dots that went straight to paper.
+        playing = true;
+      } else {
+        const left = crowded ? (this.#mine.get(s) ?? 0) - now : 0;
+        const amount = s === own ? lift : left > 0 ? lift * Math.min(1, left / 500) : 0;
+        paintStroke(ctx, this.#shaped, s, shown, this.#dark, now - s.born, alphaAt(s, now), amount);
+        if (left > 0) {
+          playing = true;
+          continue;
+        }
+      }
       // A stroke may finish while a refresh is in flight. Show it now, on top of this picture and the next.
       const bg = this.#background;
       if (bg && s.ended && s.peer === undefined) {
-        this.#addTo(bg, s);
-        bg.added.push(s);
+        this.#addTo(bg, s, bg.painting ? bg.top : undefined);
+        this.#scene.foreground?.delete(s);
+        if (this.#canRefresh || bg.painting) bg.added.push(s);
       }
     }
+    this.#scene.direct = this.#background ? 0 : this.#scene.strokes.length;
+    if (live) this.#wet!.submit(canvas, live, named);
     // Keep individual shapes through a pan or zoom until the view settles.
     if (!this.#sheet) forgetUnpainted(this.#shaped);
     ctx.globalAlpha = 1;
@@ -1125,80 +1414,191 @@ export class SharedCanvas {
       this.#changed();
     }
     if (fading || playing || (this.#sheet && !this.#moving)) this.#repaint();
+    else if (frame && !this.#frame && this.#lastWork === frame) {
+      // A display refresh with nothing to draw is a pause in the input, not a dropped frame.
+      this.#idleFrame = requestAnimationFrame(() => {
+        if (!this.#frame && this.#lastWork === frame) this.#lastWork = 0;
+      });
+    }
   }
 
   #forgetSheets() {
     this.#sheet = undefined;
+    this.#wet?.dispose();
+    this.#wet = undefined;
     this.#dropBackground();
   }
 
   #dropBackground() {
+    this.#scene.foreground = undefined;
     this.#background?.worker?.terminate();
     this.#background = undefined;
   }
 
   /** A stroke still playing must stay on top, even if its last point has already arrived. */
-  #addTo(sheet: Sheet, stroke: Stroke) {
+  #addTo(sheet: Sheet, stroke: Stroke, overlay?: CanvasRenderingContext2D) {
     if (!stroke.ended || stroke.peer !== undefined) return;
-    paintStroke(sheet.ctx, this.#shaped, stroke, stroke.points, this.#dark, sheet.at - stroke.born, alphaAt(stroke, sheet.at));
+    const at = overlay ? Date.now() : sheet.at;
+    paintStroke(overlay ?? sheet.ctx, this.#shaped, stroke, stroke.points, this.#dark, at - stroke.born, alphaAt(stroke, at));
     sheet.strokes.add(stroke);
   }
 
-  /** A complete picture to start with. As it ages, have the worker paint it again, never more than one at a time. */
-  #layBackground(ctx: CanvasRenderingContext2D, now: number): Set<Stroke> {
+  /** As the ink dries, have the worker paint it again, never more than one picture at a time. */
+  #layBackground(ctx: CanvasRenderingContext2D, now: number, fallback: number) {
     const t = ctx.getTransform();
-    const { width, height } = ctx.canvas;
-    const view = `${t.a} ${t.e} ${t.f} ${width} ${height}`;
+    // Keep the last picture through pans and changes of drawing speed, even mid-refresh.
+    const pad = this.#opts.roam ? Math.round(ctx.canvas.width / 6) : 0;
+    const width = ctx.canvas.width + 2 * pad, height = ctx.canvas.height + 2 * pad;
+    const x = t.e + pad, y = t.f + pad;
+    const ratio = this.#canRefresh ? 1 : fallback;
+    const view = `${width} ${height} ${ratio}`;
     let bg = this.#background;
     if (!bg || view !== bg.view) {
+      const previous = bg;
       this.#dropBackground();
       const onto = ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!;
-      Object.assign(onto.canvas, { width, height });
-      onto.setTransform(t);
+      Object.assign(onto.canvas, { width: Math.ceil(width / ratio), height: Math.ceil(height / ratio) });
+      onto.setTransform(t.a / ratio, 0, 0, t.d / ratio, x / ratio, y / ratio);
       bg = this.#background = { ctx: onto, strokes: new Set(), at: now, view, added: [], painting: false };
-      for (const s of this.#scene.strokes) this.#addTo(bg, s);
-      bg.added = [...bg.strokes];
-    } else if (!bg.painting && now - bg.at >= REFRESH_MS) {
-      this.#refresh(bg, { width, height, scale: t.a, x: t.e, y: t.f, dark: this.#dark, at: now, strokes: bg.added });
+      if (previous) {
+        this.#showPaper(onto, previous);
+        bg.ready = previous.ready;
+      }
+      // Keep the few strokes painted directly last time until the first worker picture arrives.
+      this.#scene.foreground = new Set();
+      let direct = this.#scene.direct;
+      for (const s of this.#scene.strokes) {
+        if (!s.ended || s.peer !== undefined || (this.#mine.get(s) ?? 0) > now) this.#scene.foreground.add(s);
+        else if (direct > 0) {
+          this.#addTo(bg, s);
+          bg.ready = true;
+        } else bg.strokes.add(s);
+        direct--;
+      }
+      if (this.#canRefresh) this.#refresh(bg, { width, height, scale: t.a, x, y, dark: this.#dark, at: now, strokes: [...bg.strokes] });
+      else if (previous || bg.ready) bg.at = 0; // Paint the new snapshot behind this one, not over it.
+      else bg.next = { ctx: onto, at: now, strokes: [...bg.strokes].values() };
     }
-    ctx.save();
-    ctx.resetTransform();
-    ctx.drawImage(bg.ctx.canvas, 0, 0);
-    ctx.restore();
-    return bg.strokes;
+    const last = bg.ctx.getTransform();
+    // Browsers may round the transform to single precision.
+    const moved = !this.#moving && (Math.abs(last.a - t.a / ratio) > 1e-5 ||
+      Math.abs(last.e - x / ratio) > 0.01 || Math.abs(last.f - y / ratio) > 0.01);
+    if (!this.#canRefresh) {
+      this.#drySlice(bg, now, { a: t.a / ratio, e: x / ratio, f: y / ratio }, moved);
+    } else if (!bg.painting && (moved || now - bg.at >= REFRESH_MS)) {
+      this.#refresh(bg, { width, height, scale: t.a, x, y, dark: this.#dark, at: now, strokes: bg.added });
+    }
+    this.#showPaper(ctx, bg);
+  }
+
+  #showPaper(ctx: CanvasRenderingContext2D, bg: Background) {
+    project(ctx, bg.ctx.canvas, bg.ctx.getTransform());
+    if (bg.painting && bg.top && bg.added.length) project(ctx, bg.top.canvas, bg.top.getTransform());
+  }
+
+  /** Paint new ink above a refresh, then fold it in when the whole picture is ready. */
+  #overlay(bg: Background, width: number, height: number, { a, e, f }: Projection) {
+    const top = bg.top ??= bg.ctx.canvas.ownerDocument.createElement('canvas').getContext('2d')!;
+    if (top.canvas.width !== width || top.canvas.height !== height) Object.assign(top.canvas, { width, height });
+    top.resetTransform();
+    top.clearRect(0, 0, width, height);
+    top.setTransform(a, 0, 0, a, e, f);
+  }
+
+  /** Without a worker, refresh a snapshot a few milliseconds at a time. Walking the live set could
+   * take forever if new strokes arrived faster than we could paint them. */
+  #drySlice(bg: Background, now: number, view: Projection, moved: boolean) {
+    if (!bg.next) {
+      if (!moved && now - bg.at < 1000) return;
+      const { width, height, ownerDocument } = bg.ctx.canvas;
+      const ctx = ownerDocument.createElement('canvas').getContext('2d')!;
+      Object.assign(ctx.canvas, { width, height });
+      ctx.setTransform(view.a, 0, 0, view.a, view.e, view.f);
+      this.#overlay(bg, width, height, view);
+      bg.painting = true;
+      bg.next = { ctx, at: now, strokes: [...bg.strokes].values() };
+    }
+    const { ctx, at, strokes } = bg.next;
+    const until = performance.now() + 3;
+    let left = 48;
+    do {
+      const item = strokes.next();
+      if (item.done) {
+        if (bg.top && bg.added.length) {
+          ctx.save();
+          ctx.resetTransform();
+          ctx.drawImage(bg.top.canvas, 0, 0);
+          ctx.restore();
+          bg.added.length = 0;
+        }
+        bg.painting = false;
+        bg.ctx = ctx;
+        bg.at = now;
+        bg.next = undefined;
+        if (moved) this.#repaint();
+        return;
+      }
+      const s = item.value;
+      if (now - s.born < LIFETIME_MS) paintStroke(ctx, this.#shaped, s, s.points, this.#dark, at - s.born, alphaAt(s, at));
+    } while (--left && performance.now() < until);
+    this.#repaint();
   }
 
   #refresh(bg: Background, picture: Refresh) {
     const failed = () => {
-      if (this.#background !== bg) return;
+      if (this.#background !== bg || bg.view === undefined) return;
       // The browser may have OffscreenCanvas but not 2D in a worker, or refuse the worker script.
       this.#canRefresh = false;
-      this.#dropBackground();
+      bg.worker?.terminate();
+      bg.view = undefined;
       this.#repaint();
     };
     try {
+      // On a full canvas paint the latest strokes first, then the whole minute, including any intervening additions.
+      picture.quick = !bg.worker && !bg.ready;
+      const preview = picture.quick && picture.strokes.length > 2 * CROWDED_PAPER;
       const worker = bg.worker ??= new Worker(new URL('./paper.ts', import.meta.url), { type: 'module' });
       worker.onerror = failed;
       worker.onmessage = ({ data: image }: MessageEvent<ImageBitmap>) => {
         try {
-          if (this.#background !== bg) return;
+          if (this.#background !== bg || bg.view === undefined) return;
           const { ctx, strokes } = bg;
           ctx.save();
           ctx.resetTransform();
           ctx.clearRect(0, 0, picture.width, picture.height);
           ctx.drawImage(image, 0, 0);
+          if (bg.top && bg.added.length) ctx.drawImage(bg.top.canvas, 0, 0);
           ctx.restore();
-          for (const s of strokes) if (picture.at - s.born >= LIFETIME_MS) strokes.delete(s);
-          bg.at = Date.now();
-          for (const s of bg.added) this.#addTo(bg, s);
+          ctx.setTransform(picture.scale, 0, 0, picture.scale, picture.x, picture.y);
+          bg.at = preview ? 0 : Date.now();
+          bg.ready = true;
+          if (preview) bg.added = [...strokes];
           bg.painting = false;
           this.#repaint();
         } finally {
           image.close();
         }
       };
+      this.#overlay(bg, picture.width, picture.height, { a: picture.scale, e: picture.x, f: picture.y });
       bg.painting = true;
-      worker.postMessage(picture);
+      if (!preview && picture.strokes.length > 2 * CROWDED_PAPER) {
+        // A structured clone of a minute of points can stall input even when a worker will paint it.
+        let i = 0;
+        const pump = () => {
+          if (this.#background !== bg || bg.view === undefined) return;
+          const end = Math.min(i + 1200, picture.strokes.length);
+          const more = end < picture.strokes.length;
+          try {
+            worker.postMessage({ ...picture, more, strokes: picture.strokes.slice(i, end) });
+          } catch {
+            failed();
+            return;
+          }
+          i = end;
+          if (more) requestAnimationFrame(pump);
+        };
+        pump();
+      } else worker.postMessage(preview ? { ...picture, preview, strokes: picture.strokes.slice(-48) } : picture);
       bg.added = [];
     } catch {
       failed();
@@ -1222,9 +1622,9 @@ export class SharedCanvas {
 
   /**
    * Lays every finished stroke as one picture, painted once on a sheet bigger than the page and moved and stretched
-   * with the view, and returns them. Painted again when the view goes past its edges, or it has aged.
+   * with the view. Painted again when the view goes past its edges, or it has aged.
    */
-  #laySheet(ctx: CanvasRenderingContext2D, now: number): Set<Stroke> {
+  #laySheet(ctx: CanvasRenderingContext2D, now: number) {
     const { a, e, f } = ctx.getTransform();
     const { width, height } = ctx.canvas;
     const w = Math.ceil(width * SHEET);
@@ -1245,14 +1645,22 @@ export class SharedCanvas {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(sheet.ctx.canvas, to.x, to.y, w * to.by, h * to.by);
     ctx.restore();
-    return sheet.strokes;
   }
 
-  async #flush() {
+  /** A hidden tab can suspend its timer before the end of a long packet reaches the other pages. */
+  #leave() {
+    this.#end();
+    clearTimeout(this.#out.timer);
+    this.#out.timer = 0;
+    void this.#flush(true);
+  }
+
+  async #flush(leaving = false) {
     const o = this.#out;
     if (o.sending || o.queue.length === 0 || o.timer) return;
     const socket = this.#socket?.readyState === WebSocket.OPEN ? this.#socket : undefined;
-    const wait = o.last + (socket ? this.#sendEvery : Math.max(SEND_EVERY_MS, this.#sendEvery)) - Date.now();
+    const now = Date.now();
+    const wait = leaving ? 0 : this.#pace.wait(now, !socket, o.queue);
     if (wait > 0) {
       o.timer = window.setTimeout(() => {
         o.timer = 0;
@@ -1260,21 +1668,33 @@ export class SharedCanvas {
       }, wait);
       return;
     }
-    o.last = Date.now();
-    const body = JSON.stringify({ events: o.queue, sentAt: Date.now(), clientId: this.#clientId });
+    const events = this.#pace.packet(o.queue, now);
     o.queue = [];
-    if (socket) return socket.send(body);
+    if (!events.length) return;
+    o.queue = events.slice(PACKET);
+    const body = this.#pace.encode(events.slice(0, PACKET), now, this.#clientId);
+    if (socket) {
+      socket.send(body);
+      void this.#flush(leaving);
+      return;
+    }
     o.sending = true;
     try {
-      await fetch(`${this.#opts.api}/events`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+      await fetch(`${this.#opts.api}/events`, { method: 'POST', headers: { 'content-type': 'application/json' }, body, keepalive: leaving });
     } catch {
       // the stream's status says the server is gone
     }
     o.sending = false;
-    void this.#flush();
+    // The page may have left while an earlier post held back the final pen lift.
+    void this.#flush(leaving || !this.#session || document.hidden);
   }
 
   #send(type: string, data: EventData) {
+    // Ink arriving behind a hovering pointer can have an earlier deadline than its pending timer.
+    if (this.#out.timer && type !== 'cursor_moved' && this.#out.queue.every((e) => e.type === 'cursor_moved')) {
+      clearTimeout(this.#out.timer);
+      this.#out.timer = 0;
+    }
     if (!this.#announced && type !== 'color_changed' && type !== 'width_changed') {
       this.#announced = true;
       if (this.color !== 'purple') this.#out.queue.push({ type: 'color_changed', data: { color: this.color } });
@@ -1286,7 +1706,12 @@ export class SharedCanvas {
 
   /** Draws an event of this page's own at once, and sends it. */
   #emit(type: DrawEventType, data: EventData) {
-    this.#scene.apply(this.#clientId, type, data, Date.now(), typeof data.t === 'number' ? data.t : undefined);
+    const stamp = Date.now();
+    if (type === 'drag_ended') {
+      const s = this.#scene.pens.get(LOCAL);
+      if (s) this.#mine.set(s, stamp + 2300);
+    }
+    this.#scene.apply(LOCAL, type, data, stamp, typeof data.t === 'number' ? data.t : undefined);
     this.#repaint();
     this.#send(type, data);
     this.#changed();
@@ -1305,7 +1730,15 @@ export class SharedCanvas {
     p.world = { x: clamp((screen.x - v.ox) / v.z), y: clamp((screen.y - v.oy) / v.z) };
     p.stamp = stamp;
     p.t = sampled(stamp);
-    if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {
+    // A thin line can take longer to fill the server's point limit than the whole lifetime of the ink.
+    // Join two sections at the same sample, so old ink can fade without taking the moving tip with it.
+    if (p.drawing && p.dragging && p.t - p.downT >= LIFETIME_MS / 4) {
+      const by = p.drawing;
+      this.#end();
+      this.#begin(by);
+      p.dragging = true;
+      p.lastPoint = stamp;
+    } else if (p.drawing && !p.dragging && Math.hypot(screen.x - p.downScreen.x, screen.y - p.downScreen.y) >= DRAG_AFTER_PX) {
       p.dragging = true;
       p.lastPoint = stamp;
     } else if (p.dragging && stamp - p.lastPoint >= MOVE_EVERY_MS) {
@@ -1314,7 +1747,7 @@ export class SharedCanvas {
       this.#emit('drag_moved', { ...p.world, t: p.t });
     } else if (p.dragging) {
       // Drawn here at once and sent at the next MOVE_EVERY_MS, so other pages get 30 points a second.
-      const own = this.#scene.pens.get(this.#clientId)?.stroke;
+      const own = this.#scene.pens.get(LOCAL);
       const last = own?.points[own.points.length - 1];
       if (own && (last?.x !== p.world.x || last?.y !== p.world.y)) own.points.push({ ...p.world, t: p.t });
       this.#repaint();
@@ -1339,6 +1772,7 @@ export class SharedCanvas {
   /** A press starts a stroke at once, so every page and live query sees the pen go down. */
   #begin(by: 'pointer' | 'key') {
     const p = this.#pen;
+    this.#previewFrom = Math.min(this.#previewFrom, p.t);
     Object.assign(p, { drawing: by, dragging: false, down: { ...p.world }, downScreen: { ...p.screen }, downT: p.t });
     this.#emit('drag_started', { ...p.down, color: this.color, width: this.width, t: p.downT });
   }

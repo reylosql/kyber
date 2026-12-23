@@ -283,6 +283,46 @@ test("a server.js whose live feed pages can't read never reaches the live port",
   assert.equal(outage(from), 0);
 });
 
+test('a malformed drawing rate on the clock fails before the switch', { skip }, () => {
+  const real = readFileSync(path.join(draw, 'dist-server/server.js'), 'utf8');
+  const patched = real.replace('status: hint', 'status: { ...hint, active: -1 }');
+  assert.notEqual(patched, real);
+  const pid = prop('MainPID');
+  const r = cutover(`deploy ${release('bad-rate', { server: patched })}`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /invalid drawing rate/);
+  assert.equal(prop('MainPID'), pid);
+  const bad = real.replace('status: hint', 'status: { ...hint, entry: -1 }');
+  const invalid = cutover(`deploy ${release('bad-entry', { server: bad })}`);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.out, /invalid entry group/);
+  assert.equal(prop('MainPID'), pid);
+});
+
+test('the page must get all parts of the starting picture before a release can go live', { skip }, () => {
+  const real = readFileSync(path.join(draw, 'dist-server/server.js'), 'utf8');
+  const patched = real.replace('older: paper.length', 'older: paper.length + 1');
+  assert.notEqual(patched, real);
+  const pid = prop('MainPID');
+  const r = cutover(`deploy ${release('bad-count', { server: patched })}`);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /the starting picture is incomplete/);
+  assert.equal(prop('MainPID'), pid);
+  const bad = real.replace(/older: paper\.length,\s*slots\b/, 'older: paper.length, slots: [-1]');
+  assert.notEqual(bad, real);
+  const invalid = cutover(`deploy ${release('bad-slots', { server: bad })}`);
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.out, /invalid open stroke positions/);
+  assert.equal(prop('MainPID'), pid);
+
+  const wrong = real.replace(/sheets: keys\b/, 'sheets: ["not-a-sheet"]');
+  assert.notEqual(wrong, real);
+  const missing = cutover(`deploy ${release('bad-key', { server: wrong })}`);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.out, /invalid starting picture key/);
+  assert.equal(prop('MainPID'), pid);
+});
+
 test('a server change goes live once its dark start is ready, and `previous` is what was live', { skip }, () => {
   const pid = prop('MainPID');
   const before = live();
