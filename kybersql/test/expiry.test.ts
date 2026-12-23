@@ -1143,7 +1143,8 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
       for (let i = 1; i <= 5; i++) {
         await victim.query("insert into ex_prompt values ($1, now())", [i]);
         await victim.query("insert into ex_coalesced values ($1)", [i]);
-        await until("the other role's expired row, and its coalesced write", 2500, async () => (await count(db, "ex_prompt")) === 0 && (await count(db, "ex_coalesced")) === i);
+        // One table's delete is waited out, a second at most. All forty would take 36 s, so a machine that stalls has room.
+        await until("the other role's expired row, and its coalesced write", 10_000, async () => (await count(db, "ex_prompt")) === 0 && (await count(db, "ex_coalesced")) === i);
       }
       for (let i = 0; i < 40; i++) assert.equal(await count(db, `ex_slow_${i}`), 1);
     } finally {

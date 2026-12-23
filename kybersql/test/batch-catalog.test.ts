@@ -508,7 +508,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
   };
 
   test("DDL that reaches no query, over and over, holds none back", { timeout: 60_000 }, async () => {
-    await setUp([...notes, owned]);
+    await setUp([...notes, owned, "create function waits() returns int stable language plpgsql as $$ begin perform pg_sleep(0.02); return 1; end $$"]);
     // Slow enough that the storm's next commit comes in every run: a guard that counted those commits would hold it back for good.
     const text = slow("id, owner", "from notes order by id");
     const live = await reader.watch<Row>(text, []);
@@ -519,10 +519,12 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     );
     try {
       for (let i = 0; i < 10; i++) await shows(live);
-      // A failure waits out no more than a result does.
-      const asked = Date.now();
-      await assert.rejects(reader.watch("select id, mood from notes", []), /mood/);
-      assert.ok(Date.now() - asked < 1000, `the failure came after ${Date.now() - asked} ms`);
+      // A failure waits out no more than a result does: one a parse finds, and one that comes 20 ms into a run, on any machine, so that the storm commits in every such run.
+      for (const [text, reason] of [
+        ["select id, mood from notes", /mood/],
+        ["select waits() / (id - id) as n from notes", /division by zero/],
+      ] as const)
+        assert.match(String(await Promise.race([reader.watch(text, []).then(() => "a result", String), sleep(STORM_WAIT_MS)])), reason);
     } finally {
       await stop();
     }
