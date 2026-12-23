@@ -50,7 +50,7 @@ function database(name: string, settings: Record<string, string | number>) {
       await admin.end();
     }
   };
-  const here = { ring: false, unsettled: 0 };
+  const here = { ring: false };
   let tables = 0;
   /** A table of its own for a test: 2000 rows in 20 rooms, with a column of each kind an aggregate reads (amt a numeric of any scale, price one of a declared scale), and the replica identity asked for. */
   const table = async (identity: Identity = "default", extra = "") => {
@@ -68,10 +68,11 @@ function database(name: string, settings: Record<string, string | number>) {
     await replica?.replayed(sql);
     return t;
   };
-  /** A query's subscription is dropped by the worker's next pass: the next statement's counts start from none. */
+  /** A query's subscription is dropped by the worker's next pass: the next statement's counts start without it. One that an attempt left open when it failed (steady) stays, on tables nothing writes to again. */
   const closed = async (live: Live) => {
+    const { queries } = await server();
     await live.close();
-    for (let i = 0; i < 300 && (await server()).queries > 0; i++) await sleep(10);
+    for (let i = 0; i < 300 && (await server()).queries >= queries; i++) await sleep(10);
   };
   /**
    * What a write cost, once the result reflects it: runs, changes applied, and which way each group's row came (a probe of the statement, kept states moved, kept states made again from the group's rows, a membership map filled). A cache invalidation the worker took in from anywhere costs the statement one run before it applies changes again, which the worker counts: the write is then made again, by `again`.
@@ -83,21 +84,25 @@ function database(name: string, settings: Record<string, string | number>) {
       await (i > 0 && again ? again : write)();
       await live.sync({ timeout: 20_000 });
       const b = await server();
-      // An invalidation, or the breaker on a loaded machine, sent the write to a run; or reads of groups not held had cost what reading every group at once does, as they soon do where a run is cheap beside them, and the write's turn was that read (a whole fold), which counts neither a group's read nor its move: what it cost says nothing of the path (steady).
       if (b.delta_revalidations !== a.delta_revalidations && again && i < 4) continue;
-      if (b.delta_revalidations !== a.delta_revalidations || b.delta_breaks !== a.delta_breaks || b.whole_folds !== a.whole_folds) here.unsettled++;
       return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, probes: b.probes - a.probes, kept: b.maintained - a.maintained, folds: b.folds - a.folds, seeds: b.member_seeds - a.member_seeds };
     }
   };
-  /** A test of what writes cost, from its start again where a write met an invalidation or a break: its run leaves the statement's kept aggregates to be made again, by `held` where the test needs them, and every count after it is another. A body told which attempt it is writes other rows in each. */
+  /**
+   * A test of what writes cost, from its start again where one of them cost what says nothing of the path: an invalidation, or the breaker on a loaded machine, sent it to a run; or reads of groups not held had cost what reading every group at once does, as they soon do where a run is cheap beside them, and its turn was that read (a whole fold), which counts neither a group's read nor its move. Such a run leaves the statement's kept aggregates to be made again, by `held` where the test needs them, and every count after it is another. The worker counts each, so an attempt is judged by those counts, whichever way its body reads what a write cost. A body told which attempt it is writes other rows in each, or names its tables for it.
+   */
   const steady = async (body: (attempt: number) => Promise<void>, held?: () => Promise<unknown>) => {
+    const unsettled = async () => {
+      const { delta_revalidations, delta_breaks, whole_folds } = await server();
+      return JSON.stringify({ delta_revalidations, delta_breaks, whole_folds });
+    };
     for (let i = 0; ; i++) {
-      const before = here.unsettled;
       if (i > 0) await held?.();
+      const before = await unsettled();
       try {
         return await body(i);
       } catch (e) {
-        if (here.unsettled === before || i === 3) throw e;
+        if (i === 3 || (await unsettled()) === before) throw e;
       }
     }
   };
@@ -1794,14 +1799,15 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
   });
 
   test("a left join by values of any type finds a row's first match and its last by the join's own equality, in a partitioned table too", async () => {
-    await steady(async () => {
-      await sql.query("create type valued_mood as enum ('t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9')");
+    await steady(async (attempt) => {
+      const mood = `valued_mood_${attempt}`;
+      await sql.query(`create type ${mood} as enum ('t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9')`);
       const word = (i: number) => `'t${i}'`;
       // What each side holds, how each writes the value i, and the join: values that differ in their bytes and are equal, and types that differ.
       const kinds: [string, string, (i: number) => string, (i: number) => string, string?][] = [
         ["text", "varchar(9)", word, word],
         ["char(4)", "char(9)", word, word],
-        ["valued_mood", "valued_mood", word, word],
+        [mood, mood, word, word],
         ["numeric", "numeric", (i) => `${i}.0`, (i) => `${i}.00`],
         ["int", "numeric", String, (i) => `${i}.0`],
         ["date", "timestamp", (i) => `'2026-01-0${i}'`, (i) => `'2026-01-0${i}'`],
@@ -1809,11 +1815,11 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         ["text", "text", (i) => `'T${i}'`, word, "lower(b.y) = lower(a.x) and a.x is not null"],
       ];
       for (const [i, [here, there, mine, its, on = "b.y = a.x"]] of kinds.entries()) {
-        const [a, b] = [`valued_a${i}`, `valued_b${i}`];
-        await sql.query(`create table ${a} (id int primary key, x ${here})`);
+        const [a, b] = [`valued_a${attempt}_${i}`, `valued_b${attempt}_${i}`];
+        await sql.query(`create table ${a} (id int primary key, x ${here}) with (autovacuum_enabled = false)`);
         await sql.query(`create table ${b} (id int primary key, y ${there}) partition by range (id)`);
         for (const [n, from, to] of [[0, 0, 100], [1, 100, 10_000]]) {
-          await sql.query(`create table ${b}_${n} partition of ${b} for values from (${from}) to (${to})`);
+          await sql.query(`create table ${b}_${n} partition of ${b} for values from (${from}) to (${to}) with (autovacuum_enabled = false)`);
           await sql.query(`alter table ${b}_${n} replica identity full`);
         }
         await sql.query(`alter table ${a} replica identity full`);

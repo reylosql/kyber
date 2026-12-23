@@ -631,19 +631,20 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await admin.query("drop table ex_row_locked_conn");
   });
 
-  /** The bytes the sweeper's TopMemoryContext holds itself, from its memory contexts written to the server's log. */
+  /** The bytes the sweeper's TopMemoryContext holds itself, from its memory contexts written to the server's log: the least of eight readings, since one taken within a sweep counts what its transaction holds until it ends. */
   const sweeperTopMemory = async () => {
     const [{ pid }] = (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'kyber sweeper' and datname = current_database()")) as [{ pid: number }];
     const start = readFileSync(server.log, "utf8").length;
-    await admin.query("select pg_log_backend_memory_contexts($1)", [pid]);
-    let used = -1;
-    await until("the sweeper's memory contexts logged", 5000, async () => {
+    let used: number[] = [];
+    await until("the sweeper's memory contexts logged eight times", 20_000, async () => {
+      // Postgres passes over a request that comes while it answers one.
+      await admin.query("select pg_log_backend_memory_contexts($1)", [pid]);
       // Its level is 0 before Postgres 18, and 1 from it.
-      const m = new RegExp(`\\[${pid}\\][^\\n]*level: [01]; TopMemoryContext: [^\\n]*?(\\d+) used`).exec(readFileSync(server.log, "utf8").slice(start));
-      used = m ? Number(m[1]) : -1;
-      return used >= 0;
+      const top = new RegExp(`\\[${pid}\\][^\\n]*level: [01]; TopMemoryContext: [^\\n]*?(\\d+) used`, "g");
+      used = [...readFileSync(server.log, "utf8").slice(start).matchAll(top)].map((m) => Number(m[1]));
+      return used.length >= 8;
     });
-    return used;
+    return Math.min(...used);
   };
 
   test("a table that stays locked, and a row that does, cost the sweeper no memory, sweep after sweep", async () => {
