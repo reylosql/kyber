@@ -639,9 +639,10 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
       "select b.name, t.bucket % 2, count(*) from tallies t join buckets b on b.id = t.bucket group by 1, 2",
     ];
     for (const text of statements) await subscribe(text);
-    await sql.query("update tallies set secret = 20 where id = 4");
-    await bodies();
-    const mine = await costs((v) => sql.query("update tallies set secret = $1 where id = 4", [v]), [21, 22, 23]);
+    const hers = (v: number) => sql.query("update tallies set secret = $1 where id = 4", [v]);
+    // Until one moves them: a write that lands as the worker starts its first batch is answered by runs, which make no states.
+    for (let v = 11; (await costs(hers, [v]))[0]!.kept === 0; v++) assert.ok(v < 20, "her writes make the states of her row's groups, and the next moves them");
+    const mine = await costs(hers, [21, 22, 23]);
     assert.ok(mine.every((g) => g.kept > 0 && g.reruns === 0), `her own writes move the groups: ${JSON.stringify(mine)}`);
     // The hidden row's value: past a bound, under one, and the one two of the statements divide by zero on.
     same(await costs((v) => sql.query("update tallies set secret = $1 where id = 0", [v]), [500, 1600, 7, 3000, 7, 8]));
