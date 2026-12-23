@@ -59,7 +59,7 @@ On Supabase, [Postgres Changes](https://supabase.com/docs/guides/realtime/postgr
 
 ### Firebase SQL Connect
 
-[Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) keeps GraphQL queries live over Cloud SQL and ships web, Android, iOS, and Flutter SDKs. Primary-key lookups refresh by themselves. Lists, joins, and aggregates refresh on a timer or after the mutations you name. In [our benchmarks](../benchmarks/README.md#firebase-sql-connect), each subscription refreshed about once a second at most.
+[Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) keeps GraphQL queries live over Cloud SQL and ships web, Android, iOS, and Flutter SDKs. Lists, joins, and aggregates refresh on a timer or after the mutations you name. A primary-key lookup also refreshes after a mutation that writes that row by its key. In [our benchmarks](../benchmarks/README.md#firebase-sql-connect), back-to-back writes refreshed a subscription about once a second.
 
 ### Electric
 

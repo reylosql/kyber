@@ -82,7 +82,7 @@ The runner hooks `net.client.socket` after seeding so the writer's socket is exc
 Use `sql-connect.mjs` to run Kyber and Firebase SQL Connect through the leaderboard, eight-writer, wire, and room workloads in rotated rounds. Deploy [sql-connect/](sql-connect/) with Firebase CLI 16 first, over a Cloud SQL instance named `live-bench-pg`:
 
 ```sh
-cd sql-connect && firebase deploy --only dataconnect --project <project>
+(cd sql-connect && firebase deploy --only dataconnect --project <project>)
 ```
 
 Then add the descending indexes SQL Connect's schema doesn't declare:
@@ -92,16 +92,23 @@ create index on score (league, score desc, id);
 create index on board_player (points desc, id);
 ```
 
-Results go to `sql-connect-out/`, one JSONL file per workload:
+Raw results go to `sql-connect-out/` as JSONL:
 
 ```sh
 node sql-connect.mjs --workloads leaderboard,multiwriter,wire,rooms --rounds 3
 ```
 
-To check the harness without a project, start the emulator in `sql-connect/` and set `SQL_CONNECT_EMULATOR`:
+To check the harness without a project, start the emulator:
 
 ```sh
-firebase emulators:start --only dataconnect --project demo-live-bench
+(cd sql-connect && firebase emulators:start --only dataconnect --project demo-live-bench)
+```
+
+Then point the harness at it and at any Postgres with `kyber`:
+
+```sh
+export KYBER_HOSTED_PG=postgres://postgres@127.0.0.1:58742/postgres
+SQL_CONNECT_EMULATOR=127.0.0.1:9399 node sql-connect.mjs --rounds 1 --workloads wire
 ```
 
 ## Unwatched-table overhead

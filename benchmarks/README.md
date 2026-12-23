@@ -19,7 +19,7 @@ Every benchmark in this directory follows five rules:
 
 - **Real queries, not row pushes.** Demotions force the backend to pull the eleventh-place player back onto the board. Kyber, Convex, Neon Realtime, and Cloud Firestore keep the query result current on the server. Supabase Postgres Changes streams changed rows without triggers, and self-hosted tables also include Supabase Broadcast (a database trigger calling `realtime.send` paired with hand-written client-side top-K patching and an in-memory room join) for reference. Local-first sync engines (Electric, Zero) are excluded as a separate category.
 - **Isolated environments and fresh storage.** Self-hosted trials use two dedicated `c3-standard-4` Linux VMs over private VPC (one client VM and one database VM, `0.79 ms` median TCP RTT) so no database shares CPU with the benchmark client or another engine. Only one database service runs per trial, and every service starts from a fresh storage snapshot, including self-hosted Convex. Hosted runs execute from the same Northern Virginia client VM over TLS and stay in separate tables.
-- **Explicit clocks, durability, and RTT.** Separate writer and reader clients share one monotonic clock. Every table separates `Write reply` from `Reply to board` so single-AZ `fsync` commits stay distinct from multi-AZ managed quorums. Hosted tables show baseline TCP round-trip times beside the numbers.
+- **Explicit clocks, durability, and RTT.** Separate writer and reader clients share one monotonic clock. Every table separates `Write reply` from `Reply to board` so single-AZ `fsync` commits stay distinct from multi-AZ managed quorums. Kyber's times and bytes end at `kybersql` in a backend, which forwards updates to browsers. The other systems' end at their own client SDKs. Hosted tables show baseline TCP round-trip times beside the numbers.
 - **Full verification.** Every delivered result is checked in full (every row, value, and order) before stopping the clock. Cold startup is kept out of cross-system tables because subscription concurrency differs across clients.
 - **Rotated rounds and offline audit.** System order and rate order rotate together across every round. Every table cell can be verified offline with zero dependencies by running `node benchmarks/verify.mjs`.
 
@@ -536,11 +536,14 @@ On the 5,000-player leaderboard, [leaderboard.mjs](../kybersql/bench/rooms/leade
 
 [Firebase SQL Connect](https://firebase.google.com/docs/sql-connect/realtime) keeps GraphQL queries live over Cloud SQL for Postgres. It ran against Kyber alone on 2026-12-22, a week after the hosted sweeps above, so its results stay in their own tables.
 
-Three rotated rounds ran over TLS from one `c3-standard-4` client VM in `us-east4-a`. Both databases had 4 vCPUs, Postgres 18.7, and `fsync` on in `us-east4`. Median TCP RTT was 0.54 ms to Kyber and 0.94 ms to SQL Connect ([env-sql-connect.json](./data/env-sql-connect.json)).
+- **Machines:** both databases had 4 vCPUs, Postgres 18.7, and `fsync` on in `us-east4`. One `c3-standard-4` client VM in `us-east4-a` reached both over TLS.
+- **Distance:** median TCP RTT was 0.54 ms to Kyber and 0.94 ms to SQL Connect's API ([env-sql-connect.json](./data/env-sql-connect.json)).
+- **Rounds:** three rotated rounds of each workload, except where the text under a table says otherwise.
+- **Endpoints:** Kyber's times and bytes end at `kybersql` in a backend, and SQL Connect's at the Firebase web SDK.
 
 ### Queries
 
-SQL Connect refreshes a primary-key lookup by itself. A list or a join names the mutations that refresh it:
+A list or a join in SQL Connect names the mutations that refresh it:
 
 ```graphql
 query TopScores($league: Int!)
@@ -553,7 +556,13 @@ query TopScores($league: Int!)
 }
 ```
 
-The full schema and operations are in [sql-connect/](../kybersql/bench/rooms/sql-connect/dataconnect). Two descending indexes were added by hand to match Kyber's.
+A primary-key lookup also refreshes after a mutation that writes that row by its key. The full schema and operations are in [sql-connect/](../kybersql/bench/rooms/sql-connect/dataconnect).
+
+Three things about SQL Connect's tables differed from Kyber's:
+
+- **Indexes:** two descending indexes were added by hand to match Kyber's, beside the ascending ones the schema declares.
+- **Reuse:** its tables were reset between rounds, and Kyber's were new each time.
+- **Statistics:** Kyber's tables were analyzed after loading, and SQL Connect's were not.
 
 ### One write at a time
 
@@ -566,7 +575,7 @@ The writer sends a write, waits for the verified board, then either pauses 1,250
 | None | Kyber (cloud VM, TLS) | 150 | **1.15** | **1.41** | **0.95** | **0.19** |
 | None | Firebase SQL Connect | 45 | 1,005.99 | 1,008.37 | 7.40 | 998.60 |
 
-SQL Connect refreshed a subscription about once a second at most. The 1,250 ms pause keeps that wait out of its first two rows.
+With no pause, each SQL Connect refresh came about a second after the last. Firebase's docs don't list a limit. The 1,250 ms pause keeps that wait out of the first two rows.
 
 ### Writes on a schedule
 
@@ -607,11 +616,11 @@ Percentage of offered writes delivered as distinct verified boards (four seconds
 
 </details>
 
-SQL Connect delivered at most 1.2 updates a second at any rate, and always ended on the right board. No write failed on either system.
+SQL Connect delivered at most 1.2 updates a second at any rate, and always ended on the right board. No write failed on either system. In one eight-writer round at 1,920 writes a second, a SQL Connect write took 22.3 s to reply, which lowers that row's updates a second.
 
 ### 1,000-room join
 
-A `@refresh` condition sees the variables of the query and the mutation, not the tables. The writer can refresh every room on a rename, or look up the author's three rooms first and pass them to the mutation:
+A `@refresh` condition sees the variables of the query and the mutation, not the tables. With `@refresh`, a rename can refresh every room, or the writer can look up the author's three rooms first and pass them to the mutation:
 
 | System | Renames | Median (ms) | p95 (ms) | Room lookup (ms) | Write reply (ms) | Reply to last room (ms) | Rooms refreshed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -619,7 +628,7 @@ A `@refresh` condition sees the variables of the query and the mutation, not the
 | Firebase SQL Connect (rooms looked up first) | 100 | 38.38 | 76.66 | 9.10 | 21.10 | 8.30 | **3** |
 | Firebase SQL Connect (every room refreshed) | 5 | 1,037.28 | 1,352.68 | — | 36.83 | 995.76 | 1,000 |
 
-Kyber watched all 1,000 rooms over one connection, and SQL Connect over 20 WebSockets. One SQL Connect round is missing: Cloud SQL ran out of connections after 991 rooms had loaded.
+Kyber watched all 1,000 rooms over one connection, and SQL Connect over 20 WebSockets. The looked-up rooms have two rounds instead of three: in one, Cloud SQL refused more connections with 991 rooms loaded, and the harness doesn't retry. Refreshing every room ran for one round.
 
 ### Bytes on the wire
 
@@ -630,7 +639,7 @@ Inbound bytes on the observer's socket when the leader of a 5,000-player table i
 | Kyber (cloud VM, TLS) | **227.9** | **229.4** | **235.3** | **228.9** | **1.50** |
 | Firebase SQL Connect | 1,803.8 | 8,776.8 | 88,895.8 | 88,864.0 | 38.59 |
 
-SQL Connect re-sends the whole result on each change. Kyber's bytes come from a second pass over the same writes, because the first pass could not count bytes on a TLS socket.
+SQL Connect re-sends the whole result on each change. Kyber's bytes come from a second pass, because the first could not count bytes on a TLS socket. The committed harness counts both in one pass. These runs checked the top row and the row count after each change, not every row.
 
 ## Unwatched-table Postgres overhead
 

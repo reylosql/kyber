@@ -680,12 +680,18 @@ for (const w of [1, 8]) {
     }
   }
 }
+const scSlowest = readJsonlGz("multiwriter-sql-connect.jsonl.gz")
+  .filter((r) => r.mode === "sqlconnect")
+  .flatMap((r) => r.trials.flatMap((t) => t.samples))
+  .reduce((slowest, s) => Math.max(slowest, s.ack - s.sent), 0);
+eq(/a SQL Connect write took ([\d.]+) s to reply/.exec(scIntro)?.[1], fmt(scSlowest / 1000, 1), "SC slowest write");
 eq(/SQL Connect delivered at most ([\d.]+) updates a second/.exec(scIntro)?.[1], fmtNum(scTopRate, 1), "SC top rate");
 
 const scRooms = new Map();
 for (const r of readJsonlGz("rooms-sql-connect.jsonl.gz")) {
   if (r.error) {
-    assert.match(r.error, /got 991\/1000/, "SC rooms: unexpected failure");
+    eq(/refused more connections with (\d+) rooms loaded/.exec(scIntro)?.[1], /got (\d+)\/1000/.exec(r.error)?.[1], "SC rooms loaded in the failed round");
+    assert.equal(envSc.sqlConnect.roomsRound1.loaded, 991);
     assert.equal(`${r.mode} ${r.round}`, "sqlconnect-routed 1");
     continue;
   }
@@ -848,33 +854,89 @@ if (existsSync(HOME_BENCH_PATH)) {
   }
 }
 
-// 12. Comparison pages (site/content/docs/compare*.mdx), whose tables are copied from this README
+// 12. Comparison pages (site/content/docs/compare*.mdx), whose tables are copied from this README: every table that holds
+// figures must be some of one README table's rows and columns, cell for cell.
 const DOCS_DIR = join(BENCH_DIR, "..", "site", "content", "docs");
+const ISOLATED = "Hosted leaderboard > One write at a time";
+// A README table's name for a column a page heads differently.
+const COLUMN_ALIASES = {
+  "Post-commit lag (ms)": ["Reply to board (ms)", "Reply to last room (ms)"],
+  "Reply to result (ms)": ["Reply to board (ms)", "Reply to last room (ms)"],
+  Samples: ["Writes", "Renames"],
+};
+// Where a page sets several README tables in one, the table each of its workloads is from.
+const PAGE_WORKLOADS = {
+  "compare-neon.mdx": { "Isolated leaderboard": [ISOLATED], "1,000-room join": ["Hosted 1,000-room join"] },
+  "compare-sql-connect.mdx": {
+    "Top 10, 1,250 ms between writes": ["Firebase SQL Connect > One write at a time", (r) => r.Pause === "1,250 ms"],
+    "Top 10, no pause": ["Firebase SQL Connect > One write at a time", (r) => r.Pause === "None"],
+    "1,000-room join": ["Firebase SQL Connect > 1,000-room join"],
+  },
+};
+const systemHeader = (headers) => headers.find((h) => /^(System|Configuration)/.test(h));
+const systemOf = (row) => row[systemHeader(Object.keys(row))];
+const cellFrom = (row, header) => [header, ...(COLUMN_ALIASES[header] ?? [])].map((h) => row[h]).find((c) => c !== undefined);
+
+function checkPageTable(file, { headers, rows }) {
+  const label = `${file} (${headers.join(", ")})`;
+  const columns = headers.filter((h) => h !== "Workload" && h !== "TCP RTT (ms)" && h !== systemHeader(headers));
+  const byWorkload = new Map();
+  for (const row of rows) byWorkload.set(row.Workload, [...(byWorkload.get(row.Workload) ?? []), row]);
+  for (const [workload, group] of byWorkload) {
+    const [key, keep = () => true] = PAGE_WORKLOADS[file]?.[workload] ?? [];
+    assert.ok(workload === undefined || key, `${label}: no README table named for "${workload}"`);
+    const sources = key ? tables.get(key) : [...tables.values()].flat();
+    const holds = (row) => (r) => systemOf(r) === systemOf(row) && columns.every((h) => cellFrom(r, h) === row[h]);
+    const found = sources.some((t) => group.every((row) => t.rows.filter(keep).some(holds(row))));
+    assert.ok(found, `${label}${workload ? `, ${workload}` : ""}: not the rows of one README table`);
+    cellsChecked += group.length * columns.length;
+  }
+  for (const row of rows.filter((r) => r["TCP RTT (ms)"])) {
+    const isolated = tables.get(ISOLATED)[0].rows.find((r) => systemOf(r) === systemOf(row));
+    eq(row["TCP RTT (ms)"], isolated["TCP RTT (ms)"], `${file} TCP RTT ${systemOf(row)}`);
+  }
+}
+
 let pagesChecked = 0;
 if (existsSync(DOCS_DIR)) {
-  const isFigure = (cell) => /^[<>]?\s?[\d,]+(\.\d+)?(%|\/s)?$/.test(cell ?? "");
-  const systemOf = (row) => row[Object.keys(row).find((h) => h.startsWith("System"))];
-  const readmeRows = [...tables.values()].flat().flatMap((t) => t.rows);
-  for (const file of readdirSync(DOCS_DIR).filter((f) => /^compare.*\.mdx$/.test(f))) {
-    let figures = 0;
-    for (const { rows } of [...parseMarkdownTables(readFileSync(join(DOCS_DIR, file), "utf8")).values()].flat()) {
-      for (const row of rows) {
-        const system = systemOf(row);
-        if (!system) continue;
-        // A page may take some of a row's columns, so all its figures must come from one README row of that system.
-        const rtt = row["TCP RTT (ms)"];
-        const cells = Object.entries(row).filter(([h, cell]) => h !== "TCP RTT (ms)" && isFigure(cell)).map(([, cell]) => cell);
-        const same = readmeRows.filter((r) => systemOf(r) === system);
-        assert.ok(
-          same.some((r) => cells.every((cell) => Object.values(r).includes(cell))),
-          `${file}: no README row for ${system} holds ${cells.join(", ")}`,
-        );
-        if (rtt) assert.ok(same.some((r) => r["TCP RTT (ms)"] === rtt), `${file}: TCP RTT ${rtt} for ${system} is not in the README`);
-        figures += cells.length + (rtt ? 1 : 0);
+  const pages = new Map(
+    readdirSync(DOCS_DIR).filter((f) => /^compare.*\.mdx$/.test(f)).map((f) => [f, readFileSync(join(DOCS_DIR, f), "utf8")]),
+  );
+  for (const [file, text] of pages) {
+    const before = cellsChecked;
+    for (const table of [...parseMarkdownTables(text).values()].flat()) {
+      if (systemHeader(table.headers)) checkPageTable(file, table);
+      else if (table.headers[0] === "Metric") checkMetricTable(file, table);
+      else {
+        // Any other table is prose: one whose cells are figures belongs above.
+        const figure = table.rows.flatMap((r) => Object.values(r)).find((c) => /^[\d,.]+ ?(%|ms|B|KB|writes\/s|updates\/s)?$/.test(c));
+        assert.equal(figure, undefined, `${file}: a table with the figure ${figure} that nothing checks`);
       }
     }
-    if (figures) pagesChecked++;
-    cellsChecked += figures;
+    if (cellsChecked > before) pagesChecked++;
+  }
+
+  // Figures the SQL Connect page and section give in prose.
+  const sqlConnect = pages.get("compare-sql-connect.mdx");
+  const prose = (text, re) => re.exec(text)?.slice(1).join(" ");
+  const wire = (mode) => perChange(scWire.get(`demote:1000:${mode}`));
+  eq(prose(sqlConnect, /TCP RTT was ([\d.]+) ms to Kyber and ([\d.]+) ms to SQL Connect/), `${fmt(envSc.tcpRtt.kyberPostgres.p50Ms)} ${fmt(envSc.tcpRtt.sqlConnect.p50Ms)}`, "SQL Connect page RTTs");
+  eq(prose(sqlConnect, /1,000-row result took ([\d.]+) KB/), fmtNum(wire("sqlconnect") / 1000, 1), "SQL Connect page KB");
+  eq(prose(sqlConnect, /same change took ([\d.]+) bytes/), fmtInt(wire("kyber")), "SQL Connect page bytes");
+}
+
+// The Neon page's delivery ceilings, one system a column.
+function checkMetricTable(file, { headers, rows }) {
+  for (const system of headers.slice(1)) {
+    const mode = Object.keys(MODE_LABELS).find((m) => MODE_LABELS[m].test(system));
+    const ceiling = (pct) => `${highestMeeting(hoLb.groups, mode, 1, shRates, pct).replace("/s", "")} writes/s`;
+    const eight = hoMw.groups.get(`paced:8:1920:${mode}`);
+    const expected = {
+      "Scheduled delivery ≥99%": ceiling(99),
+      "Scheduled delivery ≥95%": ceiling(95),
+      "8 writers at 1,920 writes/s": `${fmtNum(eight.send.length * 1000 / eight.duration, 1)} updates/s (${fmtNum(100 * eight.send.length / eight.offered, 1)}%)`,
+    };
+    for (const row of rows) eq(row[system], expected[row.Metric], `${file} ${row.Metric} ${system}`);
   }
 }
 

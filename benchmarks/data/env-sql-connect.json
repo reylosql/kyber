@@ -46,6 +46,11 @@
         "score (league, score desc, id)",
         "board_player (points desc, id)"
       ]
+    },
+    "tcpEndpoint": "firebasedataconnect.googleapis.com:443",
+    "roomsRound1": {
+      "loaded": 991,
+      "error": "Too many connections, remaining connection slots are reserved for non-replication superuser connections"
     }
   }
 }
