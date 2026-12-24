@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, restartWorker, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, restartWorker, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -497,15 +497,15 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
     await restartWorker(admin, name);
     try {
       const live = await sql.watch<Row>(text, [], { key: (r) => r.id });
-      const a = await server();
-      for (let id = 1; id <= 20; id++) {
-        await sql.query(`update ${t} set k = k + 1000000 where id = ${id}`);
+      const leaves = async (i: number) => {
+        await sql.query(`update ${t} set k = k + 1000000 where id = ${i + 1}`);
         await live.sync();
-        await sameAsRun(live.data, sql, text, `row ${id} left`);
-      }
-      const b = await server();
-      assert.equal(b.probation_failures, a.probation_failures, "every fill agreed with its run");
-      if (probation && !ring) assert.ok(b.probation_passes - a.probation_passes >= 19, `the fills were held to runs: ${b.probation_passes - a.probation_passes} passes`);
+        await sameAsRun(live.data, sql, text, `row ${i + 1} left`);
+      };
+      const a = await server();
+      if (probation && !ring) await onProbation(server, 19, leaves);
+      else for (let i = 0; i < 20; i++) await leaves(i);
+      assert.equal((await server()).probation_failures, a.probation_failures, "every fill agreed with its run");
       await live.close();
     } finally {
       if (probation) await admin.query(`alter database ${name} set kyber.delta_probation = 0`);
