@@ -14,7 +14,7 @@ The charts below put the hosted and self-hosted systems side by side.
 
 <BenchChart id="throughput" />
 
-An update counts once the client holds a valid top 10 with a write it hadn't shown before. Self-hosted, [Supabase Broadcast](/benchmarks/supabase) reached 1,156.2 a second, against 1,687.4 for Kyber.
+An update counts once the client holds a valid top 10 with a write it hadn't shown before. Self-hosted, [Supabase Broadcast](/benchmarks/supabase) reached 1,396.8 a second, against 1,746.9 for Kyber.
 
 ## Latency
 
@@ -52,6 +52,7 @@ Before Postgres 19, Kyber needs `wal_level = logical`, so the table has a row fo
 - **Checked results:** the client compares every row, value, and position before the clock stops.
 - **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. The others are measured at their SDKs, which connect to each service directly.
 - **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
+- **Best runs:** the throughput chart shows each system's highest updates a second, over write rates from 60 to 1,920 a second and with one writer or eight.
 - **Hosted and self-hosted:** the tables on these pages never mix the two. The charts above are hosted, except where a row says otherwise.
 - **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
 - **SQL Connect:** it ran beside Kyber in a session of its own, so it's on [its own page](/benchmarks/sql-connect) and not these charts.

@@ -780,10 +780,16 @@ let chartsChecked = 0;
 if (existsSync(join(BENCH_DIR, "..", "site"))) {
   assert.ok(existsSync(CHARTS_PATH), "site/lib/bench-data.ts is gone, so nothing checks the site's charts");
   const { BENCH_CHARTS, BENCH_VERSUS, benchRowKey } = await import(pathToFileURL(CHARTS_PATH));
-  const updates = (groups, mode, writers = 8) => {
-    const g = groups.get(`paced:${writers}:1920:${mode}`);
-    return Number((g.send.length * 1000 / g.duration).toFixed(1));
+  // A system's best run: its highest updates a second at any write rate, with one writer or eight. Broadcast's is the better
+  // of its two clients, one that patches the top 10 and one that runs the query again.
+  const best = (runs, mode) => {
+    const modes = mode === "broadcast" ? [mode, "broadcast-refetch"] : [mode];
+    const paced = runs.flatMap((groups) => [...groups.values()]).filter((g) => g.kind === "paced" && modes.includes(g.mode));
+    assert.ok(paced.some((g) => g.w === 1) && paced.some((g) => g.w === 8), `${mode}: no runs with both one writer and eight`);
+    const g = paced.reduce((a, b) => (b.send.length / b.duration > a.send.length / a.duration ? b : a));
+    return { updates: Number((g.send.length * 1000 / g.duration).toFixed(1)), rate: g.rate, writers: g.w };
   };
+  const updates = (runs, mode) => best(runs, mode).updates;
   const rename = (byMode, mode) => Number(percentiles(byMode.get(mode).send).p50.toFixed(2));
   const bytes = (map, mode) => {
     const g = map.get(`demote:1000:${mode}`);
@@ -807,7 +813,7 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   // Convex sends the same bytes either way, so it has one row there.
   const { "Convex (self-hosted)": _, ...bytesLineup } = lineup(bytes, hoWire, shWire);
   const expected = {
-    throughput: lineup(updates, hoMw.groups, shMw.groups),
+    throughput: lineup(updates, [hoLb.groups, hoMw.groups], [shLb.groups, shMw.groups]),
     latency: lineup(rename, hoRm.byMode, shRm.byMode),
     bandwidth: bytesLineup,
     "60hz": { ...lineup(intervals, hoLb.groups, shLb.groups), "Postgres Changes (Supabase Free tier)": intervals(hoLb.groups, "changes") },
@@ -816,14 +822,13 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   // on the same hardware, or in SQL Connect's own session.
   const against = (figure, runs, rivals) => ({ Kyber: figure(runs, "kyber"), ...Object.fromEntries(Object.entries(rivals).map(([name, mode]) => [name, figure(runs, mode)])) });
   const three = (runs, rivals) => [against(updates, runs.mw, rivals), against(rename, runs.rm, rivals), against(bytes, runs.wire, rivals)];
-  const hosted = { mw: hoMw.groups, rm: hoRm.byMode, wire: hoWire };
-  const selfHosted = { mw: shMw.groups, rm: shRm.byMode, wire: shWire };
+  const hosted = { mw: [hoLb.groups, hoMw.groups], rm: hoRm.byMode, wire: hoWire };
+  const selfHosted = { mw: [shLb.groups, shMw.groups, brefMw.groups], rm: shRm.byMode, wire: shWire };
   const delivered = (groups, mode) => Number((100 * groups.get(`1:paced:60:${mode}`).send.length / groups.get(`1:paced:60:${mode}`).offered).toFixed(1));
   const notify = (figure) => ({ "Kyber (1,000 live queries)": figure("kyber"), "NOTIFY trigger (no refetch)": figure("notify") });
   const matchups = {
     neon: three(hosted, { "Neon Realtime": "neon" }),
-    // Self-hosted Convex delivered more with one writer than with eight, so its page charts one.
-    convex: [against((groups, mode) => updates(groups, mode, 1), shLb.groups, { Convex: "convex" }), ...three(selfHosted, { Convex: "convex" }).slice(1)],
+    convex: three(selfHosted, { Convex: "convex" }),
     supabase: three(selfHosted, { Broadcast: "broadcast", "Postgres Changes": "changes" }),
     firestore: three(hosted, { "Cloud Firestore": "firestore" }),
     "sql-connect": [
@@ -839,6 +844,28 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   for (const [id, { metrics }] of Object.entries(BENCH_VERSUS)) {
     assert.equal(metrics.length, matchups[id].length, `matchup ${id}: a measurement nothing checks, or one that is gone`);
     metrics.forEach((chart, i) => charts.push([`${id}: ${chart.title}`, chart, matchups[id][i]]));
+  }
+  // Where each page says a system's best run was.
+  const page = (id) => readFileSync(join(BENCH_DIR, "..", "site", "content", "docs", `benchmarks${id}.mdx`), "utf8");
+  const run = (runs, mode) => { const b = best(runs, mode); return [fmtNum(b.updates, 1), fmtInt(b.rate), b.writers === 1 ? "one" : "eight"]; };
+  const bestRuns = [
+    ["-neon", /had (?<w1>one) writer\. Neon delivered (?<u1>[\d.,]+) updates a second at (?<r1>[\d,]+) writes a second, and Kyber (?<u2>[\d.,]+) at (?<r2>[\d,]+)/, [run(hosted.mw, "neon"), run(hosted.mw, "kyber")]],
+    ["-convex", /had (?<w1>one) writer and (?<r1>[\d,]+) writes a second\. Convex delivered (?<u1>[\d.,]+) updates a second, and Kyber (?<u2>[\d,]+\.\d)/, [run(selfHosted.mw, "convex"), run(selfHosted.mw, "kyber")]],
+    ["-firestore", /at (?<r1>[\d,]+) writes a second\. Firestore delivered (?<u1>[\d.,]+) updates a second with (?<w1>eight) writers, and Kyber (?<u2>[\d.,]+) with (?<w2>one)/, [run(hosted.mw, "firestore"), run(hosted.mw, "kyber")]],
+    ["-supabase", /\*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second, at (?<r1>[\d,]+) writes a second from (?<w1>\w+) writer/, [run(selfHosted.mw, "kyber")]],
+    ["-supabase", /\*\*Broadcast:\*\* (?<u1>[\d.,]+), at (?<r1>[\d,]+) from (?<w1>\w+), with the client that runs the query again/, [run([brefMw.groups, ...selfHosted.mw], "broadcast")]],
+    ["-supabase", /\*\*Postgres Changes:\*\* (?<u1>[\d.,]+), at (?<r1>[\d,]+) from (?<w1>\w+)\./, [run(selfHosted.mw, "changes")]],
+    ["", /Supabase Broadcast\]\([^)]*\) reached (?<u1>[\d.,]+) a second, against (?<u2>[\d,]+\.\d) for Kyber/, [run(selfHosted.mw, "broadcast"), run(selfHosted.mw, "kyber")]],
+  ];
+  for (const [id, re, runs] of bestRuns) {
+    const said = re.exec(page(id))?.groups;
+    assert.ok(said, `benchmarks${id}.mdx: the best runs are not where the check looks`);
+    // A page that gives one writer count or rate for both systems gives it once.
+    runs.forEach(([u, rate, w], i) => {
+      eq(said[`u${i + 1}`], u, `benchmarks${id}.mdx best run ${i + 1} updates`);
+      eq(said[`r${i + 1}`] ?? said.r1 ?? rate, rate, `benchmarks${id}.mdx best run ${i + 1} rate`);
+      eq(said[`w${i + 1}`] ?? said.w1 ?? w, w, `benchmarks${id}.mdx best run ${i + 1} writers`);
+    });
   }
   for (const [id, chart, figures] of charts) {
     eq(chart.rows.map(benchRowKey).sort().join(), Object.keys(figures).sort().join(), `chart ${id} rows`);
@@ -933,7 +960,6 @@ if (existsSync(DOCS_DIR)) {
   eq(prose(pages.get("compare-supabase.mdx"), /Broadcast edges Kyber by ([\d.]+) ms/), behind, "Supabase page Broadcast lead");
   const figure = (row, column) => row[column].replaceAll("*", "");
   const refetch = tables.get("Supabase Broadcast with query refetch > Top-10 leaderboard (8 concurrent writers)")[0].rows;
-  eq(prose(pages.get("benchmarks-supabase.mdx"), /and ([\d.,]+) updates a second at the top rate/), figure(refetch.at(-1), "Updates/s"), "Supabase benchmarks page refetch rate");
   const neon = pages.get("benchmarks-neon.mdx");
   eq(prose(neon, /Up to (\d+) writes a second, both deliver nearly every update/), highestMeeting(hoMw.groups, "neon", 8, mwRates, 95).replace("/s", ""), "Neon benchmarks page ceiling");
   const rtt = (system) => figure(tables.get(ISOLATED)[0].rows.find((row) => systemOf(row).startsWith(system)), "TCP RTT (ms)");
@@ -945,15 +971,12 @@ if (existsSync(DOCS_DIR)) {
     const row = tables.get(key).find((t) => t.headers.includes("Writes sent")).rows.find((row) => row["Scheduled/s"] === rate && systemOf(row) === system && keep(row));
     return { updates: figure(row, "Updates/s"), sent: figure(row, "Writes sent") };
   };
-  const eight = (system) => breakdown("Multi-writer concurrency > Self-hosted (8 concurrent writers)", system);
   const oneConvex = breakdown("Self-hosted leaderboard > Writes on a schedule", "Convex");
   const convex = pages.get("benchmarks-convex.mdx");
-  eq(prose(convex, /Convex delivered ([\d.]+) updates a second with one writer and ([\d.]+) with eight/), `${oneConvex.updates} ${eight("Convex").updates}`, "Convex benchmarks page writers");
   eq(prose(convex, /left self-hosted Convex with (\d+%) of the writes/), oneConvex.sent, "Convex benchmarks page writes sent");
   eq(prose(pages.get("benchmarks-firestore.mdx"), /Firestore was sent (\d+%) of them/), breakdown("Multi-writer concurrency > Hosted (8 concurrent writers)", "Cloud Firestore (`us-east4`)").sent, "Firestore benchmarks page writes sent");
   eq(prose(pages.get("benchmarks-supabase.mdx"), /That delivered ([\d.]+%) at 960 writes a second/), figure(refetch.find((row) => row["Offered/s"] === "960"), "Delivered %"), "Supabase benchmarks page refetch share");
   const index = pages.get("benchmarks.mdx");
-  eq(prose(index, /reached ([\d.,]+) a second, against ([\d.,]+) for Kyber/), `${eight("Supabase Broadcast").updates} ${eight("Kyber").updates}`, "benchmarks page Broadcast updates");
   eq(prose(index, /was ([\d.]+) ms faster than Kyber/), behind, "benchmarks page Broadcast lead");
   const frames = tables.get("Self-hosted leaderboard > 60 Hz delivery")[0].rows.find((row) => systemOf(row) === "Supabase Broadcast");
   eq(prose(index, /Supabase Broadcast also hit ([\d.]+%)/), figure(frames, "60 Hz intervals hit"), "benchmarks page Broadcast intervals");

@@ -29,7 +29,7 @@ The share of scheduled writes that reached the client as a new top 10:
 | Supabase Postgres Changes | 78.5% | 38.9% | 11.7% | 3.1% |
 | Supabase Broadcast | **100.0%** | **99.7%** | 94.8% | 60.3% |
 
-In these tables, Broadcast's client patches the top 10 itself. We also had it run the query again on each message, in a separate session. That delivered 98.4% at 960 writes a second, and 1,396.8 updates a second at the top rate.
+In these tables, Broadcast's client patches the top 10 itself. In a separate session, we had it run the query again on each message instead. That delivered 98.4% at 960 writes a second.
 
 With one writer:
 
@@ -40,6 +40,12 @@ With one writer:
 | Supabase Broadcast | **100.0%** | **100.0%** | **100.0%** | 99.8% | 96.4% | 54.9% |
 
 A system that falls behind skips to a newer result, so all three always ended on the right top 10.
+
+The first chart shows each one's best run:
+
+- **Kyber:** 1,746.9 updates a second, at 1,920 writes a second from one writer.
+- **Broadcast:** 1,396.8, at 1,920 from eight, with the client that runs the query again.
+- **Postgres Changes:** 188.3, at 240 from eight.
 
 ## Latency
 

@@ -37,17 +37,17 @@ const FIRESTORE = { name: 'Cloud Firestore', home: false } as const;
 
 export const BENCH_CHARTS = {
   throughput: {
-    title: 'Sustained live-query updates',
-    sub: 'Top-10 leaderboard results delivered as 8 writers schedule 1,920 writes per second.',
+    title: 'Peak live-query updates',
+    sub: 'The most top-10 results delivered per second, at any write rate.',
     unit: 'per-second',
     lead: { over: 'Neon Realtime', text: 'more updates per second than Neon Realtime' },
     rows: [
-      { name: 'Kyber', value: 1666.7 },
+      { name: 'Kyber', value: 1873.5 },
       { ...FIRESTORE, value: 842 },
-      { name: 'Neon Realtime', value: 325.6 },
-      { name: 'Convex Cloud', value: 66.2 },
-      { ...CHANGES, value: 59.8 },
-      { name: 'Convex', detail: 'self-hosted', value: 48.4 },
+      { name: 'Neon Realtime', value: 472 },
+      { ...CHANGES, value: 188.3 },
+      { name: 'Convex', detail: 'self-hosted', value: 112.4 },
+      { name: 'Convex Cloud', value: 76.8 },
     ],
   },
   latency: {
@@ -106,7 +106,8 @@ export interface BenchVersus {
   metrics: readonly BenchChart[];
 }
 
-const UPDATES = { title: 'Live updates per second', sub: 'A live top 10, as 8 writers schedule 1,920 writes a second.', unit: 'per-second', when: 'at 1,920 writes/s' } as const;
+// Each system's best run, so none is charted at a rate that suits another: its highest updates a second at any write rate, with one writer or eight.
+const UPDATES = { title: 'Peak live updates per second', sub: 'The most each delivered, at any write rate.', unit: 'per-second', when: "at each one's best rate" } as const;
 const JOINS = { title: 'Write-to-update latency', sub: 'One write that changes three of 1,000 live joins.', unit: 'ms', when: 'across 1,000 live joins' } as const;
 const BYTES = { title: 'Network traffic per update', sub: 'When the leader drops off a 1,000-row result.', unit: 'bytes', when: 'when 1 of 1,000 rows drops out' } as const;
 
@@ -115,7 +116,7 @@ export const BENCH_VERSUS = {
   neon: {
     name: 'Neon Realtime',
     metrics: [
-      { ...UPDATES, lead: { over: 'Neon Realtime', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1666.7 }, { name: 'Neon Realtime', value: 325.6 }] },
+      { ...UPDATES, lead: { over: 'Neon Realtime', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1873.5 }, { name: 'Neon Realtime', value: 472 }] },
       { ...JOINS, lead: { over: 'Neon Realtime', text: 'faster' }, rows: [{ name: 'Kyber', value: 2.17 }, { name: 'Neon Realtime', value: 11.36 }] },
       { ...BYTES, lead: { over: 'Neon Realtime', text: 'fewer bytes' }, rows: [{ name: 'Kyber', value: 221.5 }, { name: 'Neon Realtime', value: 116820.2 }] },
     ],
@@ -123,13 +124,7 @@ export const BENCH_VERSUS = {
   convex: {
     name: 'Convex',
     metrics: [
-      {
-        ...UPDATES,
-        // Its better result: with eight writers, self-hosted Convex delivered 48.4.
-        sub: 'A live top 10, as 1 writer schedules 1,920 writes a second.',
-        lead: { over: 'Convex', text: 'more updates' },
-        rows: [{ name: 'Kyber', value: 1746.9 }, { name: 'Convex', value: 112.4 }],
-      },
+      { ...UPDATES, lead: { over: 'Convex', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1746.9 }, { name: 'Convex', value: 112.4 }] },
       { ...JOINS, lead: { over: 'Convex', text: 'faster' }, rows: [{ name: 'Kyber', value: 2.01 }, { name: 'Convex', value: 26.39 }] },
       { ...BYTES, lead: { over: 'Convex', text: 'fewer bytes' }, rows: [{ name: 'Kyber', value: 195.9 }, { name: 'Convex', value: 8128.7 }] },
     ],
@@ -141,7 +136,7 @@ export const BENCH_VERSUS = {
       {
         ...UPDATES,
         lead: { over: 'Postgres Changes', text: 'more than Postgres Changes', short: 'more updates' },
-        rows: [{ name: 'Kyber', value: 1687.4 }, { name: 'Broadcast', value: 1156.2 }, { name: 'Postgres Changes', value: 59.8 }],
+        rows: [{ name: 'Kyber', value: 1746.9 }, { name: 'Broadcast', value: 1396.8 }, { name: 'Postgres Changes', value: 188.3 }],
       },
       {
         ...JOINS,
@@ -158,7 +153,7 @@ export const BENCH_VERSUS = {
   firestore: {
     name: 'Cloud Firestore',
     metrics: [
-      { ...UPDATES, lead: { over: 'Cloud Firestore', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1666.7 }, { name: 'Cloud Firestore', value: 842 }] },
+      { ...UPDATES, lead: { over: 'Cloud Firestore', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1873.5 }, { name: 'Cloud Firestore', value: 842 }] },
       { ...JOINS, lead: { over: 'Cloud Firestore', text: 'faster' }, rows: [{ name: 'Kyber', value: 2.17 }, { name: 'Cloud Firestore', value: 30.13 }] },
       { ...BYTES, lead: { over: 'Cloud Firestore', text: 'fewer bytes' }, rows: [{ name: 'Kyber', value: 221.5 }, { name: 'Cloud Firestore', value: 201307.2 }] },
     ],
