@@ -119,10 +119,37 @@ export interface As {
   readonly values: readonly string[];
   readonly text: string;
   readonly params: readonly (string | null)[];
+  /** What of it a prepared statement can keep from its parse (parsing), as text: empty where nothing. */
+  readonly parsing: string;
   /** The statement that sets them on a lane (lanes.ts): it runs only where the session holds the token of the reset sent just before it, its last parameter after `params`. */
   readonly marked: string;
   /** Told of each statement that sets them, once it is sent with the statement it is for. */
   readonly sent?: (set: Promise<unknown>) => void;
+}
+
+/** Settings that nothing in a statement's parse, analysis or plan reads, and whose values a caller may make for each call: a deadline, a request's name. */
+const READ_RUNNING = new Set(["application_name", "idle_in_transaction_session_timeout", "idle_session_timeout", "lock_timeout", "statement_timeout", "transaction_timeout"]);
+
+/**
+ * What of an identity a prepared statement can keep from its parse: its role, and every setting but
+ * a custom one (`app.tenant_id`, a name with a dot), which only a function reads, as the statement
+ * runs. The server makes a literal's value as it analyses the statement (`'2026-02-01'::timestamptz`
+ * by TimeZone, `'1,50'::money` by lc_monetary), folds a call to a constant as it plans it
+ * (`'\x61'::bytea::text` by bytea_output), and checks as it analyses that the role may use each
+ * schema the text names, and it does none of that again for a statement it has prepared. search_path
+ * it does check again, but refuses the statement where the tables found there now have columns of
+ * other types. So these are all the settings but those known not to matter, rather than a list of
+ * those known to: one missing from that list would cost some statements their reuse, and one missing
+ * from the other, a wrong result.
+ */
+function parsing(names: readonly string[], values: readonly string[]): string {
+  const kept = new Map<string, string>();
+  // A setting's name has no case, and the last of two spellings is the one that stands.
+  names.forEach((name, i) => {
+    const n = name.toLowerCase();
+    if (!n.includes(".") && !READ_RUNNING.has(n)) kept.set(n, values[i]!);
+  });
+  return kept.size ? JSON.stringify([...kept].sort(([a], [b]) => (a < b ? -1 : 1))) : "";
 }
 
 /** An identity of these names and values: one `set_config` each, local to the transaction it runs in, in one statement. */
@@ -133,7 +160,7 @@ export function as(names: readonly string[], values: readonly string[]): As {
     return `set_config($${2 * i + 1}, $${2 * i + 2}, true)`;
   });
   const text = `select ${sets.join(", ")}`;
-  return { names, values, text, params, marked: `${text} where case when current_setting('${RESET_TOKEN}', true) = $${params.length + 1} then true else current_setting('${NOT_RESET}')::boolean end` };
+  return { names, values, text, params, parsing: parsing(names, values), marked: `${text} where case when current_setting('${RESET_TOKEN}', true) = $${params.length + 1} then true else current_setting('${NOT_RESET}')::boolean end` };
 }
 
 /**

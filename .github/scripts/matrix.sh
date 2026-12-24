@@ -187,6 +187,9 @@ if build ""; then finish build ""; else finish build "the extension does not bui
 begin "Which maps a probe fills, for every set a query can hold"
 if make -s -C extension check-noted PG_CONFIG="$bin/pg_config" with_llvm=no COPT="$warnings"; then finish check-noted ""; else finish check-noted "make check-noted failed"; fi
 
+begin "That every waiting query has its turn, whatever the others do"
+if make -s -C extension check-turns PG_CONFIG="$bin/pg_config" with_llvm=no COPT="$warnings"; then finish check-turns ""; else finish check-turns "make check-turns failed"; fi
+
 if [ "$part" = build ] || { [ "$part" = shared ] && [ "$preload" = 1 ] && [ -z "${KYBER_CI_BIN:-}" ]; }; then
   begin "Compile with clang too"
   if clang_check; then finish clang ""; else finish clang "clang -Wall -Wextra -Werror fails"; fi

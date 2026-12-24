@@ -183,6 +183,7 @@
 
 #include "kyber.h"
 #include "noted.h"
+#include "turns.h"
 
 #include "core.h"
 /* A patched Postgres that adds to a query's WatchLocks between its runs (KyberWatchAppendRecord), which its probes' reads take. */
@@ -238,7 +239,7 @@ typedef struct SubFloor
 /* For how long after a rerun met such a lock each rerun looks first (rerun_blocked), and waits for at most this long. */
 #define LOCK_WARY_MS 5000
 #define LOCK_WARY_TIMEOUT_MS 1
-/* A rerun this long or longer is an expensive query's: the cheap ones go first, and one that has waited this long past its time leads every other batch. */
+/* A rerun this long or longer is an expensive query's: the cheap ones go first, until one has waited EXPENSIVE_WAIT_MS past its time and its kind's turn to lead a batch comes (turn_leads). */
 #define EXPENSIVE_RERUN_MS 10
 /* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress), and has its own turn (hold_back): a shorter wait is no longer than a batch's. */
 #define PUT_OFF_MS 50
@@ -2796,6 +2797,8 @@ typedef struct LiveQuery
 	Size		need;			/* the size of a first result that found no room */
 	dlist_node	dirty_node;		/* its place on the dirty queue */
 	uint64		queued;			/* when it joined the queue */
+	uint64		place;			/* its place among the queries of its kind that wait for a turn: behind those already there when it became dirty, and each time it comes up since (go_behind) */
+	TurnKind	turn;			/* the kind of turn its batch listed it for (turn_kind) */
 	bool		dead;
 	bool		seeds_over;		/* its rows' keys and sort values would take the worker past kyber.max_worker_memory: it runs, holding its hashes alone */
 	bool		wide;			/* its next run alone may be planned in parallel: its last read every table whole, or ran in parallel losing no keys (run_attempt) */
@@ -2815,10 +2818,9 @@ typedef struct LiveQuery
 	int			noutrun_rels;
 	int			reset_outruns;	/* of them, those past the bound in a row that only a reset, or a full ring, held back (run_outrun) */
 	int			calm;			/* the runs in a row since it was last put back that nothing came under: OUTRUN_MAX of them take it back to being held to everything (run_outrun) */
-	bool		outran;			/* its last run came to nothing and was put back (put_back), until a run reads its last row again (run_outrun) or ends otherwise (finish_run): it leads the next batch, its relations locked before the snapshot (run_batch) */
-	bool		outran_locked;	/* and the run put back had every relation it held locked before its batch's snapshot (prelocked): leading again would change nothing, so it takes its turn as any query of its cost does (run_batch) */
+	bool		outran;			/* its last run came to nothing and was put back (put_back), until a run reads its last row again (run_outrun) or ends otherwise (finish_run): it waits for a turn of its own kind, to lead a batch with its relations locked before the snapshot (turn_kind) */
+	bool		outran_locked;	/* and the run put back had every relation it held locked before its batch's snapshot (prelocked): leading again would change nothing, so it takes its turn as any query of its cost does (turn_kind) */
 	uint64		prelocked;		/* the batch that locked every relation it held before the snapshot (run_batch) */
-	TimestampTz led_at;			/* when it last led a batch as the expensive query that had waited (run_batch) */
 	bool		outran_bound;	/* its last run was put back past the bound: charged to its share (finish_run), and holding back its own subscriptions alone (query_put_off) */
 	bool		lock_deferred;	/* put off by a lock, not by its share */
 	bool		owes_sweep;		/* put off when a catalog sweep reached it, which was answered without it: until it runs, it has gotten nowhere */
@@ -2927,7 +2929,7 @@ typedef struct DeltaQuery
 	bool		owed;			/* on the list of checks owed (owed_checks): due, waiting for a pass with nothing else to do */
 	dlist_node	owed_node;
 	TimestampTz check_since;	/* when the check owed, or under way, came due: what it may still give way to commits for is measured from here */
-	uint64		check_from;		/* a check stopped before its run could say what met it: the invalidations counted as it began, which its next check judges from; 0 for none */
+	uint64		check_from;		/* a check stopped before its run could say what met it: the invalidations counted as it began, those its next check's run answers for (check_stopped_before); 0 for none */
 	bool		scrub_had_check;	/* the scrub took it off the queue of checks to come, to which a scrub that gives way returns it */
 	RowHash    *others;			/* what its read set holds beside its driving table, as read at once by a run or a probe */
 	int			nothers;
@@ -3080,6 +3082,8 @@ static HTAB *keys = NULL;
  */
 static dlist_head dirty_queue = DLIST_STATIC_INIT(dirty_queue);
 static uint64 dirty_queued = 0;
+/* The last place given out (go_behind). */
+static uint64 places = 0;
 static void prove_commit(uint64 x);
 #if HAVE_KYBER_CORE
 static bool commit_proven(uint64 x);
@@ -5299,6 +5303,13 @@ budget_walk_if_due(void)
 		budget_walk();
 }
 
+/* Puts a query behind the others that wait for a turn of its kind. */
+static void
+go_behind(LiveQuery *q)
+{
+	q->place = ++places;
+}
+
 /* Puts a query on the dirty queue, behind those already there; one already on it keeps its place. */
 static void
 mark_dirty(LiveQuery *q)
@@ -5308,6 +5319,7 @@ mark_dirty(LiveQuery *q)
 	q->dirty = true;
 	q->dirty_since = GetCurrentTimestamp();
 	q->queued = ++dirty_queued;
+	go_behind(q);
 	dlist_push_tail(&dirty_queue, &q->dirty_node);
 }
 
@@ -10099,6 +10111,7 @@ put_back(LiveQuery *q, List *locked)
 	q->outran_bound = q->outrun >= OUTRUN_MAX;
 	q->outrun = Min(q->outrun + 1, OUTRUN_MAX);
 	q->calm = 0;
+	go_behind(q);
 	if (locked != NIL)
 	{
 		rels = MemoryContextAlloc(q->cxt, sizeof(Oid) * list_length(locked));
@@ -15814,6 +15827,20 @@ same_rows(bool bag, int n, const RowHash *a, const RowHash *b, const uint64 *ad,
 }
 
 /*
+ * What a check stopped before this one left for this one's run to say (check_from): whether an invalidation of what the query reads came since that one began. It is counted, and changes nothing else, as one that a check's run meets after its last row is (run_outrun): this run's batch began after it, so its result is of the catalog as it left it, and is judged as any check's. A check costs its query no run for an invalidation that way either, whether it was stopped by a commit's coming or ended first, which a millisecond decides (CHECK_LOOK_MS).
+ */
+static void
+check_stopped_before(LiveQuery *q, LiveResult *result, uint64 before)
+{
+	uint64		from = q->delta->check_from;
+	Calls		calls = calls_of_kept(q->kept);
+
+	q->delta->check_from = 0;
+	if (from != 0 && result != NULL && run_invalidated(from, before, result->depends, result->depends_complete, &calls))
+		delta_revalidations++;
+}
+
+/*
  * A delivered state on the delta path is a result worked out, not one Postgres returned, so every
  * so often a run says whether they agree. It is a run like any other and changes nothing: the read
  * set and the result stay as they are, and no client hears of it. Its snapshot can show a commit not
@@ -15828,11 +15855,10 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	StringInfoData readset;
 	ErrorData  *error = NULL;
 	LiveResult *result;
-	uint64		before;
+	uint64		before = batch_invalidations;
 	bool		may_yield = check_can_yield(q);	/* as it starts: the pause below stands for the time it reads */
 	Calls		calls = calls_of_kept(q->kept);
 
-	before = q->delta->check_from != 0 ? q->delta->check_from : batch_invalidations;
 #ifdef KYBER_FAULTS
 	fault_pause(kyber_check_pause, "kyber.check_pause");
 #endif
@@ -15851,7 +15877,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	in_delta_check = false;
 	/* A run the timeout cancelled after it ended is a check like any other. */
 	/*
-	 * A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). A run stopped can have stopped before its locks took in what came while it began, and has no result to say what it read: its next check judges from the count this one began with.
+	 * A commit that came after its last look waits for nothing more, judging a large result taking milliseconds of its own; but a run that took in an invalidation of what it read is judged, which sends its query to a run (delta_check_judge). A run stopped can have stopped before its locks took in what came while it began, and has no result to say what it read: its next check answers for what came since this one began (check_stopped_before).
 	 */
 	if (check_stopped || (result == NULL && check_cancelled))
 	{
@@ -15860,6 +15886,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 		check_gave_way(q);
 		return;
 	}
+	check_stopped_before(q, result, before);
 	if (may_yield && result != NULL && check_should_yield() && !run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete, &calls))
 	{
 		check_gave_way(q);
@@ -16024,7 +16051,6 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	Calls		calls = calls_of_kept(q->kept);
 
 	d->check = false;
-	d->check_from = 0;
 	d->scrub_turn = false;
 	d->scrub_had_check = false;
 	/* A check that ran whole answers one owed: what it read is the state now. */
@@ -17761,6 +17787,64 @@ typedef struct SecKeyDest
 	bool		less;
 } SecKeyDest;
 
+/* The rows a statement returns, a column an array: what kyber_null_marks_stmt found, for the statements that take it as parameters. */
+typedef struct ColumnsDest
+{
+	DestReceiver pub;
+	MemoryContext cxt;
+	int			ncols;
+	int			nrows;
+	int			cap;
+	Datum	   *values[INDEX_MAX_KEYS + 1];
+	bool	   *nulls[INDEX_MAX_KEYS + 1];
+	int16		typlen[INDEX_MAX_KEYS + 1];
+	bool		typbyval[INDEX_MAX_KEYS + 1];
+} ColumnsDest;
+
+static bool
+columns_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	ColumnsDest *d = (ColumnsDest *) self;
+	MemoryContext old = MemoryContextSwitchTo(d->cxt);
+	int			i;
+
+	slot_getallattrs(slot);
+	if (d->nrows == d->cap)
+	{
+		d->cap = Max(d->cap * 2, 16);
+		for (i = 0; i < d->ncols; i++)
+		{
+			d->values[i] = d->values[i] ? repalloc(d->values[i], sizeof(Datum) * d->cap) : palloc(sizeof(Datum) * d->cap);
+			d->nulls[i] = d->nulls[i] ? repalloc(d->nulls[i], sizeof(bool) * d->cap) : palloc(sizeof(bool) * d->cap);
+		}
+	}
+	for (i = 0; i < d->ncols; i++)
+	{
+		d->nulls[i][d->nrows] = slot->tts_isnull[i];
+		d->values[i][d->nrows] = slot->tts_isnull[i] ? (Datum) 0 :
+			d->typlen[i] == -1 ? PointerGetDatum(PG_DETOAST_DATUM_COPY(slot->tts_values[i])) : datumCopy(slot->tts_values[i], d->typbyval[i], d->typlen[i]);
+	}
+	d->nrows++;
+	MemoryContextSwitchTo(old);
+	return true;
+}
+
+/* A column of rows as a parameter: an array of its values. */
+static void
+array_param(ParamExternData *param, Oid type, Oid array, Datum *values, bool *nulls, int n)
+{
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	int			lower = 1;
+
+	get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
+	param->ptype = array;
+	param->pflags = PARAM_FLAG_CONST;
+	param->isnull = false;
+	param->value = PointerGetDatum(construct_md_array(values, nulls, 1, &n, &lower, type, typlen, typbyval, typalign));
+}
+
 static void
 seckey_startup(DestReceiver *self, int operation, TupleDesc desc)
 {
@@ -18940,7 +19024,7 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 			if (nprobed < 0)
 				answered = false;
 			/*
-			 * Groups kept over joins, and changes that each say their row whole: the groups are moved by the join rows the changed rows were in and are in, which the statement says with the tables that changed the distinct rows the changes take away and add (kyber_image_stmt), run once for each set of those tables. Anything less (an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
+			 * Groups kept over joins, and changes that each say their row whole: the groups are moved by the join rows the changed rows were in and are in, which the statement says with the tables that changed the distinct rows the changes take away and add (kyber_image_stmt), run once for each set of those tables, and for one a left join fills with nulls once more, for the null rows that come and go. Anything less (an old row the log does not hold, more join rows than the turn may take) leaves the turn to what follows: the groups the changes reach are named and read again.
 			 */
 			if (joins)
 				kyber_maintain_delta_reset(kept);
@@ -18949,10 +19033,14 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 				struct
 				{
 					int			table;	/* a joined table's place, or -1 for the driving table */
+					int			nrows;	/* its changed rows */
 					int			nparams;
 					ParamExternData params[INDEX_MAX_KEYS + 1];	/* its rows, a column an array, and how many times each counts */
+					int			nmarks;
+					ParamExternData marks[INDEX_MAX_KEYS + 1];	/* the null rows they bring and take away, as those are, for a table a left join fills with nulls */
 				}			moved_tables[KYBER_DELTA_MAX_SEC + 1];
 				int			ntables = 0;
+				uint32		nullable = 0;	/* those with such null rows, a bit for each of moved_tables; before those are found, those that can have any */
 				bool		whole = true;
 				instr_time	rows_started;
 
@@ -18968,7 +19056,6 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					bool	   *absent;
 					int			nsets;
 					int			nrows = 0;
-					int			lower = 1;
 
 					if (changed == NIL)
 						continue;
@@ -18980,28 +19067,23 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					if (nrows == 0 && !(whole && kyber_delta_guarded(k->delta, s)))
 						continue;
 					moved_tables[ntables].table = s;
-					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, &itypes, &iarrays) + 1;
+					moved_tables[ntables].nrows = nrows;
+					moved_tables[ntables].nparams = kyber_image_params(k->delta, s, false, &itypes, &iarrays) + 1;
 					column = palloc(sizeof(Datum) * Max(nrows, 1));
 					absent = palloc(sizeof(bool) * Max(nrows, 1));
 					for (j = 0; j < moved_tables[ntables].nparams; j++)
 					{
 						bool		net = j == moved_tables[ntables].nparams - 1;
-						Oid			type = net ? INT8OID : itypes[j];
-						int16		typlen;
-						bool		typbyval;
-						char		typalign;
 
 						for (i = 0; i < nrows; i++)
 						{
 							column[i] = net ? Int64GetDatum((int64) sets[i].net) : sets[i].values[j];
 							absent[i] = !net && ((sets[i].nulls >> j) & 1);
 						}
-						get_typlenbyvalalign(type, &typlen, &typbyval, &typalign);
-						moved_tables[ntables].params[j].ptype = net ? INT8ARRAYOID : iarrays[j];
-						moved_tables[ntables].params[j].pflags = PARAM_FLAG_CONST;
-						moved_tables[ntables].params[j].isnull = false;
-						moved_tables[ntables].params[j].value = PointerGetDatum(construct_md_array(column, absent, 1, &nrows, &lower, type, typlen, typbyval, typalign));
+						array_param(&moved_tables[ntables].params[j], net ? INT8OID : itypes[j], net ? INT8ARRAYOID : iarrays[j], column, absent, nrows);
 					}
+					if (kyber_delta_nullable(k->delta, s))
+						nullable |= (uint32) 1 << ntables;
 					ntables++;
 				}
 				if (whole)
@@ -19009,7 +19091,9 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 					SecKeyDest	jdest;
 					instr_time	rows_ended;
 					bool		ok = true;
-					uint32		chosen;
+					uint32		chosen = 1;
+					uint32		filled = 0;
+					int			marking = 0;
 					int			kidx;
 
 					memset(&jdest, 0, sizeof(jdest));
@@ -19035,38 +19119,78 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						fmgr_info_cxt(fn, &jdest.send[kidx], cxt);
 						get_typlenbyval(keytypes[kidx], &jdest.typlen[kidx], &jdest.typbyval[kidx]);
 					}
-					/* Each set of the tables that changed, those of an even number taken away: `chosen` has a bit for each of moved_tables. */
-					for (chosen = 1; ok && chosen < (uint32) 1 << ntables; chosen++)
+					/*
+					 * First, for each that a left join fills with nulls (`marking`), the null rows its changes bring and take away. Then each set of the tables that changed, those of an even number taken away: `chosen` has a bit for each of moved_tables. And of each, every set of those with such null rows, to stand for them: `filled` counts through them, back to none, where the next set of tables begins.
+					 */
+					while (ok && chosen < (uint32) 1 << ntables)
 					{
 						ParamListInfo iparams;
 						PlannedStmt *istmt;
 						QueryDesc  *iqd;
+						ColumnsDest mdest;
+						bool		finds;	/* the null rows of a table, not join rows */
+						uint32		rows_of;	/* the tables whose changed rows it reads, */
+						uint32		nulls_of;	/* and those whose null rows */
 						uint32		tables = 0;
+						uint32		nulls = 0;
 						int			n = q->nptypes;
 						int			t;
 
+						while (marking < ntables && !(nullable & ((uint32) 1 << marking)))
+							marking++;
+						finds = marking < ntables;
+						rows_of = finds ? (uint32) 1 << marking : chosen & ~filled;
+						nulls_of = finds ? 0 : filled;
 						for (t = 0; t < ntables; t++)
-							if (chosen & ((uint32) 1 << t))
-							{
-								tables |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+						{
+							if (rows_of & ((uint32) 1 << t))
 								n += moved_tables[t].nparams;
+							if (nulls_of & ((uint32) 1 << t))
+							{
+								nulls |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+								n += moved_tables[t].nmarks;
 							}
+							if ((rows_of | nulls_of) & ((uint32) 1 << t))
+								tables |= KYBER_IMAGE_TABLE(moved_tables[t].table);
+						}
 						iparams = makeParamList(n);
 						iparams->numParams = n;
 						for (n = 0; n < q->nptypes; n++)
 							iparams->params[n] = params->params[n];
 						for (t = 0; t < ntables; t++)
-							if (chosen & ((uint32) 1 << t))
+						{
+							if (rows_of & ((uint32) 1 << t))
 							{
 								memcpy(&iparams->params[n], moved_tables[t].params, sizeof(ParamExternData) * moved_tables[t].nparams);
 								n += moved_tables[t].nparams;
 							}
+							if (nulls_of & ((uint32) 1 << t))
+							{
+								memcpy(&iparams->params[n], moved_tables[t].marks, sizeof(ParamExternData) * moved_tables[t].nmarks);
+								n += moved_tables[t].nmarks;
+							}
+						}
+						if (finds)
+						{
+							const Oid  *vtypes;
+							const Oid  *varrays;
+
+							memset(&mdest, 0, sizeof(mdest));
+							mdest.pub = jdest.pub;
+							mdest.pub.receiveSlot = columns_receive;
+							mdest.cxt = cxt;
+							mdest.ncols = kyber_image_params(k->delta, moved_tables[marking].table, true, &vtypes, &varrays) + 1;
+							for (t = 0; t < mdest.ncols; t++)
+								get_typlenbyval(t == mdest.ncols - 1 ? INT8OID : vtypes[t], &mdest.typlen[t], &mdest.typbyval[t]);
+							istmt = kyber_null_marks_stmt(k->delta, moved_tables[marking].table, k->plan, q->nptypes, moved_tables[marking].nrows);
+						}
+						else
+							istmt = kyber_image_stmt(k->delta, tables, nulls, k->plan, q->nptypes);
 						jdest.less = pg_popcount32(chosen) % 2 == 0;
-						istmt = kyber_image_stmt(k->delta, tables, k->plan, q->nptypes);
 						kyber_capture_push();
 						if (noting)
 							kyber_capture_note(&notes.pub);
-						iqd = CreateQueryDesc(istmt, q->query, GetActiveSnapshot(), InvalidSnapshot, &jdest.pub, iparams, NULL, 0);
+						iqd = CreateQueryDesc(istmt, q->query, GetActiveSnapshot(), InvalidSnapshot, finds ? &mdest.pub : &jdest.pub, iparams, NULL, 0);
 						ExecutorStart(iqd, 0);
 						ExecutorRun(iqd, ForwardScanDirection, (uint64) jdest.max_keys + 1
 #if PG_VERSION_NUM < 180000
@@ -19101,6 +19225,24 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 						if (ok && !note_read(m, &others, &read_whole, &pending_others, &npending, &pending_bytes, &extend, &extend_len))
 							ok = false;
 						kyber_capture_pop();
+						if (finds)
+						{
+							const Oid  *vtypes;
+							const Oid  *varrays;
+
+							(void) kyber_image_params(k->delta, moved_tables[marking].table, true, &vtypes, &varrays);
+							moved_tables[marking].nmarks = mdest.ncols;
+							for (t = 0; t < mdest.ncols; t++)
+								array_param(&moved_tables[marking].marks[t], t == mdest.ncols - 1 ? INT8OID : vtypes[t], t == mdest.ncols - 1 ? INT8ARRAYOID : varrays[t], mdest.values[t], mdest.nulls[t], mdest.nrows);
+							if (mdest.nrows == 0)
+								nullable &= ~((uint32) 1 << marking);
+							marking++;
+						}
+						else
+						{
+							filled = (filled - (chosen & nullable)) & chosen & nullable;
+							chosen += filled == 0;
+						}
 					}
 					INSTR_TIME_SET_CURRENT(rows_ended);
 					if (ok)
@@ -19183,8 +19325,8 @@ probe_prepare(KeptPlan *k, LiveQuery *q, Snapshot snap, MemoryContext batch)
 
 					if (sec_visible[s] == NIL)
 						continue;
-					/* A table under row security names no groups (classify_images). */
-					if (kyber_delta_guarded(k->delta, s))
+					/* A table under row security names no groups, nor does one read above the join that fills it with nulls (classify_images). */
+					if (kyber_delta_nameless(k->delta, s))
 					{
 						answered = false;
 						break;
@@ -20223,6 +20365,71 @@ family_of(LiveQuery *q, FamilyMember *members, int room, Snapshot snap, Timestam
 }
 
 /*
+ * The kind of turn a query waits for. One whose last run came to nothing has a kind of its own, cheap or expensive and at its bound too, for it is to lead: the less of a batch comes between its snapshot and that query's run, the less can change the catalog there, and the relations it held are locked before the snapshot. Waiting instead as any query of its cost does, a second where it is expensive, six slow queries under an ALTER TABLE every 20 ms were put back at nearly every run. But one put back though it led with all it held locked would lead for nothing, and takes the turn its cost gives it. A query shown since is put back no more, at the bound or not.
+ */
+static TurnKind
+turn_kind(LiveQuery *q)
+{
+	if (q->outran && !q->outran_locked)
+		return TURN_BACK;
+	if (turn_expensive(q))
+		return TURN_EXPENSIVE;
+	return q->last_ms == 0 ? TURN_FIRST : TURN_CHEAP;
+}
+
+/* Whether a query has waited long enough for its kind to lead a batch. A first run of no known cost waits as long as a batch may take, where a query known to be quick is there to go ahead of it (turn_leads), and an expensive query a second past its time. */
+static bool
+turn_waited(LiveQuery *q, TimestampTz now)
+{
+	if (q->turn == TURN_FIRST)
+		return TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS);
+	if (q->turn == TURN_EXPENSIVE)
+		return TimestampDifferenceExceeds(q->not_before, now, EXPENSIVE_WAIT_MS);
+	return true;
+}
+
+/* The last batch each kind led, or had a query run in, in the batch's own order (turn_leads). */
+static uint64 came_up_in[TURN_KINDS];
+
+static int
+by_place(const ListCell *a, const ListCell *b)
+{
+	uint64		pa = ((LiveQuery *) lfirst(a))->place;
+	uint64		pb = ((LiveQuery *) lfirst(b))->place;
+
+	return pa < pb ? -1 : pa > pb ? 1 : 0;
+}
+
+/* Queries in the dirty queue's order, put in the order of their places. Only one that came up and is still dirty is out of it, and most batches have none. */
+static void
+order_by_place(List *list)
+{
+	uint64		last = 0;
+	ListCell   *lc;
+
+	foreach(lc, list)
+	{
+		if (((LiveQuery *) lfirst(lc))->place < last)
+		{
+			list_sort(list, by_place);
+			return;
+		}
+		last = ((LiveQuery *) lfirst(lc))->place;
+	}
+}
+
+/* `list` with `more` behind it, whose cells it takes. */
+static List *
+and_then(List *list, List *more)
+{
+	if (list == NIL)
+		return more;
+	list = list_concat(list, more);
+	list_free(more);
+	return list;
+}
+
+/*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
  * has none yet, else the edits, or only the commits it saw when nothing changed. A query on the delta
@@ -20233,17 +20440,13 @@ static bool
 run_batch(void)
 {
 	List	   *dirty = NIL;
-	List	   *waited = NIL;
-	List	   *unknown = NIL;
-	List	   *expensive = NIL;
 	List	   *checks = NIL;
-	List	   *outrun = NIL;
+	List	   *kinds[TURN_KINDS] = {NIL};
+	bool		there[TURN_KINDS] = {false};
+	bool		waited[TURN_KINDS] = {false};
+	TurnKind	leads;
+	int			kind;
 	LiveQuery  *lead = NULL;
-	static bool expensive_led = false;
-	/* The last batch was led by a first run that took EXPENSIVE_RERUN_MS or more: this one serves the cheap queries before any first run that waited. */
-	static bool first_led = false;
-	bool		led_by_first = false;
-	instr_time	lead_ended;
 	bool		ran_cheap = false;
 	bool		others_wait = false;
 	ListCell   *lc;
@@ -20292,75 +20495,45 @@ run_batch(void)
 			warn_if_delayed(q, now);
 			continue;
 		}
+		q->turn = turn_kind(q);
 		/* A check that may still give way comes after every turn that delivers: it gives way to a commit decoding has not reached, not to one this batch is to apply. A batch that has ended passes it by, joining only the queries that keep a commit's results together (joins_turn), so a check never stands between them. */
 		if (check_turn(q) && check_can_yield(q))
 		{
 			checks = lappend(checks, q);
 			continue;
 		}
-		/*
-		 * One whose last run came to nothing leads, behind only an expensive query whose turn to lead this is (below), with the relations it held locked before the snapshot: the less of the batch comes between its snapshot and that query's run, the less can change the catalog there. An expensive one too, past its bound as well: taking its turn to lead as any expensive query does, every other batch and after a second's wait where a lock had put it off, six slow queries under an ALTER TABLE every 20 ms, past their bound, were put back at nearly every run, and their clients waited for good. But not one whose run was put back though it led with all it held locked: leading again changes nothing, and one put back at every run so, a function it calls replaced over and over, at kyber.rerun_max_share 100, which charges it nothing that puts it off, took the start of every batch, so that no other expensive query ran, and no cheap one when it took 50 ms. A query shown since leads nothing, at the bound or not: one at the bound that still led took the whole of every batch on a slower machine, so no other query ran while DDL kept coming.
-		 */
-		if (q->outran && !q->outran_locked)
-			outrun = lappend(outrun, q);
-		else if (turn_expensive(q))
-			expensive = lappend(expensive, q);
-		else if (q->last_ms == 0 && TimestampDifferenceExceeds(q->dirty_since, now, KYBER_BATCH_MAX_MS))
-			waited = lappend(waited, q);
-		else if (q->last_ms == 0)
-			unknown = lappend(unknown, q);
-		else
-			dirty = lappend(dirty, q);
+		kinds[q->turn] = lappend(kinds[q->turn], q);
+		there[q->turn] = true;
+		waited[q->turn] |= turn_waited(q, now);
 	}
 	/*
-	 * A first run that has waited a batch's time leads, once: but each new subscription brings one, and a client that subscribes another whenever the last has run, each of them as slow as its limits allow, would lead every batch, and no cheap query would run while it went on. So after a batch that such a run led and that took long, the cheap queries lead the next, and a cheap query waits for one first run at most.
+	 * The queries put back first, then the cheap, those that have not run yet, of no known cost, and the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. A batch ends before a query of no known cost once a cheap one has run, before an expensive one once any has, and at its 50 ms, so what comes last may not run in it at all: the kind that waited longest for a batch leads (turn_leads), the first of the expensive that has waited alone. Checks come last, and lead nothing.
 	 */
-	if (first_led)
+	for (kind = 0; kind < TURN_KINDS; kind++)
+		order_by_place(kinds[kind]);
+	leads = turn_leads(there, waited, came_up_in);
+	if (leads == TURN_EXPENSIVE)
 	{
-		dirty = list_concat(dirty, waited);
-		list_free(waited);
-	}
-	else
-	{
-		waited = list_concat(waited, dirty);
-		list_free(dirty);
-		dirty = waited;
-	}
-	dirty = list_concat(dirty, unknown);
-	list_free(unknown);
-
-	/*
-	 * The cheap queries first, then those that have not run yet, of no known cost, then the expensive: so a cheap query waits for at most the rerun running when its commit came, however many others are dirty. A batch ends before a query of no known cost once a cheap one has run, and while commits go on a cheap one is dirty in every batch, so one that has waited a batch's time (a new subscription's first run) leads, which it does once. Each batch ends after an expensive one (the 50 ms), and cheap queries alone could fill every batch, so every other batch an expensive query that has waited leads: of those, the one that led longest ago, the first in the queue among any that never led. It leads the queries put back too. A query put back keeps its place in the queue (give_back_turn), and the first in it, put back again at each run while what it depends on kept changing, took every such turn, past its bound too, where kyber.rerun_max_share at 100 puts nothing off; and a cheap one put back at every run, leading, ended each batch before any expensive query.
-	 */
-	if (expensive != NIL)
-	{
-		if (!expensive_led)
-			foreach(lc, expensive)
+		foreach(lc, kinds[leads])
+			if (turn_waited(lfirst(lc), now))
 			{
-				LiveQuery  *q = lfirst(lc);
-
-				if (TimestampDifferenceExceeds(q->not_before, now, EXPENSIVE_WAIT_MS) && (lead == NULL || q->led_at < lead->led_at))
-					lead = q;
+				lead = lfirst(lc);
+				kinds[leads] = foreach_delete_current(kinds[leads], lc);
+				break;
 			}
-		if (lead != NULL)
-		{
-			lead->led_at = now;
-			expensive = list_delete_ptr(expensive, lead);
-		}
-		dirty = list_concat(dirty, expensive);
-		list_free(expensive);
+		dirty = list_make1(lead);
 	}
-	dirty = list_concat(dirty, checks);
-	list_free(checks);
-	outrun = list_concat(outrun, dirty);
-	if (outrun != dirty)
-		list_free(dirty);
-	dirty = outrun;
-	if (lead != NULL)
-		dirty = lcons(lead, dirty);
+	else if (leads != TURN_KINDS)
+	{
+		dirty = kinds[leads];
+		kinds[leads] = NIL;
+	}
+	for (kind = 0; kind < TURN_KINDS; kind++)
+		dirty = and_then(dirty, kinds[kind]);
+	dirty = and_then(dirty, checks);
 	if (dirty == NIL)
 		return false;
-	/* The relations the runs put back that lead the batch held: locked before its snapshot, until those queries have had their turns. An expensive query that leads stands for them alone: the others wait behind its whole run, and rarely run in its batch. */
+	/* The relations the runs put back that lead the batch held: locked before its snapshot, until those queries have had their turns. An expensive query that leads stands for them alone: the others wait behind its whole run, and rarely run in its batch. Nor are any locked behind a first run, which can take as long. */
 	batch_lead = 0;
 	if (!in_recovery)
 	{
@@ -20376,7 +20549,7 @@ run_batch(void)
 			batch_lead++;
 			for (i = 0; i < q->noutrun_rels && list_length(batch_locks) < PRELOCK_MAX; i++)
 				batch_locks = list_append_unique_oid(batch_locks, q->outrun_rels[i]);
-			if (q == lead)
+			if (q == lead || q->last_ms == 0)
 				break;
 		}
 		MemoryContextSwitchTo(old);
@@ -20635,6 +20808,7 @@ run_batch(void)
 			if (q->dead || q->listed == batch_number || (!check_turn(q) && rerun_deferred(q, now)))
 				continue;
 			q->listed = batch_number;
+			q->turn = turn_kind(q);
 			/* Too late for this batch's families: it may join the closing stretch all the same (joins_turn). */
 			q->weighed = batch_number;
 			dirty = lappend(dirty, q);
@@ -20652,7 +20826,11 @@ run_batch(void)
 	 * the next catch-up longer still.
 	 */
 	INSTR_TIME_SET_CURRENT(started);
-	INSTR_TIME_SET_ZERO(lead_ended);
+	/* The kind that leads has its turn here, and so does the query that leads alone, though it may yet be passed over for what it waits for: held by a client that does not read, it would lead every batch. */
+	if (leads != TURN_KINDS)
+		came_up_in[leads] = batch_number;
+	if (lead != NULL)
+		go_behind(lead);
 again:
 	runs_before = runs;
 	foreach(lc, dirty)
@@ -20757,14 +20935,12 @@ again:
 			q->lock_deferred = true;
 			continue;
 		}
-		/* Count the turn only when a query takes it: a catalog change can make every other batch wait for decoding, always the expensive one's. */
-		if (runs == 0)
+		/* It has had its turn, whatever its run comes to. One that joins the batch's end takes it out of its kind's order, whose turn is still to come. */
+		if (!closing)
 		{
-			expensive_led = turn_expensive(q);
-			led_by_first = q->last_ms == 0;
+			came_up_in[q->turn] = batch_number;
+			go_behind(q);
 		}
-		else if (runs == 1 && led_by_first)
-			INSTR_TIME_SET_CURRENT(lead_ended);
 		runs++;
 		ran = true;
 		MemoryContextReset(run);
@@ -20886,7 +21062,8 @@ again:
 					m->last_batch = batch_number;
 					clear_dirty(m);
 					m->pending = InvalidXLogRecPtr;
-					delta_check_judge(m, members[i].result, m->delta->check_from != 0 ? m->delta->check_from : before);
+					check_stopped_before(m, members[i].result, before);
+					delta_check_judge(m, members[i].result, before);
 				}
 				if (done > 0)
 				{
@@ -20984,15 +21161,6 @@ again:
 	/* A query that joined can reach a client another left behind earlier in the list: once more, until a pass runs none. */
 	if (closing && !stopped && runs > runs_before)
 		goto again;
-	/* How long the first run that led took, to the next turn or the batch's end. */
-	if (runs > 0)
-	{
-		if (led_by_first && INSTR_TIME_IS_ZERO(lead_ended))
-			INSTR_TIME_SET_CURRENT(lead_ended);
-		if (led_by_first)
-			INSTR_TIME_SUBTRACT(lead_ended, started);
-		first_led = led_by_first && INSTR_TIME_GET_MILLISEC(lead_ended) >= EXPENSIVE_RERUN_MS;
-	}
 	/* Whatever the caps left is computed again in a later batch: this batch's memory goes. */
 	foreach(lc, dirty)
 	{

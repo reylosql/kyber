@@ -155,6 +155,19 @@ typedef struct DeltaSecondary
 	int			nread;
 	bool		whole;
 	bool		guarded;		/* under row security for the query's role: its changes move kept groups, by the rows its policies pass, and name none */
+	/*
+	 * On the side a left join fills with nulls: a change to it moves the groups by the null rows that come and go too (kyber_null_marks_stmt). Each is for one value of the expressions over this table in the join's equalities, of these types.
+	 */
+	bool		nullable;
+	int			nvalues;
+	Oid			valuetypes[INDEX_MAX_KEYS];
+	Oid			valuearrays[INDEX_MAX_KEYS];
+	MemoryContext marks_cxt;	/* that statement, once planned, in a memory of its own */
+	PlannedStmt *marks_stmt;	/* looking for each value by itself; NULL where no index finds one */
+	PlannedStmt *marks_counted;	/* reading the table once for all of them; NULL where an index finds each at once */
+	int			marks_generation;
+	int			marks_params;
+	bool		nameless;		/* its changes name no groups, and those that move none are a run's: it is guarded, or something above the join that fills it with nulls reads it (an anti-join's IS NULL), and shows a row for the very change that takes its join row away */
 	Oid			readarrays[INDEX_MAX_KEYS];	/* the array type of each of those columns: a turn's rows are handed over a column an array (image_rows_rte) */
 	/*
 	 * An arm of a UNION ALL other than the first, the range table entry of its subquery (classify_union): its table's key is of the driving key's type and shows in the same hidden column, so a change to its row of key k is the driving key k, and the probe for k reads both arms.
@@ -193,6 +206,8 @@ StaticAssertDecl(KYBER_DELTA_MAX_SEC <= 24, "a mark for each secondary fits in D
 /* A statement whose groups are kept over its joins, with a set of its tables the rows a turn changed (kyber_image_stmt), once planned, in a memory of its own. */
 typedef struct ImageStmt
 {
+	uint32		tables;			/* that set */
+	uint32		filled;			/* and those of it that stand for the null rows their changes bring and take away, not for the changed rows themselves */
 	MemoryContext cxt;
 	PlannedStmt *stmt;			/* the join rows those rows are in: the groups' columns, then what the aggregates take in, then how many times each counts */
 	int			generation;
@@ -253,8 +268,7 @@ struct DeltaPlan
 	/* The driving table as a joined one is (DeltaSecondary's image), for a statement whose groups are kept over its joins: its row whole, the columns the statement reads anywhere. `dimg_ok` says it could be made. */
 	DeltaSecondary dimg;
 	bool		dimg_ok;
-	/* For such a statement, by which of its tables changed (KYBER_IMAGE_TABLE); NULL for a set no turn has met */
-	ImageStmt  *images[1 << (KYBER_DELTA_MAX_SEC + 1)];
+	List	   *images;			/* for such a statement, an ImageStmt for each set of its tables a turn has met (kyber_image_stmt) */
 	/* TOAST relation OIDs of driving/secondary tables (and partitions), ignored in Gear 2 ring delta checks. */
 	int			ntoasts;
 	Oid		   *toasts;
@@ -1650,8 +1664,119 @@ read_cols_walker(Node *node, void *context)
 	return expression_tree_walker(node, read_cols_walker, context);
 }
 
+/* The conditions of a left join, by what each reads (kyber_null_side) */
+struct KyberNullSide
+{
+	int			rtindex;		/* the table the join fills with nulls */
+	List	   *equal;			/* the equalities of an expression over it and one over the other side, each an OpExpr */
+	List	   *mine;			/* in each, the place among its arguments of the expression over the table */
+	List	   *eqops;			/* and the equality of that expression's own type, by which its values are grouped */
+	List	   *sortops;		/* with its order, where it has one */
+	List	   *own;			/* the conditions that read that table alone */
+	List	   *others;			/* those that do not read it */
+};
+
 /*
- * The tables joined in an aggregate statement's FROM, beside the one its groups are of: each a secondary whose changes reach groups rather than rows. A group's row is made of every join row of the group, and a join row is one row of each table, so a change to a joined table's row reaches the groups of the join rows that row was in and is in. Which those are is the statement's own to say, with that table one row: the changed row's values in the columns the joins and WHERE read, which is all of the row they see (kyber_sec_probe_stmt). The row as it was is in the log where those columns are the replica identity's or the identity is FULL, and else the worker's map of the table says it, as for a sublink's table. A table read twice, one that is not a plain table of the statement's own FROM, one on the nullable side of an outer join that something above the join reads (an anti-join's IS NULL shows a row for the very change that takes its join row away), and one whose row the statement reads whole stay a run's.
+ * Whether a join's conditions say, of the one table it fills with nulls, which rows of its other side a change to that table gives their first match or takes the last one from: each reads the table alone, or the other side alone, or is an equality between the two. A row's matches are then the table's rows under the row's own values that pass the conditions of the table's own, which the table alone says, with no row of the other side read (null_rows_rte). A condition that compares the two any other way makes them the pair's to say. An equality is one of a btree family that groups the values of the expression over the table too, so that two values equal to a third are equal; and nothing is a sub-select's, whose place in the statement would change.
+ */
+bool
+kyber_null_side(JoinExpr *join, KyberNullSide *side)
+{
+	Node	   *far = join->jointype == JOIN_LEFT ? join->rarg : join->jointype == JOIN_RIGHT ? join->larg : NULL;
+	KyberNullSide found;
+	List	   *conditions = NIL;
+	List	   *left = list_make1(join->quals);
+	ListCell   *lc;
+
+	if (far == NULL || !IsA(far, RangeTblRef) || checkExprHasSubLink(join->quals))
+		return false;
+	memset(&found, 0, sizeof(found));
+	found.rtindex = ((RangeTblRef *) far)->rtindex;
+	while (left != NIL)
+	{
+		Node	   *node = linitial(left);
+
+		left = list_delete_first(left);
+		if (node != NULL && is_andclause(node))
+			left = list_concat(list_copy(((BoolExpr *) node)->args), left);
+		else if (node != NULL)
+			conditions = lappend(conditions, node);
+	}
+	foreach(lc, conditions)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Relids		reads = pull_varnos(NULL, (Node *) op);
+		int			mine = -1;
+		int			i;
+		Node	   *over;
+		Oid			sortop;
+		Oid			eqop;
+		bool		grouped = false;
+		ListCell   *fc;
+
+		if (!bms_is_member(found.rtindex, reads))
+		{
+			found.others = lappend(found.others, op);
+			continue;
+		}
+		if (bms_membership(reads) == BMS_SINGLETON)
+		{
+			found.own = lappend(found.own, op);
+			continue;
+		}
+		if (!IsA(op, OpExpr) || list_length(op->args) != 2)
+			return false;
+		for (i = 0; i < 2; i++)
+			if (bms_equal(pull_varnos(NULL, list_nth(op->args, i)), bms_make_singleton(found.rtindex)) &&
+				!bms_is_member(found.rtindex, pull_varnos(NULL, list_nth(op->args, 1 - i))))
+				mine = i;
+		if (mine < 0)
+			return false;
+		over = list_nth(op->args, mine);
+		get_sort_group_operators(exprType(over), false, false, false, &sortop, &eqop, NULL, NULL);
+		foreach(fc, get_mergejoin_opfamilies(op->opno))
+			grouped |= OidIsValid(eqop) && get_op_opfamily_strategy(eqop, lfirst_oid(fc)) == BTEqualStrategyNumber;
+		if (!grouped)
+			return false;
+		found.equal = lappend(found.equal, op);
+		found.mine = lappend_int(found.mine, mine);
+		found.eqops = lappend_oid(found.eqops, eqop);
+		found.sortops = lappend_oid(found.sortops, sortop);
+	}
+	if (side != NULL)
+		*side = found;
+	return true;
+}
+
+/* The join that fills this table with nulls. */
+static JoinExpr *
+nulling_join(Node *node, int rtindex)
+{
+	JoinExpr   *found = NULL;
+	ListCell   *lc;
+
+	if (IsA(node, FromExpr))
+	{
+		foreach(lc, ((FromExpr *) node)->fromlist)
+			if (found == NULL)
+				found = nulling_join(lfirst(lc), rtindex);
+	}
+	else if (IsA(node, JoinExpr))
+	{
+		JoinExpr   *j = (JoinExpr *) node;
+		Node	   *far = j->jointype == JOIN_LEFT ? j->rarg : j->jointype == JOIN_RIGHT ? j->larg : NULL;
+
+		if (far != NULL && IsA(far, RangeTblRef) && ((RangeTblRef *) far)->rtindex == rtindex)
+			return j;
+		found = nulling_join(j->larg, rtindex);
+		if (found == NULL)
+			found = nulling_join(j->rarg, rtindex);
+	}
+	return found;
+}
+
+/*
+ * The tables joined in an aggregate statement's FROM, beside the one its groups are of: each a secondary whose changes reach groups rather than rows. A group's row is made of every join row of the group, and a join row is one row of each table, so a change to a joined table's row reaches the groups of the join rows that row was in and is in. Which those are is the statement's own to say, with that table one row: the changed row's values in the columns the joins and WHERE read, which is all of the row they see (kyber_sec_probe_stmt). The row as it was is in the log where those columns are the replica identity's or the identity is FULL, and else the worker's map of the table says it, as for a sublink's table. A table read twice, one that is not a plain table of the statement's own FROM, and one whose row the statement reads whole stay a run's. So does one on the nullable side of an outer join that something above the join reads (an anti-join's IS NULL shows a row for the very change that takes its join row away), but where the groups are kept: which of them such a change reaches no lookup says, and what it adds to them and takes away the join rows do (null_rows_rte).
  */
 static void
 classify_images(DeltaPlan *p, Query *q)
@@ -1699,7 +1824,7 @@ classify_images(DeltaPlan *p, Query *q)
 				continue;
 			(void) analyze_sec_join((Node *) q->jointree, rt, &nulling, &seen_null_join, &outer_ref);
 			bms_free(nulling);
-			if (pass == 1 && outer_ref)
+			if (pass == 1 && outer_ref && !kyber_maintain_executed(p->maintain))
 				continue;
 			count.relid = rte->relid;
 			count.n = 0;
@@ -1852,6 +1977,25 @@ classify_images(DeltaPlan *p, Query *q)
 				s.desc = CreateTupleDescCopyConstr(RelationGetDescr(rel));
 				s.logged = logs_whole(rel);
 				s.guarded = rte->securityQuals != NIL;
+				s.nullable = pass == 1;
+				s.nameless = s.guarded || (pass == 1 && outer_ref);
+				if (s.nullable && kyber_maintain_executed(p->maintain))
+				{
+					KyberNullSide side;
+					JoinExpr   *join = nulling_join((Node *) q->jointree, rt);
+
+					ok = join != NULL && kyber_null_side(join, &side) && list_length(side.equal) <= INDEX_MAX_KEYS;
+					for (i = 0; ok && i < list_length(side.equal); i++)
+					{
+						s.valuetypes[i] = exprType(list_nth(((OpExpr *) list_nth(side.equal, i))->args, list_nth_int(side.mine, i)));
+						s.valuearrays[i] = get_array_type(s.valuetypes[i]);
+						ok = OidIsValid(s.valuearrays[i]);
+						s.nvalues++;
+					}
+				}
+			}
+			if (ok)
+			{
 				*next_secondary(p) = s;
 				p->nsec++;
 			}
@@ -1868,12 +2012,16 @@ classify_images(DeltaPlan *p, Query *q)
 		int			att;
 		int			i;
 
-		if (p->nsec != list_length(inner) - 1)
+		if (p->nsec != list_length(inner) + list_length(nullable) - 1)
 		{
+			int			named = 0;
+
 			p->maintain = NULL;
-			/* One group, and no states to move: as where none of its joined tables is followed. */
-			if (p->nkeys == 0)
-				p->nsec = 0;
+			/* With no states to move, a table is followed for the groups its changes name. One group has none to name. */
+			for (i = 0; p->nkeys > 0 && i < p->nsec; i++)
+				if (!p->sec[i].nameless)
+					p->sec[named++] = p->sec[i];
+			p->nsec = named;
 			return;
 		}
 		(void) query_tree_walker(q, read_cols_walker, &all, QTW_IGNORE_JOINALIASES);
@@ -5158,22 +5306,52 @@ kyber_delta_edge_tied(DeltaPlan *p, TupleTableSlot *slot, const Datum *sort, con
 	return true;
 }
 
+/* A column of a table as the statement's WHERE and targets have it, above the joins of its FROM: from Postgres 16 a column says which of those can have filled it with nulls. `filled` says whether one can. */
+static Var *
+joined_var(Query *q, int rtindex, AttrNumber att, Oid type, bool *filled)
+{
+	Var		   *v = makeVar(rtindex, att, type, -1, InvalidOid, 0);
+	Bitmapset  *nulling = NULL;
+	bool		outer_ref = false;
+
+	*filled = false;
+	(void) analyze_sec_join((Node *) q->jointree, rtindex, &nulling, filled, &outer_ref);
+#if PG_VERSION_NUM >= 160000
+	v->varnullingrels = nulling;
+#endif
+	return v;
+}
+
+/* Leaves a copy of the classified query only the join rows with a row of this table in them, by a column of it that is never null: on the nullable side of an outer join, the rows the join fills with nulls have none. The test is strict and above the join, so the planner makes the join an inner one, which starts from the table where it is a few rows. */
+static void
+only_joined(Query *q, int rtindex, AttrNumber att, Oid type)
+{
+	bool		filled;
+	Var		   *v = joined_var(q, rtindex, att, type, &filled);
+	NullTest   *nt;
+
+	if (!filled)
+		return;
+	nt = makeNode(NullTest);
+	nt->arg = (Expr *) v;
+	nt->nulltesttype = IS_NOT_NULL;
+	nt->argisrow = false;
+	nt->location = -1;
+	q->jointree->quals = q->jointree->quals == NULL ? (Node *) nt : (Node *) makeBoolExpr(AND_EXPR, list_make2(q->jointree->quals, nt), -1);
+}
+
 /*
- * Makes one table of a copy of the classified query a single row: its first `nvalues` columns of corratts parameters, after the statement's own, and a null in every other column, which nothing left reads, or nothing the caller keeps. The table's own policies go with it: a row they hide reaches groups it is not in, and each group's probe is the statement whole (a statement whose groups are kept over its joins has none). On the nullable side of an outer join, the rows the join fills with nulls have no row of this table in them: a strict test above the join leaves only those that do, and makes the join an inner one.
+ * Makes one table of a copy of the classified query a single row: its first `nvalues` columns of corratts parameters, after the statement's own, and a null in every other column, which nothing left reads, or nothing the caller keeps. The table's own policies go with it: a row they hide reaches groups it is not in, and each group's probe is the statement whole (a statement whose groups are kept over its joins has none). Only join rows that have the row in them are left (only_joined).
  */
 static void
 image_rte(Query *q, const DeltaSecondary *sec, int nparams, int nvalues)
 {
 	RangeTblEntry *rte = rt_fetch(sec->rtindex, q->rtable);
-	Bitmapset  *nulling = NULL;
-	bool		seen_null = false;
-	bool		outer_ref = false;
 	List	   *row = NIL;
 	List	   *names = NIL;
 	List	   *types = NIL;
 	List	   *typmods = NIL;
 	List	   *collations = NIL;
-	int			live = sec->desc->natts + 1;
 	int			i;
 
 	for (i = 0; i < sec->desc->natts; i++)
@@ -5235,22 +5413,7 @@ image_rte(Query *q, const DeltaSecondary *sec, int nparams, int nvalues)
 	rte->updatedCols = NULL;
 	rte->extraUpdatedCols = NULL;
 #endif
-	(void) analyze_sec_join((Node *) q->jointree, sec->rtindex, &nulling, &seen_null, &outer_ref);
-	if (seen_null)
-	{
-		Var		   *v = makeVar(sec->rtindex, live, BOOLOID, -1, InvalidOid, 0);
-		NullTest   *nt = makeNode(NullTest);
-
-#if PG_VERSION_NUM >= 160000
-		v->varnullingrels = bms_copy(nulling);
-#endif
-		nt->arg = (Expr *) v;
-		nt->nulltesttype = IS_NOT_NULL;
-		nt->argisrow = false;
-		nt->location = -1;
-		q->jointree->quals = q->jointree->quals == NULL ? (Node *) nt : (Node *) makeBoolExpr(AND_EXPR, list_make2(q->jointree->quals, nt), -1);
-	}
-	bms_free(nulling);
+	only_joined(q, sec->rtindex, sec->desc->natts + 1, BOOLOID);
 }
 
 /*
@@ -5854,57 +6017,67 @@ kyber_maintain_whole_stmt(DeltaPlan *p, SPIPlanPtr plan, int nparams)
 	return p->whole_stmt;
 }
 
-/*
- * Makes one table of a copy of the classified query the rows a turn's changes take away and add: a subquery that returns, for each row, its values in the first nread columns of corratts, each column from an array parameter after the first `nparams`, a null in every other column, and in a column past the table's last how many times the row counts (kyber_image_sets's net), from one array more. Postgres plans the join of those rows with the other tables once, for all of them. The table's policies stay on the entry, which has the table's columns by their numbers: the planner makes them the first conditions of its rows' scan, as it does the table's, so a row they hide from the query's role is one nothing else of the statement is evaluated on. The statement's groups are kept over inner joins, so nothing here is a nulling side's to carry.
- */
-static void
-image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
+/* The rows a turn's changes to a table take away and add, as a query of their own: for each row its values in the first nread columns of corratts, each column from an array parameter after the first `nparams`, a null in every other column, and in a column past the table's last how many times the row counts (kyber_image_sets's net), from one array more. The table's columns keep their numbers. With `filled`, the null rows those changes bring and take away in place of the rows themselves (kyber_null_marks_stmt): a null in every column of the table, the count, and after it the values each is for, the first of the parameters. */
+static Query *
+image_rows_query(const DeltaSecondary *sec, int nparams, bool filled, List **names)
 {
-	RangeTblEntry *rte = rt_fetch(sec->rtindex, q->rtable);
+	int			natts = sec->desc->natts;
+	int			ncols = filled ? sec->nvalues : sec->nread;
 	Query	   *sub = makeNode(Query);
-	List	   *names = NIL;
 	int			i;
+
+	*names = NIL;
 
 	sub->commandType = CMD_SELECT;
 	sub->querySource = QSRC_ORIGINAL;
 	sub->canSetTag = true;
 	sub->jointree = makeFromExpr(NIL, NULL);
 	sub->hasTargetSRFs = true;
-	for (i = 0; i <= sec->desc->natts; i++)
+	for (i = 0; i < natts + 1 + (filled ? ncols : 0); i++)
 	{
-		bool		net = i == sec->desc->natts;
-		Form_pg_attribute a = net ? NULL : TupleDescAttr(sec->desc, i);
-		Oid			type = net ? INT8OID : a->attisdropped ? INT4OID : a->atttypid;
-		int32		typmod = net || a->attisdropped ? -1 : a->atttypmod;
-		Oid			coll = net || a->attisdropped ? InvalidOid : a->attcollation;
-		const char *name = net ? "kyber_net" : NameStr(a->attname);
+		bool		net = i == natts;
+		int			given = i > natts ? i - natts - 1 : -1;	/* the parameter of its values, for a value a null row is for */
+		Form_pg_attribute a = i < natts ? TupleDescAttr(sec->desc, i) : NULL;
+		Oid			type = net ? INT8OID : a == NULL ? sec->valuetypes[given] : a->attisdropped ? INT4OID : a->atttypid;
+		int32		typmod = a == NULL || a->attisdropped ? -1 : a->atttypmod;
+		Oid			coll = net ? InvalidOid : a == NULL ? get_typcollation(type) : a->attisdropped ? InvalidOid : a->attcollation;
+		const char *name = net ? "kyber_net" : a == NULL ? psprintf("kyber_value%d", given + 1) : NameStr(a->attname);
 		Node	   *value = NULL;
 		int			c;
 
-		for (c = 0; c < (net ? 1 : sec->nread) && value == NULL; c++)
-			if (net || sec->corratts[c] == i + 1)
-			{
-				Param	   *prm = makeNode(Param);
-				FuncExpr   *rows;
+		for (c = 0; !filled && a != NULL && c < ncols && given < 0; c++)
+			if (sec->corratts[c] == i + 1)
+				given = c;
+		if (net || given >= 0)
+		{
+			Param	   *prm = makeNode(Param);
+			FuncExpr   *rows;
 
-				prm->paramkind = PARAM_EXTERN;
-				prm->paramid = nparams + (net ? sec->nread : c) + 1;
-				prm->paramtype = net ? INT8ARRAYOID : sec->readarrays[c];
-				prm->paramtypmod = typmod;
-				prm->paramcollid = coll;
-				prm->location = -1;
-				rows = makeFuncExpr(F_UNNEST_ANYARRAY, type, list_make1(prm), coll, coll, COERCE_EXPLICIT_CALL);
-				rows->funcretset = true;
-				value = (Node *) rows;
-				/* The column's own modifier, which its values were stored under and the statement's Vars say. */
-				if (typmod != -1)
-					value = (Node *) makeRelabelType((Expr *) value, type, typmod, coll, COERCE_IMPLICIT_CAST);
-			}
+			prm->paramkind = PARAM_EXTERN;
+			prm->paramid = nparams + (net ? ncols : given) + 1;
+			prm->paramtype = net ? INT8ARRAYOID : filled ? sec->valuearrays[given] : sec->readarrays[given];
+			prm->paramtypmod = typmod;
+			prm->paramcollid = coll;
+			prm->location = -1;
+			rows = makeFuncExpr(F_UNNEST_ANYARRAY, type, list_make1(prm), coll, coll, COERCE_EXPLICIT_CALL);
+			rows->funcretset = true;
+			value = (Node *) rows;
+			/* The column's own modifier, which its values were stored under and the statement's Vars say. */
+			if (typmod != -1)
+				value = (Node *) makeRelabelType((Expr *) value, type, typmod, coll, COERCE_IMPLICIT_CAST);
+		}
 		if (value == NULL)
 			value = (Node *) makeNullConst(type, typmod, coll);
 		sub->targetList = lappend(sub->targetList, makeTargetEntry((Expr *) value, i + 1, pstrdup(name), false));
-		names = lappend(names, makeString(pstrdup(name)));
+		*names = lappend(*names, makeString(pstrdup(name)));
 	}
+	return sub;
+}
+
+/* Makes a table's entry a subquery that has its columns by their numbers. */
+static void
+stand_in(RangeTblEntry *rte, Query *sub, List *names)
+{
 	rte->rtekind = RTE_SUBQUERY;
 	rte->subquery = sub;
 	rte->security_barrier = false;
@@ -5927,6 +6100,407 @@ image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
 #endif
 }
 
+/*
+ * Makes one table of a copy of the classified query the rows a turn's changes take away and add (image_rows_query). Postgres plans the join of those rows with the other tables once, for all of them. The table's policies stay on the entry, which has the table's columns by their numbers: the planner makes them the first conditions of its rows' scan, as it does the table's, so a row they hide from the query's role is one nothing else of the statement is evaluated on. On the side a left join fills with nulls, only the join rows those rows are in are left: the null rows that come and go with them are another statement's (null_rows_rte).
+ */
+static void
+image_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
+{
+	List	   *names;
+	Query	   *sub = image_rows_query(sec, nparams, false, &names);
+
+	stand_in(rt_fetch(sec->rtindex, q->rtable), sub, names);
+	only_joined(q, sec->rtindex, sec->desc->natts + 1, INT8OID);
+}
+
+/* A query of one entry: `select <targets> from <rte> where <conditions>`. */
+static Query *
+query_of(RangeTblEntry *rte, List *targets, List *conditions, bool sublinks)
+{
+	Query	   *q = makeNode(Query);
+	RangeTblRef *ref = makeNode(RangeTblRef);
+
+	ref->rtindex = 1;
+	rte->inFromCl = true;
+	q->commandType = CMD_SELECT;
+	q->querySource = QSRC_ORIGINAL;
+	q->canSetTag = true;
+	q->rtable = list_make1(rte);
+	q->jointree = makeFromExpr(list_make1(ref), conditions == NIL ? NULL : (Node *) make_ands_explicit(conditions));
+	q->targetList = targets;
+	q->hasSubLinks = sublinks;
+	return q;
+}
+
+/* The collation a join's equality compares this value under: its values are grouped, and found again, by the same. */
+static Oid
+value_collation(OpExpr *op, Node *value)
+{
+	return OidIsValid(op->inputcollid) ? op->inputcollid : exprCollation(value);
+}
+
+/* A table's conditions, or an expression over it, in a query where its entry is another one. */
+static void *
+moved_to(const void *node, int rtindex, int to)
+{
+	Node	   *copy = copyObject((Node *) unconstify(void *, node));
+
+	ChangeVarNodes(copy, rtindex, to, 0);
+	return copy;
+}
+
+/*
+ * Makes one table of a copy of the classified query, on the side a left join fills with nulls, the null rows a turn's changes to it bring and take away: a null in each of its columns, how many times the row counts, and past that the values it is for, all from what kyber_null_marks_stmt returned. The join is by those values, in place of the table's own expressions in its equalities, with the conditions its other side alone reads; the table's own were asked already. Only the join rows a null row is in are left.
+ */
+static void
+null_rows_rte(Query *q, const DeltaSecondary *sec, int nparams)
+{
+	JoinExpr   *join = nulling_join((Node *) q->jointree, sec->rtindex);
+	KyberNullSide side;
+	RangeTblEntry *rte;
+	List	   *names;
+	List	   *on;
+	ListCell   *lc;
+	Query	   *sub;
+
+	if (join == NULL || !kyber_null_side(join, &side) || list_length(side.equal) != sec->nvalues)
+		elog(ERROR, "kyber: no join says which rows a change to this table leaves without a match");
+	on = list_copy(side.others);
+	foreach(lc, side.equal)
+	{
+		int			i = foreach_current_index(lc);
+		OpExpr	   *op = copyObject(lfirst_node(OpExpr, lc));
+		ListCell   *mine = list_nth_cell(op->args, list_nth_int(side.mine, i));
+
+		lfirst(mine) = makeVar(sec->rtindex, sec->desc->natts + 2 + i, sec->valuetypes[i], -1, value_collation(op, lfirst(mine)), 0);
+		on = lappend(on, op);
+	}
+	join->quals = on == NIL ? NULL : (Node *) make_ands_explicit(on);
+	sub = image_rows_query(sec, nparams, true, &names);
+	rte = rt_fetch(sec->rtindex, q->rtable);
+	stand_in(rte, sub, names);
+	rte->securityQuals = NIL;
+	only_joined(q, sec->rtindex, sec->desc->natts + 1, INT8OID);
+}
+
+/*
+ * Which null rows a turn's changes to a table bring and take away, for a table a left join fills with nulls. The join puts a null row beside each row of its other side that no row of the table matches: a change that takes the last match away brings one, and one that adds the first takes it away. Which rows match goes by their values in the join's equalities (kyber_null_side), and so does this, with no row of the other side read: for each such value among the changed rows, `net` is how many more rows match under it for the turn, and the table as the batch's snapshot shows it says how many do now. Where there are more, there were none before if there are `net` now; where there are fewer, there are none now or the null row stays away. In either case what is asked is whether the table has a row past the first greatest(net, 0) of them, so no more of its rows is read than the turn put there, and one:
+ *
+ *	select g.value, ..., case when g.net > 0 then -1 else 1 end
+ *	from (select <value>, ..., sum(net) as net from <the changed rows> where <the table's own conditions> group by <value>, ...) g
+ *	where g.net <> 0 and not exists (select 1 from <the table> where <value> = g.value and ... and <its own conditions> offset greatest(g.net, 0))
+ *
+ * That looks for each value by itself, which only an index that goes to it makes cheap. `counted` is the same question with the table read once, however many values there are:
+ *
+ *	select g.value, ..., case when g.net > 0 then -1 else 1 end
+ *	from (...) g left join <the table> on <value> = g.value and ... and <its own conditions>
+ *	where g.net <> 0 group by g.value, ..., g.net having count(<the table>.ctid) <= greatest(g.net, 0)
+ *
+ * The table's policies go with it to both places it is read, before every condition there: a row they hide matches nothing. The changed rows are parameters after the statement's own, as they are in kyber_image_stmt.
+ */
+static Query *
+null_marks_query(DeltaPlan *p, const DeltaSecondary *sec, int nparams, bool counted)
+{
+	JoinExpr   *join = nulling_join((Node *) p->query->jointree, sec->rtindex);
+	int			at = counted ? 2 : 1;	/* the table's entry, in the query that looks for its rows, */
+	int			up = counted ? 0 : 1;	/* and how far above that one the changed rows' are */
+	RangeTblEntry *of = copyObject(rt_fetch(sec->rtindex, p->query->rtable));
+	RangeTblEntry *rows = copyObject(of);
+	RangeTblEntry *g = makeNode(RangeTblEntry);
+	KyberNullSide side;
+	Query	   *changed;
+	Query	   *grouped;
+	Query	   *marks;
+	Aggref	   *sum;
+	CaseExpr   *mark;
+	CaseWhen   *when;
+	List	   *names;
+	List	   *gnames = NIL;
+	List	   *targets = NIL;
+	List	   *matches = NIL;
+	Expr	   *zero = (Expr *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(0), false, FLOAT8PASSBYVAL);
+	Expr	   *most;			/* of the table's rows under a value, for the turn's to be all of them */
+	Var		   *net = makeVar(1, sec->nvalues + 1, INT8OID, -1, InvalidOid, 0);
+#if PG_VERSION_NUM >= 160000
+	List	   *infos = NIL;
+#endif
+	int			i;
+
+	if (join == NULL || !kyber_null_side(join, &side) || list_length(side.equal) != sec->nvalues)
+		elog(ERROR, "kyber: no join says which rows a change to this table leaves without a match");
+
+	/* The changed rows, by the values they match under, grouped as the join compares them. */
+	changed = image_rows_query(sec, nparams, false, &names);
+	stand_in(rows, changed, names);
+	rows->securityQuals = moved_to(rows->securityQuals, sec->rtindex, 1);
+	grouped = query_of(rows, NIL, moved_to(side.own, sec->rtindex, 1), p->query->hasSubLinks);
+	for (i = 0; i < sec->nvalues; i++)
+	{
+		OpExpr	   *op = list_nth(side.equal, i);
+		Node	   *mine = list_nth(op->args, list_nth_int(side.mine, i));
+		Expr	   *value = moved_to(mine, sec->rtindex, 1);
+		Oid			coll = value_collation(op, mine);
+		Oid			eqop = list_nth_oid(side.eqops, i);
+		Expr	   *under = moved_to(mine, sec->rtindex, at);
+		Expr	   *against = (Expr *) makeVar(1, i + 1, sec->valuetypes[i], -1, coll, up);
+		TargetEntry *tle;
+		SortGroupClause *sgc = makeNode(SortGroupClause);
+		Oid			lefttype;
+		Oid			righttype;
+
+		if (exprCollation((Node *) value) != coll)
+			value = (Expr *) makeRelabelType(value, sec->valuetypes[i], exprTypmod((Node *) value), coll, COERCE_IMPLICIT_CAST);
+		tle = makeTargetEntry(value, i + 1, psprintf("value%d", i + 1), false);
+		tle->ressortgroupref = i + 1;
+		sgc->tleSortGroupRef = i + 1;
+		sgc->eqop = eqop;
+		sgc->sortop = list_nth_oid(side.sortops, i);
+		sgc->hashable = op_hashjoinable(eqop, sec->valuetypes[i]);
+		grouped->groupClause = lappend(grouped->groupClause, sgc);
+		grouped->targetList = lappend(grouped->targetList, tle);
+		gnames = lappend(gnames, makeString(pstrdup(tle->resname)));
+		tle = makeTargetEntry((Expr *) makeVar(1, i + 1, sec->valuetypes[i], -1, coll, 0), i + 1, NULL, false);
+		tle->ressortgroupref = i + 1;
+		targets = lappend(targets, tle);
+
+		op_input_types(eqop, &lefttype, &righttype);
+		if (sec->valuetypes[i] != lefttype && !IsPolymorphicType(lefttype))
+		{
+			under = (Expr *) makeRelabelType(under, lefttype, -1, exprCollation((Node *) under), COERCE_IMPLICIT_CAST);
+			against = (Expr *) makeRelabelType(against, lefttype, -1, coll, COERCE_IMPLICIT_CAST);
+		}
+		matches = lappend(matches, make_opclause(eqop, BOOLOID, false, under, against, InvalidOid, op->inputcollid));
+		set_opfuncid(llast(matches));
+	}
+	matches = list_concat(matches, moved_to(side.own, sec->rtindex, at));
+	sum = makeNode(Aggref);
+	sum->aggfnoid = F_SUM_INT4;
+	sum->aggtype = INT8OID;
+	sum->aggargtypes = list_make1_oid(INT4OID);
+	sum->args = list_make1(makeTargetEntry((Expr *) makeFuncExpr(F_INT4_INT8, INT4OID, list_make1(makeVar(1, sec->desc->natts + 1, INT8OID, -1, InvalidOid, 0)), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL), 1, NULL, false));
+	sum->aggkind = AGGKIND_NORMAL;
+	sum->aggsplit = AGGSPLIT_SIMPLE;
+	sum->aggno = -1;
+	sum->aggtransno = -1;
+	sum->location = -1;
+	grouped->hasAggs = true;
+	grouped->targetList = lappend(grouped->targetList, makeTargetEntry((Expr *) sum, sec->nvalues + 1, pstrdup("net"), false));
+	gnames = lappend(gnames, makeString(pstrdup("net")));
+	g->rtekind = RTE_SUBQUERY;
+	g->subquery = grouped;
+	g->eref = makeAlias("g", gnames);
+
+	/* Each value with its mark, */
+	when = makeNode(CaseWhen);
+	when->expr = (Expr *) makeFuncExpr(F_INT8GT, BOOLOID, list_make2(net, zero), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	when->result = (Expr *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(-1), false, FLOAT8PASSBYVAL);
+	when->location = -1;
+	mark = makeNode(CaseExpr);
+	mark->casetype = INT8OID;
+	mark->args = list_make1(when);
+	mark->defresult = (Expr *) makeConst(INT8OID, -1, InvalidOid, sizeof(int64), Int64GetDatum(1), false, FLOAT8PASSBYVAL);
+	mark->location = -1;
+	targets = lappend(targets, makeTargetEntry((Expr *) mark, sec->nvalues + 1, NULL, false));
+	marks = query_of(g, targets, list_make1(makeFuncExpr(F_INT8NE, BOOLOID, list_make2(copyObject(net), copyObject(zero)), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL)), p->query->hasSubLinks);
+
+	/* where the table has no more rows under it than that. */
+	of->securityQuals = moved_to(of->securityQuals, sec->rtindex, at);
+#if PG_VERSION_NUM >= 160000
+	if (of->perminfoindex != 0)
+	{
+		infos = list_make1(copyObject(getRTEPermissionInfo(p->query->rteperminfos, of)));
+		of->perminfoindex = 1;
+	}
+#endif
+	net = copyObject(net);
+	net->varlevelsup = up;
+	most = (Expr *) makeFuncExpr(F_INT8LARGER, INT8OID, list_make2(net, copyObject(zero)), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	if (counted)
+	{
+		RangeTblEntry *joined = makeNode(RangeTblEntry);
+		RangeTblRef *ref = makeNode(RangeTblRef);
+		Var		   *present = makeVar(at, SelfItemPointerAttributeNumber, TIDOID, -1, InvalidOid, 0);
+		SortGroupClause *sgc = makeNode(SortGroupClause);
+		Aggref	   *count = copyObject(sum);
+		TargetEntry *tle;
+
+		ref->rtindex = at;
+		of->inFromCl = true;
+		joined->rtekind = RTE_JOIN;
+		joined->jointype = JOIN_LEFT;
+		joined->eref = makeAlias("matches", NIL);
+		joined->inFromCl = true;
+		marks->rtable = lappend(lappend(marks->rtable, of), joined);
+#if PG_VERSION_NUM >= 160000
+		marks->rteperminfos = infos;
+		present->varnullingrels = bms_make_singleton(at + 1);
+#endif
+		join = makeNode(JoinExpr);
+		join->jointype = JOIN_LEFT;
+		join->larg = linitial(marks->jointree->fromlist);
+		join->rarg = (Node *) ref;
+		join->quals = matches == NIL ? NULL : (Node *) make_ands_explicit(matches);
+		join->rtindex = at + 1;
+		marks->jointree->fromlist = list_make1(join);
+		marks->groupClause = copyObject(grouped->groupClause);
+		tle = makeTargetEntry((Expr *) copyObject(net), sec->nvalues + 2, NULL, true);
+		tle->ressortgroupref = sgc->tleSortGroupRef = sec->nvalues + 1;
+		get_sort_group_operators(INT8OID, true, true, false, &sgc->sortop, &sgc->eqop, NULL, &sgc->hashable);
+		marks->groupClause = lappend(marks->groupClause, sgc);
+		marks->targetList = lappend(marks->targetList, tle);
+		count->aggfnoid = F_COUNT_ANY;
+		count->aggargtypes = list_make1_oid(TIDOID);
+		count->args = list_make1(makeTargetEntry((Expr *) present, 1, NULL, false));
+		marks->hasAggs = true;
+		marks->havingQual = (Node *) makeFuncExpr(F_INT8LE, BOOLOID, list_make2(count, most), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
+	}
+	else
+	{
+		Query	   *past = query_of(of, list_make1(makeTargetEntry((Expr *) makeConst(INT4OID, -1, InvalidOid, sizeof(int32), Int32GetDatum(1), false, true), 1, pstrdup("one"), false)), matches, p->query->hasSubLinks);
+		SubLink    *exists = makeNode(SubLink);
+
+#if PG_VERSION_NUM >= 160000
+		past->rteperminfos = infos;
+#endif
+		past->limitOffset = (Node *) most;
+		exists->subLinkType = EXISTS_SUBLINK;
+		exists->subselect = (Node *) past;
+		exists->location = -1;
+		marks->hasSubLinks = true;
+		marks->jointree->quals = (Node *) make_ands_explicit(list_make2(marks->jointree->quals, makeBoolExpr(NOT_EXPR, list_make1(exists), -1)));
+	}
+	return marks;
+}
+
+/* How a scan finds the rows under a value the plan is handed: by reading the table, by walking an index that has the value in a column past its first, or by going to its place in one. */
+typedef enum ValueRead
+{
+	VALUE_SCANNED,
+	VALUE_WALKED,
+	VALUE_FOUND
+} ValueRead;
+
+/* The most changed rows whose values are looked for one at a time where an index is walked whole for each. Past them the table is read once for all: a walk of an index took an eighth of the time. */
+#define MARKS_WALKED_MAX 8
+
+/* Whether an expression reads a value the plan is handed from outside it: one of these parameters. */
+static bool
+given_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Param))
+		return ((Param *) node)->paramkind == PARAM_EXEC && bms_is_member(((Param *) node)->paramid, (Bitmapset *) context);
+	return expression_tree_walker(node, given_walker, context);
+}
+
+/* How an index scan does, by its conditions: it goes to a value's place where an equality holds every column before the value's. */
+static ValueRead
+index_reads(List *conditions, Bitmapset *given)
+{
+	Bitmapset  *held = NULL;
+	Bitmapset  *valued = NULL;
+	ListCell   *lc;
+	int			column;
+
+	if (!given_walker((Node *) conditions, given))
+		return VALUE_SCANNED;
+	foreach(lc, conditions)
+	{
+		OpExpr	   *op = lfirst(lc);
+		Var		   *v = IsA(op, OpExpr) && list_length(op->args) == 2 ? linitial(op->args) : NULL;
+
+		if (v == NULL || !IsA(v, Var) || v->varno != INDEX_VAR || get_mergejoin_opfamilies(op->opno) == NIL)
+			continue;
+		held = bms_add_member(held, v->varattno);
+		if (given_walker(lsecond(op->args), given))
+			valued = bms_add_member(valued, v->varattno);
+	}
+	for (column = 1; bms_is_member(column, held); column++)
+		if (bms_is_member(column, valued))
+			return VALUE_FOUND;
+	return VALUE_WALKED;
+}
+
+/* How a plan does, by the scan of it, or of a partition it reads, that does worst. */
+static ValueRead
+plan_reads(Plan *plan, Bitmapset *given)
+{
+	ValueRead	worst = VALUE_FOUND;
+	List	   *parts = NIL;
+	ListCell   *lc;
+
+	if (IsA(plan, IndexScan))
+		return index_reads(((IndexScan *) plan)->indexqual, given);
+	if (IsA(plan, IndexOnlyScan))
+		return index_reads(((IndexOnlyScan *) plan)->indexqual, given);
+	if (IsA(plan, Append))
+		parts = ((Append *) plan)->appendplans;
+	else if (IsA(plan, MergeAppend))
+		parts = ((MergeAppend *) plan)->mergeplans;
+	else if (outerPlan(plan) != NULL && innerPlan(plan) == NULL)
+		parts = list_make1(outerPlan(plan));
+	/* With no partition to read, or a condition that is never true, there is nothing to find. */
+	else if (!IsA(plan, Result))
+		return VALUE_SCANNED;
+	foreach(lc, parts)
+		worst = Min(worst, plan_reads(lfirst(lc), given));
+	return worst;
+}
+
+/* That query planned, for a turn that changed `nrows` rows of the table: a value at a time where an index finds each, and otherwise, past a few of them, with the table read once for all. */
+PlannedStmt *
+kyber_null_marks_stmt(DeltaPlan *p, int table, SPIPlanPtr plan, int nparams, int nrows)
+{
+	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
+	DeltaSecondary *sec = &p->sec[table];
+
+	if (ps->gplan == NULL)
+		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	if (sec->marks_cxt == NULL || sec->marks_generation != ps->gplan->generation || sec->marks_params != nparams)
+	{
+		ValueRead	reads = VALUE_FOUND;
+		PlannedStmt *each;
+		PlannedStmt *counted;
+		MemoryContext scratch;
+		MemoryContext old;
+		ListCell   *lc;
+		int			level;
+
+		if (sec->marks_cxt)
+			MemoryContextDelete(sec->marks_cxt);
+		sec->marks_cxt = NULL;
+		sec->marks_stmt = sec->marks_counted = NULL;
+		(void) query_tree_walker(p->query, lock_rels_walker, NULL, QTW_EXAMINE_RTES_BEFORE);
+		scratch = AllocSetContextCreate(CurrentMemoryContext, "kyber null rows plan", ALLOCSET_DEFAULT_SIZES);
+		old = MemoryContextSwitchTo(scratch);
+		/* The planner takes a value for one the table has rows of, found soon by reading it from its start. The ones that matter here have just had their first, or lost their last, and only an index says so without reading the table whole: it is taken wherever there is one, for the rows in its order, no more of which are read than are asked for. */
+		level = NewGUCNestLevel();
+		(void) set_config_option("enable_seqscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		(void) set_config_option("enable_bitmapscan", "off", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		each = plan_probe(null_marks_query(p, sec, nparams, false), ps->query_string);
+		AtEOXact_GUC(true, level);
+		/* The table's own is the one that skips the turn's rows: a policy's sub-selects are plans beside it. With no value to find, there is one question, and it reads the table once as it is. */
+		foreach(lc, each->subplans)
+		{
+			Plan	   *sub = lfirst(lc);
+
+			if (sec->nvalues > 0 && sub != NULL && IsA(sub, Limit) && ((Limit *) sub)->limitOffset != NULL)
+				reads = Min(reads, plan_reads(sub, sub->extParam));
+		}
+		counted = reads == VALUE_FOUND ? NULL : plan_probe(null_marks_query(p, sec, nparams, true), ps->query_string);
+		sec->marks_cxt = AllocSetContextCreate(p->cxt, "kyber null rows", ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(sec->marks_cxt);
+		sec->marks_stmt = reads == VALUE_SCANNED ? NULL : copyObject(each);
+		sec->marks_counted = copyObject(counted);
+		sec->marks_generation = ps->gplan->generation;
+		sec->marks_params = nparams;
+		MemoryContextSwitchTo(old);
+		MemoryContextDelete(scratch);
+	}
+	return sec->marks_counted == NULL || (sec->marks_stmt != NULL && nrows <= MARKS_WALKED_MAX) ? sec->marks_stmt : sec->marks_counted;
+}
+
 /* Whether the statement's groups are kept by what the executor works out of its rows (maintain.c): every table of its FROM is followed, and a change that says its row whole moves the groups by the join rows that row is in. */
 bool
 kyber_delta_executed(DeltaPlan *p)
@@ -5941,12 +6515,32 @@ kyber_delta_guarded(DeltaPlan *p, int table)
 	return table < 0 ? p->dimg.guarded : p->sec[table].guarded;
 }
 
-/* The parameters a table takes in kyber_image_stmt, before the one that says how many times each of its rows counts: its row whole, in the columns the statement reads. `table` is a joined table's place, or -1 for the driving table. */
+/* Whether a table of it is one a left join fills with nulls, whose changes bring null rows and take them away as well (null_rows_rte). */
+bool
+kyber_delta_nullable(DeltaPlan *p, int table)
+{
+	return table >= 0 && p->sec[table].nullable;
+}
+
+/* Whether a joined table's changes name no groups to read again: a turn they do not move is a run's. */
+bool
+kyber_delta_nameless(DeltaPlan *p, int sec)
+{
+	return p->sec[sec].nameless;
+}
+
+/* The parameters a table takes in kyber_image_stmt, before the one that says how many times each of its rows counts: its row whole, in the columns the statement reads; or, for its null rows (`filled`), the values each is for. `table` is a joined table's place, or -1 for the driving table. */
 int
-kyber_image_params(DeltaPlan *p, int table, const Oid **types, const Oid **arrays)
+kyber_image_params(DeltaPlan *p, int table, bool filled, const Oid **types, const Oid **arrays)
 {
 	DeltaSecondary *sec = table < 0 ? &p->dimg : &p->sec[table];
 
+	if (filled)
+	{
+		*types = sec->valuetypes;
+		*arrays = sec->valuearrays;
+		return sec->nvalues;
+	}
 	*types = sec->corrtypes;
 	*arrays = sec->readarrays;
 	return sec->nread;
@@ -5956,12 +6550,14 @@ kyber_image_params(DeltaPlan *p, int table, const Oid **types, const Oid **array
  * The join rows a turn's changed rows are in, for a statement whose groups are kept over its joins: the statement with its aggregation gone and each of `tables` (KYBER_IMAGE_TABLE) the turn's rows of it (image_rows_rte), each row's values in every column the statement reads, returning for each join row its group's columns, then what the aggregates take in (kyber_maintain_input), then how many times it counts: the product of what its changed rows count. A row as it was counts less than nothing, and a row as it is counts more. Every other table is read as the batch's snapshot shows it, after the turn.
  *
  * What a turn adds to the join and takes away is worked out from these alone, with no table read as it was before. The join is each table's rows multiplied together, and a table before the turn is what it is now less what the turn changed, so for two tables the difference is R' x S' - (R' - dR) x (S' - dS), which is dR x S' + R' x dS - dR x dS: one such statement for each set of the tables the turn changed, those of an even number of tables taken away (probe_prepare). A change the read set let pass is not among a turn's rows. It is in no join row of what the statement was over, nor with it of any other such change, as the read set says, so the statement was the same over the tables with those changes made, and the difference is taken from there.
+ *
+ * A left join R * S is as much each of its sides times the other, once what it shows for a row of R is said: the rows of S that match it, or a null row where none does. So a change to R is dR * S', as the statement has it. A change to S is the changed rows that match, dS, and with them the null rows that come and go, which a statement of their own finds first (kyber_null_marks_stmt): two statements for each set a changed S with any is in, `filled` naming the tables that stand for their null rows. What is above the join is evaluated on each of them as on any row, a WHERE that asks for the nulls among it.
  */
 PlannedStmt *
-kyber_image_stmt(DeltaPlan *p, uint32 tables, SPIPlanPtr plan, int nparams)
+kyber_image_stmt(DeltaPlan *p, uint32 tables, uint32 filled, SPIPlanPtr plan, int nparams)
 {
 	CachedPlanSource *ps = linitial(SPI_plan_get_plan_sources(plan));
-	ImageStmt  *held = p->images[tables];
+	ImageStmt  *held = NULL;
 	MemoryContext scratch;
 	MemoryContext old;
 	Query	   *q;
@@ -5975,8 +6571,18 @@ kyber_image_stmt(DeltaPlan *p, uint32 tables, SPIPlanPtr plan, int nparams)
 
 	if (ps->gplan == NULL)
 		elog(ERROR, "kyber: the statement has no generic plan to probe beside");
+	foreach(lc, p->images)
+		if (((ImageStmt *) lfirst(lc))->tables == tables && ((ImageStmt *) lfirst(lc))->filled == filled)
+			held = lfirst(lc);
 	if (held == NULL)
-		held = p->images[tables] = MemoryContextAllocZero(p->cxt, sizeof(ImageStmt));
+	{
+		old = MemoryContextSwitchTo(p->cxt);
+		held = palloc0(sizeof(ImageStmt));
+		held->tables = tables;
+		held->filled = filled;
+		p->images = lappend(p->images, held);
+		MemoryContextSwitchTo(old);
+	}
 	if (held->stmt && held->generation == ps->gplan->generation && held->params == nparams)
 		return held->stmt;
 	if (held->cxt)
@@ -5991,12 +6597,16 @@ kyber_image_stmt(DeltaPlan *p, uint32 tables, SPIPlanPtr plan, int nparams)
 	{
 		DeltaSecondary *sec = t < 0 ? &p->dimg : &p->sec[t];
 		Expr	   *times;
+		bool		above;
 
 		if (!(tables & KYBER_IMAGE_TABLE(t)))
 			continue;
-		image_rows_rte(q, sec, first);
-		first += sec->nread + 1;
-		times = (Expr *) makeVar(sec->rtindex, sec->desc->natts + 1, INT8OID, -1, InvalidOid, 0);
+		if (filled & KYBER_IMAGE_TABLE(t))
+			null_rows_rte(q, sec, first);
+		else
+			image_rows_rte(q, sec, first);
+		first += (filled & KYBER_IMAGE_TABLE(t) ? sec->nvalues : sec->nread) + 1;
+		times = (Expr *) joined_var(q, sec->rtindex, sec->desc->natts + 1, INT8OID, &above);
 		count = count == NULL ? times : (Expr *) makeFuncExpr(F_INT8MUL, INT8OID, list_make2(count, times), InvalidOid, InvalidOid, COERCE_EXPLICIT_CALL);
 	}
 	for (k = 0; k < p->nkeys; k++)

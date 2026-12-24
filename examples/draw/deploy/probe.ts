@@ -1,6 +1,6 @@
 /**
- * Whether a Draw server is ready to take visitors. A started process is not enough: the server answers only once both
- * live queries are running, so this waits for its health, opens the stream and the live feed a page follows and holds
+ * Whether a Draw server is ready to take visitors. A started process is not enough: the server answers only once
+ * the live queries are running, so this waits for its health, opens the stream and the live feed a page follows and holds
  * them for `--settle` seconds, and checks that `/` and every asset it names are the bytes of the release meant to be
  * live. A server that answers the feed's clock with 404 has no feed, as releases before it did not.
  *
@@ -144,7 +144,11 @@ async function openStream(base: string, signal: AbortSignal) {
  * as it is written. Undefined when the server has no feed. A file the settle outlasts must end on time with its end line.
  */
 async function openFeed(base: string, signal: AbortSignal) {
-  let clock: { now?: number; every?: number } = {};
+  let clock: {
+    now?: number;
+    every?: number;
+    status?: { kind: string; now: number; every: number; active: number; subscribers: number; hovering?: unknown[]; entry?: number };
+  } = {};
   let n = 0;
   // A file is asked for by the clock, so one asked for as it turns can be a moment early.
   for (let tries = 0; ; tries++) {
@@ -156,19 +160,57 @@ async function openFeed(base: string, signal: AbortSignal) {
     check(res.status === 200, `the feed's clock answered ${res.status}`);
     clock = (await res.json().catch(() => ({}))) as typeof clock;
     check(Number.isFinite(clock.now) && Number.isFinite(clock.every) && clock.every! > 0, `the feed's clock said ${JSON.stringify(clock)}`);
+    // A previous release has no hint. Where there is one, pages use it before opening the first file.
+    const hint = clock.status;
+    if (hint !== undefined) {
+      check(hint?.kind === 'status' && hint.now === clock.now && Number.isFinite(hint.every) && hint.every > 0 &&
+        Number.isSafeInteger(hint.active) && hint.active >= 0 && Number.isSafeInteger(hint.subscribers) && hint.subscribers >= 0 &&
+        (hint.hovering === undefined || (Array.isArray(hint.hovering) && hint.hovering.every((id) => typeof id === 'string'))),
+      'the feed has an invalid drawing rate');
+      check(hint.entry === undefined || (Number.isSafeInteger(hint.entry) && hint.entry >= 0), 'the feed has an invalid entry group');
+    }
     n = Math.floor(clock.now! / clock.every!);
-    const start = await get(`${base}/api/demo/start/${n}.bin`);
+    const start = await get(`${base}/api/demo/start/${n}.bin?paths`);
     if (start.status === 404 && tries < 4) {
       await start.arrayBuffer();
       await sleep(250);
       continue;
     }
     check(start.status === 200, `start/${n}.bin answered ${start.status}`);
-    const doc = (await start.json().catch(() => undefined)) as { lastId?: unknown } | undefined;
-    check(typeof doc?.lastId === 'number', `start/${n}.bin is not where a page starts`);
+    const [head, ...older] = (await start.text()).trim().split('\n').map((line) => JSON.parse(line));
+    check(typeof head?.lastId === 'number', `start/${n}.bin is not where a page starts`);
+    // Old servers ignore the query string and return one object. Every part of a new
+    // picture must describe the same boundary, with exactly as much older ink as promised.
+    if (head.paths !== undefined) {
+      let count = 0;
+      if (head.sheets !== undefined) {
+        check(Array.isArray(head.sheets) && !older.length && head.sheets.length > 0 && head.sheets.length <= 7 &&
+          new Set(head.sheets).size === head.sheets.length, 'invalid list of older strokes');
+        for (const key of head.sheets) {
+          check(typeof key === 'string' && /^[a-f0-9-]{36}$/.test(key), 'invalid starting picture key');
+          const sheet = await get(`${base}/api/demo/start/${key}.bin`);
+          check(sheet.status === 200, `older strokes answered ${sheet.status}`);
+          for (const line of (await sheet.text()).trim().split('\n')) {
+            const part = JSON.parse(line);
+            check(part.key === key && Array.isArray(part.paths) && part.paths.length > 0 &&
+              part.paths.every((path: unknown[]) => path[5] === true), 'wrong starting picture');
+            count += part.paths.length;
+          }
+        }
+      }
+      check(Array.isArray(head.paths) && older.every((p) => p.lastId === head.lastId && Array.isArray(p.paths)) &&
+        head.older === older.reduce((n, p) => n + p.paths.length, count), 'the starting picture is incomplete');
+      if (head.slots !== undefined) {
+        check(Array.isArray(head.slots) && head.slots.every((n: number, i: number) =>
+          Number.isInteger(n) && n >= 0 && n < head.older + head.slots.length &&
+          (!i || n > head.slots[i - 1]) && head.paths[i]?.[5] === false), 'invalid open stroke positions');
+      }
+    } else check(Array.isArray(head.strokes) && !older.length, 'the starting picture has no strokes');
     break;
   }
-  const res = await fetch(`${base}/api/demo/live/${n}.bin`, { signal });
+  const group = clock.status?.entry;
+  const suffix = group === undefined ? '' : `?join=${n}-${group}`;
+  const res = await fetch(`${base}/api/demo/live/${n}.bin${suffix}`, { signal });
   check(res.status === 200, `live/${n}.bin answered ${res.status}`);
   const endsAt = Date.now() + (n + 1) * clock.every! - clock.now!;
   let text = '';

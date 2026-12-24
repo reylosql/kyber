@@ -234,6 +234,8 @@ const query = (r: Rng, p: string): string => {
     () => `select v.i, a.g from (values (${r.int(100)}), (${r.int(100)})) v(i) join ${p}_a a on a.id = v.i order by 1, 2`,
     () => `select a.id, json_agg(b.w order by b.id) as w from ${p}_a a join ${p}_b b on b.a_id = a.id where a.g = ${r.int(10)} group by a.id order by 1`,
     () => `select a.id, array_agg(b.w order by b.id) as w from ${p}_a a left join ${p}_b b on b.a_id = a.id where a.id < ${r.int(50)} group by a.id order by 1`,
+    () => `select a.g, count(*)::int4 as n, count(b.id)::int4 as m, sum(b.w)::int4 as s from ${p}_a a left join ${p}_b b on b.a_id = a.id${r.chance(0.3) ? ` and b.w < ${r.int(11)}` : ""}${where()} group by a.g order by 1`,
+    () => `select a.flag, count(*)::int4 as n from ${p}_a a left join ${p}_b b on b.a_id = a.id where b.id is null group by a.flag order by 1`,
     () => `select (select count(*)::int4 from ${p}_b b where b.a_id = a.id) as n, a.id from ${p}_a a${where()} order by 2${limit()}`,
     () => `select case when a.flag then a.g else a.id end as c, a.id from ${p}_a a${where()} order by 2${limit()}`,
     () => `select a.t from ${p}_a a${where()} order by a.d, a.id${limit()}`,

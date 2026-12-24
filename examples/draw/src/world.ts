@@ -19,6 +19,44 @@ export type ColorName = (typeof COLOR_NAMES)[number];
 export const LIFETIME_MS = 60_000;
 /** Milliseconds between two `drag_moved` points. */
 export const MOVE_EVERY_MS = 33;
+/** Above this many recent drawing pages, send paths instead of every cursor sample. */
+export const CROWDED = 40;
+/** Moving visitors whose pens are up can occupy at most this many places on the canvas. */
+export const MAX_HOVERING = 64;
+/** Longer than a page's longest interval between packets, even when the canvas is crowded. */
+export const RECENT_INK_MS = 3500;
+/** The server accepts up to this many events per message. */
+export const PACKET = 60;
+/** Each new stroke pays for its database row and both ends. The rest buys intermediate points. */
+export const MAX_POINTS_PER_SECOND = 36_000;
+export const STROKE_POINTS = 10;
 
 export type DrawEventType = 'clicked' | 'drag_started' | 'drag_moved' | 'drag_ended' | 'color_changed' | 'width_changed' | 'canvas_cleared';
 export type EventData = Record<string, number | string>;
+
+/** The last point of a run is an ordinary event. Earlier points are offsets from the next one.
+ * Group x, y and time separately so gzip sees runs of similar steps. */
+export function offsets(steps: number[]) {
+  const n = steps.length / 3;
+  const columns = new Array<number>(steps.length);
+  for (let i = 0; i < n; i++) {
+    columns[i] = steps[3 * i]!;
+    columns[n + i] = steps[3 * i + 1]!;
+    columns[2 * n + i] = steps[3 * i + 2]!;
+  }
+  return columns;
+}
+
+/** Recover interleaved positions and times, leaving the offsets intact for replay. */
+export function moves(data: EventData, t?: number, via?: number[]) {
+  if (!via || t === undefined) return;
+  const points = new Array<number>(via.length);
+  let x = Number(data.x), y = Number(data.y), ticks = Math.round(t * 10);
+  const n = via.length / 3;
+  for (let i = n - 1; i >= 0; i--) {
+    points[3 * i] = x += via[i]!;
+    points[3 * i + 1] = y += via[n + i]!;
+    points[3 * i + 2] = (ticks += via[2 * n + i]!) / 10;
+  }
+  return points;
+}

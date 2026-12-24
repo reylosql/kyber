@@ -1719,9 +1719,9 @@ describe("the delta path", { skip }, () => {
     await sql.query("analyze delta_items, delta_tags");
     const text = "select i.id, t.name from delta_items i join delta_tags t on t.item = i.id order by i.id, t.name limit 3";
     const live = await sql.watch(text, []);
-    // A change to the other table runs, so that the last run's cost is a kept plan's.
+    // A change to the other table runs. The first such run plans the kept plan, which costs nearly what a probe here does, and is not measured; the second is, at a fortieth of a probe, so the rule has that to weigh and not the query's first run, which planned too.
     // On the commit ring the change reaches nothing: item 2's tag is past the window, on no page the run read, and its old row is whole. The first change to the driving row is probed, and the rule weighs that probe against the subscription's own run.
-    await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), ring ? nothing : rerun, "the other table's change");
+    for (const which of ["first", "second"]) await same(live, text, [], () => sql.query("update delta_tags set name = name where item = 2"), ring ? nothing : rerun, `the other table's ${which} change`);
     // Each change to the driving row takes one turn, which the worker's counters name: a probe (P), a run the cost rule chose, which it counts as a break (B), or a run for another reason (R): an invalidation that made the classification stale, a probe that gave way, or the run after one that met an invalidation and left the path, from which the query measures its probes again. What the rule did is read off the turns between two R, never off how long anything took.
     let turns = "";
     let seen = await server();
@@ -2792,54 +2792,57 @@ describe("the delta path", { skip }, () => {
   });
 
   // A check whose run an invalidation of what it read met proves nothing either way, and comes again at a later snapshot: a run the invalidation cost, which the worker counts so, as it does a probe's or another run's. One of a table it never read leaves the check standing, and so does another database's row, which every CREATE, DROP and ALTER DATABASE on the server writes, and every VACUUM that moves a database's frozen xid.
-  faultsTest("a check an invalidation of its own table meets comes again, counted as one an invalidation cost, and one of another table or another database's row costs nothing, which a build with -DKYBER_FAULTS pauses a check to show", { timeout: 60_000 }, async (t) => {
-    const tab = await table();
-    const other = await table();
-    const elsewhere = "kyber_test_delta_other";
-    const text = `select id, title from ${tab} where owner = 19 order by id`;
-    // A row each ANALYZE below will count, written before the query starts: an ANALYZE that finds the statistics as they were sends no invalidation.
-    for (const each of [tab, other]) await sql.query(`insert into ${each} (id, owner) values (900001, 0)`);
-    await admin.query(`drop database if exists ${elsewhere}`);
-    await admin.query(`create database ${elsewhere} template template0`);
-    await admin.query("alter database kyber_test_delta set kyber.check_pause = 2000");
-    await restart();
-    try {
-      const live = await sql.watch(text, []);
-      await live.sync();
-      const pausing = async () => (await admin.query("select 1 from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and query = 'kyber.check_pause' and wait_event = 'PgSleep'")).length > 0;
-      /** A change by the path, whose check comes a second later and counts the invalidations taken in, then `write` once the check is seen in its pause: the check's run takes its invalidation in. A check that ended unseen, the test held up longer than the pause, is followed by another change's. */
-      const checked = async (title: string, write: () => PromiseLike<unknown>) => {
-        let a: Server | undefined;
-        for (let i = 0; a === undefined; i++) {
-          const seen = await byPath((n) => sql.query(`update ${tab} set title = '${title} ${i}.${n}' where id = 19`), () => live.sync(), 1, "a change by the path, whose check comes a second later");
-          let paused = false;
-          for (const deadline = Date.now() + 15_000; !(paused = await pausing()) && (await server()).delta_checks === seen.delta_checks && Date.now() < deadline; ) await sleep(10);
-          const now = await server();
-          if (paused && now.delta_checks === seen.delta_checks) a = now;
-          else assert.ok(i < 3, `${title}: its check seen in its pause, not ${now.delta_checks - seen.delta_checks} ended unseen`);
-        }
-        await write();
-        let b = await server();
-        for (const deadline = Date.now() + 10_000; b.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) b = await server();
-        await live.sync();
-        b = await server();
-        assert.equal(b.delta_checks - a.delta_checks, 1, "the check came");
-        assert.equal(b.deltas, a.deltas);
-        assert.equal(b.delta_mismatches, a.delta_mismatches);
-        await sameAsRun(live.data, sql, text);
-        return { reruns: b.reruns - a.reruns, revalidations: b.delta_revalidations - a.delta_revalidations };
-      };
-      assert.deepEqual(await checked("checked", () => sql.query(`analyze ${other}`)), { reruns: 0, revalidations: 0 }, "another table's statistics moving left the check standing");
-      // From a session of another database, so that the check has no commit here to give way to.
-      assert.deepEqual(await checked("checked beside another database", () => admin.query(`alter database ${elsewhere} connection limit 5`)), { reruns: 0, revalidations: 0 }, "another database's row moving left it standing too");
-      assert.deepEqual(await checked("checked again", () => sql.query(`analyze ${tab}`)), { reruns: 0, revalidations: 1 }, "its own table's sent the check round again at a later snapshot, which the worker counted as one an invalidation cost");
-      await live.close();
-    } finally {
-      await admin.query("alter database kyber_test_delta reset kyber.check_pause");
-      await restart();
+  // A check that ends before it looks for a commit reads its last row, and one of every row looks part way, finds the commit and stops: the same invalidation costs either the same.
+  for (const [how, rows] of [["ends first", "where owner = 19"], ["the commit stops", ""]] as const) {
+    faultsTest(`a check that ${how}, an invalidation of its own table meets, comes again, counted as one an invalidation cost, and one of another table or another database's row costs nothing, which a build with -DKYBER_FAULTS pauses a check to show`, { timeout: 60_000 }, async () => {
+      const tab = await table();
+      const other = await table();
+      const elsewhere = "kyber_test_delta_other";
+      const text = `select id, title from ${tab} ${rows} order by id`;
+      // A row each ANALYZE below will count, written before the query starts: an ANALYZE that finds the statistics as they were sends no invalidation.
+      for (const each of [tab, other]) await sql.query(`insert into ${each} (id, owner) values (900001, 0)`);
       await admin.query(`drop database if exists ${elsewhere}`);
-    }
-  });
+      await admin.query(`create database ${elsewhere} template template0`);
+      await admin.query("alter database kyber_test_delta set kyber.check_pause = 2000");
+      await restart();
+      try {
+        const live = await sql.watch(text, []);
+        await live.sync();
+        const pausing = async () => (await admin.query("select 1 from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and query = 'kyber.check_pause' and wait_event = 'PgSleep'")).length > 0;
+        /** A change by the path, whose check comes a second later and counts the invalidations taken in, then `write` once the check is seen in its pause: the check's run takes its invalidation in. A check that ended unseen, the test held up longer than the pause, is followed by another change's. */
+        const checked = async (title: string, write: () => PromiseLike<unknown>) => {
+          let a: Server | undefined;
+          for (let i = 0; a === undefined; i++) {
+            const seen = await byPath((n) => sql.query(`update ${tab} set title = '${title} ${i}.${n}' where id = 19`), () => live.sync(), 1, "a change by the path, whose check comes a second later");
+            let paused = false;
+            for (const deadline = Date.now() + 15_000; !(paused = await pausing()) && (await server()).delta_checks === seen.delta_checks && Date.now() < deadline; ) await sleep(10);
+            const now = await server();
+            if (paused && now.delta_checks === seen.delta_checks) a = now;
+            else assert.ok(i < 3, `${title}: its check seen in its pause, not ${now.delta_checks - seen.delta_checks} ended unseen`);
+          }
+          await write();
+          let b = await server();
+          for (const deadline = Date.now() + 10_000; b.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) b = await server();
+          await live.sync();
+          b = await server();
+          assert.equal(b.delta_checks - a.delta_checks, 1, "the check came");
+          assert.equal(b.deltas, a.deltas);
+          assert.equal(b.delta_mismatches, a.delta_mismatches);
+          await sameAsRun(live.data, sql, text);
+          return { reruns: b.reruns - a.reruns, revalidations: b.delta_revalidations - a.delta_revalidations };
+        };
+        assert.deepEqual(await checked("checked", () => sql.query(`analyze ${other}`)), { reruns: 0, revalidations: 0 }, "another table's statistics moving left the check standing");
+        // From a session of another database, so that the check has no commit here to give way to.
+        assert.deepEqual(await checked("checked beside another database", () => admin.query(`alter database ${elsewhere} connection limit 5`)), { reruns: 0, revalidations: 0 }, "another database's row moving left it standing too");
+        assert.deepEqual(await checked("checked again", () => sql.query(`analyze ${tab}`)), { reruns: 0, revalidations: 1 }, "its own table's sent the check round again at a later snapshot, which the worker counted as one an invalidation cost");
+        await live.close();
+      } finally {
+        await admin.query("alter database kyber_test_delta reset kyber.check_pause");
+        await restart();
+        await admin.query(`drop database if exists ${elsewhere}`);
+      }
+    });
+  }
 
   // A check changes nothing and sends nothing, so a commit that lands while it reads a large result goes first: the check stops, and runs whole once the worker is free.
   faultsTest("a check gives way to a commit that lands while it runs, and runs whole after it, the scrub's too", { timeout: 90_000 }, async (t) => {

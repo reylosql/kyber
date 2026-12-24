@@ -451,11 +451,15 @@ describe("kyber.max_worker_memory", { skip }, () => {
       assert.equal(second.data.length, 4000);
       for (let i = 0; i < 50 && ended.length === 0; i++) await sleep(100);
       assert.ok(ended.length > 0 && ended.every((e) => named(e) && /make room for another role/.test((e as Error).message)), `the first role's queries ended with: ${ended.map(String).join("; ")}`);
-      // The role that holds the most takes nothing from the other: it is refused, as it was.
-      await assert.rejects(open(a, 1000), named);
+      // The role that holds the most takes nothing from the other: it is refused, as it was, once it has filled what a count of the worker's memory since found free.
+      refused = undefined;
+      for (let i = 1000; i < 1200 && !refused; i++) await open(a, i).then((l) => theirs.push(l), (e) => (refused = e));
+      assert.ok(named(refused), `refused with: ${refused}`);
       await sql.query("update big set pad = 'changed' where id = 7");
-      await mine.sync();
-      assert.equal(mine.data.find((r) => r.id === 7)!.pad, "changed");
+      for (const l of [mine, second]) {
+        await l.sync();
+        assert.equal(l.data.find((r) => r.id === 7)!.pad, "changed");
+      }
       await Promise.all([mine.close(), second.close()]);
     } finally {
       await Promise.all(theirs.map((l) => l.close().catch(() => {})));

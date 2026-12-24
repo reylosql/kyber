@@ -255,6 +255,136 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       assert.equal(typeof one.listen, "function");
     });
 
+    describe("a prepared statement parsed as one identity", () => {
+      type Sql = ReturnType<typeof postgres>;
+      type Values = Promise<{ v: string }[]>;
+      type Asked = { role?: string; settings?: Record<string, string> } | undefined;
+      const dir = mkdtempSync(join(tmpdir(), "kybersql-parsed-"));
+      after(() => rmSync(dir, { recursive: true, force: true }));
+      let files = 0;
+      const file = (text: string) => {
+        const path = join(dir, `${++files}.sql`);
+        writeFileSync(path, text);
+        return path;
+      };
+      const template = (c: Sql, text: string, param: string) => c(Object.assign(text.split("$1"), { raw: text.split("$1") }) as never, param as never) as never as Values & { cursor(n: number): AsyncIterable<{ v: string }[]>; signal(s: AbortSignal): Values };
+      const standard = (text: string) => ({ "~standard": { version: 1, vendor: "kybersql-test", query: { dialect: "postgres", text, encode: (p: string) => [p], decode: (rows: string[][]) => rows.map(([v]) => ({ v })), cardinality: "many" } } }) as never;
+      const on = async (held: Promise<Awaited<ReturnType<Sql["reserve"]>>>, run: (r: Sql) => Values) => {
+        const r = await held;
+        try {
+          return await run(r as never);
+        } finally {
+          r.release();
+        }
+      };
+      /** Each way an identity runs a statement that is prepared, `text` with its one parameter. */
+      const WAYS: Record<string, (c: Sql, text: string, param: string) => Values> = {
+        "a template": template,
+        unsafe: (c, text, param) => c.unsafe(text, [param], { prepare: true }) as never,
+        "a Standard Query": (c, text, param) => c.query(standard(text), param as never) as never,
+        "a batch": (c, text, param) => c.batch([template(c, text, param) as never]).then(([rows]) => rows as never),
+        "a cursor": async (c, text, param) => {
+          const all: { v: string }[] = [];
+          for await (const rows of template(c, text, param).cursor(1)) all.push(...rows);
+          return all;
+        },
+        "a file": (c, text, param) => c.file(file(text), [param]) as never,
+        "a signal": (c, text, param) => template(c, text, param).signal(new AbortController().signal),
+        "a transaction": (c, text, param) => c.begin((tx) => template(tx as never, text, param)) as never,
+        "a savepoint's batch": (c, text, param) => c.begin((tx) => tx.savepoint((sp) => sp.batch([template(sp as never, text, param) as never]))).then(([rows]: any) => rows),
+        "a reserved connection": (c, text, param) => on(c.reserve(), (r) => template(r, text, param)),
+        "a reserved connection's batch": (c, text, param) => on(c.reserve(), (r) => r.batch([template(r, text, param) as never]).then(([rows]) => rows as never)),
+        "a reserved connection's file": (c, text, param) => on(c.reserve(), (r) => r.file(file(text), [param]) as never),
+      };
+      /** Runs `text` every way as each identity in turn on one connection, and holds what each returns to what a client that prepares nothing returns. */
+      const agrees = async (text: string, param: string, identities: Asked[]) => {
+        const fresh = postgres(db, { max: 1, prepare: false, onnotice: () => {} });
+        try {
+          const outcome = (r: Values) => r.then((rows) => rows.map((row) => row.v), (e: { code?: string }) => e.code);
+          const as = (c: Sql, identity: Asked) => (identity ? (c.as(identity) as never as Sql) : c);
+          const expected: unknown[] = [];
+          for (const identity of identities) expected.push(await outcome(template(as(fresh, identity), text, param)));
+          assert.notDeepEqual(expected[0], expected[1], `the first two identities read ${text} alike, so it tests nothing`);
+          for (const [way, run] of Object.entries(WAYS)) {
+            // A text of its own for each way, which the first identity is the first to have parsed.
+            const own = `${text} /* ${way} */`;
+            for (const round of [1, 2])
+              for (const [i, identity] of identities.entries()) assert.deepEqual(await outcome(run(as(one, identity), own, param)), expected[i], `${way}, round ${round}, as ${JSON.stringify(identity)}: ${text}`);
+          }
+        } finally {
+          await fresh.end();
+        }
+      };
+
+      for (const [name, a, b, expression] of [
+        ["TimeZone", "Asia/Tokyo", "America/New_York", "extract(epoch from '2026-02-01'::timestamptz)::text || ' ' || extract(epoch from $1::timestamptz)::text"],
+        ["timezone_abbreviations", "Default", "Australia", "extract(epoch from '2026-02-01 00:00 EST'::timestamptz)::text || $1"],
+        ["array_nulls", "on", "off", "(('{NULL}'::text[])[1] is null)::text || $1"],
+        ["transform_null_equals", "off", "on", "coalesce((1 = null)::text, 'null') || $1"],
+        ["bytea_output", "hex", "escape", "'\\x6162'::bytea::text || $1"],
+        ["quote_all_identifiers", "off", "on", "quote_ident('a') || $1"],
+      ] as const)
+        test(`does not run as it was parsed under another ${name}, however the name is spelled`, () =>
+          agrees(`select ${expression} as v`, "2026-03-01", [{ settings: { [name]: a } }, { settings: { [name.toLowerCase()]: b } }, { settings: { [name.toUpperCase()]: a, "app.who": "ada" } }, undefined]));
+
+      test("reads each tenant's own schema, whose columns may have other types", async () => {
+        for (const [tenant, id, state] of [["compat_t1", "int", "open"], ["compat_t2", "bigint", "shut"]] as const)
+          await sql.unsafe(`drop schema if exists ${tenant} cascade; create schema ${tenant}; create type ${tenant}.state as enum ('open', 'shut');
+            create table ${tenant}.orders (id ${id}, state ${tenant}.state); insert into ${tenant}.orders values (1, '${state}')`);
+        const tenants = ["compat_t1", "compat_t2"].map((search_path) => ({ settings: { search_path } }));
+        await agrees("select state as v from orders where id = $1", "1", tenants);
+        await agrees("select id::text || state as v from orders where state <> 'open'::state or id = $1", "1", tenants);
+      });
+
+      test("gives a role nothing it could not have parsed: a table in a schema it may not use, or a function it may not run", async () => {
+        await sql.unsafe(`drop schema if exists compat_private cascade; create schema compat_private;
+          do $$ begin if not exists (select 1 from pg_roles where rolname = 'kyber_compat_insider') then create role kyber_compat_insider; end if; end $$;
+          create table compat_private.notes (v text); insert into compat_private.notes values ('private'); grant select on compat_private.notes to public;
+          create function compat_private.secret() returns text language sql immutable as $$ select 'secret' $$; revoke execute on function compat_private.secret() from public;
+          grant usage on schema compat_private to kyber_compat_insider; grant execute on function compat_private.secret() to kyber_compat_insider`);
+        try {
+          for (const text of ["select v from compat_private.notes where v <> $1", "select compat_private.secret() || $1 as v"]) await agrees(text, "", [{ role: "kyber_compat_insider" }, ada, undefined]);
+        } finally {
+          await sql.unsafe("drop schema compat_private cascade; drop role kyber_compat_insider");
+        }
+      });
+
+      /** How many statements a connection keeps prepared of a text, and how many times they have run. */
+      const kept = async (c: Sql, text: string) => {
+        const [row] = await c.unsafe("select count(*)::int as n, sum(generic_plans + custom_plans)::int as runs from pg_prepared_statements where statement = $1", [text]);
+        return row;
+      };
+
+      test("runs for every identity it would be parsed alike for: each tenant's settings and claims, a request's deadline and name, and the client's own role", async () => {
+        const text = "select current_setting('app.tenant_id', true) || $1 as v";
+        const tenants = Array.from({ length: 200 }, (_, i) => ({ "app.tenant_id": `${i}`, "request.jwt.claims": JSON.stringify({ sub: `${i}` }), statement_timeout: `${10_000 + i}`, Application_Name: `request ${i}` }));
+        for (const settings of tenants) assert.deepEqual([...(await one.as({ settings }).unsafe(text, ["!"], { prepare: true }))], [{ v: `${settings["app.tenant_id"]}!` }]);
+        await one.unsafe(text, ["!"], { prepare: true });
+        assert.deepEqual(await kept(one, text), { n: 1, runs: 201 });
+        for (const settings of tenants) await one.as({ ...ada, settings }).unsafe(text, ["!"], { prepare: true });
+        assert.deepEqual(await kept(one, text), { n: 2, runs: 401 }, "one more for the role, whatever its tenants");
+      });
+
+      test("is kept for only so many of them, past which a new one's is parsed at each run", async () => {
+        const c = postgres(db, { max: 1, onnotice: () => {} });
+        try {
+          const text = "select extract(epoch from '2026-02-01'::timestamptz)::text || $1 as v";
+          for (const round of [1, 2])
+            for (let west = 0; west < 130; west++) {
+              const [row] = await c.as({ settings: { TimeZone: `<z>${Math.floor(west / 60)}:${west % 60}` } }).unsafe(text, [""], { prepare: true });
+              assert.equal(Number(row!.v), Date.UTC(2026, 1, 1) / 1000 + west * 60, `round ${round}, ${west} minutes west`);
+            }
+          assert.deepEqual(await kept(c, text), { n: 100, runs: 200 });
+        } finally {
+          await c.end();
+        }
+      });
+    });
+
+    test("an identity cannot set what changes the text of the values this client reads", () => {
+      for (const name of ["DateStyle", "datestyle", "DATESTYLE", "IntervalStyle", "intervalstyle", "INTERVALSTYLE"]) assert.throws(() => one.as({ ...ada, settings: { [name]: "iso" } }), /cannot set/, name);
+    });
+
     test("an identity cannot set what changes where a string ends in a statement's text", () => {
       // Off, a backslash escapes a quote, so a COMMIT this client reads as inside a string would run.
       for (const name of ["standard_conforming_strings", "Standard_Conforming_Strings"]) assert.throws(() => one.as({ ...ada, settings: { [name]: "off" } }), /where a string ends/);

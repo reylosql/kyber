@@ -129,6 +129,7 @@ How identity execution stays safe and fast:
 - **Full isolation:** Nothing set inside a statement, trigger, or `SECURITY DEFINER` function leaks to the next query. Unauthorized roles are rejected before running.
 - **Pipelined lanes:** Identity queries pipeline over up to half the pool's connections, releasing idle lanes after a few milliseconds. Each reset writes a unique token checked by the next statement; if a reset is interrupted, trailing statements retry on another lane and the tainted connection is closed. Statements with an `AbortSignal` always take a dedicated connection.
 - **Restrictions:** Explicit `BEGIN`/`COMMIT`/`ROLLBACK` statements and `COPY` are refused (use `user.begin()`, which also rejects inner `COMMIT`s), `largeObject`, `listen`, and `subscribe` are omitted, and `standard_conforming_strings` is refused alongside wire-encoding settings (`DateStyle`, `IntervalStyle`, `extra_float_digits`, `client_encoding`). Multi-statement SQL runs in its own transaction.
+- **Prepared statements:** Postgres settles parts of a statement when it first parses and plans it, such as the value of `'2026-02-01'::timestamptz` in the session's `TimeZone`, and whether the role may use a schema the SQL names. So each role, and each combination of built-in settings, has prepared statements of its own. Custom settings (`app.tenant_id`, `request.jwt.claims`), timeouts, and `application_name` don't count, so tenants or users of one role share theirs. A client keeps statements for up to 100 combinations. Past that, a new combination's statements are parsed on every run, with the same results and usually one more round trip.
 - **Matching identity on `watch()`:** A live query runs as the identity of the `sql` that built it; passing a query built on another `sql` to `user.watch(query)` fails with an error showing how to build or watch it on the matching client.
 - **Shared live reruns:** Live queries with the same SQL, parameters, role, and settings share one worker rerun and one client subscription ([below](#shared-subscriptions)). A role bypassing RLS with no per-user settings reruns once for all viewers; per-user RLS reruns once per distinct user, sharing one query plan where possible.
 
@@ -160,7 +161,7 @@ Connection lease lifecycle and privileges (requires Kyber preloaded; see [extens
 
 ### Prepared statements
 
-Each statement is prepared on first use per connection and keeps the parameter types inferred on that first parse:
+Each statement is prepared on first use per connection (and [per role and built-in settings](#as-an-identity) under `sql.as()`), and keeps the parameter types inferred on that first parse:
 
 ```ts
 const sql = postgres(url, { prepare: false });                       // every statement unnamed, for a pooler that hands each transaction another backend

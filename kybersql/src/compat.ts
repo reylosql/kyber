@@ -83,6 +83,8 @@ interface Built {
   text: string;
   values: unknown[];
   oids: number[];
+  /** Its parameters' types as text, by which, with `text`, postgres.js finds the statement it prepared for it. */
+  types: string;
 }
 
 /** What runs a query: the pool's, a reserved connection's, a transaction's, or one of kybersql's. */
@@ -259,6 +261,8 @@ interface Parts {
   readonly connections: Connections;
   /** `prepareWrites`: false parses a statement that writes, with parameters, afresh each time. */
   readonly prepareWrites: boolean;
+  /** Each identity's part (As.parsing) that has prepared statements of its own, up to PARSINGS_MAX. */
+  readonly parsings: Set<string>;
   /** `isolateCancels`: a statement with a signal on a connection of its own. */
   readonly isolateCancels: boolean;
 }
@@ -420,7 +424,7 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
   if (routed && !watchUrl) manager.warm();
   const probe = inner.unsafe("") as Query;
   const connections = new Connections(own.sql, proxyLapse);
-  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, types: liveTypes(inner), lanes, replicas, ending: false, prepareWrites, isolateCancels, connections };
+  const parts: Parts = { pg: inner, base: probe.handler, Query: probe.constructor as Parts["Query"], manager, own, types: liveTypes(inner), lanes, replicas, ending: false, prepareWrites, parsings: new Set(), isolateCancels, connections };
   const end = async (o?: { timeout?: number }) => {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
@@ -694,14 +698,22 @@ function transaction(p: Parts, tx: PgSql): PgSql {
 
 /**
  * A reserved connection, its queries live as the client's: a live query runs on kybersql's own
- * connections, not this one. Where `ended` is given, a query that runs once it says so is refused,
- * as postgres.js refuses one on a released reserve.
+ * connections, not this one. Held as an identity (`held`), its statements are parsed as it
+ * (parsedAs), and a query that runs once it has ended is refused, as postgres.js refuses one on a
+ * released reserve.
  */
-function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended?: () => boolean): PgSql {
+function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, held?: { readonly as: As; ended(): boolean }): PgSql {
+  const gated = (next: Handler): Handler =>
+    Object.assign(
+      (x: Query) => {
+        if (held!.ended()) return fail(x, generic("UNSAFE_TRANSACTION", "The reserve has ended"));
+        parsedAs(p, held!.as, x);
+        next(x);
+      },
+      { options: next.options, debug: next.debug, cancel: next.cancel },
+    );
   const gate = <Q extends Query>(q: Q): Q => {
-    if (!ended) return q;
-    const next = q.handler;
-    q.handler = Object.assign((x: Query) => (ended() ? fail(x, generic("UNSAFE_TRANSACTION", "The reserve has ended")) : next(x)), { options: next.options, debug: next.debug, cancel: next.cancel });
+    if (held) q.handler = gated(q.handler);
     return q;
   };
   const mark = <Q extends Query>(q: Q): Q => gate(afresh(p, watchable(q, watch)));
@@ -714,8 +726,8 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, ended
     {
       unsafe: (...a: unknown[]) => mark(r.unsafe(...a)),
       batch: (queries: Query[]) => gate(afresh(p, r.batch(queries))),
-      ...(ended && {
-        file: (...a: unknown[]) => gate(r.file(...a)),
+      ...(held && {
+        file: (path: unknown, args?: unknown, options?: unknown) => fileQuery(p, gated(handlerOf(r)), path, args, options),
         notify: async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})`,
       }),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
@@ -775,7 +787,7 @@ async function reservedAs(p: Parts, as: As, identity: Identity, watch: WatchFn):
   }
   let released = false;
   // A statement after release() would run as the pool's role, or leave what it sets for the pool's next statement.
-  const sql = reserved(p, r, watch, identity, () => released);
+  const sql = reserved(p, r, watch, identity, { as, ended: () => released });
   sql.release = () => {
     if (released) return;
     released = true;
@@ -1164,9 +1176,10 @@ interface Behind {
  * whose end ends them. Its errors read as the caller's query's would: a query's own with no place in
  * a batch, and a batch's numbered from its first query, the identity's statement left out.
  */
-function behind(on: PgSql, as: As, q: Query): Behind {
+function behind(p: Parts, on: PgSql, as: As, q: Query): Behind {
   const set = (on.unsafe(as.text, as.params.map((x) => on.typed(x, UNKNOWN)), { prepare: true, simple: false }) as Query).values().parsers(textColumns);
   const made = q.parts ? q.parts.map((x) => copyOn(on, x)) : [copyOn(on, q)];
+  for (const c of made) parsedAs(p, as, c);
   const sent = on.batch([set, ...made]) as Query;
   sent.catch(() => {});
   as.sent?.(set);
@@ -1221,6 +1234,25 @@ function sentOn(on: PgSql, q: Query): Behind {
   const made = q.parts.map((x) => copyOn(on, x));
   const sent = on.batch(made) as Query;
   return { sent, result: sent, copies: made };
+}
+
+/** How many identities' parts (As.parsing) a client keeps prepared statements for: each is another copy of every statement run under it, on each connection. */
+const PARSINGS_MAX = 100;
+
+/**
+ * Keeps a prepared statement to the identities it was parsed for (As.parsing): under any other, the
+ * same text is a statement of its own. Past PARSINGS_MAX of them, an app with a role or a schema for
+ * each of its tenants, a new one's statements are parsed at every run.
+ */
+function parsedAs(p: Parts, as: As, q: Query): void {
+  if (!as.parsing) return;
+  const { parsings } = p;
+  const kept = parsings.has(as.parsing) || (parsings.size < PARSINGS_MAX && !!parsings.add(as.parsing));
+  for (const x of q.parts ?? [q]) {
+    if (!kept) x.options.prepare = false;
+    // Built again by postgres.js, which reports why it cannot be.
+    else if (textOf(x) !== undefined) x.built = { ...x.build(), types: `${x.build().types}\0${as.parsing}` };
+  }
 }
 
 /** Marks a statement that writes, with parameters, to be parsed afresh, where the client is made with `prepareWrites: false`: a batch's each. */
@@ -1390,7 +1422,7 @@ function router(p: Parts, as: As | undefined): Handler {
           // Cancelled between two tries.
           if (route.cancelled) fail(q, cancelled());
           if (q.settled) return Promise.resolve();
-          last = behind(h as unknown as PgSql, as, q);
+          last = behind(p, h as unknown as PgSql, as, q);
           route.copy = last.sent;
           route.ready = true;
           return last.result;
@@ -1479,7 +1511,7 @@ async function alone(p: Parts, as: As | undefined, q: Query): Promise<void> {
     return fail(q, e);
   }
   if (q.settled) return void h.release();
-  const b = as ? behind(h, as, q) : sentOn(h, q);
+  const b = as ? behind(p, h, as, q) : sentOn(h, q);
   route.copy = b.sent;
   route.ready = true;
   const reset = as ? settled(control(h as never, SESSION_RESET)) : undefined;
@@ -1555,7 +1587,7 @@ async function onReplica(p: Parts, replicas: Replicas, q: Query, as: As | undefi
   if (q.settled) return void h.release();
   const on = h as unknown as PgSql;
   const check = checkReplica(replicas, replica, h, position);
-  const b = as ? behind(on, as, q) : undefined;
+  const b = as ? behind(p, on, as, q) : undefined;
   const copy = b ? b.sent : copyOn(on, q).execute();
   const result: Promise<unknown> = b ? b.result : copy;
   route.copy = copy;
@@ -1645,6 +1677,7 @@ async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<un
         // A COMMIT or ROLLBACK of its own would end the transaction that sets the identity, and what followed would run without it.
         if ((q.parts ?? [q]).some((x) => statementsIn(textOf(x) ?? "").some(endsTransaction))) return fail(q, new TypeError(ENDS_TRANSACTION));
         parseAfresh(p, q);
+        parsedAs(p, as, q);
         send(q);
       },
       { options: send.options, debug: send.debug, cancel: send.cancel },

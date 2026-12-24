@@ -372,27 +372,30 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     }
   });
 
-  faultsTest("a query whose every run meets a change holds no other back", { timeout: 60_000 }, async () => {
-    await setUp([...notes, owned, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
-    let delivered = 0;
-    const hot = await reader.watch<Row>("select id, body from notes order by id", []);
-    const other = await sql.watch<Row>("select n from elsewhere", [], { onValue: () => void delivered++ });
-    const before = delivered;
-    const runs = await everyTime(
-      gate.started,
-      () => commit([wake, "update elsewhere set n = 1"]),
-      async () => {
-        await sql.query(wake);
-        await anyChange();
-      },
-      () => delivered > before,
-    );
-    assert.ok(runs <= 8, `the other query was shown its commit only after ${runs} runs`);
-    await Promise.all([hot.sync(), other.sync()]);
-    assert.equal(other.data[0]!.n, 1);
-    await hot.close();
-    await other.close();
-  });
+  // Each of the two is put back three times and shown at its fourth turn: 8 runs where they take turns. A run past a batch's time (50 ms) ends the batch, before the other's turn if it comes second: with every run past it, the busy one has all four and one more ahead of the other's first, then one between each two of the other's, 12 in all. A machine that is sometimes that slow comes between, and a query held back for good meets everyTime's own end, at 20.
+  for (const [how, ms] of [["", 0], [", each past a batch's time", 60]] as const)
+    faultsTest(`a query whose every run meets a change${how} holds no other back`, { timeout: 60_000 }, async () => {
+      await setUp([...notes, owned, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+      let delivered = 0;
+      const hot = await reader.watch<Row>("select id, body from notes order by id", []);
+      const other = await sql.watch<Row>("select n from elsewhere", [], { onValue: () => void delivered++ });
+      const before = delivered;
+      const runs = await everyTime(
+        gate.started,
+        () => commit([wake, "update elsewhere set n = 1"]),
+        async () => {
+          await sql.query(wake);
+          await anyChange();
+          await sleep(ms);
+        },
+        () => delivered > before,
+      );
+      assert.ok(runs <= 12, `the other query was shown its commit only after ${runs} runs`);
+      await Promise.all([hot.sync(), other.sync()]);
+      assert.equal(other.data[0]!.n, 1);
+      await hot.close();
+      await other.close();
+    });
 
   faultsTest("a run put back keeps its commits and its place: awaitTxId() and sync() wait for the run that shows them", { timeout: 60_000 }, async () => {
     const readable = (then: string) => `create or replace function readable(who text) returns boolean stable language sql as $$ select ${then} $$`;
@@ -505,7 +508,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
   };
 
   test("DDL that reaches no query, over and over, holds none back", { timeout: 60_000 }, async () => {
-    await setUp([...notes, owned]);
+    await setUp([...notes, owned, "create function waits() returns int stable language plpgsql as $$ begin perform pg_sleep(0.02); return 1; end $$"]);
     // Slow enough that the storm's next commit comes in every run: a guard that counted those commits would hold it back for good.
     const text = slow("id, owner", "from notes order by id");
     const live = await reader.watch<Row>(text, []);
@@ -516,10 +519,12 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     );
     try {
       for (let i = 0; i < 10; i++) await shows(live);
-      // A failure waits out no more than a result does.
-      const asked = Date.now();
-      await assert.rejects(reader.watch("select id, mood from notes", []), /mood/);
-      assert.ok(Date.now() - asked < 1000, `the failure came after ${Date.now() - asked} ms`);
+      // A failure waits out no more than a result does: one a parse finds, and one that comes 20 ms into a run, on any machine, so that the storm commits in every such run.
+      for (const [text, reason] of [
+        ["select id, mood from notes", /mood/],
+        ["select waits() / (id - id) as n from notes", /division by zero/],
+      ] as const)
+        assert.match(String(await Promise.race([reader.watch(text, []).then(() => "a result", String), sleep(STORM_WAIT_MS)])), reason);
     } finally {
       await stop();
     }
@@ -557,6 +562,68 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     assert.equal(JSON.stringify(live.data), await read(all, []));
     await live.close();
     await other.close();
+  });
+
+  faultsTest("a new live query has its first result in a few batches, while a change to the catalog puts a run back in every one", { timeout: 60_000 }, async () => {
+    // Each batch replaces one of the two functions once its snapshot is taken: the query that calls it is put back, and leads the next batch, which shows it and puts the other back. So a run put back led every batch, and a query that had run came before any that had not.
+    const readable = (n: number) => `create or replace function readable_${n}(who text) returns boolean stable language plpgsql as $$ begin return who <> ''; end $$`;
+    await setUp([...notes, ...[0, 1].map(readable)]);
+    const held = await Promise.all([0, 1].map((n) => sql.watch<Row>(`select id, body from notes where readable_${n}(owner) order by id`, [])));
+    let fresh: { sync(): Promise<void>; close(): Promise<void> } | undefined;
+    let batches = 0;
+    let opening: Promise<unknown> | undefined;
+    await everyTime(
+      gate.batch,
+      () => sql.query(wake),
+      async () => {
+        await commit([readable(batches % 2), wake]);
+        if (++batches === 4) opening = later(sql.watch<Row>("select count(*)::int as n from notes", []).then((l) => (fresh = l)));
+        // As long as a batch may take, so that a first run has waited for one by the next.
+        await sleep(60);
+      },
+      () => fresh !== undefined,
+    );
+    await opening;
+    assert.ok(batches < 12, `its first result came after ${batches - 4} batches`);
+    for (const l of [...held, fresh!]) {
+      await l.sync();
+      await l.close();
+    }
+  });
+
+  faultsTest("an expensive query has its turn in a few batches, while a change to the catalog puts another back in every one", { timeout: 60_000 }, async () => {
+    // No cheap query waits, so every batch begins with an expensive one. The one put back was first in the queue and kept its place there, so it began each batch, and since an expensive query had led the last batch none that had waited led the next.
+    const readable = "create or replace function readable(who text) returns boolean stable language plpgsql as $$ begin return who <> ''; end $$";
+    await setUp([...notes, readable, "create table elsewhere (id int primary key, n int)", "insert into elsewhere values (1, 0)"]);
+    const counted = "(select count(*) from generate_series(1, 1000000))::int as slow";
+    const held = await sql.watch<Row>(`select id, ${counted} from notes where readable(owner) order by id`, []);
+    const other = await sql.watch<Row>(`select n, ${counted} from elsewhere`, []);
+    let batches = 0;
+    let shown: Promise<unknown> | undefined;
+    let over = false;
+    await everyTime(
+      gate.batch,
+      () => sql.query(wake),
+      async () => {
+        await commit([readable]);
+        if (++batches === 1) {
+          const x = await sql.transaction(async (tx) => {
+            await tx.query("update elsewhere set n = n + 1");
+            return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+          });
+          shown = later(other.awaitTxId(x).then(() => (over = true)));
+        }
+        // Twelve of these outlast the second after which an expensive query leads a batch.
+        await sleep(150);
+      },
+      () => over || batches === 12,
+    );
+    assert.ok(over, `it had no turn in ${batches} batches`);
+    await shown;
+    for (const l of [held, other]) {
+      await l.sync();
+      await l.close();
+    }
   });
 
   test("an expensive query whose function is replaced over and over holds back no other query, cheap or expensive", { timeout: 60_000 }, async () => {
