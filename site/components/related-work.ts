@@ -118,6 +118,16 @@ export const RW_ROWS: RwRow[] = [
     ],
   },
   {
+    name: 'PowerSync',
+    cells: [
+      { s: 'no', note: 'Separate sync service that keeps bucket storage in Postgres or MongoDB' },
+      { s: 'no', note: 'Each stream query returns one table’s rows, with inner joins but no aggregates or sorting' },
+      { s: 'yes', note: 'Sends puts and removes as rows enter, change in, or leave a stream’s queries' },
+      { s: 'no', note: 'Sync Streams control downloads, not Postgres policies; uploaded writes can still use RLS' },
+      { s: 'yes', note: 'Browser SQLite with offline reads and queued writes, or in-memory sync through TanStack DB' },
+    ],
+  },
+  {
     name: 'Hasura Live Queries',
     cells: [
       { s: 'no', note: 'Separate GraphQL server' },

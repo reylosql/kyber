@@ -897,10 +897,17 @@ extern int kyber_sec_probe_keys(DeltaEval *ev, int sec_idx, List *changes, Kyber
 /* The join rows a turn's changes add to a kept statement that joins, and take away (delta.c): `table` is a joined table's place, or -1 for the driving table, and a set of them has each one's bit */
 #define KYBER_IMAGE_TABLE(table)	((uint32) 1 << ((table) + 1))
 extern int kyber_image_sets(DeltaEval *ev, int table, List *changes, KyberProbed **out);
-extern int	kyber_image_params(DeltaPlan *plan, int table, const Oid **types, const Oid **arrays);
-extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, SPIPlanPtr spi, int nparams);
+extern int	kyber_image_params(DeltaPlan *plan, int table, bool filled, const Oid **types, const Oid **arrays);
+extern struct PlannedStmt *kyber_null_marks_stmt(DeltaPlan *plan, int table, SPIPlanPtr spi, int nparams, int nrows);
+extern struct PlannedStmt *kyber_image_stmt(DeltaPlan *plan, uint32 tables, uint32 filled, SPIPlanPtr spi, int nparams);
 extern bool kyber_delta_executed(DeltaPlan *plan);
 extern bool kyber_delta_guarded(DeltaPlan *plan, int table);
+extern bool kyber_delta_nullable(DeltaPlan *plan, int table);
+extern bool kyber_delta_nameless(DeltaPlan *plan, int sec);
+/* What the conditions of a left join, or a right one, say of the one table it fills with nulls (delta.c) */
+typedef struct KyberNullSide KyberNullSide;
+struct JoinExpr;
+extern bool kyber_null_side(struct JoinExpr *join, KyberNullSide *side);
 extern int	kyber_delta_grouped_keys(DeltaPlan *plan);
 extern bool kyber_delta_computed(DeltaPlan *plan);
 extern bool kyber_image_whole(DeltaPlan *plan, int table, List *changes, bool mapped);

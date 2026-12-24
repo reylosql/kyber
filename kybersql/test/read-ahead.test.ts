@@ -322,7 +322,7 @@ describe("reading ahead", { skip }, () => {
    * sent. Each commit is its own delivery, so the deliveries one reply brought come within a millisecond of each other.
    * Unless `remade`, where `midway` makes the result again, each commit's result arrives once.
    */
-  async function stream(options: Record<string, string>, n: number, gap = 10, midway?: () => Promise<unknown>, remade = false): Promise<{ replies: number; most: number; errors: number }> {
+  async function stream(options: Record<string, string>, n: number, gap = 10, midway?: () => Promise<unknown>, remade = false): Promise<{ replies: number; trips: number; most: number; errors: number }> {
     const path = await delayed(new URL(db), 40);
     const client = postgres(path.url, { max: 2, onnotice: () => {}, connection: options });
     const values: number[] = [];
@@ -346,6 +346,7 @@ describe("reading ahead", { skip }, () => {
       }
       values.length = 0;
       times.length = 0;
+      const from = performance.now();
       for (let i = 0; i < n; i++) {
         if (i === n / 2) await midway?.();
         await bump(1);
@@ -356,7 +357,7 @@ describe("reading ahead", { skip }, () => {
       // In order, each once, ending at the last; a result made again may show one already delivered.
       for (let i = 1; i < values.length; i++) assert.ok(remade ? values[i]! >= values[i - 1]! : values[i]! > values[i - 1]!, `out of order: ${values.join(",")}`);
       assert.equal(values.at(-1), last);
-      return { replies: times.filter((t, i) => i === 0 || t - times[i - 1]! > 1).length, most: path.most(), errors: path.errors() };
+      return { replies: times.filter((t, i) => i === 0 || t - times[i - 1]! > 1).length, trips: (times.at(-1)! - from) / 80, most: path.most(), errors: path.errors() };
     } finally {
       await client.end({ timeout: 0 });
       await path.close();
@@ -367,8 +368,8 @@ describe("reading ahead", { skip }, () => {
     const n = 80;
     const ahead = await stream({}, n);
     const one = await stream({ "kyber.read_ahead": "off" }, n);
-    // A read at a time: about a reply a round trip, over the 800 ms the commits take and the round trip after.
-    assert.ok(one.replies <= n / 4, `one read at a time took ${one.replies} replies`);
+    // A read at a time: about a reply a round trip, for as long as the commits take on this machine and the round trip after.
+    assert.ok(one.replies <= 2 * one.trips, `one read at a time took ${one.replies} replies in ${one.trips.toFixed(1)} round trips`);
     assert.ok(one.most <= 2, `${one.most} statements in flight`);
     // Reading ahead: most commits in a reply of their own once the listener has counted their rate, whatever the worker folds
     // into one pass, with about a read for each of the eight commits a round trip brings.

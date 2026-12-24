@@ -27,6 +27,8 @@ export interface Point {
 }
 
 export interface Stroke {
+  /** Crowded remote strokes use one path rather than a pair of full-size layers. */
+  light?: boolean;
   color: ColorName;
   width: number;
   points: Point[];
@@ -162,7 +164,7 @@ function changedTip(before: Point[], after: Point[], scale: number, dx: number, 
  * every curve and self-crossing strokes keep one tone inside with no holes). Both are multiplied onto the page, so only
  * strokes that cross each other glaze darker. As it ages it dries paler; `alphaAt` then fades it.
  */
-export function paintStroke(ctx: Brush, shaped: Shaped, stroke: Stroke, points: Point[], dark: boolean, age: number, alpha: number) {
+export function paintStroke(ctx: Brush, shaped: Shaped, stroke: Stroke, points: Point[], dark: boolean, age: number, alpha: number, lift = 0) {
   const dry = Math.min(1, Math.max(0, (age - 2000) / 38_000));
   const tone = (1 - 0.4 * dry) * alpha;
   const t = ctx.getTransform();
@@ -174,7 +176,7 @@ export function paintStroke(ctx: Brush, shaped: Shaped, stroke: Stroke, points: 
   if (kept?.key === key && (kept.view === undefined ? kept.scale === t.a || shaped.stretch : kept.view === view)) {
     kept.frame = shaped.frame;
     const by = t.a / kept.scale;
-    lay(ctx, kept.layers, t.e + kept.x * by, t.f + kept.y * by, by, dark, tone);
+    lay(ctx, kept.layers, t.e + kept.x * by, t.f + kept.y * by, by, dark, tone, lift);
     return;
   }
 
@@ -197,6 +199,33 @@ export function paintStroke(ctx: Brush, shaped: Shaped, stroke: Stroke, points: 
   let bh = Math.ceil(t.d * y1 + t.f) - by;
   if (bx >= width || by >= height || bx + bw <= 0 || by + bh <= 0) {
     if (kept) kept.frame = shaped.frame;
+    return;
+  }
+  if (stroke.light) {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = strokeW;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.globalAlpha = 0.49 * tone;
+    ctx.beginPath();
+    ctx.moveTo(points[0]!.x, points[0]!.y);
+    // Go through each retained point. Shorten the tangent as the steps change length or turn,
+    // down to zero at a stop, reversal or square corner, so the curve doesn't cut across it.
+    let dx = 0, dy = 0;
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1]!, b = points[i]!, next = points[i + 1] ?? b;
+      const x = a.x + dx, y = a.y + dy;
+      const ux = b.x - a.x, uy = b.y - a.y, vx = next.x - b.x, vy = next.y - b.y;
+      const length2 = ux * ux + uy * uy + vx * vx + vy * vy;
+      const w = length2 ? Math.max(0, ux * vx + uy * vy) / (3 * length2) : 0;
+      dx = (ux + vx) * w;
+      dy = (uy + vy) * w;
+      ctx.bezierCurveTo(x, y, b.x - dx, b.y - dy, b.x, b.y);
+    }
+    if (points.length === 1) ctx.lineTo(last.x, last.y);
+    ctx.stroke();
+    ctx.restore();
     return;
   }
   // Only the part on the page, unless the page moves around and the whole of it isn't much bigger.
@@ -282,11 +311,11 @@ export function paintStroke(ctx: Brush, shaped: Shaped, stroke: Stroke, points: 
   rim.filter = `blur(${soften * t.a}px)`;
   rim.drawImage(wash.canvas, 0, 0);
   rim.restore();
-  lay(ctx, layers, bx, by, 1, dark, tone);
+  lay(ctx, layers, bx, by, 1, dark, tone, lift);
 }
 
 /** A stroke's wash and rim, `by` times the size they were shaped, multiplied onto the page at `tone`. */
-function lay(ctx: Brush, [wash, rim]: Layers, x: number, y: number, by: number, dark: boolean, tone: number) {
+function lay(ctx: Brush, [wash, rim]: Layers, x: number, y: number, by: number, dark: boolean, tone: number, lift: number) {
   const w = wash.canvas.width * by;
   const h = wash.canvas.height * by;
   ctx.save();
@@ -296,5 +325,12 @@ function lay(ctx: Brush, [wash, rim]: Layers, x: number, y: number, by: number, 
   ctx.drawImage(wash.canvas, x, y, w, h);
   ctx.globalAlpha = RIM * tone;
   ctx.drawImage(rim.canvas, x, y, w, h);
+  // Keep this page's own ink legible even on fully saturated paper. Use the same shape,
+  // fading to the usual blend before it joins the finished strokes.
+  if (lift > 0) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = lift * tone;
+    ctx.drawImage(wash.canvas, x, y, w, h);
+  }
   ctx.restore();
 }

@@ -13,6 +13,8 @@ import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { after, before, test } from 'node:test';
 import { build, type Rolldown } from 'vite';
+import { CROWDED } from './src/world.ts';
+import { MAX_SHEETS, unpack, type Path } from './src/history.ts';
 
 const draw = import.meta.dirname;
 const kybersql = realpathSync(join(draw, '../../kybersql'));
@@ -98,22 +100,27 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     host = await proxy(`postgres://postgres@127.0.0.1:${base}/postgres`, true, false, `postgres://postgres@127.0.0.1:${base + 1}/postgres`);
-    const started = (server = spawn(process.execPath, [join(root, 'dist-server/server.js')], {
-      env: { ...process.env, DATABASE_URL: host.url, HOST: '127.0.0.1', PORT: String(base + 2) },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }));
-    let printed = '';
-    // It makes its tables on startup, then watches them: up once it prints its address, and a failure exits.
-    await new Promise<void>((resolve, reject) => {
-      const take = (d: Buffer) => {
-        printed += d;
-        if (printed.includes(url)) resolve();
-      };
-      started.stdout!.on('data', take);
-      started.stderr!.on('data', take);
-      started.once('exit', (code) => reject(new Error(`the server exited ${code}: ${printed.trim()}`)));
-      setTimeout(() => reject(new Error(`the server printed no address in 60 s: ${printed.trim()}`)), 60_000).unref();
-    });
+    const database = host.url;
+    const launch = async () => {
+      const started = (server = spawn(process.execPath, [join(root, 'dist-server/server.js')], {
+        env: { ...process.env, DATABASE_URL: database, HOST: '127.0.0.1', PORT: String(base + 2) },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }));
+      let printed = '';
+      // It makes its tables on startup, then watches them: up once it prints its address, and a failure exits.
+      await new Promise<void>((resolve, reject) => {
+        const take = (d: Buffer) => {
+          printed += d;
+          if (printed.includes(url)) resolve();
+        };
+        started.stdout!.on('data', take);
+        started.stderr!.on('data', take);
+        started.once('exit', (code) => reject(new Error(`the server exited ${code}: ${printed.trim()}`)));
+        setTimeout(() => reject(new Error(`the server printed no address in 60 s: ${printed.trim()}`)), 60_000).unref();
+      });
+      return started;
+    };
+    const first = await launch();
     const stream = await fetch(`${url}/api/demo/stream`);
     const reader = stream.body!.getReader();
     let streamed = '';
@@ -158,6 +165,12 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     })();
     const before = (await (await fetch(`${url}/api/demo/start/${n}.bin`)).json()) as { lastId: number; strokes: Array<{ client: string; points: number[]; ended: boolean }> };
     assert.deepEqual(before.strokes.map((d) => [d.client, d.points, d.ended]), [['vandal', [10, 20], true], ['vandal6', [10, 20], true]]);
+    const compact = await fetch(`${url}/api/demo/start/${n}.bin?paths`);
+    assert.equal(compact.headers.get('content-type'), 'application/x-ndjson');
+    const head = await compact.json() as { lastId: number; paths: Path[]; older: number };
+    assert.equal(head.older, 0);
+    assert.equal(head.lastId, before.lastId);
+    assert.deepEqual(head.paths.map(unpack), before.strokes);
     await draw('late', '203.0.113.9');
     await until('what was drawn did not reach the live file as it was written', () => written.includes('"late"') && written.includes('"kind":"status"'));
     assert.ok(!written.includes('"kind":"end"'), 'the file was held until it ended');
@@ -234,12 +247,16 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     // Rewrite a name inside Postgres. Both the cursor and the ink must come from the live query, never the write.
     psql(base, `
       create function rename_pen() returns trigger language plpgsql as $$
-      begin new.body = replace(new.body, '"before-db"', '"after-db"'); return new; end;
+      begin
+        new.body = replace(new.body, '"before-db"', '"after-db"');
+        new.body = replace(new.body, '"packet"', '"from-pg"');
+        return new;
+      end;
       $$;
       create trigger rename_pen before update on draw_frames for each row execute function rename_pen()
     `);
     const line = (clientId: string, types: string[], start = 0) => post(JSON.stringify({
-      clientId,
+      clientId, sentAt: Date.now(),
       events: types.flatMap((type, i) => {
         const data = { x: start + i, y: 10, t: 1000 + (start + i) * 50, color: 'blue', width: 8 };
         const stroke = { type, data }, cursor = { type: 'cursor_moved', data };
@@ -252,13 +269,59 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     await shows('after-db');
     const updates = () => streamed.split('\n\n').filter((s) => s.startsWith('data: ')).map((s) => JSON.parse(s.slice(6)));
     const pens = updates().flatMap((f) => f.cursors ?? []);
-    assert.deepEqual(pens.find((p) => p[0] === 'after-db')[8], types.map((_, i) => [i, 10, (i - 5) * 50]));
+    const quiet = pens.find((p) => p[0] === 'after-db');
+    assert.deepEqual(quiet[8], types.map((_, i) => [i, 10, (i - 5) * 50]));
+    assert.ok(Number.isFinite(quiet[9]) && quiet[9] >= 0);
     assert.equal(psql(base, "select count(*) from strokes where client = 'before-db'"), '2');
     // A second flush cannot replay the first or lose a quick stroke to it.
     assert.equal(await line('before-db', ['drag_started'], 6), 204);
     await until('the next stroke never began', () => updates().flatMap((f) => f.events ?? []).some((e) => e.client === 'after-db' && e.data.x === 6));
     assert.ok(!streamed.includes('"before-db"'));
     assert.deepEqual(updates().flatMap((f) => f.events ?? []).filter((e) => e.client === 'after-db').map((e) => e.type), [...types, 'drag_started']);
+
+    // The compact path must also come from the live query and keep an end even when the last two positions coincide.
+    await Promise.all(Array.from({ length: CROWDED + 1 }, (_, i) => line(`writer-${i}`, ['clicked'])));
+    await until('no crowd status', () => updates().some((f) => f.kind === 'status' && f.active > CROWDED));
+    const response = await fetch(`${url}/api/demo/live`);
+    const hint = await response.json();
+    assert.equal(hint.status.now, hint.now);
+    assert.ok(hint.status.active > CROWDED);
+    assert.equal(hint.status.every, 100);
+    const earliest = Date.now();
+    assert.equal(await post(JSON.stringify({ clientId: 'packet', sentAt: 105, events: [
+      { type: 'drag_started', data: { x: 0, y: 0, color: 'blue', width: 8, t: 100 } },
+      [1, 2, -40], [7, 8, 'bad'], [3, 4, -30], [5, 6, -20],
+      { type: 'drag_ended', data: { x: 5, y: 6, t: 104 } },
+      { type: 'cursor_moved', data: { x: 5, y: 6, t: 104 } },
+    ] })), 204);
+    await shows('from-pg');
+    const packet = updates().flatMap((f) => f.events ?? []).filter((e) => e.client === 'from-pg');
+    assert.deepEqual(packet.map((r) => [r.type, r.t]), [['drag_started', 100], ['drag_ended', 104]]);
+    assert.deepEqual(packet[1].via, [-2, -2, 0, -2, -2, 0, -10, -10, -10]);
+    assert.deepEqual(packet[1].data, { x: 5, y: 6 });
+    const tip = updates().flatMap((f) => f.cursors ?? []).find((c) => c[0] === 'from-pg');
+    assert.deepEqual(tip.slice(0, 9), ['from-pg', 5, 6, 'blue', 8, 0, null, 104, null]);
+    assert.ok(tip[9] + 105 >= earliest && tip[9] + 105 <= Date.now(), 'the trip includes clock skew');
+    assert.deepEqual(JSON.parse(psql(base, "select points from strokes where client = 'packet'")), [[0, 0], [1, 2], [3, 4], [5, 6]]);
+
+    // A delayed office connection can deliver many strokes at once. The address limit may
+    // thin their interiors, but a late stroke still needs both its first and its last point.
+    const office = await Promise.all(Array.from({ length: 56 }, async (_, i) => {
+      const events = Array.from({ length: 19 }, (_, x) => ({
+        type: x === 0 ? 'drag_started' : x === 18 ? 'drag_ended' : 'drag_moved',
+        data: { x, y: i, t: x, color: 'red', width: 8 },
+      }));
+      const res = await fetch(`${url}/api/demo/events`, {
+        method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.151' },
+        body: JSON.stringify({ clientId: `office-${i}`, events }),
+      });
+      return res.status;
+    }));
+    assert.ok(office.every((code) => code === 204 || code === 429));
+    await until('a late stroke lost an endpoint', () => psql(base, `
+      select count(*) from strokes where client like 'office-%'
+        and points->0->>0 = '0' and points->-1->>0 = '18'
+    `) === '56');
 
     // Clearing also drops the pen that's down now: lifting it afterwards cannot bring the drawing back.
     execFileSync(process.execPath, ['--import', './source.ts', 'clear.ts'], {
@@ -315,8 +378,53 @@ test('the bundle starts on a host that runs live queries on a standby, sends a p
     }
     await lines.cancel();
     assert.deepEqual(JSON.parse(text.split('\n\n')[0]!.slice(6)).events, kept.slice(-3));
-    assert.equal(server.exitCode, null);
+    assert.equal(first.exitCode, null);
     await reader.cancel();
+    await new Promise((r) => (first.once('exit', r), first.kill('SIGTERM')));
+
+    // The minute exceeds both the row and byte limits of a single result. A restart must keep it in order.
+    psql(base, `
+      delete from strokes;
+      insert into strokes (client, no, color, width, points)
+      select 'stroke-' || n, n, 'blue', 8,
+        (select jsonb_agg(jsonb_build_array(1000 + x, 1000 - x) order by x) from generate_series(1,360) x)
+      from generate_series(1,2400) n order by n;
+      insert into strokes (client, no, color, width, points)
+      select 'stroke-' || n, n, 'blue', 8, '[[20,30]]'::jsonb from generate_series(2401,100001) n order by n
+    `);
+    await until('the standby did not catch up', () => psql(base + 1, "select count(*) from strokes where client = 'stroke-100001'") === '1');
+    await launch();
+    const clock = await (await fetch(`${url}/api/demo/live`)).json() as { now: number; every: number };
+    const file = Math.floor(clock.now / clock.every);
+    const picture = await fetch(`${url}/api/demo/start/${file}.bin?paths`);
+    const startPage = await picture.json() as { paths: Path[]; older: number; sheets: string[] };
+    assert.ok(startPage.sheets.length > 0 && startPage.sheets.length <= MAX_SHEETS);
+    assert.equal(new Set(startPage.sheets).size, startPage.sheets.length);
+    const past: Path[] = [];
+    for (const key of startPage.sheets) {
+      const sheet = await fetch(`${url}/api/demo/start/${key}.bin`);
+      assert.equal(sheet.status, 200);
+      assert.match(sheet.headers.get('cache-control')!, /public, max-age=60/);
+      for (const line of (await sheet.text()).trimEnd().split('\n')) {
+        const part = JSON.parse(line) as { key: string; paths: Path[] };
+        assert.equal(part.key, key);
+        past.push(...part.paths);
+      }
+    }
+    const missing = await fetch(`${url}/api/demo/start/${crypto.randomUUID()}.bin`);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('cache-control'), 'no-store');
+    assert.equal(past.length, startPage.older);
+    const restored = [...past, ...startPage.paths].map(unpack);
+    assert.equal(restored.length, 100001);
+    for (let i = 0; i < restored.length; i++) {
+      const stroke = restored[i]!;
+      assert.equal(stroke.client, `stroke-${i + 1}`);
+      assert.equal(stroke.points.length, i < 2400 ? 720 : 2);
+      assert.deepEqual(stroke.points.slice(-2), i < 2400 ? [1360, 640] : [20, 30]);
+      assert.ok(stroke.ended);
+    }
+
     // The standby was asked for each live query, and main for the one on `draw_frames`.
     const asked = host.seen.map((s) => s['kyber.live']).filter(Boolean);
     assert.ok(asked.includes('on') && asked.includes('main'), `kyber.live asked for: ${asked.join(', ')}`);

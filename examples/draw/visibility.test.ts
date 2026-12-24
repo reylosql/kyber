@@ -95,23 +95,33 @@ test('a page reads each live file to its end before the next, and follows the st
   const asked: string[] = [];
   const files = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
   const streams: string[] = [];
+  let retryStream: () => void;
+  let busy: { path: string; status: number } | undefined;
   const text = new TextEncoder();
   const write = (file: number, ...frames: object[]) => files.get(`/live/${file}.bin`)!.enqueue(text.encode(frames.map((f) => `${JSON.stringify(f)}\n`).join('')));
   const dot = (id: number) => ({ kind: 'batch', now: Date.now(), events: [{ id, type: 'clicked', data: { x: id, y: 0, color: 'red', width: 8 }, at: Date.now(), client: 'other' }] });
   Object.assign(globalThis, {
     document: Object.assign(new EventTarget(), { hidden: false }), window: globalThis, location: new URL('https://example.com'),
-    WebSocket: class { close() {} }, EventSource: class { constructor(url: string) { streams.push(url); } close() {} },
+    WebSocket: class { close() {} }, EventSource: class {
+      onerror?: () => void;
+      constructor(url: string) {
+        streams.push(url);
+        retryStream = () => this.onerror!();
+      }
+      close() {}
+    },
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
     fetch: async (url: string, { signal }: RequestInit) => {
       const path = url.slice('/api/demo'.length);
       asked.push(path);
-      if (path === '/live') return Response.json({ now: Date.now(), every: 10_000 });
+      if (busy && path.startsWith(busy.path)) return new Response(null, { status: busy.status });
+      if (path === '/live') return Response.json({ now: Date.now(), every: 10_000, copies: 1, status: { now: Date.now(), entry: 0 } });
       if (path === '/replay') return Response.json({ now: Date.now(), lastId: 0, events: [] });
       if (path.startsWith('/start/')) return Response.json({ now: Date.now(), lastId: 5, strokes: [{ client: 'other', color: 'blue', width: 3, at: Date.now(), points: [1, 2, 3, 4], ended: true }] });
       return new Response(new ReadableStream<Uint8Array>({
         start(c) {
-          files.set(path, c);
+          files.set(path.split('?')[0]!, c);
           signal!.addEventListener('abort', () => c.error(new Error('aborted')));
         },
       }));
@@ -122,10 +132,10 @@ test('a page reads each live file to its end before the next, and follows the st
   const board = new SharedCanvas(canvas as unknown as HTMLCanvasElement, { api: '/api/demo' });
   t.after(() => board.destroy());
   await settle();
-  assert.deepEqual(asked, ['/live', '/live/100.bin', '/start/100.bin']);
+  assert.deepEqual(asked, ['/live', '/live/100.bin?join=100-0', '/start/100.bin?paths']);
   assert.ok(board.loaded);
   // An event the start already held isn't drawn twice.
-  write(100, dot(5), dot(6));
+  write(100, { kind: 'status', now: Date.now() - 500, copies: 20 }, dot(5), dot(6));
   await settle();
   assert.deepEqual(board.log.map((r) => r.id), [6]);
   for (let i = 0; i < 9; i++) {
@@ -133,15 +143,23 @@ test('a page reads each live file to its end before the next, and follows the st
     write(100, { kind: 'status', now: Date.now(), subscribers: 2 });
     await settle();
   }
-  assert.equal(asked.at(-1), '/live/101.bin', 'the next file is asked for before it begins');
+  assert.equal(asked.at(-1), '/live/101.bin?join=100-0', 'the next file still uses the starting group');
   t.mock.timers.tick(1000);
   // What the next file holds waits for the end of the one before, whichever arrives first.
-  write(101, dot(8));
+  write(101, dot(8), { kind: 'end' });
   await settle();
   assert.deepEqual(board.log.map((r) => r.id), [6]);
-  write(100, dot(7), { kind: 'end' });
+  // A slow start can leave a complete file waiting before its turn. By the time the timer
+  // for the next request fires, the reader has already reached the end of file 101.
+  write(100, dot(7), { kind: 'status', now: Date.now() + 10_000 }, { kind: 'end' });
   await settle();
   assert.deepEqual(board.log.map((r) => r.id), [6, 7, 8]);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(asked.at(-1), '/live/102.bin');
+  write(102, dot(9));
+  await settle();
+  assert.deepEqual(board.log.map((r) => r.id), [6, 7, 8, 9]);
 
   // A feed with nothing in it, not even the status each second, has stopped: the page starts again, then uses the stream.
   t.mock.timers.tick(5000);
@@ -156,4 +174,90 @@ test('a page reads each live file to its end before the next, and follows the st
   await settle();
   assert.equal(asked.at(-1), '/replay');
   assert.deepEqual(streams, ['/api/demo/stream?since=0']);
+
+  // A temporary refusal must not give each viewer a private stream. Even a page that needed
+  // the fallback last time should return to the shared files when it connects again.
+  retryStream!();
+  for (busy of [{ path: '/live', status: 503 }, { path: '/live', status: 429 },
+    { path: '/start/', status: 429 }, { path: '/live/', status: 429 }]) {
+    const before = asked.length;
+    t.mock.timers.tick(2500);
+    await settle();
+    assert.equal(asked[before], '/live');
+    assert.equal(board.status.state, 'offline');
+    assert.equal(asked.filter((p) => p === '/replay').length, 1);
+  }
+  busy = undefined;
+  t.mock.timers.tick(2500);
+  await settle();
+  assert.match(asked.at(-1)!, /^\/start\//);
+  assert.equal(streams.length, 1);
+  assert.ok(board.loaded);
+});
+
+test('repeated refusals space out both connections without slowing down the next recovery', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+  t.mock.method(Math, 'random', () => 0.5);
+  let requests = 0;
+  const sockets: Socket[] = [];
+  class Socket {
+    onopen?: () => void;
+    onclose?: () => void;
+    constructor() { sockets.push(this); }
+    close() {}
+  }
+  Object.assign(globalThis, {
+    document: Object.assign(new EventTarget(), { hidden: false }), window: globalThis, location: new URL('https://example.com'),
+    WebSocket: Socket, ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    fetch: async (url: string) => {
+      assert.equal(url, '/api/demo/live');
+      requests++;
+      return new Response(null, { status: 429 });
+    },
+  });
+  const canvas = Object.assign(new EventTarget(), { getContext: () => null });
+  const board = new SharedCanvas(canvas as unknown as HTMLCanvasElement, { api: '/api/demo' });
+  t.after(() => board.destroy());
+  for (const wait of [2000, 2000, 2000, 2000, 4000, 8000, 8000]) {
+    await setImmediate();
+    const before = requests;
+    sockets.at(-1)!.onclose!();
+    t.mock.timers.tick(wait - 1);
+    assert.equal(requests, before);
+    assert.equal(sockets.length, before);
+    t.mock.timers.tick(1);
+    assert.equal(requests, before + 1);
+    assert.equal(sockets.length, before + 1);
+  }
+  await setImmediate();
+  const last = sockets.at(-1)!;
+  last.onopen!();
+  last.onclose!();
+  t.mock.timers.tick(2000);
+  assert.equal(sockets.length, requests + 1);
+});
+
+test('a clock body read after the page leaves cannot open a new pair of files', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const paths: string[] = [];
+  let body!: ReadableStreamDefaultController<Uint8Array>;
+  Object.assign(globalThis, {
+    document: Object.assign(new EventTarget(), { hidden: false }), window: globalThis, location: new URL('https://example.com'),
+    WebSocket: class { close() {} }, ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    fetch: async (url: string) => {
+      paths.push(url);
+      if (paths.length > 1) return new Response(null, { status: 429 });
+      return new Response(new ReadableStream<Uint8Array>({ start(c) { body = c; } }));
+    },
+  });
+  const canvas = Object.assign(new EventTarget(), { getContext: () => null });
+  const board = new SharedCanvas(canvas as unknown as HTMLCanvasElement, { api: '/api/demo' });
+  await setImmediate();
+  board.destroy();
+  body.enqueue(new TextEncoder().encode(JSON.stringify({ now: Date.now(), every: 10_000, copies: 1 })));
+  body.close();
+  await setImmediate();
+  assert.deepEqual(paths, ['/api/demo/live']);
 });

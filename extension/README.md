@@ -72,7 +72,7 @@ Families and the delta path run identically on a standby. Note that `hot_standby
 
 ### The delta path and batching
 
-Queries whose rows map 1:1 to one table's rows probe only the changed keys instead of rerunning whole ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#the-delta-path)). Statements whose commits repeatedly modify every row temporarily step off the path until commits become selective again. Aggregate queries update only the groups a commit touched. The worker maintains their states incrementally, including across inner joins, through views, and under row-level security, or re-reads the changed groups via SQL.
+Queries whose rows map 1:1 to one table's rows probe only the changed keys instead of rerunning whole ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#the-delta-path)). Statements whose commits repeatedly modify every row temporarily step off the path until commits become selective again. Aggregate queries update only the groups a commit touched. The worker maintains their states incrementally, including across inner and left joins, through views, and under row-level security, or re-reads the changed groups via SQL.
 
 Worker settings for the delta path and batching (set via `ALTER DATABASE … SET` for the next worker, or `postgresql.conf` + reload):
 
