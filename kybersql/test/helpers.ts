@@ -35,6 +35,20 @@ export async function probationBuilt(admin: Postgres): Promise<boolean> {
 }
 
 /**
+ * Makes changes until the worker has held `n` of them to a run on probation: every one agreed, or the one that did not ended it, since that takes the statement off the path. A change made is no change judged. An autovacuum, another file's DDL or a reload can meet its run or make it a run of its own, and the worker then judges the next change in its place, so a test that counts its writes as judgements fails on what it does not test. At most twice as many changes and eight, so that a build whose probation judges nothing still fails. Returns how many the worker judged, by whether they agreed.
+ */
+export async function onProbation(server: () => Promise<{ probation_passes: number; probation_failures: number }>, n: number, change: (i: number) => PromiseLike<unknown>): Promise<{ passes: number; failures: number }> {
+  const a = await server();
+  for (let i = 0; ; i++) {
+    const b = await server();
+    const judged = { passes: b.probation_passes - a.probation_passes, failures: b.probation_failures - a.probation_failures };
+    if (judged.failures > 0 || judged.passes >= n) return judged;
+    if (i === 2 * n + 8) throw new Error(`${i} changes on probation, and ${judged.passes} of the ${n} wanted were held to a run`);
+    await change(i);
+  }
+}
+
+/**
  * Whether the worker reads commits from Postgres's commit ring (Gear 2: a Postgres patched with patches/postgres-18-kyber-core.patch), where every old
  * row is whole, a query hears a commit by what its last run locked and the keys its held rows hold, and no check runs between changes.
  */
