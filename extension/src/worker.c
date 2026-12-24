@@ -9579,7 +9579,6 @@ note_calls(KeptPlan *k, Calls *fresh)
 		k->calls_open = true;
 		return;
 	}
-	k->calls_known = true;
 	for (i = 0; i < fresh->n; i++)
 	{
 		bool		held = false;
@@ -9600,6 +9599,8 @@ note_calls(KeptPlan *k, Calls *fresh)
 			k->calls[k->ncalls++] = lfirst_oid(lc);
 		list_free(more);
 	}
+	/* Once nothing more can raise: a list cut short by an error is not known. */
+	k->calls_known = true;
 }
 
 /*
