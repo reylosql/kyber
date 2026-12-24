@@ -4,7 +4,7 @@
 import { markdownOf } from 'darjeeling/page.server';
 import site from '@/docs.config';
 import { relatedWorkMarkdown } from '@/components/related-work';
-import { BENCH_CHARTS, benchMarkdown } from '@/lib/bench-data';
+import { BENCH_CHARTS, BENCH_VERSUS, benchMarkdown, benchMatchups, versusMarkdown } from '@/lib/bench-data';
 
 const WHITEPAPER_BLOCKS: Record<string, string> = {
   '<ArchitectureDiagram />': [
@@ -109,6 +109,10 @@ export function transformDocSource(source: string, slug: string): string {
   }
   for (const [id, chart] of Object.entries(BENCH_CHARTS)) {
     out = out.replaceAll(`<BenchChart id="${id}" />`, benchMarkdown(chart));
+  }
+  out = out.replaceAll('<BenchCards />', benchMatchups().map(({ href, title, leads }) => `- [${title}](${href}): ${leads}`).join('\n'));
+  for (const [id, versus] of Object.entries(BENCH_VERSUS)) {
+    out = out.replaceAll(`<BenchVersus id="${id}" />`, versusMarkdown(versus));
   }
   if (slug === 'whitepaper') {
     out = out

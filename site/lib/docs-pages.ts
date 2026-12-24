@@ -66,12 +66,12 @@ export const DOC_PAGES: readonly DocPageDef[] = [
 
   // Benchmarks (auto-expanding section, at short addresses of its own)
   { slug: 'benchmarks', href: '/benchmarks', title: 'Benchmarks', breadcrumbs: ['Benchmarks'] },
-  { slug: 'benchmarks-throughput', href: '/benchmarks/throughput', title: 'Throughput', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
-  { slug: 'benchmarks-latency', href: '/benchmarks/latency', title: 'Latency', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
-  { slug: 'benchmarks-bandwidth', href: '/benchmarks/bandwidth', title: 'Bandwidth', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
-  { slug: 'benchmarks-60hz', href: '/benchmarks/60hz', title: '60 Hz delivery', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-neon', href: '/benchmarks/neon', title: 'Neon Realtime', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-convex', href: '/benchmarks/convex', title: 'Convex', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-supabase', href: '/benchmarks/supabase', title: 'Supabase Realtime', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-firestore', href: '/benchmarks/firestore', title: 'Cloud Firestore', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-sql-connect', href: '/benchmarks/sql-connect', title: 'Firebase SQL Connect', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
   { slug: 'benchmarks-listen-notify', href: '/benchmarks/listen-notify', title: 'LISTEN/NOTIFY', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
-  { slug: 'benchmarks-overhead', href: '/benchmarks/overhead', title: 'Write overhead', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
 
   { slug: 'how-it-works', href: '/docs/how-it-works', title: 'How it works', breadcrumbs: ['Docs', 'How it works'] },
   { slug: 'faq', href: '/docs/faq', title: 'FAQ', breadcrumbs: ['Docs', 'FAQ'] },

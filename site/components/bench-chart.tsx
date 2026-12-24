@@ -1,4 +1,17 @@
-import { BENCH_CHARTS, benchLabel, benchLead, benchRowKey, type BenchChart as Chart, type BenchChartId, type BenchRow } from '@/lib/bench-data';
+import {
+  BENCH_CHARTS,
+  BENCH_VERSUS,
+  benchLabel,
+  benchLead,
+  benchMatchups,
+  benchRowKey,
+  type BenchChart as Chart,
+  type BenchChartId,
+  type BenchRow,
+  type BenchVersus as Versus,
+  type BenchVersusId,
+} from '@/lib/bench-data';
+import { LinkCard, LinkCards, type CardIconName } from './link-cards';
 import './bench-chart.css';
 
 function InfoIcon() {
@@ -21,50 +34,88 @@ function Bar({ row, max }: { row: BenchRow; max: number }) {
 }
 
 /** One measurement: Kyber's lead as a large figure at its top right, and ranked bars across the card, Kyber purple and every other system gray. */
-export function BenchChart({ id, omit }: { id: BenchChartId; omit?: string }) {
-  const chart: Chart = BENCH_CHARTS[id];
-  const rows = chart.rows.filter((row) => row.name !== omit);
+function Measurement({ chart, rows = chart.rows }: { chart: Chart; rows?: readonly BenchRow[] }) {
   const max = chart.max ?? Math.max(...rows.map((row) => row.value));
   return (
-    <div className="kh-bench-band not-prose">
-      <figure className="kh-bench-chart">
-        <div className="kh-bench-head">
-          <figcaption>
-            <span className="kh-bench-title">{chart.title}</span>
-            <span className="kh-bench-sub">{chart.sub}</span>
-          </figcaption>
-          <div className="kh-bench-figure">
-            <div className="kh-bench-kpi">{benchLead(chart)}</div>
-            <div className="kh-bench-kpi-sub">{chart.lead.text}</div>
-          </div>
+    <figure className="kh-bench-chart">
+      <div className="kh-bench-head">
+        <figcaption>
+          <span className="kh-bench-title">{chart.title}</span>
+          <span className="kh-bench-sub">{chart.sub}</span>
+        </figcaption>
+        <div className="kh-bench-figure">
+          <div className="kh-bench-kpi">{benchLead(chart)}</div>
+          <div className="kh-bench-kpi-sub">{chart.lead.text}</div>
         </div>
-        <div className="kh-bench-rows" role="table" aria-label={chart.title}>
-          {rows.map((row, i) => (
-            <div key={benchRowKey(row)} className="kh-bench-row" data-kyber={i === 0 || undefined} data-overflow={row.value > max || undefined} role="row">
-              <span className="kh-bench-name" role="rowheader">
-                {row.name}
-                {row.detail && (
-                  <span className="kh-bench-detail">
-                    {row.detail}
-                    {row.info && (
-                      <span className="kh-bench-info" tabIndex={0} role="button" aria-label={row.info}>
-                        <InfoIcon />
-                        <span className="kh-bench-pop" role="tooltip">
-                          {row.info}
-                        </span>
+      </div>
+      <div className="kh-bench-rows" role="table" aria-label={chart.title}>
+        {rows.map((row, i) => (
+          <div key={benchRowKey(row)} className="kh-bench-row" data-kyber={i === 0 || undefined} data-overflow={row.value > max || undefined} role="row">
+            <span className="kh-bench-name" role="rowheader">
+              {row.name}
+              {row.detail && (
+                <span className="kh-bench-detail">
+                  {row.detail}
+                  {row.info && (
+                    <span className="kh-bench-info" tabIndex={0} role="button" aria-label={row.info}>
+                      <InfoIcon />
+                      <span className="kh-bench-pop" role="tooltip">
+                        {row.info}
                       </span>
-                    )}
-                  </span>
-                )}
-              </span>
-              <span className="kh-bench-track" role="cell">
-                <Bar row={row} max={max} />
-                <span className="kh-bench-val">{benchLabel(row.value, chart.unit)}</span>
-              </span>
-            </div>
-          ))}
-        </div>
-      </figure>
+                    </span>
+                  )}
+                </span>
+              )}
+            </span>
+            <span className="kh-bench-track" role="cell">
+              <Bar row={row} max={max} />
+              <span className="kh-bench-val">{benchLabel(row.value, chart.unit)}</span>
+            </span>
+          </div>
+        ))}
+      </div>
+    </figure>
+  );
+}
+
+/** One measurement across every system. */
+export function BenchChart({ id, omit }: { id: BenchChartId; omit?: string }) {
+  const chart: Chart = BENCH_CHARTS[id];
+  return (
+    <div className="kh-bench-band not-prose">
+      <Measurement chart={chart} rows={chart.rows.filter((row) => row.name !== omit)} />
     </div>
+  );
+}
+
+/** Kyber against one rival: every measurement of the matchup in one card. */
+export function BenchVersus({ id }: { id: BenchVersusId }) {
+  const versus: Versus = BENCH_VERSUS[id];
+  return (
+    <div className="kh-bench-band kh-versus not-prose" role="group" aria-label={`Kyber vs. ${versus.name}`}>
+      {versus.metrics.map((chart) => (
+        <Measurement key={chart.title} chart={chart} />
+      ))}
+    </div>
+  );
+}
+
+const MATCHUP_ICONS: Record<BenchVersusId, CardIconName> = {
+  neon: 'neon',
+  convex: 'convex',
+  supabase: 'supabase',
+  firestore: 'firebase',
+  'sql-connect': 'firebase',
+  'listen-notify': 'postgres',
+};
+
+/** A card for each matchup's page, with Kyber's leads on it. */
+export function BenchCards() {
+  return (
+    <LinkCards>
+      {benchMatchups().map(({ id, href, title, leads }) => (
+        <LinkCard key={id} title={title} href={href} icon={MATCHUP_ICONS[id]} description={leads} />
+      ))}
+    </LinkCards>
   );
 }

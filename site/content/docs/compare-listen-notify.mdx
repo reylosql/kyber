@@ -127,7 +127,7 @@ Median commit latency (ms) on the same runs:
 | Kyber (1,000 live queries) | 0.62 | 1.08 | 1.53 | 2.66 |
 | Bare `NOTIFY` trigger (no refetch) | 0.56 | 4.28 | 19.08 | 35.78 |
 
-Because Kyber decodes committed WAL asynchronously off the commit path, Postgres keeps group commit active while 1,000 live queries deliver updates. Raw results and scripts are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
+Because Kyber decodes committed WAL asynchronously off the commit path, Postgres keeps group commit active while 1,000 live queries deliver updates. For charts, see [Kyber vs. LISTEN/NOTIFY benchmarks](/benchmarks/listen-notify). Raw results and scripts are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
 
 ### Routing, payload limits, and replicas
 

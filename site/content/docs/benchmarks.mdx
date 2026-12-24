@@ -1,44 +1,42 @@
 ---
 title: Benchmarks
-description: Live-query throughput, latency, bandwidth, and overhead for Kyber beside Neon Realtime, Convex, Supabase Realtime, Cloud Firestore, and LISTEN/NOTIFY.
+description: Kyber's live queries measured against Neon Realtime, Convex, Supabase Realtime, Cloud Firestore, Firebase SQL Connect, and LISTEN/NOTIFY.
 ---
 
 
-Kyber beside other ways to keep a query live. Each chart links to its full results:
+Kyber beside other ways to keep a query live, with a page for each:
+
+<BenchCards />
+
+The charts below put the hosted and self-hosted systems side by side.
 
 ## Throughput
 
 <BenchChart id="throughput" />
 
-[Every write rate, with one writer and with eight](/benchmarks/throughput).
+An update counts once the client holds the exact top 10 that one write produced.
 
 ## Latency
 
 <BenchChart id="latency" />
 
-[The room join and the leaderboard, with 95th percentiles](/benchmarks/latency).
+One client holds 1,000 of these rooms open, and the other 997 stay quiet.
 
-## Bandwidth
+## Network traffic
 
 <BenchChart id="bandwidth" />
 
-[Results of 20, 100, and 1,000 rows](/benchmarks/bandwidth).
+Kyber sends the rows that changed, whatever the size of the result.
 
-## 60 Hz delivery
+## 60 updates a second
 
 <BenchChart id="60hz" />
 
-[Hosted and self-hosted results](/benchmarks/60hz).
-
-## LISTEN/NOTIFY
-
-<BenchChart id="listen-notify" />
-
-[Writes and commit latency from 1 to 64 writers](/benchmarks/listen-notify).
+This counts results arriving in JavaScript, not frames a browser drew.
 
 ## Write overhead
 
-A write to a table no live query reads, with and without Kyber:
+A write to a table that no live query reads, with and without Kyber:
 
 | Configuration | Sustained writes/s | Sustained p50 (ms) |
 | --- | ---: | ---: |
@@ -47,11 +45,7 @@ A write to a table no live query reads, with and without Kyber:
 | Kyber preloaded, 0 live queries | 1,000.0 | 0.65 |
 | Kyber preloaded, 1,000 live room-join queries | 998.3 | 0.63 |
 
-[The setup and single-write latency](/benchmarks/overhead).
-
-## Firebase SQL Connect
-
-Firebase SQL Connect ran beside Kyber in a separate session, so it isn't on the charts above. Its results are in [Kyber vs. Firebase SQL Connect](/docs/compare/sql-connect).
+Before Postgres 19, Kyber needs `wal_level = logical`, so the table has a row for that alone.
 
 ## How they ran
 
@@ -59,6 +53,7 @@ Firebase SQL Connect ran beside Kyber in a separate session, so it isn't on the 
 - **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. The others are measured at their SDKs, which connect to each service directly.
 - **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
 - **Separate tables:** hosted and self-hosted results never share a table. Where a chart mixes them, the row says so.
+- **SQL Connect:** it ran beside Kyber in a session of its own, so it's on [its own page](/benchmarks/sql-connect) and not these charts.
 
 To check every figure on these pages against the raw samples, run:
 
