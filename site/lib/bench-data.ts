@@ -106,7 +106,7 @@ export interface BenchVersus {
   metrics: readonly BenchChart[];
 }
 
-const UPDATES = { title: 'Live updates per second', sub: 'A live top 10, with 1,920 writes a second scheduled by eight writers.', unit: 'per-second', when: 'at 1,920 writes/s' } as const;
+const UPDATES = { title: 'Live updates per second', sub: 'A live top 10, as 8 writers schedule 1,920 writes a second.', unit: 'per-second', when: 'at 1,920 writes/s' } as const;
 const JOINS = { title: 'Write-to-update latency', sub: 'One write that changes three of 1,000 live joins.', unit: 'ms', when: 'across 1,000 live joins' } as const;
 const BYTES = { title: 'Network traffic per update', sub: 'When the leader drops off a 1,000-row result.', unit: 'bytes', when: 'when 1 of 1,000 rows drops out' } as const;
 
@@ -126,7 +126,7 @@ export const BENCH_VERSUS = {
       {
         ...UPDATES,
         // Its better result: with eight writers, self-hosted Convex delivered 48.4.
-        sub: 'A live top 10, with 1,920 writes a second scheduled by one writer.',
+        sub: 'A live top 10, as 1 writer schedules 1,920 writes a second.',
         lead: { over: 'Convex', text: 'more updates' },
         rows: [{ name: 'Kyber', value: 1746.9 }, { name: 'Convex', value: 112.4 }],
       },
