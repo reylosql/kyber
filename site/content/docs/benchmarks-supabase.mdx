@@ -8,7 +8,7 @@ Kyber beside both ways Supabase Realtime sends database changes, each alone on t
 
 <BenchVersus id="supabase" />
 
-Broadcast needs a trigger on the table and client code that patches the top 10 by hand. It beats Kyber on some of the tests below.
+Broadcast needs a trigger on the table, and a client that patches the result or runs the query again. It beats Kyber on some of these tests.
 
 ## Updates per second
 
@@ -21,7 +21,7 @@ order by score desc, id
 limit 10
 ```
 
-The share of writes that reached the client as their own top 10:
+The share of scheduled writes that reached the client as a new top 10:
 
 | System | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -29,7 +29,7 @@ The share of writes that reached the client as their own top 10:
 | Supabase Postgres Changes | 78.5% | 38.9% | 11.7% | 3.1% |
 | Supabase Broadcast | **100.0%** | **99.7%** | 94.8% | 60.3% |
 
-Broadcast can also send only a signal, and have the client run the query again. That reached 1,396.8 updates a second at the top rate.
+In these tables, Broadcast's client patches the top 10 itself. We also had it run the query again on each message, in a separate session. That delivered 98.4% at 960 writes a second, and 1,396.8 updates a second at the top rate.
 
 With one writer:
 
@@ -43,17 +43,7 @@ A system that falls behind skips to a newer result, so all three always ended on
 
 ## Latency
 
-One write at a time to a 1,000-player league, until the client holds the new top 10:
-
-| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
-| Supabase Postgres Changes | 491.92 | 493.87 | 1.78 | 490.12 |
-| Supabase Broadcast | 2.40 | 3.71 | 1.60 | 0.47 |
-
-The write reply is the commit itself, and the last column is what live delivery adds. Postgres Changes polls for changes, and sleeps longer when a poll finds none.
-
-The next test is a join. One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name:
+One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name:
 
 | System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to last room (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -62,6 +52,16 @@ The next test is a join. One client holds 1,000 live chat rooms open. A writer r
 | Supabase Broadcast | **1.92** | **2.36** | 1.58 | **0.34** |
 
 Broadcast was 0.09 ms faster here. Supabase has no live joins, so its client gets the renamed author and patches the rooms itself.
+
+One write at a time to a 1,000-player league, until the client holds the new top 10:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
+| Supabase Postgres Changes | 491.92 | 493.87 | 1.78 | 490.12 |
+| Supabase Broadcast | 2.40 | 3.71 | 1.60 | 0.47 |
+
+The write reply is the commit itself, and the last column is what live delivery adds. Postgres Changes polls every 100 ms by default, and waits five times as long after a poll that finds nothing.
 
 ## Network traffic
 
@@ -95,8 +95,9 @@ On Supabase's hosted Free tier, which caps Realtime at 100 events a second:
 ## How it ran
 
 - **Machines:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
-- **Supabase:** Realtime ran on plain Postgres 18, with public channels, no RLS, and limits raised to 10,000 events a second.
+- **Supabase:** Realtime ran on plain Postgres 18, with public channels, no RLS, and limits raised to 10,000 events a second. The poll interval stayed at its default.
 - **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. Supabase is measured at its Realtime client.
-- **Samples:** 500 writes for each latency figure, and 75 for each byte count. Each write rate ran for four seconds, over three rounds with eight writers and five with one.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
+- **Samples:** 500 writes for each figure under Latency, and 75 for each under Network traffic. Each write rate ran for four seconds, over three rounds with eight writers and five with one.
 
 For how they differ beyond speed, see [Kyber vs. Supabase Realtime](/docs/compare/supabase). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

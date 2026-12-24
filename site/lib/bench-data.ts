@@ -10,34 +10,43 @@ export interface BenchRow {
   /** Shown in a popover from an info icon after the detail. */
   info?: string;
   value: number;
+  /** What the homepage's shorter card calls this row, or false where it leaves the row out. */
+  home?: { name: string; detail?: string; info?: string } | false;
 }
 
 export interface BenchChart {
   title: string;
   sub: string;
   unit: BenchUnit;
+  /** The condition the figure holds under, to follow it wherever the chart isn't there to say. */
+  when?: string;
   /** The large figure: Kyber's lead over one row, or Kyber's own value where no row is named. */
   lead: { over?: string; text: string; /** The same on a share card, whose title names the rival. */ short?: string };
   /** The value a full bar stands for, where that isn't the largest. A row past it fades out at its end. */
   max?: number;
-  /** Best first, which is Kyber on each. */
+  /** Best first, which is Kyber on each of BENCH_CHARTS. A matchup has Kyber first, then its rivals best first. */
   rows: readonly BenchRow[];
 }
 
-const SUPABASE = { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes' };
+const CHANGES = {
+  name: 'Postgres Changes',
+  detail: 'Supabase self-hosted',
+  home: { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes' },
+};
+const FIRESTORE = { name: 'Cloud Firestore', home: false } as const;
 
 export const BENCH_CHARTS = {
   throughput: {
     title: 'Sustained live-query updates',
-    sub: 'Top-10 leaderboard results delivered under 8 concurrent writers at 1,920 writes per second.',
+    sub: 'Top-10 leaderboard results delivered as 8 writers schedule 1,920 writes per second.',
     unit: 'per-second',
     lead: { over: 'Neon Realtime', text: 'more updates per second than Neon Realtime' },
     rows: [
       { name: 'Kyber', value: 1666.7 },
-      { name: 'Cloud Firestore', value: 842 },
+      { ...FIRESTORE, value: 842 },
       { name: 'Neon Realtime', value: 325.6 },
       { name: 'Convex Cloud', value: 66.2 },
-      { ...SUPABASE, value: 59.8 },
+      { ...CHANGES, value: 59.8 },
       { name: 'Convex', detail: 'self-hosted', value: 48.4 },
     ],
   },
@@ -51,23 +60,23 @@ export const BENCH_CHARTS = {
       { name: 'Kyber', value: 2.17 },
       { name: 'Neon Realtime', value: 11.36 },
       { name: 'Convex', detail: 'self-hosted', value: 26.39 },
-      { name: 'Cloud Firestore', value: 30.13 },
+      { ...FIRESTORE, value: 30.13 },
       { name: 'Convex Cloud', value: 87.08 },
-      { ...SUPABASE, value: 491.74 },
+      { ...CHANGES, value: 491.74 },
     ],
   },
   bandwidth: {
     title: 'Network traffic per update',
     sub: 'Inbound bytes for one demotion in a 1,000-row leaderboard.',
     unit: 'bytes',
-    lead: { over: 'Supabase (self-hosted)', text: 'fewer bytes per update than Supabase' },
+    lead: { over: 'Postgres Changes', text: 'fewer bytes per update than Supabase' },
     max: 10000,
     rows: [
       { name: 'Kyber', value: 221.5 },
-      { ...SUPABASE, value: 510.5 },
-      { name: 'Convex', value: 8128.7 },
+      { ...CHANGES, value: 510.5 },
+      { name: 'Convex Cloud', value: 8128.8, home: { name: 'Convex' } },
       { name: 'Neon Realtime', value: 116820.2 },
-      { name: 'Cloud Firestore', value: 201307.2 },
+      { ...FIRESTORE, value: 201307.2 },
     ],
   },
   '60hz': {
@@ -80,9 +89,9 @@ export const BENCH_CHARTS = {
       { name: 'Neon Realtime', value: 99.7 },
       { name: 'Convex', detail: 'self-hosted', value: 98.3 },
       { name: 'Convex Cloud', value: 89.8 },
-      { ...SUPABASE, detail: 'Free tier', value: 50.3 },
+      { name: 'Postgres Changes', detail: 'Supabase Free tier', value: 50.3 },
       { name: 'Cloud Firestore', value: 49.8 },
-      { ...SUPABASE, value: 4.1 },
+      { ...CHANGES, value: 4.1 },
     ],
   },
 } as const satisfies Record<string, BenchChart>;
@@ -97,9 +106,9 @@ export interface BenchVersus {
   metrics: readonly BenchChart[];
 }
 
-const UPDATES = { title: 'Live updates per second', sub: 'A live top 10, with 1,920 writes a second from eight writers.', unit: 'per-second' } as const;
-const JOINS = { title: 'Write-to-update latency', sub: 'One write that changes three of 1,000 live joins.', unit: 'ms' } as const;
-const BYTES = { title: 'Network traffic per update', sub: 'When the leader drops off a 1,000-row result.', unit: 'bytes' } as const;
+const UPDATES = { title: 'Live updates per second', sub: 'A live top 10, with 1,920 writes a second scheduled by eight writers.', unit: 'per-second', when: 'at 1,920 writes/s' } as const;
+const JOINS = { title: 'Write-to-update latency', sub: 'One write that changes three of 1,000 live joins.', unit: 'ms', when: 'across 1,000 live joins' } as const;
+const BYTES = { title: 'Network traffic per update', sub: 'When the leader drops off a 1,000-row result.', unit: 'bytes', when: 'when 1 of 1,000 rows drops out' } as const;
 
 /** Kyber against one rival, each pair measured in the same session on the same terms. Keyed by the page under /benchmarks. */
 export const BENCH_VERSUS = {
@@ -114,7 +123,13 @@ export const BENCH_VERSUS = {
   convex: {
     name: 'Convex',
     metrics: [
-      { ...UPDATES, lead: { over: 'Convex', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1687.4 }, { name: 'Convex', value: 48.4 }] },
+      {
+        ...UPDATES,
+        // Its better result: with eight writers, self-hosted Convex delivered 48.4.
+        sub: 'A live top 10, with 1,920 writes a second scheduled by one writer.',
+        lead: { over: 'Convex', text: 'more updates' },
+        rows: [{ name: 'Kyber', value: 1746.9 }, { name: 'Convex', value: 112.4 }],
+      },
       { ...JOINS, lead: { over: 'Convex', text: 'faster' }, rows: [{ name: 'Kyber', value: 2.01 }, { name: 'Convex', value: 26.39 }] },
       { ...BYTES, lead: { over: 'Convex', text: 'fewer bytes' }, rows: [{ name: 'Kyber', value: 195.9 }, { name: 'Convex', value: 8128.7 }] },
     ],
@@ -130,9 +145,8 @@ export const BENCH_VERSUS = {
       },
       {
         ...JOINS,
-        sub: 'One write that changes a live top 10.',
         lead: { over: 'Postgres Changes', text: 'faster than Postgres Changes', short: 'faster' },
-        rows: [{ name: 'Kyber', value: 1.78 }, { name: 'Broadcast', value: 2.4 }, { name: 'Postgres Changes', value: 491.92 }],
+        rows: [{ name: 'Kyber', value: 2.01 }, { name: 'Broadcast', value: 1.92 }, { name: 'Postgres Changes', value: 491.74 }],
       },
       {
         ...BYTES,
@@ -156,6 +170,7 @@ export const BENCH_VERSUS = {
         title: 'Live updates delivered',
         sub: 'A live top 10, at 60 writes a second.',
         unit: 'percent',
+        when: 'at 60 writes/s',
         lead: { over: 'SQL Connect', text: 'more updates' },
         rows: [{ name: 'Kyber', value: 100 }, { name: 'SQL Connect', value: 2.1 }],
       },
@@ -170,6 +185,7 @@ export const BENCH_VERSUS = {
         title: 'Postgres writes per second',
         sub: '64 concurrent writers on one server.',
         unit: 'per-second',
+        when: 'with 64 writers',
         lead: { over: 'NOTIFY trigger', text: 'more writes' },
         rows: [{ name: 'Kyber', detail: '1,000 live queries', value: 20775 }, { name: 'NOTIFY trigger', detail: 'no refetch', value: 1520 }],
       },
@@ -177,6 +193,7 @@ export const BENCH_VERSUS = {
         title: 'Commit latency',
         sub: 'Median, with 64 concurrent writers.',
         unit: 'ms',
+        when: 'with 64 writers',
         lead: { over: 'NOTIFY trigger', text: 'faster commits' },
         rows: [{ name: 'Kyber', detail: '1,000 live queries', value: 2.66 }, { name: 'NOTIFY trigger', detail: 'no refetch', value: 35.78 }],
       },
@@ -210,20 +227,24 @@ export function benchLead(chart: BenchChart): string {
 }
 
 /** What a page's share card says: the matchup, and Kyber's lead on each measurement. */
-export function benchShare(href: string): { title: string; stats: { figure: string; text: string }[] } | undefined {
+export function benchShare(href: string): { title: string; stats: { figure: string; text: string; when?: string }[] } | undefined {
   const versus: BenchVersus | undefined = Object.entries(BENCH_VERSUS).find(([id]) => href === `/benchmarks/${id}`)?.[1];
   if (!versus) return undefined;
   return {
     title: `Kyber vs. ${versus.shareName ?? versus.name}`,
-    stats: versus.metrics.map((chart) => ({ figure: benchLead(chart), text: chart.lead.short ?? chart.lead.text })),
+    stats: versus.metrics.map((chart) => ({ figure: benchLead(chart), text: chart.lead.short ?? chart.lead.text, when: chart.when })),
   };
 }
+
+/** Kyber's leads in a line, each with the condition it holds under. */
+export const benchLeads = (stats: { figure: string; text: string; when?: string }[]): string =>
+  stats.map(({ figure, text, when }) => [figure, text, when].filter(Boolean).join(' ')).join(', ');
 
 /** Each matchup's page, and Kyber's leads in a line, for the cards on /benchmarks. */
 export function benchMatchups(): { id: BenchVersusId; href: string; title: string; leads: string }[] {
   return (Object.entries(BENCH_VERSUS) as [BenchVersusId, BenchVersus][]).map(([id, { name, shareName }]) => {
     const href = `/benchmarks/${id}`;
-    const leads = benchShare(href)!.stats.map(({ figure, text }) => `${figure} ${text}`).join(', ');
+    const leads = benchLeads(benchShare(href)!.stats);
     return { id, href, title: name, leads: shareName ? `Against ${shareName.replace('Supabase ', '')}: ${leads}.` : `${leads}.` };
   });
 }

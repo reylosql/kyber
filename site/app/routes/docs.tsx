@@ -9,7 +9,7 @@ import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
 import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
-import { benchShare } from '@/lib/bench-data';
+import { benchLeads, benchShare } from '@/lib/bench-data';
 import { docsPages, ogSlugFor, pageByHref } from '@/lib/docs-pages';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 
@@ -39,7 +39,7 @@ export async function loader({ request }: Route.LoaderArgs) {
     href: def.href,
     navTitle: def.title,
     breadcrumbs: def.breadcrumbs,
-    ogAlt: share ? `${share.title}: ${share.stats.map((s) => `${s.figure} ${s.text}`).join(', ')}` : `Kyber: ${ogTitle}`,
+    ogAlt: share ? `${share.title}: ${benchLeads(share.stats)}` : `Kyber: ${ogTitle}`,
     image: `${site.url}/og/${ogSlug}.png?${hash}`,
     stars,
   };

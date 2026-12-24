@@ -49,8 +49,8 @@ function Measurement({ chart, rows = chart.rows }: { chart: Chart; rows?: readon
         </div>
       </div>
       <div className="kh-bench-rows" role="table" aria-label={chart.title}>
-        {rows.map((row, i) => (
-          <div key={benchRowKey(row)} className="kh-bench-row" data-kyber={i === 0 || undefined} data-overflow={row.value > max || undefined} role="row">
+        {rows.map((row) => (
+          <div key={benchRowKey(row)} className="kh-bench-row" data-kyber={row.name === 'Kyber' || undefined} data-overflow={row.value > max || undefined} role="row">
             <span className="kh-bench-name" role="rowheader">
               {row.name}
               {row.detail && (
@@ -78,12 +78,13 @@ function Measurement({ chart, rows = chart.rows }: { chart: Chart; rows?: readon
   );
 }
 
-/** One measurement across every system. */
-export function BenchChart({ id, omit }: { id: BenchChartId; omit?: string }) {
+/** One measurement across every system, or the rows and names the homepage has room for. */
+export function BenchChart({ id, home }: { id: BenchChartId; home?: boolean }) {
   const chart: Chart = BENCH_CHARTS[id];
+  const rows = home ? chart.rows.flatMap((row) => (row.home === false ? [] : [{ ...(row.home ?? row), value: row.value }])) : chart.rows;
   return (
     <div className="kh-bench-band not-prose">
-      <Measurement chart={chart} rows={chart.rows.filter((row) => row.name !== omit)} />
+      <Measurement chart={chart} rows={rows} />
     </div>
   );
 }

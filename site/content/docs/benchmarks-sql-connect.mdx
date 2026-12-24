@@ -21,7 +21,7 @@ order by score desc, id
 limit 10
 ```
 
-In SQL Connect, the query names the mutation that refreshes it:
+In SQL Connect, a list names the mutation that refreshes it:
 
 ```graphql
 query TopScores($league: Int!)
@@ -37,7 +37,7 @@ query TopScores($league: Int!)
 }
 ```
 
-The share of writes that reached the client as their own top 10:
+The share of scheduled writes that reached the client as a new top 10:
 
 | System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@ One client holds 1,000 live chat rooms open. A writer renames an author who post
 | Firebase SQL Connect (rooms looked up first) | 100 | 38.38 | 76.66 | 9.10 | 21.10 | 8.30 |
 | Firebase SQL Connect (every room refreshed) | 5 | 1,037.28 | 1,352.68 | — | 36.83 | 995.76 |
 
-A refresh condition can't read tables. The writer either looks up the author's rooms first, as in the chart, or refreshes all 1,000.
+A refresh condition can't read tables. With `@refresh`, the writer either looks up the author's rooms first, as in the chart, or refreshes all 1,000.
 
 The top 10, with a pause between writes and without one:
 
@@ -82,7 +82,9 @@ SQL Connect re-sends the whole result on each change.
 
 - **Machines:** both databases had 4 vCPUs and `fsync` on, and one client VM in Northern Virginia reached both over TLS. Median TCP RTT was 0.54 ms to Kyber and 0.94 ms to SQL Connect's API.
 - **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. SQL Connect is measured at the Firebase web SDK.
-- **Samples:** three rounds of each test, with fewer for the 1,000-room join on SQL Connect. The tables show how many writes each row has.
+- **Tables:** Kyber's were analyzed after loading, and new for each round. SQL Connect's were not analyzed, and were reset between rounds.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
+- **Samples:** three rounds of each test, with fewer for the 1,000-room join on SQL Connect. Bytes are from 75 writes on Kyber and 30 on SQL Connect.
 - **A separate session:** these ran a week after the other hosted systems, so Kyber's figures differ slightly from the other pages'.
 
 For how they differ beyond speed, see [Kyber vs. Firebase SQL Connect](/docs/compare/sql-connect). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks#firebase-sql-connect).

@@ -10,7 +10,7 @@ export type OgPage = {
   titleParts?: readonly OgTitlePart[];
   breadcrumbs?: readonly string[];
   /** Up to three figures under the title, which take the card's full width. */
-  stats?: readonly { figure: string; text: string }[];
+  stats?: readonly { figure: string; text: string; /** The condition the figure holds under. */ when?: string }[];
 };
 
 export const ogSize = { width: 1200, height: 630 };
@@ -68,15 +68,16 @@ function StatsCard({ title, stats }: { title: string; stats: NonNullable<OgPage[
       <div style={{ display: 'flex', height: LOGO_H }}>
         <KyberLogo />
       </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 64 }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 52, height: 372 }}>
         <div style={{ display: 'block', marginLeft: -size * 0.04, fontFamily: 'Geist', fontWeight: 600, fontSize: size, lineHeight: 1.06, letterSpacing: -size * 0.03, color: COLOR.title }}>
           {evenSpaces(title)}
         </div>
         <div style={{ display: 'flex' }}>
-          {stats.map(({ figure, text }) => (
+          {stats.map(({ figure, text, when }) => (
             <div key={text} style={{ display: 'flex', flexDirection: 'column', width: (ogSize.width - 2 * PAD) / 3, gap: 16 }}>
-              <div style={{ marginLeft: -6, fontFamily: 'Geist', fontWeight: 600, fontSize: 140, lineHeight: 0.9, letterSpacing: -6, color: COLOR.figure }}>{figure}</div>
-              <div style={{ fontFamily: MONO, fontWeight: 400, fontSize: 30, lineHeight: 1.2, color: COLOR.muted }}>{evenSpaces(text)}</div>
+              <div style={{ marginLeft: -5, fontFamily: 'Geist', fontWeight: 600, fontSize: 126, lineHeight: 0.9, letterSpacing: -5.5, color: COLOR.figure }}>{figure}</div>
+              <div style={{ fontFamily: MONO, fontWeight: 400, fontSize: 30, lineHeight: 1.2, color: COLOR.title }}>{evenSpaces(text)}</div>
+              {when && <div style={{ marginTop: -8, width: 310, fontFamily: MONO, fontWeight: 400, fontSize: 22, lineHeight: 1.3, color: COLOR.muted }}>{evenSpaces(when)}</div>}
             </div>
           ))}
         </div>

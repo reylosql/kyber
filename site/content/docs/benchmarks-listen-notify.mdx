@@ -4,7 +4,7 @@ description: How many writes a second Postgres commits with a NOTIFY trigger on 
 ---
 
 
-Postgres sends notifications in commit order, so a transaction that calls `NOTIFY` holds a lock on the whole server while it commits:
+Postgres sends notifications in commit order, so transactions that call `NOTIFY` have to commit one at a time:
 
 <BenchVersus id="listen-notify" />
 
@@ -53,7 +53,7 @@ Median time for one write to commit (ms):
 
 ## How it ran
 
-- **Server:** Postgres 18 on a 4 vCPU VM, with `fsync` and `synchronous_commit` on.
+- **Server:** Postgres 18 on a 4 vCPU VM, with `fsync` and `synchronous_commit` on. The writers and the listener ran on that VM too.
 - **Kyber:** 1,000 live queries on the table being written, on the same server.
 - **Samples:** four seconds at each number of writers, over three rounds. The tables show the median round.
 

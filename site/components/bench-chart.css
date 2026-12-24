@@ -46,7 +46,7 @@
 /* The pages' charts have longer names than the homepage's. */
 @media (min-width: 821px) {
   .kh-bench-band:not(.kh-bench > *) .kh-bench-row {
-    grid-template-columns: 8.75rem minmax(0, 1fr);
+    grid-template-columns: 9.25rem minmax(0, 1fr);
   }
 }
 

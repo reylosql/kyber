@@ -14,29 +14,29 @@ The charts below put the hosted and self-hosted systems side by side.
 
 <BenchChart id="throughput" />
 
-An update counts once the client holds the exact top 10 that one write produced.
+An update counts once the client holds a valid top 10 with a write it hadn't shown before. Self-hosted, [Supabase Broadcast](/benchmarks/supabase) reached 1,156.2 a second, against 1,687.4 for Kyber.
 
 ## Latency
 
 <BenchChart id="latency" />
 
-One client holds 1,000 of these rooms open, and the other 997 stay quiet.
+One client holds 1,000 of these rooms open. Self-hosted, [Supabase Broadcast](/benchmarks/supabase) was 0.09 ms faster than Kyber, with a trigger and a client that patches the rooms.
 
 ## Network traffic
 
 <BenchChart id="bandwidth" />
 
-Kyber sends the rows that changed, whatever the size of the result.
+Kyber sends the rows that changed, whatever the size of the result. On 20 and 100 rows, [Convex](/benchmarks/convex) sends fewer bytes.
 
 ## 60 updates a second
 
 <BenchChart id="60hz" />
 
-This counts results arriving in JavaScript, not frames a browser drew.
+This counts results arriving in JavaScript, not frames a browser drew. Supabase Broadcast also hit 100.0%, self-hosted.
 
 ## Write overhead
 
-A write to a table that no live query reads, with and without Kyber:
+Commit times at 1,000 writes a second, to a table that no live query reads:
 
 | Configuration | Sustained writes/s | Sustained p50 (ms) |
 | --- | ---: | ---: |
@@ -45,14 +45,15 @@ A write to a table that no live query reads, with and without Kyber:
 | Kyber preloaded, 0 live queries | 1,000.0 | 0.65 |
 | Kyber preloaded, 1,000 live room-join queries | 998.3 | 0.63 |
 
-Before Postgres 19, Kyber needs `wal_level = logical`, so the table has a row for that alone.
+Before Postgres 19, Kyber needs `wal_level = logical`, so the table has a row for that alone. Writes to a table that live queries do read [cost more](/benchmarks/listen-notify).
 
 ## How they ran
 
 - **Checked results:** the client compares every row, value, and position before the clock stops.
 - **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. The others are measured at their SDKs, which connect to each service directly.
 - **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
-- **Separate tables:** hosted and self-hosted results never share a table. Where a chart mixes them, the row says so.
+- **Hosted and self-hosted:** the tables on these pages never mix the two. The charts above are hosted, except where a row says otherwise.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
 - **SQL Connect:** it ran beside Kyber in a session of its own, so it's on [its own page](/benchmarks/sql-connect) and not these charts.
 
 To check every figure on these pages against the raw samples, run:
