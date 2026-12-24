@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { RW_COLS, RW_ROWS, RW_STATE_WORD, relatedWorkMarkdown } from './related-work.ts';
 
@@ -12,5 +13,13 @@ test('the Markdown table holds every row, mark and note the page draws, one cell
     row.cells.forEach((c, j) => {
       assert.equal(cells[j + 1], c.note ? `${RW_STATE_WORD[c.s]}: ${c.note}` : RW_STATE_WORD[c.s], `${row.name}, ${RW_COLS[j]}`);
     });
+  }
+});
+
+test('the text under the table names every system in it', () => {
+  const page = readFileSync(new URL('../content/docs/whitepaper.mdx', import.meta.url), 'utf8');
+  const text = page.split('<RelatedWorkTable />')[1]!.split('\n## ')[0]!;
+  for (const { name } of RW_ROWS) {
+    for (const system of name.split(' / ')) assert.ok(text.includes(system.split(' ')[0]!), name);
   }
 });
