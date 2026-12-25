@@ -1517,7 +1517,7 @@ Kyber's test suites cover Postgres 14 through 19 across extension regression tes
 The application's server holds each live query over an ordinary Postgres connection. Browsers talk to that server and never to Postgres:
 
 - **Sending results:** kybersql serves a live query from the app's own route with `sse()`, over a WebSocket the app has accepted with `websocket()`, or as a tRPC or oRPC subscription with `generator()`.
-- **Reading them in a browser:** `useLive()` from `kybersql/react` and `live()` from `kybersql/browser` connect to an `sse()` or `websocket()` endpoint and keep its result current.
+- **Reading them in a browser:** `useLive()` from `kybersql/react` and `live()` from `kybersql/browser` connect to an `sse()` or `websocket()` endpoint and keep its result current, and `kyberCollectionOptions()` from `kybersql/tanstack-db` holds it in a TanStack DB collection.
 - **Authorization:** the app authenticates each request in its own API framework. With `sql.as()`, Postgres roles and row-level security decide which rows each user's live query returns.
 - **Serverless functions:** one that can't hold a connection open reads live state through that server.
 

@@ -36,7 +36,9 @@ import { useLiveQuery } from "@tanstack/react-db";
 import { todos } from "./collections";
 
 export function Todos() {
-  const { data } = useLiveQuery((q) => q.from({ todo: todos }));
+  const { data } = useLiveQuery((q) => {
+    return q.from({ todo: todos }).orderBy(({ todo }) => todo.id);
+  });
   return <ul>{data.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
 }
 ```
@@ -90,7 +92,7 @@ export async function addTodo({ id, title }: Todo) {
 }
 ```
 
-The optimistic row stays on screen until the collection holds that transaction, so it never flickers. Skipping `txid` still works, but every write asks the server for the list again, so return one for long lists.
+The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write asks the server for the list again, so return one for long lists.
 
 ## Waiting for other writes
 
@@ -114,6 +116,7 @@ All other TanStack DB collection options work too, except `sync`, `syncMode`, `s
 ## Limits
 
 - The route must serve one list whose rows have unique keys.
+- A collection keeps rows by key, not in the order the route serves them. Sort them with `orderBy` in the TanStack DB query.
 - The whole result lives in browser memory, so bound a long list with `LIMIT`.
 - Serve a list under row-level security with `sse()`. Over a WebSocket, every write to it sends the whole list again.
 - A `4xx` response from the route, or a WebSocket closed with code 1008, ends the collection. Other failures retry and appear in TanStack DB's `health.failureReason`.

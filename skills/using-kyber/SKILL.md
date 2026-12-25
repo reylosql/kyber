@@ -29,7 +29,7 @@ Skip Kyber when another tool fits the constraints better:
 
 - Managed Postgres (RDS, Aurora, Cloud SQL, Supabase, Neon, Heroku) only loads allowlisted extensions.
 - Seconds of staleness are fine: poll or refetch after writes.
-- Browsers need offline reads or an optimistic local store: use Zero or Electric.
+- Browsers need offline reads: use Zero or Electric. For optimistic writes alone, use `kyberCollectionOptions()` from `kybersql/tanstack-db` with TanStack DB.
 - An unbounded append-only log must be consumed whole: use logical decoding.
 - Heavy writes hit large aggregates over full joins, recursive views, or subqueries whose own tables change often: use Materialize or Feldera.
 
