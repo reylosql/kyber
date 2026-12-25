@@ -378,17 +378,52 @@ describe("on a server of its own", { skip }, () => {
     });
   }
 
-  test("not preloaded: a live query runs", async () => {
-    server.restart({ shared_preload_libraries: "" });
+  test("not preloaded: a live query makes kyber's shared memory as it starts, and nothing that only looks does", async () => {
+    server.restart();
+    server.psql("create database idle");
+    const elsewhere = Object.assign(new URL(server.url), { pathname: "/idle" }).href;
+    // On the commit ring, two counts are of the whole server's commits.
+    const report = async (sql: Postgres) => (await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s.replace(/"(watch_locks|ring_csn)":\d+/g, '"$1":0');
+    const before = new Postgres(elsewhere, { max: 1 });
+    await before.query("create extension kyber");
+    const { loss_windows, expiry, coalesced, tracked, ...reserved } = JSON.parse(await report(before));
+    assert.ok(loss_windows && expiry && coalesced && tracked, "what only a server that preloads kyber reports");
+    await before.end();
+
+    // With mmap, each dynamic shared memory segment is a file.
+    server.restart({ shared_preload_libraries: "", dynamic_shared_memory_type: "mmap" });
+    const reader = new Postgres(server.url, { max: 1 });
+    const idle = new Postgres(elsewhere, { max: 1 });
     const db = new Postgres(server.url, { max: 2 });
+    const segments = () => reader.query("select name from pg_ls_dir('pg_dynshmem') name order by name");
     try {
-      assert.deepEqual(await db.query("select 1 as one"), [{ one: 1 }]);
+      const none = await segments();
+      const nothing = await report(reader);
+      assert.deepEqual(JSON.parse(nothing), { ...reserved, preloaded: false }, "it says what a server whose memory is there says");
+      assert.equal(await report(reader), nothing);
+      assert.deepEqual(await reader.query("select body from kyber.next(1, 0, 0, 7)"), [{ body: '{"epoch":0}' }]);
+      await reader.query("select kyber.unsubscribe(1)");
+      const refused = reader.transaction(async (tx) => {
+        await tx.query("create table written ()");
+        await tx.query("select kyber.subscribe(1, 'select 1')");
+      });
+      await assert.rejects(refused, /cannot start in a transaction that has written/);
+      assert.deepEqual(await segments(), none);
+
       const live = await db.watch("select 1 as one");
       assert.deepEqual(live.data, [{ one: 1 }]);
+      assert.ok((await segments()).length > none.length);
+      // The session that found none finds it now.
+      const { worker, subscriptions } = JSON.parse(await report(reader));
+      assert.deepEqual([worker > 0, subscriptions], [true, 1]);
+      // A database with no live query says what it said before there was any memory, once what is queued on the server is read.
+      for (let i = 0; i < 100 && (await report(idle)) !== nothing; i++) await sleep(20);
+      assert.equal(await report(idle), nothing);
       await live.close();
     } finally {
-      await db.end();
+      await Promise.all([reader.end(), idle.end(), db.end()]);
       server.restart();
+      server.psql("drop database idle");
     }
   });
 

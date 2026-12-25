@@ -508,9 +508,10 @@ kyber_shmem_startup(void)
 }
 
 /*
- * Without the preload: the same memory, in a segment made by the first process that asks and kept until the
- * server restarts. A server nobody asks maps nothing. kyber.max_databases is a setting of the preload, so the
- * table has its default size.
+ * Without the preload: the same memory, in a segment made as the first live query starts and kept until the
+ * server restarts. Whatever only looks (kyber.server(), kyber.next(), kyber.unsubscribe()) finds none before
+ * that and makes none, so a server that runs no live query maps nothing, however often monitoring polls it.
+ * kyber.max_databases is a setting of the preload, so the table has its default size.
  */
 static bool kyber_preloaded = false;
 
@@ -526,14 +527,45 @@ init_segment(void *memory)
 	kyber_delivery_bind((char *) memory + MAXALIGN(KYBER_SHARED_SIZE()), true);
 }
 
-#if PG_VERSION_NUM < 170000
 /*
- * What the DSM registry does from Postgres 17: the segment's handle, in the room a server keeps spare in its
- * main shared memory for just such late requests. It takes four bytes of that, and a restart forgets it
- * along with the segment.
+ * The segment, or NULL when there is none and `create` does not ask for one.
+ *
+ * What says there is one is a few bytes of the room a server keeps spare in its main shared memory for such
+ * late requests, which a restart forgets along with the segment.
+ */
+#if PG_VERSION_NUM >= 170000
+/*
+ * The DSM registry has the segment's handle, and either makes a segment or attaches the one it has: it cannot
+ * say which it would do. So a word says that it has one, set once it does. A look between the two finds none,
+ * as one a moment earlier would have. The registry is asked with no lock held: it takes locks of its own, and
+ * runs other extensions' code under them.
  */
 static void *
-named_segment(Size size, bool *found)
+named_segment(Size size, bool create, bool *found)
+{
+	pg_atomic_uint32 *made;
+	bool		had;
+	void	   *segment;
+
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+	made = ShmemInitStruct("kyber segment made", sizeof(pg_atomic_uint32), &had);
+	if (!had)
+		pg_atomic_init_u32(made, 0);
+	LWLockRelease(AddinShmemInitLock);
+	if (!create && pg_atomic_read_u32(made) == 0)
+		return NULL;
+#if PG_VERSION_NUM >= 190000
+	segment = GetNamedDSMSegment("kyber", size, init_segment, found, NULL);
+#else
+	segment = GetNamedDSMSegment("kyber", size, init_segment, found);
+#endif
+	pg_atomic_write_u32(made, 1);
+	return segment;
+}
+#else
+/* Before the registry: the segment's handle itself. */
+static void *
+named_segment(Size size, bool create, bool *found)
 {
 	dsm_handle *handle;
 	bool		had;
@@ -544,9 +576,17 @@ named_segment(Size size, bool *found)
 	if (!had)
 		*handle = DSM_HANDLE_INVALID;
 	*found = *handle != DSM_HANDLE_INVALID;
+	if (!*found && !create)
+	{
+		LWLockRelease(AddinShmemInitLock);
+		return NULL;
+	}
 	if (*found)
 	{
-		segment = dsm_attach(*handle);
+		/* Mapped already where this session refused its version before (attach_shared), and to attach it twice is an error. */
+		segment = dsm_find_mapping(*handle);
+		if (segment == NULL)
+			segment = dsm_attach(*handle);
 		if (segment == NULL)
 			elog(ERROR, "could not map kyber's dynamic shared memory segment");
 	}
@@ -563,20 +603,17 @@ named_segment(Size size, bool *found)
 }
 #endif
 
+/* Leaves `shared` NULL when there is no segment and `create` does not ask for one. */
 static void
-attach_shared(void)
+attach_shared(bool create)
 {
 	bool		found;
 	KyberShared *memory;
 	Size		size = add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size());
 
-#if PG_VERSION_NUM >= 190000
-	memory = GetNamedDSMSegment("kyber", size, init_segment, &found, NULL);
-#elif PG_VERSION_NUM >= 170000
-	memory = GetNamedDSMSegment("kyber", size, init_segment, &found);
-#else
-	memory = named_segment(size, &found);
-#endif
+	memory = named_segment(size, create, &found);
+	if (memory == NULL)
+		return;
 	if (memory->version != KYBER_SHARED_VERSION)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -615,7 +652,7 @@ static void
 require_shared(void)
 {
 	if (shared == NULL)
-		attach_shared();
+		attach_shared(true);
 }
 
 static KyberDb *my_db = NULL;
@@ -802,6 +839,9 @@ claim_slot(KyberDb *db, Oid dboid)
  * whether the caller starts the worker, the slot marked as starting in the same critical section,
  * so no other database can take it over in between, and *launched which launch that is. A client
  * still waiting on a slot taken over finds another database's name on it and subscribes again.
+ *
+ * Only a claim makes the memory the slots are in. Without `launch` this looks, and where there is
+ * none (attach_shared) there is no slot, and `shared` stays NULL.
  */
 static KyberDb *
 find_db(Oid dboid, bool *launch, uint64 *launched)
@@ -810,6 +850,10 @@ find_db(Oid dboid, bool *launch, uint64 *launched)
 	TimestampTz now = launch ? GetCurrentTimestamp() : 0;
 	int			i;
 
+	if (shared == NULL)
+		attach_shared(launch != NULL);
+	if (shared == NULL)
+		return NULL;
 	SpinLockAcquire(&shared->mutex);
 	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
@@ -1737,7 +1781,6 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.subscribe takes a channel and a query")));
 	channel = PG_GETARG_INT64(0);
 	query = PG_GETARG_TEXT_PP(1);
-	require_shared();
 	refuse_in_worker();
 	if (!SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(role)))
 		ereport(ERROR,
@@ -1796,7 +1839,6 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 	KyberDb    *db;
 	uint64		epoch;
 
-	require_shared();
 	refuse_in_worker();
 	db = find_db(MyDatabaseId, NULL, NULL);
 	if (db == NULL)
@@ -2052,7 +2094,6 @@ kyber_next(PG_FUNCTION_ARGS)
 		RegisterSubXactCallback(read_before_subxact, NULL);
 		read_callbacks = true;
 	}
-	require_shared();
 	refuse_in_worker();
 	if (nudge)
 		for_sub = -for_sub;
@@ -2102,8 +2143,9 @@ kyber_next(PG_FUNCTION_ARGS)
 		/* A client that waits for a position or a proof sleeps on what says the worker got further; any other, on its own channel. */
 		if (db != NULL && (wake_for_proof || !XLogRecPtrIsInvalid(until)))
 			ConditionVariablePrepareToSleep(&db->cv);
-		/* How far the worker got, read before the queue: every result before it is there. */
-		SpinLockAcquire(&shared->mutex);
+		/* How far the worker got, read before the queue: every result before it is there. With no slot there may be no memory (find_db), and nothing here reads any. */
+		if (db != NULL)
+			SpinLockAcquire(&shared->mutex);
 		/* A slot another database took over (find_db) runs no worker of this one's. */
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
@@ -2147,7 +2189,8 @@ kyber_next(PG_FUNCTION_ARGS)
 			if (!caught_up)
 				worker = db->latch;
 		}
-		SpinLockRelease(&shared->mutex);
+		if (db != NULL)
+			SpinLockRelease(&shared->mutex);
 		/*
 		 * The worker restarted, or never ran, before this call or while it waited: every
 		 * subscription must be made again.
@@ -2592,23 +2635,26 @@ kyber_server(PG_FUNCTION_ARGS)
 	SlotState	slot;
 	TimestampTz slot_since;
 	pid_t		worker_pid;
-	uint64		bytes;
-	uint64		request_bytes;
-	uint64		evictions;
+	uint64		bytes = 0;
+	uint64		request_bytes = 0;
+	uint64		evictions = 0;
 	uint64		recycles;
 	TimestampTz recycled_at;
 
 	refuse_in_worker();
-	require_shared();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL, NULL);
-	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
+	/* With no memory, no live query has started on this server: nothing is queued, and nothing was evicted. */
+	if (shared != NULL)
+		kyber_delivery_stats(&bytes, &request_bytes, &evictions);
 	/* Copied under the lock and written out after it: an allocation that fails under a spinlock would leave it held. */
 	memset(&copy, 0, sizeof(copy));
-	SpinLockAcquire(&shared->mutex);
-	if (db)
+	if (db != NULL)
+	{
+		SpinLockAcquire(&shared->mutex);
 		copy = *db;
-	SpinLockRelease(&shared->mutex);
+		SpinLockRelease(&shared->mutex);
+	}
 	slot = db && copy.pid != 0 ? copy.slot : SLOT_NONE;
 	slot_since = copy.slot_since;
 	worker_pid = copy.pid;
@@ -22420,6 +22466,7 @@ kyber_worker_main(Datum arg)
 	}
 #endif
 	/* A worker that ends here, its build's memory not the sessions' (KYBER_SHARED_VERSION), cannot give up `starting`: the backend that launched it does (await_worker). */
+	/* It asks for the memory rather than looking: the session that launched it may run a build from before the word that says there is some (named_segment). */
 	require_shared();
 	my_db = find_db(dboid, NULL, NULL);
 	if (my_db == NULL)

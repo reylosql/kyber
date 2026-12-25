@@ -78,6 +78,16 @@ When the last piece of a size class's superblock is freed, Postgres keeps that s
 - **Taught by:** four channels filled most of an 8 MB `kyber.delivery_memory` with 4 kB results, then read them all. The empty superblocks left behind pinned their segments, so no run of pages was long enough for a 7 MB result. With nothing queued anywhere, the worker evicted that result's channel, then refused the result made again as larger than shared memory. An audit found it, and the fix added this rule.
 - **Check:** every allocation from one of Kyber's areas goes through `kyber_area_allocate`, which gives those superblocks back (`dsa_trim`) and tries once more before saying no.
 
+### Shared memory made by a look
+
+Postgres's calls for named shared memory get a segment or create it, and do not say which they are about to do. A function that only reports or ends something must find nothing without making it.
+
+- **Taught by:** without the preload, `kyber.server()`, `kyber.next()`, `kyber.unsubscribe()` and a refused `kyber.subscribe()` each made the segment live queries share, only to say that none was running. It lasts until the server restarts, and from Postgres 17 takes the DSM registry's first 1 MB with it: 1.3 MB for good on a server that monitoring polls and that runs no live query. Measuring what an idle server holds found it, and the fix added this rule.
+- **Check:**
+  - Only what starts a live query creates the segment: `find_db` with `launch`, and `require_shared` for what needs its counters. Everything else goes through `find_db` without `launch`, which returns NULL and leaves `shared` NULL where there is none, so nothing after it reads `shared` unless a slot was found.
+  - What a function reports with no segment is what it reports of a database with no live query on a server that has one, field for field (`server.test.ts`).
+  - The word that says there is a segment is set after the segment is made, and before anything that can refuse it.
+
 ## Errors and interrupts
 
 Almost any Postgres call can raise an ERROR, and `ereport` at any level can check for interrupts. These rules are about what Kyber's own state looks like when that happens.
