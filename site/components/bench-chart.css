@@ -43,13 +43,6 @@
   margin: 1.5rem 0;
 }
 
-/* The pages' charts have longer names than the homepage's. */
-@media (min-width: 821px) {
-  .kh-bench-band:not(.kh-bench > *) .kh-bench-row {
-    grid-template-columns: 9.25rem minmax(0, 1fr);
-  }
-}
-
 /* Title on the left, Kyber's lead as a large figure on the right. */
 .kh-bench-head {
   display: flex;
@@ -120,7 +113,7 @@
 
 .kh-bench-row {
   display: grid;
-  grid-template-columns: 7.5rem minmax(0, 1fr);
+  grid-template-columns: 9.25rem minmax(0, 1fr);
   align-items: start;
   /* Every row as tall as one with a sub-label, so the bars sit on an even pitch. */
   height: 36px;

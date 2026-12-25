@@ -1,6 +1,6 @@
 import { BenchChart } from './bench-chart';
 
-/** Homepage benchmark beat: three of the charts under /benchmarks, one card per measurement, with fewer systems. */
+/** Homepage benchmark beat: three of the charts under /benchmarks, one card per measurement. */
 export function BenchmarkLedger() {
   return (
     <div className="kh-bench">

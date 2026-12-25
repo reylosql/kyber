@@ -10,8 +10,8 @@ export interface BenchRow {
   /** Shown in a popover from an info icon after the detail. */
   info?: string;
   value: number;
-  /** What the homepage's shorter card calls this row, or false where it leaves the row out. */
-  home?: { name: string; detail?: string; info?: string } | false;
+  /** What the homepage's shorter card calls this row. */
+  home?: { name: string; detail?: string; info?: string };
 }
 
 export interface BenchChart {
@@ -33,7 +33,7 @@ const CHANGES = {
   detail: 'Supabase self-hosted',
   home: { name: 'Supabase', detail: 'self-hosted', info: 'Supabase Realtime, Postgres Changes' },
 };
-const FIRESTORE = { name: 'Cloud Firestore', home: false } as const;
+const FIRESTORE = { name: 'Cloud Firestore' };
 
 export const BENCH_CHARTS = {
   throughput: {

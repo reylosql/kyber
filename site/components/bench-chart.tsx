@@ -78,10 +78,10 @@ function Measurement({ chart, rows = chart.rows }: { chart: Chart; rows?: readon
   );
 }
 
-/** One measurement across every system, or the rows and names the homepage has room for. */
+/** One measurement across every system, by the shorter names the homepage has room for where `home` is set. */
 export function BenchChart({ id, home }: { id: BenchChartId; home?: boolean }) {
   const chart: Chart = BENCH_CHARTS[id];
-  const rows = home ? chart.rows.flatMap((row) => (row.home === false ? [] : [{ ...(row.home ?? row), value: row.value }])) : chart.rows;
+  const rows = home ? chart.rows.map((row) => ({ ...(row.home ?? row), value: row.value })) : chart.rows;
   return (
     <div className="kh-bench-band not-prose">
       <Measurement chart={chart} rows={rows} />
