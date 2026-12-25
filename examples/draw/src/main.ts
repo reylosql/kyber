@@ -139,6 +139,11 @@ function renderPeers() {
 render();
 board.onPeers(renderPeers);
 
+// In a post on X the page loads when somebody presses Play, which leaves the keyboard with the post around it: D and
+// Space would do nothing until a click on the canvas. In Safari they still wait for one, since it lets no frame from
+// another site take the keyboard by itself.
+if (window !== window.parent) window.focus();
+
 // Holding Space turns the main button into a hand that moves the canvas.
 function grab(on: boolean) {
   app.toggleAttribute('data-grab', on);
