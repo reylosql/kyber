@@ -787,17 +787,14 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
     const paced = runs.flatMap((groups) => [...groups.values()]).filter((g) => g.kind === "paced" && modes.includes(g.mode));
     assert.ok(paced.some((g) => g.w === 1) && paced.some((g) => g.w === 8), `${mode}: no runs with both one writer and eight`);
     const g = paced.reduce((a, b) => (b.send.length / b.duration > a.send.length / a.duration ? b : a));
-    return { updates: Number((g.send.length * 1000 / g.duration).toFixed(1)), rate: g.rate, writers: g.w };
+    const perSecond = g.send.length * 1000 / g.duration;
+    return { updates: Number(perSecond.toFixed(perSecond < 10 ? 2 : 1)), rate: g.rate, writers: g.w };
   };
   const updates = (runs, mode) => best(runs, mode).updates;
   const rename = (byMode, mode) => Number(percentiles(byMode.get(mode).send).p50.toFixed(2));
   const bytes = (map, mode) => {
     const g = map.get(`demote:1000:${mode}`);
     return Number((g.received / g.writes).toFixed(1));
-  };
-  const intervals = (groups, mode) => {
-    const g = groups.get(`paced:1:60:${mode}`);
-    return Number((100 * g.frames / (g.seconds * 60)).toFixed(1));
   };
   const commits = (mode) => Math.round(percentiles(nfy.byKey.get(`64:${mode}`).wps).p50);
   const commitMs = (mode) => Number(percentiles(nfy.byKey.get(`64:${mode}`).p50).p50.toFixed(2));
@@ -816,7 +813,6 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
     throughput: lineup(updates, [hoLb.groups, hoMw.groups], [shLb.groups, shMw.groups]),
     latency: lineup(rename, hoRm.byMode, shRm.byMode),
     bandwidth: bytesLineup,
-    "60hz": { ...lineup(intervals, hoLb.groups, shLb.groups), "Postgres Changes (Supabase Free tier)": intervals(hoLb.groups, "changes") },
   };
   // Each page's measurements, in the order its card shows them. Kyber is measured where its rival was: hosted, self-hosted
   // on the same hardware, or in SQL Connect's own session.
@@ -824,8 +820,11 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   const three = (runs, rivals) => [against(updates, runs.mw, rivals), against(rename, runs.rm, rivals), against(bytes, runs.wire, rivals)];
   const hosted = { mw: [hoLb.groups, hoMw.groups], rm: hoRm.byMode, wire: hoWire };
   const selfHosted = { mw: [shLb.groups, shMw.groups, brefMw.groups], rm: shRm.byMode, wire: shWire };
-  // SQL Connect's session timed its trials itself, and its page charts the rate at 60 writes a second.
-  const updatesAt60 = (groups, mode) => Number((groups.get(`1:paced:60:${mode}`).send.length * 1000 / groups.get(`1:paced:60:${mode}`).elapsed).toFixed(2));
+  // SQL Connect's session timed its trials itself.
+  const scPaced = new Map([...scGroups].map(([key, g]) => {
+    const [w, kind, rate, mode] = key.split(":");
+    return [key, { ...g, w: Number(w), kind, rate: Number(rate), mode, duration: g.elapsed }];
+  }));
   const notify = (figure) => ({ "Kyber (1,000 live queries)": figure("kyber"), "NOTIFY trigger (no refetch)": figure("notify") });
   const matchups = {
     neon: three(hosted, { "Neon Realtime": "neon" }),
@@ -833,7 +832,7 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
     supabase: three(selfHosted, { Broadcast: "broadcast", "Postgres Changes": "changes" }),
     firestore: three(hosted, { "Cloud Firestore": "firestore" }),
     "sql-connect": [
-      against(updatesAt60, scGroups, { "SQL Connect": "sqlconnect" }),
+      against(updates, [scPaced], { "SQL Connect": "sqlconnect" }),
       { Kyber: rename(scRooms, "kyber"), "SQL Connect": rename(scRooms, "sqlconnect-routed") },
       against(bytes, scWire, { "SQL Connect": "sqlconnect" }),
     ],
@@ -857,10 +856,11 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   const bestRuns = [
     ["-neon", /had (?<w1>one) writer\. Neon delivered (?<u1>[\d.,]+) updates a second at (?<r1>[\d,]+) writes a second, and Kyber (?<u2>[\d.,]+) at (?<r2>[\d,]+)/, [run(hosted.mw, "neon"), run(hosted.mw, "kyber")]],
     ["-convex", /had (?<w1>one) writer and (?<r1>[\d,]+) writes a second\. Convex delivered (?<u1>[\d.,]+) updates a second, and Kyber (?<u2>[\d,]+\.\d)/, [run(selfHosted.mw, "convex"), run(selfHosted.mw, "kyber")]],
-    ["-firestore", /at (?<r1>[\d,]+) writes a second\. Firestore delivered (?<u1>[\d.,]+) updates a second with (?<w1>eight) writers, and Kyber (?<u2>[\d.,]+) with (?<w2>one)/, [run(hosted.mw, "firestore"), run(hosted.mw, "kyber")]],
+    ["-firestore", /best run, at (?<r1>[\d,]+) writes a second:\s+- \*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second, with (?<w1>\w+) writer\.\s+- \*\*Cloud Firestore:\*\* (?<u2>[\d.,]+), with (?<w2>\w+)\./, [run(hosted.mw, "kyber"), run(hosted.mw, "firestore")]],
     ["-supabase", /\*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second, at (?<r1>[\d,]+) writes a second from (?<w1>\w+) writer/, [run(selfHosted.mw, "kyber")]],
     ["-supabase", /\*\*Broadcast:\*\* (?<u1>[\d.,]+), at (?<r1>[\d,]+) from (?<w1>\w+), with the client that runs the query again/, [run([brefMw.groups, ...selfHosted.mw], "broadcast")]],
     ["-supabase", /\*\*Postgres Changes:\*\* (?<u1>[\d.,]+), at (?<r1>[\d,]+) from (?<w1>\w+)\./, [run(selfHosted.mw, "changes")]],
+    ["-sql-connect", /Kyber delivered (?<u1>[\d.,]+) updates a second at (?<r1>[\d,]+) writes a second, and SQL Connect never passed/, [run([scPaced], "kyber")]],
     ["", /Supabase Broadcast\]\([^)]*\) reached (?<u1>[\d.,]+) a second, against (?<u2>[\d,]+\.\d) for Kyber/, [run(selfHosted.mw, "broadcast"), run(selfHosted.mw, "kyber")]],
   ];
   for (const [id, re, runs] of bestRuns) {
@@ -986,10 +986,9 @@ if (existsSync(DOCS_DIR)) {
   const againMs = tBrefRm.rows.find((row) => row.Workload.includes("SQL-routed"))["Median (ms)"];
   const againBytes = Number(tBrefWire.rows.find((row) => row.Operation === "1,000-row demote")["Bytes per change"].replaceAll(",", ""));
   eq(prose(pages.get("benchmarks-supabase.mdx"), /Running the query again took ([\d.]+) ms on the joins and ([\d.]+) KB per update/), `${againMs} ${fmtNum(againBytes / 1000, 1)}`, "Supabase benchmarks page rerun client");
+  eq(prose(pages.get("benchmarks-sql-connect.mdx"), /SQL Connect never passed ([\d.]+) at any rate/), fmtNum(scTopRate, 1), "SQL Connect benchmarks page top rate");
   const index = pages.get("benchmarks.mdx");
   eq(prose(index, /was ([\d.]+) ms faster than Kyber/), behind, "benchmarks page Broadcast lead");
-  const frames = tables.get("Self-hosted leaderboard > 60 Hz delivery")[0].rows.find((row) => systemOf(row) === "Supabase Broadcast");
-  eq(prose(index, /Supabase Broadcast also hit ([\d.]+%)/), figure(frames, "60 Hz intervals hit"), "benchmarks page Broadcast intervals");
   const [plain, kyber] = tables.get("Postgres LISTEN/NOTIFY concurrency")[0].rows.map((row) => Number(row["64 writers"].replaceAll(",", "")));
   eq(prose(pages.get("benchmarks-listen-notify.mdx"), /With 64, Kyber committed (\d+)% fewer/), fmtInt(100 * (1 - kyber / plain)), "LISTEN/NOTIFY page write cost");
 }

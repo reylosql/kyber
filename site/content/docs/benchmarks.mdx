@@ -28,12 +28,6 @@ One client holds 1,000 of these rooms open. Self-hosted, [Supabase Broadcast](/b
 
 Kyber sends the rows that changed, whatever the size of the result. On 20 and 100 rows, [Convex](/benchmarks/convex) sends fewer bytes.
 
-## 60 updates a second
-
-<BenchChart id="60hz" />
-
-This counts results arriving in JavaScript, not frames a browser drew. Supabase Broadcast also hit 100.0%, self-hosted.
-
 ## Write overhead
 
 Commit times at 1,000 writes a second, to a table that no live query reads:

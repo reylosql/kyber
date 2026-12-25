@@ -75,15 +75,6 @@ One client watches the top rows of a 5,000-player table. These are the bytes it 
 
 Neon re-sent the whole result on every query we tried with `ORDER BY`. Without one, it sends a diff.
 
-## 60 updates a second
-
-A 60 Hz display draws a frame every 1/60 of a second. With one write due in each, this is the share of those intervals that brought a new top 10:
-
-| System | 60 Hz intervals hit | Updates/s |
-| --- | ---: | ---: |
-| Kyber (cloud VM, TLS) | **100.0%** | **60.0** |
-| Neon Realtime (4 CU, PG 18) | 99.7% | 59.8 |
-
 ## How it ran
 
 - **Machines:** one client VM in Northern Virginia reached both over TLS. Kyber ran on a 4 vCPU VM, and Neon on a dedicated compute with 4 CU.

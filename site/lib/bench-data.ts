@@ -2,7 +2,7 @@
 // benchmarks/verify.mjs imports this file and recomputes each value from the raw samples, so a figure here is typed once
 // and labels and multiples are worked out from it. Only erasable TypeScript: Node runs it as it is.
 
-export type BenchUnit = 'per-second' | 'ms' | 'bytes' | 'percent';
+export type BenchUnit = 'per-second' | 'ms' | 'bytes';
 
 export interface BenchRow {
   name: string;
@@ -20,8 +20,8 @@ export interface BenchChart {
   unit: BenchUnit;
   /** The condition the figure holds under, to follow it wherever the chart isn't there to say. */
   when?: string;
-  /** The large figure: Kyber's lead over one row, or Kyber's own value where no row is named. */
-  lead: { over?: string; text: string; /** The same on a share card, whose title names the rival. */ short?: string };
+  /** The large figure: Kyber's lead over one row. */
+  lead: { over: string; text: string; /** The same on a share card, whose title names the rival. */ short?: string };
   /** The value a full bar stands for, where that isn't the largest. A row past it fades out at its end. */
   max?: number;
   /** Best first, which is Kyber on each of BENCH_CHARTS. A matchup has Kyber first, then its rivals best first. */
@@ -77,21 +77,6 @@ export const BENCH_CHARTS = {
       { name: 'Convex Cloud', value: 8128.8, home: { name: 'Convex' } },
       { name: 'Neon Realtime', value: 116820.2 },
       { ...FIRESTORE, value: 201307.2 },
-    ],
-  },
-  '60hz': {
-    title: '60 updates a second',
-    sub: 'Share of 1/60-second intervals that brought a new top 10, with one write due in each.',
-    unit: 'percent',
-    lead: { text: 'of intervals brought a new result' },
-    rows: [
-      { name: 'Kyber', value: 100 },
-      { name: 'Neon Realtime', value: 99.7 },
-      { name: 'Convex', detail: 'self-hosted', value: 98.3 },
-      { name: 'Convex Cloud', value: 89.8 },
-      { name: 'Postgres Changes', detail: 'Supabase Free tier', value: 50.3 },
-      { name: 'Cloud Firestore', value: 49.8 },
-      { ...CHANGES, value: 4.1 },
     ],
   },
 } as const satisfies Record<string, BenchChart>;
@@ -161,14 +146,7 @@ export const BENCH_VERSUS = {
   'sql-connect': {
     name: 'Firebase SQL Connect',
     metrics: [
-      {
-        title: 'Live updates per second',
-        sub: 'A live top 10, at 60 writes a second.',
-        unit: 'per-second',
-        when: 'at 60 writes/s',
-        lead: { over: 'SQL Connect', text: 'more updates' },
-        rows: [{ name: 'Kyber', value: 60 }, { name: 'SQL Connect', value: 1.24 }],
-      },
+      { ...UPDATES, lead: { over: 'SQL Connect', text: 'more updates' }, rows: [{ name: 'Kyber', value: 1915.3 }, { name: 'SQL Connect', value: 1.24 }] },
       { ...JOINS, lead: { over: 'SQL Connect', text: 'faster' }, rows: [{ name: 'Kyber', value: 1.59 }, { name: 'SQL Connect', value: 38.38 }] },
       { ...BYTES, lead: { over: 'SQL Connect', text: 'fewer bytes' }, rows: [{ name: 'Kyber', value: 235.3 }, { name: 'SQL Connect', value: 88895.8 }] },
     ],
@@ -205,19 +183,18 @@ const whole = (n: number) => Math.round(n).toLocaleString('en-US');
 export function benchLabel(value: number, unit: BenchUnit): string {
   if (unit === 'per-second') return `${value < 10 ? value.toFixed(1) : whole(value)}/s`;
   if (unit === 'ms') return `${value.toFixed(2)} ms`;
-  if (unit === 'percent') return `${value.toFixed(1)}%`;
   return value >= 1000 ? `${(value / 1000).toFixed(1)} KB` : `${whole(value)} B`;
 }
 
-/** The chart's large figure: how many times better Kyber is than the row its lead names, or Kyber's own label. */
+/** The chart's large figure: how many times better Kyber is than the row its lead names, to the hundred below from 1,000. */
 export function benchLead(chart: BenchChart): string {
   const [kyber] = chart.rows;
   if (!kyber) throw new Error(`${chart.title}: no rows`);
-  if (!chart.lead.over) return benchLabel(kyber.value, chart.unit);
   const other = chart.rows.find((row) => benchRowKey(row) === chart.lead.over || row.name === chart.lead.over);
   if (!other) throw new Error(`${chart.title}: no row named ${chart.lead.over}`);
   const lowerIsBetter = chart.unit === 'ms' || chart.unit === 'bytes';
   const times = lowerIsBetter ? other.value / kyber.value : kyber.value / other.value;
+  if (times >= 1000) return `${whole(Math.floor(times / 100) * 100)}×`;
   return `${times.toFixed(times < 20 ? 1 : 0)}×`;
 }
 

@@ -83,23 +83,6 @@ One client watches the top rows of a 5,000-player table. These are the bytes it 
 
 The last column is the median time from the write to the new result.
 
-## 60 updates a second
-
-A 60 Hz display draws a frame every 1/60 of a second. With one write due in each, this is the share of those intervals that brought a new top 10:
-
-| System | 60 Hz intervals hit | Updates/s |
-| --- | ---: | ---: |
-| Kyber | **100.0%** | **60.0** |
-| Supabase Postgres Changes | 4.1% | 2.5 |
-| Supabase Broadcast | **100.0%** | **60.0** |
-
-On Supabase's hosted Free tier, which caps Realtime at 100 events a second:
-
-| System | 60 Hz intervals hit | Updates/s |
-| --- | ---: | ---: |
-| Kyber (cloud VM, TLS) | **100.0%** | **60.0** |
-| Hosted Supabase (Free tier) | 50.3% | 30.1 |
-
 ## How it ran
 
 - **Machines:** the client and the database each had a 4 vCPU VM to themselves, on one private network.

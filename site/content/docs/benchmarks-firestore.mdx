@@ -43,7 +43,10 @@ With one writer:
 
 A system that falls behind skips to a newer result, so both always ended on the right top 10. The test also skips a write when 64 are already waiting for a reply, and counts it as not delivered. At the top rate with eight writers, Firestore was sent 69% of them.
 
-The first chart shows each one's best run, at 1,920 writes a second. Firestore delivered 842.0 updates a second with eight writers, and Kyber 1,873.5 with one.
+The first chart shows each one's best run, at 1,920 writes a second:
+
+- **Kyber:** 1,873.5 updates a second, with one writer.
+- **Cloud Firestore:** 842.0, with eight.
 
 The scores in this test keep rising. Firebase [documents a limit](https://firebase.google.com/docs/firestore/best-practices) of 500 writes a second to a collection that indexes a field like that, though Firestore delivered the most updates above it.
 
@@ -82,15 +85,6 @@ One client watches the top rows of a 5,000-player table. These are the bytes it 
 | Cloud Firestore (`us-east4`) | 4,167.3 | 19,723.8 | 201,307.2 | 278.4 |
 
 A rename costs Firestore one document. When a row leaves a `limit(1000)` query, it sends all 1,000 again.
-
-## 60 updates a second
-
-A 60 Hz display draws a frame every 1/60 of a second. With one write due in each, this is the share of those intervals that brought a new top 10:
-
-| System | 60 Hz intervals hit | Updates/s |
-| --- | ---: | ---: |
-| Kyber (cloud VM, TLS) | **100.0%** | **60.0** |
-| Cloud Firestore (`us-east4`) | 49.8% | 29.9 |
 
 ## How it ran
 

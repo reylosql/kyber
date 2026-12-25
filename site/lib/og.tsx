@@ -53,6 +53,8 @@ function KyberLogo(): ReactNode {
 /** A matchup: its title on one line, and Kyber's lead on each measurement across the foot. */
 function StatsCard({ title, stats }: { title: string; stats: NonNullable<OgPage['stats']> }): ReactNode {
   const size = title.length > 30 ? 58 : 68;
+  // All three figures at one size, at which a six-character one (1,500×) keeps clear of the next.
+  const figureSize = stats.some(({ figure }) => figure.length > 5) ? 104 : 126;
   return (
     <div
       style={{
@@ -75,7 +77,7 @@ function StatsCard({ title, stats }: { title: string; stats: NonNullable<OgPage[
         <div style={{ display: 'flex' }}>
           {stats.map(({ figure, text, when }) => (
             <div key={text} style={{ display: 'flex', flexDirection: 'column', width: (ogSize.width - 2 * PAD) / 3, gap: 16 }}>
-              <div style={{ marginLeft: -5, fontFamily: 'Geist', fontWeight: 600, fontSize: 126, lineHeight: 0.9, letterSpacing: -5.5, color: COLOR.figure }}>{figure}</div>
+              <div style={{ marginLeft: -figureSize * 0.04, fontFamily: 'Geist', fontWeight: 600, fontSize: figureSize, lineHeight: 0.9, letterSpacing: -figureSize * 0.044, color: COLOR.figure }}>{figure}</div>
               <div style={{ fontFamily: MONO, fontWeight: 400, fontSize: 30, lineHeight: 1.2, color: COLOR.title }}>{evenSpaces(text)}</div>
               {when && <div style={{ marginTop: -8, width: 310, fontFamily: MONO, fontWeight: 400, fontSize: 22, lineHeight: 1.3, color: COLOR.muted }}>{evenSpaces(when)}</div>}
             </div>
