@@ -85,6 +85,7 @@ SQL Connect re-sends the whole result on each change.
 - **Tables:** Kyber's were analyzed after loading, and new for each round. SQL Connect's were not analyzed, and were reset between rounds.
 - **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
 - **Samples:** three rounds of each test, with fewer for the 1,000-room join on SQL Connect. Bytes are from 75 writes on Kyber and 30 on SQL Connect.
+- **Checked results:** the network traffic test checked the top row and the row count after each change. The others compared every row.
 - **A separate session:** these ran a week after the other hosted systems, so Kyber's figures differ slightly from the other pages'.
 
 For how they differ beyond speed, see [Kyber vs. Firebase SQL Connect](/docs/compare/sql-connect). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks#firebase-sql-connect).

@@ -49,7 +49,7 @@ Before Postgres 19, Kyber needs `wal_level = logical`, so the table has a row fo
 
 ## How they ran
 
-- **Checked results:** the client compares every row, value, and position before the clock stops.
+- **Checked results:** the client compares every row, value, and position before the clock stops. [SQL Connect's](/benchmarks/sql-connect) network traffic test is the exception: it checked the top row and the row count.
 - **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. The others are measured at their SDKs, which connect to each service directly.
 - **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
 - **Best runs:** the throughput chart shows each system's highest updates a second, over write rates from 60 to 1,920 a second and with one writer or eight.

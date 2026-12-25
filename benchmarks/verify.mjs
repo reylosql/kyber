@@ -846,6 +846,11 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
     assert.equal(metrics.length, matchups[id].length, `matchup ${id}: a measurement nothing checks, or one that is gone`);
     metrics.forEach((chart, i) => charts.push([`${id}: ${chart.title}`, chart, matchups[id][i]]));
   }
+  // Broadcast's bars take the better of its two clients on every measurement: `best` sees both, and patching wins the other two.
+  const [, patchedJoins, patchedBytes] = matchups.supabase.map((figures) => figures.Broadcast);
+  assert.ok(patchedJoins < percentiles(brefRmByMode.get("broadcast-refetch-routed").send).p50, "Broadcast's join bar is not its better client's");
+  const rerunWire = brefWireRaw.filter((r) => (r.operation ?? "demote") === "demote" && r.size === 1000 && r.mode === "refetch");
+  assert.ok(patchedBytes < Math.min(...rerunWire.map((r) => r.received / r.writes)), "Broadcast's bytes bar is not its better client's");
   // Where each page says a system's best run was.
   const page = (id) => readFileSync(join(BENCH_DIR, "..", "site", "content", "docs", `benchmarks${id}.mdx`), "utf8");
   const run = (runs, mode) => { const b = best(runs, mode); return [fmtNum(b.updates, 1), fmtInt(b.rate), b.writers === 1 ? "one" : "eight"]; };
@@ -977,6 +982,10 @@ if (existsSync(DOCS_DIR)) {
   eq(prose(convex, /left self-hosted Convex with (\d+%) of the writes/), oneConvex.sent, "Convex benchmarks page writes sent");
   eq(prose(pages.get("benchmarks-firestore.mdx"), /Firestore was sent (\d+%) of them/), breakdown("Multi-writer concurrency > Hosted (8 concurrent writers)", "Cloud Firestore (`us-east4`)").sent, "Firestore benchmarks page writes sent");
   eq(prose(pages.get("benchmarks-supabase.mdx"), /That delivered ([\d.]+%) at 960 writes a second/), figure(refetch.find((row) => row["Offered/s"] === "960"), "Delivered %"), "Supabase benchmarks page refetch share");
+  // The page gives the join and the bytes for Broadcast's other client, the one that runs the query again.
+  const againMs = tBrefRm.rows.find((row) => row.Workload.includes("SQL-routed"))["Median (ms)"];
+  const againBytes = Number(tBrefWire.rows.find((row) => row.Operation === "1,000-row demote")["Bytes per change"].replaceAll(",", ""));
+  eq(prose(pages.get("benchmarks-supabase.mdx"), /Running the query again took ([\d.]+) ms on the joins and ([\d.]+) KB per update/), `${againMs} ${fmtNum(againBytes / 1000, 1)}`, "Supabase benchmarks page rerun client");
   const index = pages.get("benchmarks.mdx");
   eq(prose(index, /was ([\d.]+) ms faster than Kyber/), behind, "benchmarks page Broadcast lead");
   const frames = tables.get("Self-hosted leaderboard > 60 Hz delivery")[0].rows.find((row) => systemOf(row) === "Supabase Broadcast");

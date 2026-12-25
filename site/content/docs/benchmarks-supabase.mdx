@@ -10,6 +10,8 @@ Kyber beside both ways Supabase Realtime sends database changes, each alone on t
 
 Broadcast needs a trigger on the table, and a client that patches the result or runs the query again. It beats Kyber on some of these tests.
 
+Each Broadcast bar shows the better of those two clients: running the query again for updates per second, and patching for the other two. Running the query again took 3.54 ms on the joins and 36.1 KB per update.
+
 ## Updates per second
 
 One client watches a live top 10 while eight writers move players in and out of it:
