@@ -371,7 +371,7 @@ export interface Serve<Tos> {
 /**
  * Answers a request with a query's result and every change to it, as server-sent events, until the
  * browser goes: a fetch `Request` by the `Response` this returns, and a Node request through its
- * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `live(url)` from `kybersql/browser`, reads it.
+ * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `watch(url)` from `kybersql/browser`, reads it.
  */
 export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Promise<Response | void> => {
   const [queries, options] = asked<ServeOptions>(args);
@@ -386,7 +386,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
 
 /**
  * Sends a query's result and every change to it over a WebSocket the app's server has accepted, until
- * it closes. `useLive("wss://…")` from `kybersql/react`, or `live("wss://…")` from `kybersql/browser`,
+ * it closes. `useLive("wss://…")` from `kybersql/react`, or `watch("wss://…")` from `kybersql/browser`,
  * reads it. The socket is this query's: nothing the browser sends is read.
  */
 export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<void> => {

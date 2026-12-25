@@ -10,7 +10,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { asc, eq } from "drizzle-orm";
 import { integer, pgTable, text } from "drizzle-orm/pg-core";
 import { WebSocketServer } from "ws";
-import { live, type LiveState, type ServedError } from "../src/browser.ts";
+import { watch, type LiveState, type ServedError } from "../src/browser.ts";
 import { live as drizzled } from "../src/drizzle.ts";
 import postgres, { generator, sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
@@ -209,7 +209,7 @@ describe("serve", { skip }, () => {
     const { base } = await listen((_, res) => sse(res, query()));
     const states: LiveState<{ id: number }[]>[] = [];
     let rows: { id: number }[] = [];
-    const stop = live<{ id: number }[]>(base, (r) => (rows = r), { onStatus: (s) => states.push(s) });
+    const stop = watch<{ id: number }[]>(base, (r) => (rows = r), { onStatus: (s) => states.push(s) });
     const frames = framesOf(await sse(request(), query()));
     await until(() => states.length === 1, "it is live");
     await sql`drop table brief`;
@@ -334,7 +334,7 @@ describe("serve", { skip }, () => {
     const sockets = new WebSocketServer({ server });
     sockets.on("connection", (ws, req) => (req.url === "/bad" ? websocket(ws, sql`select * from no_such_table`, { onError() {} }) : websocket(ws, todos())));
     const seen: Todo[][] = [];
-    const stop = live<Todo[]>(base.replace("http", "ws"), (t) => seen.push(t));
+    const stop = watch<Todo[]>(base.replace("http", "ws"), (t) => seen.push(t));
     await until(() => seen.length === 1, "no result over the socket");
     await sql`insert into todos values (2, 'b', 'ada')`;
     await until(() => seen.length === 2, "no change over the socket");
@@ -343,7 +343,7 @@ describe("serve", { skip }, () => {
     stop();
     await nothingLeft();
     let failed: ServedError | undefined;
-    const bad = live(`${base.replace("http", "ws")}/bad`, () => {}, { onStatus: (s) => (failed ??= s.error) });
+    const bad = watch(`${base.replace("http", "ws")}/bad`, () => {}, { onStatus: (s) => (failed ??= s.error) });
     await until(() => failed !== undefined, "a query that cannot start was not reported");
     assert.equal(failed!.code, "42P01");
     bad();
@@ -418,7 +418,7 @@ describe("serve", { skip }, () => {
     const port = (server.address() as AddressInfo).port;
     let rows: unknown;
     const states: string[] = [];
-    const stop = live(base, (v) => (rows = v), { onStatus: (s) => states.push(s.status) });
+    const stop = watch(base, (v) => (rows = v), { onStatus: (s) => states.push(s.status) });
     try {
       for (let i = 0; i < 400; i++) {
         const id = random(60);
@@ -470,9 +470,9 @@ describe("serve", { skip }, () => {
     const headers = async () => ({ authorization: `Bearer ${++token}` });
     const states: LiveState<Todo[]>[] = [];
     const heard: Todo[][] = [];
-    const stops = [live<Todo[]>(base, (t) => heard.push(t), { headers, onStatus: (s) => states.push(s) }), live<Todo[]>(base, (t) => heard.push(t), { headers })];
+    const stops = [watch<Todo[]>(base, (t) => heard.push(t), { headers, onStatus: (s) => states.push(s) }), watch<Todo[]>(base, (t) => heard.push(t), { headers })];
     await until(() => heard.length === 2, "both hear the result");
-    stops.push(live<Todo[]>(base, (t) => heard.push(t), { headers }));
+    stops.push(watch<Todo[]>(base, (t) => heard.push(t), { headers }));
     assert.equal(heard.length, 3, "one that comes later has the result at once");
     assert.deepEqual(tokens, ["Bearer 1"]);
     server.closeAllConnections();
@@ -502,7 +502,7 @@ describe("serve", { skip }, () => {
       else ws.close(1008, "sign in first");
     });
     const states: LiveState<Todo[]>[] = [];
-    const stop = live<Todo[]>(base.replace("http", "ws"), () => {}, { onStatus: (s) => states.push(s) });
+    const stop = watch<Todo[]>(base.replace("http", "ws"), () => {}, { onStatus: (s) => states.push(s) });
     await until(() => states.at(-1)?.status === "live", "a server going away is asked again");
     for (const ws of sockets.clients) ws.close(1001);
     await until(() => states.at(-1)?.status === "error", "a refusal is final");

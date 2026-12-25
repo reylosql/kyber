@@ -37,7 +37,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | [Streamgres](https://github.com/juspay/streamgres) | Full-row views, in memory | Zero client queries (single-table SQL parser) | A Rust service beside Postgres, via logical replication | Yes (`@rocicorp/zero`) | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
-| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | Through your server (`useLive()`, `live()`) | Postgres roles and row-level security |
+| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | Through your server (`useLive()`, `watch()`) | Postgres roles and row-level security |
 
 ## Each option in brief
 
