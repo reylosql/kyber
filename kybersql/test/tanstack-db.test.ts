@@ -262,6 +262,46 @@ describe("kyberCollectionOptions", { skip }, () => {
     assert.deepEqual(rows(c), await fresh());
   });
 
+  test("a row written while the server cannot be reached stays until the collection holds it, however long that takes", async () => {
+    await insert({ id: 1, title: "a", done: false });
+    const c = collect();
+    await c.preload();
+    const sizes: number[] = [];
+    const watching = c.subscribeChanges(() => void (sizes.at(-1) !== c.size && sizes.push(c.size)), { includeInitialState: true });
+    refuse = 503;
+    for (const res of open) res.destroy();
+    let settled = false;
+    const adding = c.insert({ id: 2, title: "b", done: false }).when("settled").then(() => void (settled = true));
+    // Past awaitTxId's own limit, which a write already made is not held to.
+    await sleep(5_200);
+    assert.ok(!settled, "settled with no connection to have heard of it");
+    refuse = 0;
+    await adding;
+    assert.deepEqual(rows(c), await fresh());
+    assert.deepEqual(sizes, [1, 2], "the row left and came back");
+    watching.unsubscribe();
+  });
+
+  test("a new collection asks a server that refused what else reads its URL, and does not end on that refusal", async () => {
+    await insert({ id: 1, title: "a", done: false });
+    const states: string[] = [];
+    const stop = live<Todo[]>(`${base}/todos`, () => {}, { onStatus: ({ status }) => void states.push(status) });
+    await until(() => states.at(-1) === "live", "live() read nothing");
+    refuse = 401;
+    for (const res of open) res.destroy();
+    await until(() => states.at(-1) === "error", "live() was not refused");
+    refuse = 0;
+    const second: string[] = [];
+    const stopSecond = live<Todo[]>(`${base}/todos`, () => {}, { onStatus: ({ status }) => void second.push(status) });
+    const c = collect();
+    await c.preload();
+    assert.deepEqual(rows(c), await fresh());
+    assert.equal(states.at(-1), "live", "what was refused is live again too");
+    assert.ok(!second.includes("error"), `heard an old refusal: ${second}`);
+    stopSecond();
+    stop();
+  });
+
   test("a failure is reported while it is asked again, and a refusal or a list it cannot key ends it", async () => {
     await insert({ id: 1, title: "a", done: false });
     const c = collect();

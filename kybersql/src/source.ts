@@ -90,10 +90,12 @@ class Source {
 
   add(subscriber: Subscriber): void {
     this.#subscribers.add(subscriber);
-    if (this.state.data !== undefined) subscriber.listener(this.state, undefined);
-    // Something new that reads a URL the server refused asks again: whoever is signed in may have changed.
+    // Something new that reads a URL the server refused asks again, and never hears the old refusal: whoever is signed in may have changed.
     if (this.state.status === "error") this.#set({ ...this.state, status: "connecting" });
-    else if (this.#disconnect) return;
+    else {
+      if (this.state.data !== undefined) subscriber.listener(this.state, undefined);
+      if (this.#disconnect) return;
+    }
     this.#connect();
   }
 

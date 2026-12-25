@@ -60,8 +60,11 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
   /** Why the collection is not kept current any more. */
   let ended: Error | undefined;
 
-  /** Resolves once the rows follow a transaction: when a change names it, or once the server, asked again, has answered. */
-  const arrived = (txid: string | undefined, timeout: number): Promise<boolean> =>
+  /**
+   * Resolves once the rows follow a transaction: when a change names it, or once the server, asked again, has answered.
+   * With no `timeout` it lasts as long as the connection is down: whatever ends the collection ends it too.
+   */
+  const arrived = (txid: string | undefined, timeout?: number): Promise<boolean> =>
     new Promise((resolve, reject) => {
       if (loaded && txid !== undefined && seen.has(txid)) return resolve(true);
       if (ended) return reject(ended);
@@ -87,15 +90,15 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
         ask = setTimeout(() => (!loaded || Date.now() - due > LATE_MS ? wait() : waiter.ask()), ms);
       };
       txid === undefined ? (ask = setTimeout(waiter.ask)) : wait();
-      const late = setTimeout(() => waiter.settle(new ServedError(`What was written had not arrived after ${timeout} ms`)), timeout);
+      const late = timeout === undefined ? undefined : setTimeout(() => waiter.settle(new ServedError(`What was written had not arrived after ${timeout} ms`)), timeout);
     });
 
   const handler = <P>(write: ((params: P) => Promise<Written>) | undefined) =>
     write &&
     (async (params: P) => {
       const { txid } = (await write(params)) ?? {};
-      // It is written: a wait that fails must not take it back on screen.
-      await Promise.allSettled((txid === undefined ? [undefined] : [txid].flat()).map((id) => arrived(id as string | undefined, TIMEOUT_MS)));
+      // It is written: neither a lost connection nor a wait that fails may take it back on screen.
+      await Promise.allSettled((txid === undefined ? [undefined] : [txid].flat()).map((id) => arrived(id as string | undefined)));
     });
 
   return {
