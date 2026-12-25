@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep, untilChecked } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -708,10 +708,9 @@ describe("the delta path", { skip }, () => {
     const events = reader.drain().flatMap((x) => x.events.map((e) => e.kind));
     assert.ok(events.includes("added") && events.includes("removed") && events.includes("changed"), "the events follow the edits");
     const s = await server();
-    let now = s;
-    for (const deadline = Date.now() + 10_000; now.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
-    assert.ok(now.delta_checks > s.delta_checks, "it was checked");
-    assert.equal(now.delta_mismatches, s.delta_mismatches, "and found right");
+    await untilChecked(server, () => bag(() => sql.query(`update ${t} set n = n + 1 where id = ${d}`), delta, "the wide row again, until a check"));
+    assert.equal((await server()).delta_mismatches, s.delta_mismatches, "it was found right");
+    reader.drain();
     await reader.none(100);
     assert.equal(live.repairCount, 0);
     await live.close();
@@ -948,13 +947,11 @@ describe("the delta path", { skip }, () => {
     await sql.query(`update ${o} set name = name || '!' where id = 7`);
     await fresh("a joined row changed");
     // Checks hold the rows, as changes left them, against runs: the next change waits for one, however slow the build.
-    const unchecked = await server();
-    for (let now = unchecked, deadline = Date.now() + 30_000; now.delta_checks === unchecked.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
-    await sql.query(`update ${t} set n = n + 1 where id = 2000`);
+    await untilChecked(server, () => write(`update ${t} set n = n + 1 where id = 500`));
+    await sql.query(`update ${t} set n = n + 1 where id = 500`);
     await fresh("after the checks");
     const end = await server();
     assert.ok(end.deltas - start.deltas >= 300, `the changes took the path: ${end.deltas - start.deltas} deltas`);
-    assert.ok(end.delta_checks > start.delta_checks, "checks ran");
     assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
     assert.equal(live.repairCount + window.repairCount, 0);
     await Promise.all([live.close(), window.close()]);
@@ -977,11 +974,9 @@ describe("the delta path", { skip }, () => {
     for (let g = 1; g <= 240; g++) await step(`insert into ${t} values ('c${String(g).padStart(3, "0")}', ${g % 3}, ${g})`, `c${g} comes`);
     // The worker holds the rows, as the changes left them, against runs: the next change waits for a check, however slow the build.
     const before = await server();
-    for (let now = before, deadline = Date.now() + 30_000; now.delta_checks === before.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
+    await untilChecked(server, () => step(`update ${t} set k = k + 1 where id = 'c007'`, "until a check"));
     await step(`update ${t} set k = k + 1 where id = 'c007'`, "after the checks");
-    const end = await server();
-    assert.ok(end.delta_checks > before.delta_checks, "checks ran");
-    assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
+    assert.equal((await server()).delta_mismatches, before.delta_mismatches, "no check found a difference");
     // A key past what a read set holds whole (157 bytes of one column) is held as its digest, and its row takes its changes on the path as any other.
     await step(`insert into ${t} values (repeat('z', 300), 2, 8)`, "a key too long to hold whole");
     await step(`update ${t} set k = 1000 where id in (repeat('z', 300), 'b12345')`, "its row and one of a packed key move");
@@ -1034,11 +1029,9 @@ describe("the delta path", { skip }, () => {
     await step(`insert into ${t} select ${href("g")}, 1, g from generate_series(100, 1000) g where g % 40 = 1`, "and come back under the same keys");
     // The worker holds the rows, as the changes left them, against runs: the next change waits for a check, however slow the build.
     const before = await server();
-    for (let now = before, deadline = Date.now() + 30_000; now.delta_checks === before.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
+    await untilChecked(server, () => step(`update ${t} set k = k + 1 where id = ${href(1)}`, "until a check"));
     await step(`update ${t} set k = k + 1 where id = ${href(1)}`, "after the checks");
-    const end = await server();
-    assert.ok(end.delta_checks > before.delta_checks, "checks ran");
-    assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
+    assert.equal((await server()).delta_mismatches, before.delta_mismatches, "no check found a difference");
     await live.close();
     // Keys all of one length are held as their bytes alone, until one too long to hold whole comes.
     const m = "delta_long_mixed";
@@ -2516,12 +2509,8 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
-    const s = await server();
-    await same(live, text, [], () => sql.query(`update ${t} set title = 'a' where id = 33`), delta, "warm");
     // Its check first, a second on: one that comes while the lock waits runs the query whole once the lock is gone, the blocked change with it.
-    let checked = s;
-    for (const deadline = Date.now() + 10_000; checked.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) checked = await server();
-    assert.ok(checked.delta_checks > s.delta_checks, "the warm change was checked");
+    await untilChecked(server, (i) => same(live, text, [], () => sql.query(`update ${t} set title = 'a${i}' where id = 33`), delta, "warm"));
     reader.drain();
     const other = await table();
     const otherText = `select id, title from ${other} where owner = 33 order by id`;
@@ -2589,22 +2578,14 @@ describe("the delta path", { skip }, () => {
     await reader.next();
     await live.sync();
     const a = await server();
-    // A delta queues the check: a write an invalidation from elsewhere sent to a run does not, so it writes until one took.
-    for (let i = 0; i < 5 && (await server()).deltas === a.deltas; i++) {
+    await untilChecked(server, async () => {
       await sql.query(`update ${t} set n = n + 1 where id = 26`);
       await live.sync();
-    }
+    });
     assert.ok(reader.drain().length >= 1);
-    const deadline = Date.now() + 10_000;
-    let b = await server();
-    while (b.delta_checks === a.delta_checks && Date.now() < deadline) {
-      await sleep(100);
-      b = await server();
-    }
-    assert.ok(b.delta_checks > a.delta_checks, "it was checked");
-    const ran = await server();
+    const b = await server();
     await sleep(300);
-    assert.equal((await server()).reruns, ran.reruns, "a check is no rerun");
+    assert.equal((await server()).reruns, b.reruns, "a check is no rerun");
     assert.equal(b.delta_mismatches, a.delta_mismatches);
     await reader.none(100);
     assert.equal(live.repairCount, 0);

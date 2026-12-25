@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, randomFrom, restartWorker, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, randomFrom, restartWorker, sameAsRun, sleep, untilChecked } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -794,7 +794,10 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         const b = await server();
         if (kind === "logged") assert.ok(b.maintained + b.folds > a.maintained + a.folds, `${kind}: kept aggregates moved`);
         // The checks, each second, would repair a wrong state by a run: what they found counts.
-        for (let i = 0; i < 300 && (await server()).delta_checks === b.delta_checks; i++) await sleep(100);
+        await untilChecked(server, async () => {
+          await sql.query(`update ${t} set n = n + 1 where key = 12`);
+          for (const live of lives) await live.sync();
+        });
         assert.equal((await server()).delta_mismatches, a.delta_mismatches, `${kind}: no check found a difference`);
         await lives[0]!.close();
         await closed(lives[1]!);

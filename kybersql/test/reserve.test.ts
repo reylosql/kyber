@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, restartWorker, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, restartWorker, sameAsRun, sleep, untilChecked } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -346,11 +346,13 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
     await live.sync();
     await sameAsRun(live.data, sql, text, "four writers at once");
     // Checks hold what the path built against runs: none may differ.
-    for (let now = a, deadline = Date.now() + 30_000; now.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
-    await sql.query(`update ${t} set v = v + 1 where id = (select id from ${t} order by k, id limit 1)`);
-    await live.sync();
+    const first = async () => {
+      await sql.query(`update ${t} set v = v + 1 where id = (select id from ${t} order by k, id limit 1)`);
+      await live.sync();
+    };
+    if (!ring) await untilChecked(server, first);
+    await first();
     const b = await server();
-    if (!ring) assert.ok(b.delta_checks > a.delta_checks, "checks ran");
     assert.equal(b.delta_mismatches, a.delta_mismatches, "no check found a difference");
     assert.equal(live.repairCount, 0);
     await live.close();
