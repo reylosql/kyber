@@ -104,7 +104,7 @@ function blogPostsFor(command: 'build' | 'serve'): string[] {
 /** Each section with pages under it, in sidebar order. */
 const docSections = [...new Set(DOC_PAGES.flatMap((p) => p.parent ?? []))];
 const subHrefs = (prefix: string) => DOC_PAGES.filter((p) => p.href.startsWith(prefix)).map((p) => p.href);
-const topLevelDocHrefs = DOC_PAGES.filter((p) => p.href !== '/docs' && p.href.split('/').length === 3).map((p) => p.href);
+const topLevelDocHrefs = DOC_PAGES.filter((p) => p.href.startsWith('/docs/') && p.href.split('/').length === 3).map((p) => p.href);
 
 const routesFor = (command: 'build' | 'serve') => {
   const blogPosts = blogPostsFor(command);
@@ -113,6 +113,8 @@ const routesFor = (command: 'build' | 'serve') => {
     route('docs', 'routes/docs.tsx', { id: 'docs' }),
     ...docSections.map((s) => route(`docs/${s}/:sub`, 'routes/docs.tsx', { id: `routes/docs-${s}-sub`, prerender: subHrefs(`/docs/${s}/`) })),
     route('docs/:slug', 'routes/docs.tsx', { id: 'routes/docs-slug', prerender: topLevelDocHrefs }),
+    route('benchmarks', 'routes/docs.tsx', { id: 'routes/benchmarks' }),
+    route('benchmarks/:sub', 'routes/docs.tsx', { id: 'routes/benchmarks-sub', prerender: subHrefs('/benchmarks/') }),
     route('whitepaper', 'routes/whitepaper.tsx'),
     route('blog', 'routes/blog.tsx'),
     route('blog.md', 'routes/blog-markdown.ts', { id: 'markdown/blog.md' }),

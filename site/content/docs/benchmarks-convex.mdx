@@ -1,0 +1,114 @@
+---
+title: Kyber vs. Convex benchmarks
+description: Live updates per second, latency, and network traffic for Kyber and Convex, self-hosted on the same hardware and against Convex Cloud.
+---
+
+
+Kyber and self-hosted Convex, each alone on the same 4 vCPU machine:
+
+<BenchVersus id="convex" />
+
+On results of 20 and 100 rows, Convex sends fewer bytes than Kyber.
+
+## Updates per second
+
+One client watches a live top 10 while one writer moves players in and out of it. Kyber runs it as SQL:
+
+```sql
+select id, score from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+Convex runs it as a function, over an index on the league and score:
+
+```js
+export const top = query({
+  args: { run: v.string() },
+  handler: async (ctx, { run }) => {
+    const rows = await ctx.db.query("scores")
+      .withIndex("by_run_points", (q) => q.eq("run", run))
+      .order("desc").take(10);
+    return rows.map(({ id, points }) => ({ id, score: points }));
+  },
+});
+```
+
+The share of scheduled writes that reached the client as a new top 10:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **91.5%** |
+| Convex | **100.0%** | **100.0%** | 52.7% | 26.6% | 13.3% | 6.7% |
+
+With eight writers, each with a client of its own:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **99.4%** | **98.2%** | **87.9%** |
+| Convex | 21.6% | 11.2% | 5.2% | 2.8% |
+
+The first chart shows each one's best run, which had one writer and 1,920 writes a second. Convex delivered 112.4 updates a second, and Kyber 1,746.9.
+
+Convex Cloud with one writer, and Kyber on a cloud VM:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **100.0%** | **97.9%** |
+| Convex Cloud (Production S16) | 99.7% | 63.5% | 28.6% | 14.6% | 7.5% | 3.8% |
+
+And with eight:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **99.9%** | **99.8%** | **99.2%** | **86.8%** |
+| Convex Cloud (Production S16) | 33.0% | 13.7% | 5.4% | 3.8% |
+
+A system that falls behind skips to a newer result, so both always ended on the right top 10. The test also skips a write when 64 are already waiting for a reply, and counts it as not delivered. At the top rate with one writer, that left self-hosted Convex with 7% of the writes to run.
+
+## Latency
+
+One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **2.01** | **2.41** | **1.43** | **0.58** |
+| Convex | 26.39 | 29.70 | 9.62 | 16.70 |
+
+The write reply is the commit itself, and the last column is what live delivery adds. Convex Cloud, with Kyber on a cloud VM:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **2.17** | **3.24** | **1.49** | **0.61** |
+| Convex Cloud (Production S16) | 87.08 | 112.43 | 25.62 | 60.09 |
+
+The top 10, one write at a time and self-hosted:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
+| Convex | 12.29 | 15.26 | 9.61 | 2.59 |
+
+## Network traffic
+
+One client watches the top rows of a 5,000-player table. These are the bytes it received when the leader dropped off the board (demote) or changed name (rename):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | 188.9 | 191.9 | **195.9** | **188.8** |
+| Convex | **56.7** | **101.9** | 8,128.7 | 8,107.2 |
+
+Convex compresses each new result against the last 32 KB it sent. A 1,000-row result outgrows that window.
+
+## How it ran
+
+- **Machines:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **Convex Cloud:** a Production deployment of class S16. One client VM in Northern Virginia reached both over TLS.
+- **Storage:** self-hosted Convex ran on its SQLite backend, restored from a fresh snapshot before each trial. Kyber wrote to one disk with `fsync` on.
+- **Writers:** one Convex client sends its mutations one after another.
+- **Durability:** Convex Cloud commits across several zones, which shows up in the write reply.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. Convex is measured at its JavaScript client.
+- **Samples:** 500 writes for each figure under Latency, and 75 for each under Network traffic. Each write rate ran for four seconds, over three rounds with eight writers and five with one.
+
+For how they differ beyond speed, see [Kyber vs. Convex](/docs/compare/convex). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

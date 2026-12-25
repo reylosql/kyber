@@ -1,0 +1,60 @@
+---
+title: Kyber vs. LISTEN/NOTIFY benchmarks
+description: How many writes a second Postgres commits with a NOTIFY trigger on the table, beside Kyber holding 1,000 live queries, from 1 to 64 concurrent writers.
+---
+
+
+Postgres sends notifications in commit order, so transactions that call `NOTIFY` have to commit one at a time:
+
+<BenchVersus id="listen-notify" />
+
+Kyber reads commits from the write-ahead log afterwards, so it adds no lock.
+
+## The trigger
+
+It sends a row's ID and nothing else, and one listener reads every message:
+
+```sql
+create function notify_change() returns trigger language plpgsql as $$
+begin
+  perform pg_notify('changes', new.id::text);
+  return new;
+end $$;
+
+create trigger notify_change after update on items
+for each row execute function notify_change();
+```
+
+A real app would also query the row again after each message. This test leaves that out.
+
+## Writes per second
+
+Each writer updates its own rows, as fast as Postgres accepts them:
+
+| Configuration | 1 writer | 8 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 1,741 | 6,346 | 25,543 | 34,396 |
+| Kyber (1,000 live queries) | 1,505 | 6,701 | 18,039 | 20,775 |
+| Bare `NOTIFY` trigger (no refetch) | 1,611 | 1,767 | 1,654 | 1,520 |
+
+With one writer there's no lock to wait for, and the trigger was slightly faster than Kyber.
+
+With 64, Kyber committed 40% fewer writes than plain Postgres. Its work runs on the same server here, and a [read replica](/docs/replicas) takes it off the primary.
+
+## Commit latency
+
+Median time for one write to commit (ms):
+
+| Configuration | 1 writer | 8 writers | 32 writers | 64 writers |
+| --- | ---: | ---: | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 0.53 | 1.10 | 1.18 | 1.68 |
+| Kyber (1,000 live queries) | 0.62 | 1.08 | 1.53 | 2.66 |
+| Bare `NOTIFY` trigger (no refetch) | 0.56 | 4.28 | 19.08 | 35.78 |
+
+## How it ran
+
+- **Server:** Postgres 18 on a 4 vCPU VM, with `fsync` and `synchronous_commit` on. The writers and the listener ran on that VM too.
+- **Kyber:** 1,000 live queries on the table being written, on the same server.
+- **Samples:** four seconds at each number of writers, over three rounds. The tables show the median round.
+
+For how they differ beyond speed, see [Kyber vs. LISTEN/NOTIFY](/docs/compare/listen-notify). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

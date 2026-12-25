@@ -1,13 +1,14 @@
 name: benchmarks
 
-# Recomputes the tables in benchmarks/README.md and the homepage's cards from the raw samples, and holds the comparison pages' tables to the README's, cell for cell. No other check reads those numbers.
+# Recomputes the tables in benchmarks/README.md and the site's charts from the raw samples, and holds the comparison and benchmark pages' tables to the README's, cell for cell. No other check reads those numbers.
 on:
   pull_request:
     paths: &paths
       - "benchmarks/**"
       - "kybersql/bench/rooms/refresh.mjs"
       - "kybersql/bench/rooms/workload.mjs"
-      - "site/components/home-benchmarks.tsx"
+      - "site/lib/bench-data.ts"
+      - "site/content/docs/benchmarks*.mdx"
       - "site/content/docs/compare*.mdx"
       - ".github/workflows/benchmarks.yml"
   push:

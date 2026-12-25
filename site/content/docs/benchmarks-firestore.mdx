@@ -1,0 +1,96 @@
+---
+title: Kyber vs. Cloud Firestore benchmarks
+description: Live updates per second, latency, and network traffic for Kyber on Postgres and Cloud Firestore, both hosted in Northern Virginia.
+---
+
+
+Kyber and Cloud Firestore, both on Google Cloud in Northern Virginia:
+
+<BenchVersus id="firestore" />
+
+Firestore has no live joins, so its client joins the rooms in memory for the latency test.
+
+## Updates per second
+
+One client watches a live top 10 while eight writers move players in and out of it. Kyber runs it as SQL:
+
+```sql
+select id, score from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+Firestore runs it as a query on a collection that holds only that league:
+
+```js
+collection.orderBy("score", "desc").limit(10).onSnapshot(show);
+```
+
+The share of scheduled writes that reached the client as a new top 10:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **99.9%** | **99.8%** | **99.2%** | **86.8%** |
+| Cloud Firestore (`us-east4`) | 27.5% | 15.8% | 26.1% | 45.0% |
+
+With one writer:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **100.0%** | **97.9%** |
+| Cloud Firestore (`us-east4`) | 81.3% | 43.4% | 27.9% | 14.9% | 37.2% | 36.0% |
+
+A system that falls behind skips to a newer result, so both always ended on the right top 10. The test also skips a write when 64 are already waiting for a reply, and counts it as not delivered. At the top rate with eight writers, Firestore was sent 69% of them.
+
+The first chart shows each one's best run, at 1,920 writes a second:
+
+- **Kyber:** 1,873.5 updates a second, with one writer.
+- **Cloud Firestore:** 842.0, with eight.
+
+The scores in this test keep rising. Firebase [documents a limit](https://firebase.google.com/docs/firestore/best-practices) of 500 writes a second to a collection that indexes a field like that, though Firestore delivered the most updates above it.
+
+## Latency
+
+One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name.
+
+```sql
+select m.id, a.name, m.body
+from message m join author a on m.author = a.id
+where m.room = $1
+order by m.id
+```
+
+Kyber runs that join once per room. Firestore's client listens to the authors and updates the rooms in memory:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **2.17** | **3.24** | **1.49** | **0.61** |
+| Cloud Firestore (`us-east4`) | 30.13 | 42.78 | 19.37 | 9.07 |
+
+The write reply is the commit itself, and the last column is what live delivery adds. The top 10, one write at a time, needs no join on either:
+
+| System | TCP RTT (ms) | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 0.79 | **1.90** | **3.11** | **1.62** | **0.24** |
+| Cloud Firestore (`us-east4`) | 1.17 | 33.44 | 69.18 | 19.89 | 12.04 |
+
+## Network traffic
+
+One client watches the top rows of a 5,000-player table. These are the bytes it received when the leader dropped off the board (demote) or changed name (rename):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **211.6** | **216.9** | **221.5** | **214.8** |
+| Cloud Firestore (`us-east4`) | 4,167.3 | 19,723.8 | 201,307.2 | 278.4 |
+
+A rename costs Firestore one document. When a row leaves a `limit(1000)` query, it sends all 1,000 again.
+
+## How it ran
+
+- **Machines:** one client VM in Northern Virginia reached both over TLS. Kyber ran on a 4 vCPU VM in the next zone, and Firestore in the same region.
+- **Durability:** Kyber wrote to one disk with `fsync` on. Firestore commits across several zones, which shows up in the write reply.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. Firestore is measured at its Node.js client.
+- **Samples:** 500 writes for each figure under Latency, and 75 for each under Network traffic. Each write rate ran for four seconds, over three rounds with eight writers and five with one.
+
+The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

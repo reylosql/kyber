@@ -270,13 +270,14 @@ function discoverPages() {
         walk(full);
       } else if (name === 'index.html') {
         const rel = '/' + path.relative(CLIENT_DIR, dir).split(path.sep).join('/');
-        if (rel === '/docs' || rel.startsWith('/docs/') || rel === '/whitepaper') {
+        if (/^\/(docs|benchmarks)(\/|$)/.test(rel)) {
           found.push({ route: rel, file: full });
         }
       }
     }
   };
   walk(path.join(CLIENT_DIR, 'docs'));
+  walk(path.join(CLIENT_DIR, 'benchmarks'));
   const wpFile = path.join(CLIENT_DIR, 'whitepaper/index.html');
   if (existsSync(wpFile)) found.push({ route: '/whitepaper', file: wpFile });
   return found;

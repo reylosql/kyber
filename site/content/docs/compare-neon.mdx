@@ -62,6 +62,8 @@ Kyber executes every live query and delta probe under the subscriber's Postgres 
 
 Both engines ran the same leaderboard and 1,000-room join SQL queries in the hosted Northern Virginia suite from a GCP `us-east4-a` client VM over TLS. GCP-to-GCP round-trip time to the Kyber VM (`us-east4-b`) was 0.79 ms, while GCP-to-AWS peering to Neon Realtime (`us-east-1`, 4-CU Postgres 18) was 3.24 ms. Kyber also committed to a single-AZ disk (`fsync = on`, `synchronous_commit = on`), whereas Neon committed across multi-AZ Safekeepers; the `Post-commit lag` column isolates live-query delivery after commit.
 
+Kyber's times and bytes are measured at your backend, which forwards updates to browsers. Neon's are measured at its SDK, on the WebSocket browsers use.
+
 Isolated writes (500 leaderboard updates and 500 warm author renames touching 3 of 1,000 rooms):
 
 | Workload | System | TCP RTT (ms) | Median (ms) | Write reply (ms) | Post-commit lag (ms) |
@@ -79,7 +81,7 @@ Under sustained load, live queries coalesce intermediate states rather than drop
 | Scheduled delivery ≥95% | **1,920 writes/s** | 480 writes/s |
 | 8 writers at 1,920 writes/s | **1,666.7 updates/s** (86.8%) | 325.6 updates/s (17.0%) |
 
-Full trial scripts and raw archives are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
+For every table, see [Kyber vs. Neon Realtime benchmarks](/benchmarks/neon). Full trial scripts and raw archives are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
 
 ## Wire bandwidth on ordered queries
 

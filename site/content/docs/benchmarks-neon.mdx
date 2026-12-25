@@ -1,0 +1,88 @@
+---
+title: Kyber vs. Neon Realtime benchmarks
+description: Live updates per second, latency, and network traffic for Kyber and Neon Realtime, running the same SQL on Postgres 18.
+---
+
+
+Kyber and Neon Realtime ran the same live SQL queries on Postgres 18:
+
+<BenchVersus id="neon" />
+
+Up to 480 writes a second, both deliver nearly every update. Neon was farther from the client: 5.19 ms a round trip to its Postgres and 3.24 ms to Realtime, against 0.79 ms for Kyber.
+
+## Updates per second
+
+One client watches a live top 10 while eight writers move players in and out of it:
+
+```sql
+select id, score from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+The share of scheduled writes that reached the client as a new top 10:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **99.9%** | **99.8%** | **99.2%** | **86.8%** |
+| Neon Realtime (4 CU, PG 18) | **99.9%** | 98.8% | 47.1% | 17.0% |
+
+With one writer:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **100.0%** | **97.9%** |
+| Neon Realtime (4 CU, PG 18) | **100.0%** | **100.0%** | 99.9% | 98.6% | 48.6% | 15.8% |
+
+A system that falls behind skips to a newer result, so both always ended on the right top 10.
+
+The first chart shows each one's best run, which had one writer. Neon delivered 472.0 updates a second at 480 writes a second, and Kyber 1,873.5 at 1,920.
+
+## Latency
+
+One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name.
+
+```sql
+select m.id, a.name, m.body
+from message m join author a on m.author = a.id
+where m.room = $1
+order by m.id
+```
+
+Kyber and Neon each run that join once per room:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **2.17** | **3.24** | **1.49** | **0.61** |
+| Neon Realtime (4 CU, PG 18) | 11.36 | 53.16 | 4.02 | 7.58 |
+
+The write reply is the commit itself, and the last column is what live delivery adds. The same test on the top 10, one write at a time:
+
+| System | TCP RTT (ms) | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 0.79 | **1.90** | **3.11** | **1.62** | **0.24** |
+| Neon Realtime (4 CU, PG 18) | 3.24 | 8.47 | 9.96 | 3.48 | 4.89 |
+
+## Network traffic
+
+One client watches the top rows of a 5,000-player table. These are the bytes it received when the leader dropped off the board (demote) or changed name (rename):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **211.6** | **216.9** | **221.5** | **214.8** |
+| Neon Realtime (4 CU, PG 18) | 2,896.1 | 12,053.2 | 116,820.2 | 116,731.5 |
+
+Neon re-sent the whole result on every query we tried with `ORDER BY`. Without one, it sends a diff.
+
+## How it ran
+
+- **Machines:** one client VM in Northern Virginia reached both over TLS. Kyber ran on a 4 vCPU VM, and Neon on a dedicated compute with 4 CU.
+- **Version:** Neon Realtime is a hosted beta. We ran `@neon/realtime` 0.2.3 in December 2026.
+- **Distance:** Kyber was in the next zone, on Google Cloud, and Neon runs on AWS. The TCP RTT column is the distance to Realtime.
+- **Durability:** Kyber wrote to one disk with `fsync` on, and Neon commits across several zones. Neon's write reply includes that and the distance to its Postgres.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. Neon is measured at its SDK, on the WebSocket browsers use.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
+- **Samples:** 500 writes for each figure under Latency, and 75 for each under Network traffic. Each write rate ran for four seconds, over three rounds with eight writers and five with one.
+
+For how they differ beyond speed, see [Kyber vs. Neon Realtime](/docs/compare/neon). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

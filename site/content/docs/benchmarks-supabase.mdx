@@ -1,0 +1,94 @@
+---
+title: Kyber vs. Supabase Realtime benchmarks
+description: Live updates per second, latency, and network traffic for Kyber beside Supabase Realtime's Postgres Changes and Broadcast, self-hosted on the same hardware.
+---
+
+
+Kyber beside both ways Supabase Realtime sends database changes, each alone on the same 4 vCPU machine:
+
+<BenchVersus id="supabase" />
+
+Broadcast needs a trigger on the table, and a client that patches the result or runs the query again. It beats Kyber on some of these tests.
+
+Each Broadcast bar shows the better of those two clients: running the query again for updates per second, and patching for the other two. Running the query again took 3.54 ms on the joins and 36.1 KB per update.
+
+## Updates per second
+
+One client watches a live top 10 while eight writers move players in and out of it:
+
+```sql
+select id, score from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+The share of scheduled writes that reached the client as a new top 10:
+
+| System | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | 99.4% | **98.2%** | **87.9%** |
+| Supabase Postgres Changes | 78.5% | 38.9% | 11.7% | 3.1% |
+| Supabase Broadcast | **100.0%** | **99.7%** | 94.8% | 60.3% |
+
+In these tables, Broadcast's client patches the top 10 itself. In a separate session, we had it run the query again on each message instead. That delivered 98.4% at 960 writes a second.
+
+With one writer:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **91.5%** |
+| Supabase Postgres Changes | 4.8% | 49.9% | 45.0% | 23.5% | 9.4% | 3.2% |
+| Supabase Broadcast | **100.0%** | **100.0%** | **100.0%** | 99.8% | 96.4% | 54.9% |
+
+A system that falls behind skips to a newer result, so all three always ended on the right top 10.
+
+The first chart shows each one's best run:
+
+- **Kyber:** 1,746.9 updates a second, at 1,920 writes a second from one writer.
+- **Broadcast:** 1,396.8, at 1,920 from eight, with the client that runs the query again.
+- **Postgres Changes:** 188.3, at 240 from eight.
+
+## Latency
+
+One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | 2.01 | 2.41 | **1.43** | 0.58 |
+| Supabase Postgres Changes | 491.74 | 492.77 | 1.88 | 489.84 |
+| Supabase Broadcast | **1.92** | **2.36** | 1.58 | **0.34** |
+
+Broadcast was 0.09 ms faster here. Supabase has no live joins, so its client gets the renamed author and patches the rooms itself.
+
+One write at a time to a 1,000-player league, until the client holds the new top 10:
+
+| System | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
+| Supabase Postgres Changes | 491.92 | 493.87 | 1.78 | 490.12 |
+| Supabase Broadcast | 2.40 | 3.71 | 1.60 | 0.47 |
+
+The write reply is the commit itself, and the last column is what live delivery adds. Postgres Changes polls every 100 ms by default, and waits five times as long after a poll that finds nothing.
+
+## Network traffic
+
+One client watches the top rows of a 5,000-player table. These are the bytes it received when the leader dropped off the board (demote) or changed name (rename):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) | 1,000-row demote p50 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kyber | **188.9** | **191.9** | **195.9** | 188.8 | 2.97 |
+| Supabase Postgres Changes | 506.2 | 508.5 | 510.5 | 448.9 | 491.73 |
+| Supabase Broadcast | 209.7 | 211.7 | 213.7 | **152.9** | **2.75** |
+
+The last column is the median time from the write to the new result.
+
+## How it ran
+
+- **Machines:** the client and the database each had a 4 vCPU VM to themselves, on one private network.
+- **Supabase:** Realtime ran on plain Postgres 18, with public channels, no RLS, and limits raised to 10,000 events a second. The poll interval stayed at its default.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. Supabase is measured at its Realtime client.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
+- **Samples:** 500 writes for each figure under Latency, and 75 for each under Network traffic. Each write rate ran for four seconds, over three rounds with eight writers and five with one.
+
+For how they differ beyond speed, see [Kyber vs. Supabase Realtime](/docs/compare/supabase). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

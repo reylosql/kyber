@@ -1,5 +1,6 @@
 import { source } from 'darjeeling/page.server';
 import { pageBySlug, slugFromOgParam } from '@/lib/docs-pages';
+import { benchShare } from '@/lib/bench-data';
 import { ogCard } from '@/lib/og';
 
 export async function loader({ params, request }: { params: { slug?: string }; request: Request }) {
@@ -16,5 +17,6 @@ export async function loader({ params, request }: { params: { slug?: string }; r
   return ogCard({
     title: page.data.title ?? def.title,
     breadcrumbs: def.breadcrumbs,
+    ...benchShare(def.href),
   });
 }

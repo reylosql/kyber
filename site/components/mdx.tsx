@@ -1,6 +1,7 @@
 import { AgentPrompt as BaseAgentPrompt, docsMdxComponents } from 'darjeeling/components';
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentPropsWithoutRef, ReactNode } from 'react';
+import { BenchCards, BenchChart, BenchVersus } from './bench-chart';
 import {
   ArchitectureDiagram,
   DeltaBenchChart,
@@ -35,6 +36,9 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
     LinkCards,
     LinkCard,
     ArchitectureDiagram,
+    BenchCards,
+    BenchChart,
+    BenchVersus,
     DeltaBenchChart,
     DeltaPathDiagram,
     Fn,

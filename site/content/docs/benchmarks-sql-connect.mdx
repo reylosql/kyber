@@ -1,0 +1,93 @@
+---
+title: Kyber vs. Firebase SQL Connect benchmarks
+description: Live updates per second, latency, and network traffic for Kyber and Firebase SQL Connect, both on Postgres 18 with 4 vCPUs in the same region.
+---
+
+
+Kyber and Firebase SQL Connect, both on Postgres 18 with 4 vCPUs in the same region:
+
+<BenchVersus id="sql-connect" />
+
+SQL Connect refreshed at most about once a second, at every write rate.
+
+## Updates per second
+
+One client watches a live top 10 while one writer moves players in and out of it. Kyber runs it as SQL:
+
+```sql
+select id, score from scores
+where league = $1
+order by score desc, id
+limit 10
+```
+
+In SQL Connect, a list names the mutation that refreshes it:
+
+```graphql
+query TopScores($league: Int!)
+@auth(level: PUBLIC)
+@refresh(onMutationExecuted: {
+  operation: "SetScore"
+  condition: "request.variables.league == mutation.variables.league"
+}) {
+  scores(where: { league: { eq: $league } }, orderBy: [{ score: DESC }, { id: ASC }], limit: 10) {
+    id
+    score
+  }
+}
+```
+
+The share of scheduled writes that reached the client as a new top 10:
+
+| System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **99.9%** | **99.8%** |
+| Firebase SQL Connect | 2.1% | 1.0% | 0.5% | 0.3% | 0.1% | 0.1% |
+
+A system that falls behind skips to a newer result, so both always ended on the right top 10.
+
+The first chart shows each one's best run. Kyber delivered 1,915.3 updates a second at 1,920 writes a second, and SQL Connect never passed 1.2 at any rate.
+
+## Latency
+
+One client holds 1,000 live chat rooms open. A writer renames an author who posted in three of them, and the clock runs until all three show the new name:
+
+| System | Renames | Median (ms) | p95 (ms) | Room lookup (ms) | Write reply (ms) | Reply to last room (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | 150 | **1.59** | **1.90** | — | **1.16** | **0.42** |
+| Firebase SQL Connect (rooms looked up first) | 100 | 38.38 | 76.66 | 9.10 | 21.10 | 8.30 |
+| Firebase SQL Connect (every room refreshed) | 5 | 1,037.28 | 1,352.68 | — | 36.83 | 995.76 |
+
+A refresh condition can't read tables. With `@refresh`, the writer either looks up the author's rooms first, as in the chart, or refreshes all 1,000.
+
+The top 10, with a pause between writes and without one:
+
+| Pause | System | Writes | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,250 ms | Kyber (cloud VM, TLS) | 45 | **2.11** | **2.31** | **1.71** | **0.37** |
+| 1,250 ms | Firebase SQL Connect | 45 | 12.55 | 15.86 | 8.81 | 3.74 |
+| None | Kyber (cloud VM, TLS) | 150 | **1.15** | **1.41** | **0.95** | **0.19** |
+| None | Firebase SQL Connect | 45 | 1,005.99 | 1,008.37 | 7.40 | 998.60 |
+
+## Network traffic
+
+One client watches the top rows of a 5,000-player table. These are the bytes it received when the leader dropped off the board (demote) or changed name (rename):
+
+| System | 20 rows (B/change) | 100 rows (B/change) | 1,000 rows demote (B/change) | 1,000 rows rename (B/change) |
+| --- | ---: | ---: | ---: | ---: |
+| Kyber (cloud VM, TLS) | **227.9** | **229.4** | **235.3** | **228.9** |
+| Firebase SQL Connect | 1,803.8 | 8,776.8 | 88,895.8 | 88,864.0 |
+
+SQL Connect re-sends the whole result on each change.
+
+## How it ran
+
+- **Machines:** both databases had 4 vCPUs and `fsync` on, and one client VM in Northern Virginia reached both over TLS. Median TCP RTT was 0.54 ms to Kyber and 0.94 ms to SQL Connect's API.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. SQL Connect is measured at the Firebase web SDK.
+- **Tables:** Kyber's were analyzed after loading, and new for each round. SQL Connect's were not analyzed, and were reset between rounds.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
+- **Samples:** three rounds of each test, with fewer for the 1,000-room join on SQL Connect. Bytes are from 75 writes on Kyber and 30 on SQL Connect.
+- **Checked results:** the network traffic test checked the top row and the row count after each change. The others compared every row.
+- **A separate session:** these ran a week after the other hosted systems, so Kyber's figures differ slightly from the other pages'.
+
+For how they differ beyond speed, see [Kyber vs. Firebase SQL Connect](/docs/compare/sql-connect). The scripts, versions, and raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks#firebase-sql-connect).

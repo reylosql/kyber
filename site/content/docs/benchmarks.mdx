@@ -1,0 +1,61 @@
+---
+title: Benchmarks
+description: Kyber's live queries measured against Neon Realtime, Convex, Supabase Realtime, Cloud Firestore, Firebase SQL Connect, and LISTEN/NOTIFY.
+---
+
+
+Kyber beside other ways to keep a query live, with a page for each:
+
+<BenchCards />
+
+The charts below put the hosted and self-hosted systems side by side.
+
+## Throughput
+
+<BenchChart id="throughput" />
+
+An update counts once the client holds a valid top 10 with a write it hadn't shown before. Self-hosted, [Supabase Broadcast](/benchmarks/supabase) reached 1,396.8 a second, against 1,746.9 for Kyber.
+
+## Latency
+
+<BenchChart id="latency" />
+
+One client holds 1,000 of these rooms open. Self-hosted, [Supabase Broadcast](/benchmarks/supabase) was 0.09 ms faster than Kyber, with a trigger and a client that patches the rooms.
+
+## Network traffic
+
+<BenchChart id="bandwidth" />
+
+Kyber sends the rows that changed, whatever the size of the result. On 20 and 100 rows, [Convex](/benchmarks/convex) sends fewer bytes.
+
+## Write overhead
+
+Commit times at 1,000 writes a second, to a table that no live query reads:
+
+| Configuration | Sustained writes/s | Sustained p50 (ms) |
+| --- | ---: | ---: |
+| Plain Postgres (`wal_level = replica`) | 1,000.0 | 0.63 |
+| Plain Postgres (`wal_level = logical`) | 1,000.0 | 0.62 |
+| Kyber preloaded, 0 live queries | 1,000.0 | 0.65 |
+| Kyber preloaded, 1,000 live room-join queries | 998.3 | 0.63 |
+
+Before Postgres 19, Kyber needs `wal_level = logical`, so the table has a row for that alone. Writes to a table that live queries do read [cost more](/benchmarks/listen-notify).
+
+## How they ran
+
+- **Checked results:** the client compares every row, value, and position before the clock stops. [SQL Connect's](/benchmarks/sql-connect) network traffic test is the exception: it checked the top row and the row count.
+- **Endpoints:** Kyber is measured at `kybersql` in your backend, which forwards updates to browsers. The others are measured at their SDKs, which connect to each service directly.
+- **Rotated rounds:** systems and write rates change order between rounds, so no one always runs first.
+- **Best runs:** the throughput chart shows each system's highest updates a second, over write rates from 60 to 1,920 a second and with one writer or eight.
+- **Hosted and self-hosted:** the tables on these pages never mix the two. The charts above are hosted, except where a row says otherwise.
+- **Skipped writes:** the test skips a write when 64 are already waiting for a reply, and counts it as not delivered.
+- **SQL Connect:** it ran beside Kyber in a session of its own, so it's on [its own page](/benchmarks/sql-connect) and not these charts.
+
+To check every figure on these pages against the raw samples, run:
+
+```sh
+git clone https://github.com/reylosql/kyber && cd kyber
+node benchmarks/verify.mjs
+```
+
+The full setup, every version, and the raw samples are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).

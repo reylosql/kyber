@@ -68,6 +68,15 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'compare-ivm', href: '/docs/compare/ivm', title: 'Materialize & Feldera', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
   { slug: 'compare-listen-notify', href: '/docs/compare/listen-notify', title: 'LISTEN/NOTIFY & Polling', breadcrumbs: ['Docs', 'Comparison'], parent: 'compare' },
 
+  // Benchmarks (auto-expanding section, at short addresses of its own)
+  { slug: 'benchmarks', href: '/benchmarks', title: 'Benchmarks', breadcrumbs: ['Benchmarks'] },
+  { slug: 'benchmarks-neon', href: '/benchmarks/neon', title: 'Neon Realtime', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-convex', href: '/benchmarks/convex', title: 'Convex', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-supabase', href: '/benchmarks/supabase', title: 'Supabase Realtime', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-firestore', href: '/benchmarks/firestore', title: 'Cloud Firestore', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-sql-connect', href: '/benchmarks/sql-connect', title: 'Firebase SQL Connect', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+  { slug: 'benchmarks-listen-notify', href: '/benchmarks/listen-notify', title: 'LISTEN/NOTIFY', breadcrumbs: ['Benchmarks'], parent: 'benchmarks' },
+
   { slug: 'how-it-works', href: '/docs/how-it-works', title: 'How it works', breadcrumbs: ['Docs', 'How it works'] },
   { slug: 'faq', href: '/docs/faq', title: 'FAQ', breadcrumbs: ['Docs', 'FAQ'] },
 ];
@@ -99,7 +108,6 @@ export function slugFromOgParam(param: string): string | undefined {
 
 export const DOC_LINKS = [
   { title: 'Whitepaper', href: '/whitepaper' },
-  { title: 'Benchmarks', href: 'https://github.com/reylosql/kyber/tree/main/benchmarks' },
   { title: 'npm', href: 'https://www.npmjs.com/package/kybersql' },
   { title: 'Reylo', href: 'https://reylo.dev' },
 ] as const;

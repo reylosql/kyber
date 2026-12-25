@@ -32,14 +32,6 @@ const OUTPUT_CONFIG = {
       continue: true,
     },
     {
-      src: '^/benchmarks/?$',
-      status: 302,
-      headers: {
-        location: 'https://github.com/reylosql/kyber/tree/main/benchmarks',
-        'cache-control': 'public, max-age=300',
-      },
-    },
-    {
       src: '^/patterns/?$',
       status: 301,
       headers: { location: '/docs/recipes' },
@@ -108,7 +100,7 @@ const OUTPUT_CONFIG = {
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {
-      src: '^/(docs(?:/[a-z0-9-]+){0,2}|whitepaper)/?$',
+      src: '^/(docs(?:/[a-z0-9-]+){0,2}|benchmarks(?:/[a-z0-9-]+)?|whitepaper)/?$',
       has: [{ type: 'query', key: 'section' }],
       dest: '/api/section?__page=$1',
     },
