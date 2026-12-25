@@ -509,6 +509,7 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres@127.0.0.1:54318/postgres
         run: |
+          set -o pipefail
           mkdir -p "$RUNNER_TEMP/workers" && cd "$RUNNER_TEMP/workers"
           cp "$GITHUB_WORKSPACE"/packaging/test/workers.ts "$GITHUB_WORKSPACE"/packaging/test/workers.mjs .
           echo '{ "name": "consumer", "private": true, "type": "module" }' > package.json

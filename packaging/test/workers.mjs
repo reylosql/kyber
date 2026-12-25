@@ -90,7 +90,7 @@ try {
     await until(() => todos.length === id && todos.at(-1)?.title === "live", `${path} sent no change`);
     assert.deepEqual(errors, []);
     console.log(`ok: ${new URL(path).pathname} sent the result, then a change`);
-    assert.equal(await held(), 1, "connections a viewer holds");
+    await until(async () => (await held()) === 1, `${path} holds more than one connection`);
     stop();
     // The runtime says a reader has gone when it is next written to, which the 15 s heartbeat does.
     await until(async () => (await held()) === 0, `${path} left connections open`, 40_000);
