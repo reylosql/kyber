@@ -15,7 +15,7 @@ const skip = await liveSkip(url);
 const onStandby = Boolean(process.env.KYBER_TEST_LIVE);
 const primaryOnly = skip || (onStandby && "KYBER_TEST_LIVE runs the oracles alone");
 
-type Server = { queries: number; reruns: number; deltas: number; delta_queries: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; delta_breaks: number; probes: number; maintained: number; folds: number; member_seeds: number; whole_folds: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
+type Server = { preloaded: boolean; queries: number; reruns: number; deltas: number; delta_queries: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; delta_breaks: number; probes: number; maintained: number; folds: number; member_seeds: number; whole_folds: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
 type Live = { data: unknown; repairCount: number; sync(options?: { timeout?: number }): Promise<void>; close(): Promise<void> };
 type Identity = "default" | "full" | "index";
 
@@ -794,10 +794,12 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         const b = await server();
         if (kind === "logged") assert.ok(b.maintained + b.folds > a.maintained + a.folds, `${kind}: kept aggregates moved`);
         // The checks, each second, would repair a wrong state by a run: what they found counts.
-        await untilChecked(server, async () => {
-          await sql.query(`update ${t} set n = n + 1 where key = 12`);
-          for (const live of lives) await live.sync();
-        });
+        // Without the preload a tracked table's rows never reach the worker: a write to it runs its queries, and nothing is checked.
+        if (kind === "logged" || b.preloaded)
+          await untilChecked(server, async () => {
+            await sql.query(`update ${t} set n = n + 1 where key = 12`);
+            for (const live of lives) await live.sync();
+          });
         assert.equal((await server()).delta_mismatches, a.delta_mismatches, `${kind}: no check found a difference`);
         await lives[0]!.close();
         await closed(lives[1]!);
