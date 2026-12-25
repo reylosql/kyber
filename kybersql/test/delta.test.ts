@@ -1688,9 +1688,8 @@ describe("the delta path", { skip }, () => {
     await sql.query(`analyze ${t}`);
     const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 3`;
     const live = await sql.watch<{ n: number }>(text, [], { key: (r: any) => r.id });
-    // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "the first change is probed");
-    for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, measured ${i + 1}`);
+    // The rule weighs probes once three are measured, and one that planned measures nothing: the first, and any that comes after a catalog message, which no counter says. So more changes than the four it takes undisturbed.
+    for (let i = 1; i <= 8; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, ${i}`);
     // The window is owner 25's first three rows: a write past them cannot reach it, so the storm is fifty rows arriving in it.
     const a = await server();
     await sql.query(`insert into ${t} (id, owner, title) select g, 25, 't' || g from generate_series(-50, -1) g`);
