@@ -1577,8 +1577,17 @@ test("DROP DATABASE with its worker running, ALLOW_CONNECTIONS off, and the slot
     // A hook stops the worker first, whose active slot would keep the statement out even WITH (FORCE).
     must(q(`drop database h_d1`, { db: "postgres" }).ok, "dropped with its worker running");
   } else {
-    // No hook: the statement is refused, and closing the database ends the worker.
-    must(!q(`drop database h_d1 with (force)`, { db: "postgres" }).ok, "refused with its worker running");
+    // No hook: WITH (FORCE) ends the worker with the database's other sessions, and is refused only while the worker holds its slot: as it decodes, and on Postgres 16 always.
+    const forced = q(`drop database h_d1 with (force)`, { db: "postgres" });
+    if (forced.ok) {
+      must(Math.floor(Number(q("show server_version_num").out) / 10000) !== 16, "refused on Postgres 16, with its worker running");
+      q(`create database h_d1`, { db: "postgres" });
+      q(`create extension kyber`, { db: "h_d1" });
+      must(first("select 1", { db: "h_d1" }).includes('"rows"'), "first, in the database made again");
+    } else {
+      must(forced.err.includes("is used by an active logical replication slot"), `refused for the worker's slot: ${forced.err.slice(0, 160)}`);
+    }
+    // Closing the database ends the worker whatever it is doing.
     q(`alter database h_d1 allow_connections false`, { db: "postgres" });
     for (let i = 0; i < 100 && q(`select 1 from pg_replication_slots where database = 'h_d1'`, { db: "postgres" }).out !== ""; i++) await sleep(50);
     must(q(`drop database h_d1 with (force)`, { db: "postgres" }).ok, "dropped once closed");
