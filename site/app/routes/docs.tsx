@@ -7,6 +7,7 @@ import type { Route } from 'darjeeling/route';
 import { siteMeta } from 'darjeeling/site';
 import { Brand } from '@/components/brand';
 import { getMDXComponents } from '@/components/mdx';
+import { StarCount } from '@/components/star-count';
 import { useSectionParam } from '@/components/use-section-param';
 import site from '@/docs.config';
 import { docsPages, ogSlugFor, pageByHref } from '@/lib/docs-pages';
@@ -65,6 +66,7 @@ export default function Docs({ loaderData }: Route.ComponentProps<typeof loader>
   return (
     <DocsPage
       data={loaderData}
+      stars={<StarCount built={loaderData.stars} />}
       brand={<Brand />}
       pages={docsPages(loaderData.href)}
       pageTitle={loaderData.navTitle}

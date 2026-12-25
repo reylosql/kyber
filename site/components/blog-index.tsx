@@ -2,6 +2,7 @@ import { DocsTopbar, Link, MinimalFooter, ThemeToggle } from 'darjeeling/compone
 import { Brand } from '@/components/brand';
 import site from '@/docs.config';
 import { blogUrl, type Post } from '@/lib/blog-types';
+import { StarCount } from './star-count';
 import './blog.css';
 
 const BLOG_NAV = [
@@ -10,13 +11,13 @@ const BLOG_NAV = [
   { label: 'Blog', href: '/blog', active: true },
 ] as const;
 
-export function BlogIndex({ posts, stars }: { posts: readonly Post[]; stars?: string | null }) {
+export function BlogIndex({ posts, stars }: { posts: readonly Post[]; stars: string | null }) {
   const drafts = posts.filter((p) => p.draft);
   const published = posts.filter((p) => !p.draft);
 
   return (
     <div className="dk-shell-bp kb-blog">
-      <DocsTopbar brand={<Brand />} github={site.repo} nav={BLOG_NAV} />
+      <DocsTopbar brand={<Brand />} github={site.repo} nav={BLOG_NAV} stars={<StarCount built={stars} />} />
       <header className="kb-blog-mobile-bar">
         <Brand />
         <div className="kb-blog-mobile-right">
@@ -89,7 +90,7 @@ export function BlogIndex({ posts, stars }: { posts: readonly Post[]; stars?: st
           ) : null}
 
           <footer className="dk-footer kb-blog-footer">
-            <MinimalFooter legal={site.footer} github={site.repo} variadic={site.variadic} stars={stars} />
+            <MinimalFooter legal={site.footer} github={site.repo} variadic={site.variadic} stars={<StarCount built={stars} />} />
           </footer>
         </main>
       </div>

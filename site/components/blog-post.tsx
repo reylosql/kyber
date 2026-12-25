@@ -3,6 +3,7 @@ import { DocsTopbar, Link, MinimalFooter, ThemeToggle, type TOCItemType } from '
 import { Brand } from '@/components/brand';
 import site from '@/docs.config';
 import { blogUrl, type Post } from '@/lib/blog-types';
+import { StarCount } from './star-count';
 import './blog.css';
 
 const BLOG_NAV = [
@@ -78,7 +79,7 @@ export function BlogPostView({
 }: {
   post: Post;
   toc: readonly TOCItemType[];
-  stars?: string | null;
+  stars: string | null;
   children: ReactNode;
 }) {
   const hasToc = toc.length >= 2;
@@ -86,7 +87,7 @@ export function BlogPostView({
 
   return (
     <div className="dk-shell-bp kb-blog kb-blog-post">
-      <DocsTopbar brand={<Brand />} github={site.repo} nav={BLOG_NAV} />
+      <DocsTopbar brand={<Brand />} github={site.repo} nav={BLOG_NAV} stars={<StarCount built={stars} />} />
       <header className="kb-blog-mobile-bar">
         <Brand />
         <div className="kb-blog-mobile-right">
@@ -150,7 +151,7 @@ export function BlogPostView({
             </footer>
 
             <footer className="dk-footer kb-blog-footer">
-              <MinimalFooter legal={site.footer} github={site.repo} variadic={site.variadic} stars={stars} />
+              <MinimalFooter legal={site.footer} github={site.repo} variadic={site.variadic} stars={<StarCount built={stars} />} />
             </footer>
           </article>
         </main>

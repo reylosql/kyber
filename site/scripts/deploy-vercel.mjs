@@ -112,6 +112,8 @@ const OUTPUT_CONFIG = {
       has: [{ type: 'query', key: 'section' }],
       dest: '/api/section?__page=$1',
     },
+    // The count on every Star button (`components/star-count.tsx`), which Shields refreshes each half hour.
+    { src: '^/api/stars$', dest: 'https://img.shields.io/github/stars/reylosql/kyber.json' },
     { handle: 'filesystem' },
     { src: '/(.*)', status: 404, dest: '/404/index.html' },
   ],

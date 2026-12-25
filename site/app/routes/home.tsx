@@ -1,3 +1,4 @@
+import { fetchGitHubStars } from 'darjeeling/page.server';
 import { siteMeta, structuredData } from 'darjeeling/site';
 import type { Route } from 'darjeeling/route';
 import orbitron from '../../assets/fonts/orbitron.woff2?url';
@@ -11,11 +12,11 @@ export const links: Route.LinksFunction = () => [
 ];
 
 export async function loader() {
-  return {
-    description: site.description ?? '',
-    image: await pageOgImage('/opengraph-image.png', 'app/routes/opengraph-image.tsx'),
-    markdown: `${site.url}/llms.txt`,
-  };
+  const [image, stars] = await Promise.all([
+    pageOgImage('/opengraph-image.png', 'app/routes/opengraph-image.tsx'),
+    fetchGitHubStars(site.repo),
+  ]);
+  return { description: site.description ?? '', image, markdown: `${site.url}/llms.txt`, stars };
 }
 
 export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
@@ -39,7 +40,7 @@ export default function Home({ loaderData }: Route.ComponentProps<typeof loader>
     <>
       {json ? <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: json }} /> : null}
       <script dangerouslySetInnerHTML={{ __html: earlyPlayScript }} />
-      <HomeLanding />
+      <HomeLanding stars={loaderData.stars} />
     </>
   );
 }
