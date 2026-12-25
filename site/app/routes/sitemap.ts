@@ -6,6 +6,7 @@ export async function loader() {
   const urls = [
     `${site.url}/`,
     ...DOC_PAGES.map((p) => `${site.url}${p.href}`),
+    `${site.url}/how-it-works`,
     `${site.url}/whitepaper`,
     `${site.url}${blogUrl}`,
     ...publishedPosts.map((p) => `${site.url}${blogUrl}/${p.slug}`),
