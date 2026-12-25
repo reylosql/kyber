@@ -917,8 +917,10 @@ test("a statement and parameters whose key passes a gigabyte reach only their ow
 }, { big: true });
 
 // ---------- the delta path and its keyed probe
-test("the keyed probe under concurrent DDL, with probation and scrub forced on", () => {
-  configure({ "kyber.delta_probation": "32", "kyber.delta_scrub_share": "50" });
+test("the keyed probe under concurrent DDL, with the scrub, and probation where the build has it, forced on", () => {
+  // Probation is compiled into a build with assertions or KYBER_FAULTS alone: on a release build, which linux.sh jit runs, the scrub checks by itself.
+  const probation = q(`load 'kyber'; select 1 from pg_settings where name = 'kyber.delta_probation'`).out === "1";
+  configure({ ...(probation && { "kyber.delta_probation": "32" }), "kyber.delta_scrub_share": "50" });
   q(`drop table if exists h_p cascade;
      create table h_p (id int primary key, g int not null, v text, n int, big text);
      alter table h_p alter big set storage external;
@@ -957,7 +959,7 @@ test("the keyed probe under concurrent DDL, with probation and scrub forced on",
   q(`insert into h_p values (9999, 0, 'sentinel', 0, 'z') on conflict (id) do nothing; update h_p set v = 'final' where id = 9999;`);
   must(read(lives[0]!, 20_000).length > 0 || serverState().worker === 0, "the whole-table live query stopped catching up");
   for (const l of lives) q(`select kyber.unsubscribe(${l.id})`);
-  configure({ "kyber.delta_probation": null, "kyber.delta_scrub_share": null });
+  configure({ ...(probation && { "kyber.delta_probation": null }), "kyber.delta_scrub_share": null });
 });
 test("a partitioned table on the probe, with rows moving across partitions under writes", () => {
   q(`drop table if exists h_part cascade;
@@ -1386,7 +1388,7 @@ const killWorker = () => {
 };
 test("the catalog rewritten under live queries, and WAL switched and checkpointed", () => {
   q(`drop table if exists h_cat; create table h_cat (id int primary key, v int); insert into h_cat select g, g from generate_series(1, 50) g;`);
-  const lives = ["select id, v from h_cat order by id", "select v from h_cat where id = 5", "select count(*)::int4 as c from h_cat where v > 0"].map((s) => liveOn(s));
+  const lives = ["select id, v from h_cat order by id", "select v from h_cat where id = 5", "select sum(v)::int4 as s from h_cat where v > 0"].map((s) => liveOn(s));
   for (const step of ["vacuum full pg_attribute, pg_class, pg_type, pg_proc", "reindex system", "cluster pg_class using pg_class_oid_index", "vacuum full h_cat", "select pg_switch_wal()", "checkpoint", "do $$ begin for i in 1..2000 loop begin update h_cat set v = v + 1 where id = 7; exception when others then null; end; end loop; end $$", "create table h_cat2 (like h_cat); drop table h_cat2", "alter table h_cat set access method heap", "create publication h_pub for table h_cat; drop publication h_pub", "alter table h_cat alter v type bigint", "alter table h_cat alter v type int"]) {
     q(step);
     q(`update h_cat set v = v + 1 where id = 5`);
