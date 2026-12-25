@@ -16,10 +16,17 @@ test('the Markdown table holds every row, mark and note the page draws, one cell
   }
 });
 
+/** The systems the text names otherwise than the table does. */
+const IN_TEXT: Record<string, string> = {
+  'SQL Server QN': 'SQL Server',
+  'Supabase Postgres Changes': 'Supabase Realtime',
+  'Hasura Live Queries': 'Hasura',
+};
+
 test('the text under the table names every system in it', () => {
   const page = readFileSync(new URL('../content/docs/whitepaper.mdx', import.meta.url), 'utf8');
-  const text = page.split('<RelatedWorkTable />')[1]!.split('\n## ')[0]!;
-  for (const { name } of RW_ROWS) {
-    for (const system of name.split(' / ')) assert.ok(text.includes(system.split(' ')[0]!), name);
+  const text = page.split('<RelatedWorkTable />')[1]!.split('\n## ')[0]!.replaceAll('`', '');
+  for (const system of RW_ROWS.flatMap((r) => r.name.split(' / '))) {
+    assert.ok(text.includes(IN_TEXT[system] ?? system), system);
   }
 });

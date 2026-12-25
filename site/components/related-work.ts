@@ -16,8 +16,8 @@ export interface RwRow {
 
 export const RW_COLS = ['In PG', 'Any SQL', 'Row diffs', 'PG RLS', 'Browser'] as const;
 
-// A row is for a system that picks up changes to a database whoever makes them. Convex is the one
-// exception, as a whole database with live queries built in.
+// Only a system that picks up changes to a database whoever makes them gets a row, though not every one
+// that does has one. Convex is the one exception, as a whole database with live queries built in.
 //
 // Every row is judged by the same rule, whoever it favors:
 //   In PG      the live-query engine runs inside Postgres. Partial: inside one host's Postgres only.
