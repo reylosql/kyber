@@ -139,10 +139,21 @@ function renderPeers() {
 render();
 board.onPeers(renderPeers);
 
-// In a post on X the page loads when somebody presses Play, which leaves the keyboard with the post around it: D and
-// Space would do nothing until a click on the canvas. In Safari they still wait for one, since it lets no frame from
-// another site take the keyboard by itself.
-if (window !== window.parent) window.focus();
+// In a post on X the page loads when somebody presses Play, which leaves the keyboard with the post around it. Firefox
+// lets the page take it here, so D draws at once. Chrome (from 158, in a sandboxed frame) and Safari wait for a click on
+// the canvas, and until then the hint says what works without the keyboard.
+if (window !== window.parent) {
+  const shortcut = document.querySelector<HTMLElement>('.shortcut')!;
+  const drag = document.querySelector<HTMLElement>('.drag')!;
+  const hint = (keyboard: boolean) => {
+    shortcut.hidden = !keyboard;
+    drag.hidden = keyboard;
+  };
+  addEventListener('focus', () => hint(true));
+  addEventListener('blur', () => hint(false));
+  window.focus();
+  hint(document.hasFocus());
+}
 
 // Holding Space turns the main button into a hand that moves the canvas.
 function grab(on: boolean) {

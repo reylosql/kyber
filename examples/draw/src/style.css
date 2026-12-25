@@ -89,7 +89,7 @@ canvas { display: block; width: 100%; height: 100%; cursor: progress; touch-acti
 }
 .hint > span { display: inline-flex; align-items: center; gap: 5px; }
 .hint > span:not(:last-child)::after { content: ''; width: 2px; height: 2px; margin-left: 3px; border-radius: 50%; background: #9999a0; }
-.hint .touch { display: none; }
+.hint .touch, .hint [hidden] { display: none; }
 .hint kbd {
   display: inline-flex; align-items: center; justify-content: center;
   position: relative; top: 0.25px; min-width: 19px; height: 18px; padding: 1px 5px 0; border-radius: 5px;
@@ -103,11 +103,11 @@ canvas { display: block; width: 100%; height: 100%; cursor: progress; touch-acti
   background: #18181b; border-color: #18181b; color: #fff;
 }
 @media (hover: none) and (pointer: coarse) {
-  .hint .shortcut, .hint .scroll { display: none; }
+  .hint .shortcut, .hint .drag, .hint .scroll { display: none; }
   .hint .touch { display: inline-flex; }
 }
 /* Leave room for the button that takes the canvas back to the middle. */
-@media (max-width: 410px) { .hint .shortcut { display: none; } }
+@media (max-width: 410px) { .hint .shortcut, .hint .drag { display: none; } }
 @media (max-width: 350px) { .hint { font-size: 11px; gap: 6px; padding-inline: 8px; } }
 /* Fingers need bigger targets, and a phone's width still fits every color in one row. */
 @media (pointer: coarse) {
