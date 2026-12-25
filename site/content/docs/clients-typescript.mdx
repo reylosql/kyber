@@ -148,6 +148,29 @@ diagnostics.subscribe("kybersql:live", (e) => {
 
 A live query cannot be started inside `sql.begin()`, nor combined with `.values()`, `.raw()`, batches, cursors, `forEach()`, streams, or `describe()`.
 
+## Cloudflare Workers
+
+Turn on the `nodejs_compat` flag and create the client inside the handler:
+
+```ts twoslash title="src/index.ts"
+interface Env { DATABASE_URL: string }
+type Todo = { id: number; title: string };
+// ---cut---
+import { postgres, sse } from "kybersql";
+
+export default {
+  async fetch(req: Request, env: Env) {
+    const sql = postgres(env.DATABASE_URL);
+    return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+  },
+};
+```
+
+Two things differ from a regular server:
+
+- **Connections aren't shared.** A Worker can't use a connection another request opened, so each viewer holds one to Postgres. Serve a page with many viewers from a regular server, where they all share one.
+- **TLS needs a public certificate.** Workers check the certificate even with `sslmode=require`, and only trust public authorities.
+
 ## Coming from `pg`
 
 Five behaviors differ when moving an app from `pg` (node-postgres) to `kybersql`:

@@ -3,6 +3,7 @@
 // this follows the imports that remain once types are gone. No database and no bundler.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 
 const src = new URL("../src/", import.meta.url);
@@ -39,4 +40,22 @@ test("what an app may import of each is what its docs name", async () => {
   assert.deepEqual(Object.keys(await import("../src/browser.ts")).sort(), ["ServedError", "live"]);
   assert.deepEqual(Object.keys(await import("../src/react.ts")).sort(), ["ServedError", "useLive"]);
   assert.deepEqual(Object.keys(await import("../src/tanstack-db.ts")).sort(), ["ServedError", "kyberCollectionOptions"]);
+});
+
+// Neither a bundle for Cloudflare Workers nor one in CommonJS has an `import.meta.url`: packaging/test/workers.mjs runs both.
+test("the client loads from a module with no address, and an error there names the caller's line", async (t) => {
+  const hooks = registerHooks({
+    load(url, context, next) {
+      const module = next(url, context);
+      return url.endsWith("?bundled") ? { ...module, source: String(module.source).replaceAll("import.meta.url", "undefined") } : module;
+    },
+  });
+  t.after(() => hooks.deregister());
+  for (const copy of ["", "?bundled"]) {
+    const { postgres } = (await import(`../src/compat.ts${copy}`)) as typeof import("../src/compat.ts");
+    const sql = postgres("postgres://127.0.0.1:1/none"); // Never connected to.
+    const written = (q: unknown) => (q as { origin: string }).origin;
+    assert.match(written(sql`select 1`), /^Error\n.*bundle\.test\.ts[^\n]*$/, `sql${copy}`);
+    assert.match(written(sql.as({ role: "ada" })`select 1`), /^Error\n.*bundle\.test\.ts[^\n]*$/, `sql.as()${copy}`);
+  }
 });

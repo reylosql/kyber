@@ -19,7 +19,7 @@ Pushing to the `packaging` branch runs `packages.yml` alone, building and testin
 
 | Artifact | Build | Checked by |
 | --- | --- | --- |
-| `kybersql-<version>.tgz` (npm package with JS + `.d.ts` in `dist/`) | `cd kybersql && nub install && npm pack` | `test/readme.ts` (type-checks and runs README examples in a fresh project) and `test/first-change.mjs` |
+| `kybersql-<version>.tgz` (npm package with JS + `.d.ts` in `dist/`) | `cd kybersql && nub install && npm pack` | `test/readme.ts` (type-checks and runs README examples in a fresh project), `test/first-change.mjs`, and `test/workers.mjs` (Cloudflare's runtime over TLS, and a CommonJS bundle) |
 | `postgresql-<major>-kyber_<version>-1_<arch>.deb` (PGDG 14–19, `amd64`/`arm64`) | `packaging/pgdg.sh build <major>`, then `packaging/deb/build.sh <major>` (root on Debian/Ubuntu) | `test/deb-install.sh` on Debian 12/13 and Ubuntu 22.04/24.04 |
 | `kyber_<version>-1.dsc` (PGDG Debian source package, PG 14+) | `packaging/pgdg/build-source.sh` (Debian/Ubuntu with `postgresql-server-dev-all`) | `dpkg-buildpackage`, `pg_buildext installcheck`, and `lintian` on Debian 13 |
 | `kyber-postgres:<major>` (`postgres:<major>` with Kyber installed, `wal_level = logical` on 14–18, ML-KEM `ssl_groups` on 18+) | `docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=<major> -t kyber-postgres:<major> .` | `test/docker-check.sh` |

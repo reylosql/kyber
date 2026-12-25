@@ -528,23 +528,33 @@ const FUNCTION_OWN = new Set<string | symbol>(["length", "name", "prototype", "a
 
 /** Where each query written as a template was written, by its strings, as postgres.js keeps it. */
 const ORIGINS = new WeakMap<object, string>();
-/** This file's directory, as a stack frame names it. */
-const HERE = ((url) => (url.protocol === "file:" ? [url.href, decodeURIComponent(url.pathname)] : [url.href]))(new URL(".", import.meta.url));
+/** This file's directory, as a stack frame names it. A bundle may give its modules no address, as one for Cloudflare Workers or in CommonJS does. */
+const HERE = ((): string[] => {
+  try {
+    const url = new URL(".", import.meta.url);
+    return url.protocol === "file:" ? [url.href, decodeURIComponent(url.pathname)] : [url.href];
+  } catch {
+    return [];
+  }
+})();
 const ours = (line: string) => HERE.some((here) => line.includes(here) && !line.slice(line.indexOf(here) + here.length).split(":")[0]!.includes("/"));
 
 /**
  * A query written as a template, its origin where the caller wrote it: postgres.js takes the first
  * frame past its own, which is kybersql's here, and appends it to the stack of the query's error.
- * Called from the `sql` the caller called. Left alone with `debug`, whose origin is the whole stack.
+ * `called` is the function the caller called, so that its caller is found without an address too.
+ * Left alone with `debug`, whose origin is the whole stack.
  */
-function located<Q extends Query>(q: Q): Q {
+function located<Q extends Query>(q: Q, called: (...args: never[]) => unknown): Q {
   if (q.handler.debug) return q;
   let origin = ORIGINS.get(q.strings);
   if (origin === undefined) {
     const limit = Error.stackTraceLimit;
     Error.stackTraceLimit = 8;
     try {
-      const lines = String(new Error().stack).split("\n");
+      const at: { stack?: string } = {};
+      Error.captureStackTrace(at, called);
+      const lines = String(at.stack).split("\n");
       const caller = lines.findIndex((x, i) => i > 0 && !ours(x));
       origin = caller < 0 ? "" : `${lines[0]}\n${lines[caller]}`;
     } catch {
@@ -583,11 +593,11 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
     if (route) q.handler = route;
     return q;
   };
-  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, watching, q, rest);
+  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, watching, live, q, rest);
   const sql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = inner(strings, ...args);
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(r)) : r;
+      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(r, sql)) : r;
     },
     inner,
     {
@@ -681,7 +691,7 @@ function transaction(p: Parts, tx: PgSql): PgSql {
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = tx(strings, ...args);
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(r)) : r;
+      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(r, sql)) : r;
     },
     tx,
     {
@@ -717,10 +727,11 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, held?
     return q;
   };
   const mark = <Q extends Query>(q: Q): Q => gate(afresh(p, watchable(q, watch)));
+  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, live, q, rest);
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const x = r(strings, ...args);
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(x)) : x;
+      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(x, sql)) : x;
     },
     r,
     {
@@ -731,16 +742,16 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, held?
         notify: async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})`,
       }),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, p.pg, q, input, options),
-      watch: (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, q, rest),
+      watch: live,
     },
   );
   return sql;
 }
 
 /** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, adapted queries and Standard Queries. */
-function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
+function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, called: (...args: never[]) => unknown, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
   if (Array.isArray((q as { raw?: unknown })?.raw)) {
-    return watch.call(located(inner(q, ...rest)), undefined);
+    return watch.call(located(inner(q, ...rest), called), undefined);
   }
   if (typeof q === "string") {
     const [first, second] = rest;
@@ -1766,7 +1777,7 @@ function sqlOf(p: Parts, handler: Handler): PgSql {
   const mark = <Q extends Query>(q: Q): Q => watchable(q, inTransactionWatch);
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(new p.Query(strings as string[], args, handler))) : inner(strings, ...args);
+      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(new p.Query(strings as string[], args, handler), sql)) : inner(strings, ...args);
     },
     inner,
     {
