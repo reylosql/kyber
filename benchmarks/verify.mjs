@@ -780,17 +780,27 @@ let chartsChecked = 0;
 if (existsSync(join(BENCH_DIR, "..", "site"))) {
   assert.ok(existsSync(CHARTS_PATH), "site/lib/bench-data.ts is gone, so nothing checks the site's charts");
   const { BENCH_CHARTS, BENCH_VERSUS, benchRowKey } = await import(pathToFileURL(CHARTS_PATH));
-  // A system's best run: its highest updates a second at any write rate, with one writer or eight. Broadcast's is the better
-  // of its two clients, one that patches the top 10 and one that runs the query again.
-  const best = (runs, mode) => {
+  // A system's best run: its highest updates a second at any write rate, with that many writers, or with one or eight where
+  // none is given. Broadcast's is the better of its two clients, one that patches the top 10 and one that runs the query again.
+  const best = (runs, mode, writers) => {
     const modes = mode === "broadcast" ? [mode, "broadcast-refetch"] : [mode];
     const paced = runs.flatMap((groups) => [...groups.values()]).filter((g) => g.kind === "paced" && modes.includes(g.mode));
     assert.ok(paced.some((g) => g.w === 1) && paced.some((g) => g.w === 8), `${mode}: no runs with both one writer and eight`);
-    const g = paced.reduce((a, b) => (b.send.length / b.duration > a.send.length / a.duration ? b : a));
+    const g = paced.filter((g) => !writers || g.w === writers).reduce((a, b) => (b.send.length / b.duration > a.send.length / a.duration ? b : a));
     const perSecond = g.send.length * 1000 / g.duration;
     return { updates: Number(perSecond.toFixed(perSecond < 10 ? 2 : 1)), rate: g.rate, writers: g.w };
   };
-  const updates = (runs, mode) => best(runs, mode).updates;
+  // An updates chart holds every system to one number of writers: the one they all did best with, or eight where that differs.
+  const sharedWriters = (sides) => {
+    const counts = new Set(sides.map(([runs, mode]) => best(runs, mode).writers));
+    return counts.size === 1 ? [...counts][0] : 8;
+  };
+  const writersOn = new Map();
+  const withWriters = (writers, figuresOf) => {
+    const figures = figuresOf((runs, mode) => best(runs, mode, writers).updates);
+    writersOn.set(figures, writers);
+    return figures;
+  };
   const rename = (byMode, mode) => Number(percentiles(byMode.get(mode).send).p50.toFixed(2));
   const bytes = (map, mode) => {
     const g = map.get(`demote:1000:${mode}`);
@@ -809,16 +819,22 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   });
   // Convex sends the same bytes either way, so it has one row there.
   const { "Convex (self-hosted)": _, ...bytesLineup } = lineup(bytes, hoWire, shWire);
+  const [hoRuns, shRuns] = [[hoLb.groups, hoMw.groups], [shLb.groups, shMw.groups]];
+  const everySystem = Object.values(lineup((runs, mode) => [runs, mode], hoRuns, shRuns));
   const expected = {
-    throughput: lineup(updates, [hoLb.groups, hoMw.groups], [shLb.groups, shMw.groups]),
+    throughput: withWriters(sharedWriters(everySystem), (figure) => lineup(figure, hoRuns, shRuns)),
     latency: lineup(rename, hoRm.byMode, shRm.byMode),
     bandwidth: bytesLineup,
   };
   // Each page's measurements, in the order its card shows them. Kyber is measured where its rival was: hosted, self-hosted
   // on the same hardware, or in SQL Connect's own session.
   const against = (figure, runs, rivals) => ({ Kyber: figure(runs, "kyber"), ...Object.fromEntries(Object.entries(rivals).map(([name, mode]) => [name, figure(runs, mode)])) });
-  const three = (runs, rivals) => [against(updates, runs.mw, rivals), against(rename, runs.rm, rivals), against(bytes, runs.wire, rivals)];
-  const hosted = { mw: [hoLb.groups, hoMw.groups], rm: hoRm.byMode, wire: hoWire };
+  const updates = (runs, rivals) => {
+    const sides = Object.values(against((side, mode) => [side, mode], runs, rivals));
+    return withWriters(sharedWriters(sides), (figure) => against(figure, runs, rivals));
+  };
+  const three = (runs, rivals) => [updates(runs.mw, rivals), against(rename, runs.rm, rivals), against(bytes, runs.wire, rivals)];
+  const hosted = { mw: hoRuns, rm: hoRm.byMode, wire: hoWire };
   const selfHosted = { mw: [shLb.groups, shMw.groups, brefMw.groups], rm: shRm.byMode, wire: shWire };
   // SQL Connect's session timed its trials itself.
   const scPaced = new Map([...scGroups].map(([key, g]) => {
@@ -832,7 +848,7 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
     supabase: three(selfHosted, { Broadcast: "broadcast", "Postgres Changes": "changes" }),
     firestore: three(hosted, { "Cloud Firestore": "firestore" }),
     "sql-connect": [
-      against(updates, [scPaced], { "SQL Connect": "sqlconnect" }),
+      updates([scPaced], { "SQL Connect": "sqlconnect" }),
       { Kyber: rename(scRooms, "kyber"), "SQL Connect": rename(scRooms, "sqlconnect-routed") },
       against(bytes, scWire, { "SQL Connect": "sqlconnect" }),
     ],
@@ -852,16 +868,15 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   assert.ok(patchedBytes < Math.min(...rerunWire.map((r) => r.received / r.writes)), "Broadcast's bytes bar is not its better client's");
   // Where each page says a system's best run was.
   const page = (id) => readFileSync(join(BENCH_DIR, "..", "site", "content", "docs", `benchmarks${id}.mdx`), "utf8");
-  const run = (runs, mode) => { const b = best(runs, mode); return [fmtNum(b.updates, 1), fmtInt(b.rate), b.writers === 1 ? "one" : "eight"]; };
+  const run = (runs, mode, writers) => { const b = best(runs, mode, writers); return [fmtNum(b.updates, 1), fmtInt(b.rate), b.writers === 1 ? "one" : "eight"]; };
   const bestRuns = [
     ["-neon", /had (?<w1>one) writer\. Neon delivered (?<u1>[\d.,]+) updates a second at (?<r1>[\d,]+) writes a second, and Kyber (?<u2>[\d.,]+) at (?<r2>[\d,]+)/, [run(hosted.mw, "neon"), run(hosted.mw, "kyber")]],
     ["-convex", /had (?<w1>one) writer and (?<r1>[\d,]+) writes a second\. Convex delivered (?<u1>[\d.,]+) updates a second, and Kyber (?<u2>[\d,]+\.\d)/, [run(selfHosted.mw, "convex"), run(selfHosted.mw, "kyber")]],
-    ["-firestore", /best run, at (?<r1>[\d,]+) writes a second:\s+- \*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second, with (?<w1>\w+) writer\.\s+- \*\*Cloud Firestore:\*\* (?<u2>[\d.,]+), with (?<w2>\w+)\./, [run(hosted.mw, "kyber"), run(hosted.mw, "firestore")]],
-    ["-supabase", /\*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second, at (?<r1>[\d,]+) writes a second from (?<w1>\w+) writer/, [run(selfHosted.mw, "kyber")]],
-    ["-supabase", /\*\*Broadcast:\*\* (?<u1>[\d.,]+), at (?<r1>[\d,]+) from (?<w1>\w+), with the client that runs the query again/, [run([brefMw.groups, ...selfHosted.mw], "broadcast")]],
-    ["-supabase", /\*\*Postgres Changes:\*\* (?<u1>[\d.,]+), at (?<r1>[\d,]+) from (?<w1>\w+)\./, [run(selfHosted.mw, "changes")]],
-    ["-sql-connect", /Kyber delivered (?<u1>[\d.,]+) updates a second at (?<r1>[\d,]+) writes a second, and SQL Connect never passed/, [run([scPaced], "kyber")]],
-    ["", /Supabase Broadcast\]\([^)]*\) reached (?<u1>[\d.,]+) a second, against (?<u2>[\d,]+\.\d) for Kyber/, [run(selfHosted.mw, "broadcast"), run(selfHosted.mw, "kyber")]],
+    ["-firestore", /best run with (?<w1>\w+) writers, at (?<r1>[\d,]+) writes a second:\s+- \*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second\.\s+- \*\*Cloud Firestore:\*\* (?<u2>[\d.,]+)\./, [run(hosted.mw, "kyber", 8), run(hosted.mw, "firestore")]],
+    ["-supabase", /best run with (?<w1>\w+) writers:\s+- \*\*Kyber:\*\* (?<u1>[\d.,]+) updates a second, at (?<r1>[\d,]+) writes a second\.\s+- \*\*Broadcast:\*\* (?<u2>[\d.,]+), at (?<r2>[\d,]+), with the client that runs the query again\.\s+- \*\*Postgres Changes:\*\* (?<u3>[\d.,]+), at (?<r3>[\d,]+)\./, [run(selfHosted.mw, "kyber", 8), run(selfHosted.mw, "broadcast"), run(selfHosted.mw, "changes")]],
+    ["-sql-connect", /best run, which had (?<w1>\w+) writer\. Kyber delivered (?<u1>[\d.,]+) updates a second at (?<r1>[\d,]+) writes a second, and SQL Connect never passed/, [run([scPaced], "kyber")]],
+    ["", /Supabase Broadcast\]\([^)]*\) reached (?<u1>[\d.,]+) a second, against (?<u2>[\d,]+\.\d) for Kyber/, [run(selfHosted.mw, "broadcast"), run(selfHosted.mw, "kyber", 8)]],
+    ["", /Self-hosted Convex did better with (?<w1>\w+) writer, at (?<u1>[\d,]+\.\d)/, [run(selfHosted.mw, "convex")]],
   ];
   for (const [id, re, runs] of bestRuns) {
     const said = re.exec(page(id))?.groups;
@@ -876,6 +891,11 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   for (const [id, chart, figures] of charts) {
     eq(chart.rows.map(benchRowKey).sort().join(), Object.keys(figures).sort().join(), `chart ${id} rows`);
     for (const row of chart.rows) eq(String(row.value), String(figures[benchRowKey(row)]), `chart ${id} ${benchRowKey(row)}`);
+    eq(String(chart.writers), String(writersOn.get(figures)), `chart ${id} writers`);
+    if (chart.writers) {
+      const said = chart.writers === 1 ? "with one writer" : "with eight writers";
+      assert.ok(chart.sub.endsWith(`${said}.`) && (chart.when ?? said) === said, `chart ${id}: its words don't say it ran ${said}`);
+    }
     const lowerIsBetter = chart.unit === "ms" || chart.unit === "bytes";
     // A matchup has Kyber first, whether or not it won, and then its rivals best first. A chart of every system is ranked throughout.
     const inOrder = (id in BENCH_CHARTS ? chart.rows : chart.rows.slice(1)).map((r) => r.value);

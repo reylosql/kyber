@@ -43,10 +43,10 @@ With one writer:
 
 A system that falls behind skips to a newer result, so both always ended on the right top 10. The test also skips a write when 64 are already waiting for a reply, and counts it as not delivered. At the top rate with eight writers, Firestore was sent 69% of them.
 
-The first chart shows each one's best run, at 1,920 writes a second:
+The first chart shows each one's best run with eight writers, at 1,920 writes a second:
 
-- **Kyber:** 1,873.5 updates a second, with one writer.
-- **Cloud Firestore:** 842.0, with eight.
+- **Kyber:** 1,666.7 updates a second.
+- **Cloud Firestore:** 842.0.
 
 The scores in this test keep rising. Firebase [documents a limit](https://firebase.google.com/docs/firestore/best-practices) of 500 writes a second to a collection that indexes a field like that, though Firestore delivered the most updates above it.
 
