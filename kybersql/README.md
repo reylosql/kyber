@@ -327,7 +327,7 @@ To sync a served list into a TanStack DB collection with optimistic writes, pass
 
 ### Cloudflare Workers
 
-Turn on the `nodejs_compat` flag and create the client inside the handler:
+Turn on the `nodejs_compat` flag, set a compatibility date of 2025-05-05 or later, and create the client inside the handler:
 
 ```ts
 import { postgres, sse } from "kybersql";
@@ -340,7 +340,7 @@ export default {
 };
 ```
 
-- **Connections aren't shared:** A Worker can't use a connection another request opened, so each viewer holds one to Postgres. Serve a page with many viewers from a regular server, where they all share one.
+- **Connections aren't shared:** A Worker can't use a connection another request opened, so each viewer holds one or two of its own. Serve a page with many viewers from a regular server, where they share one live query.
 - **TLS needs a public certificate:** Workers check the certificate even with `sslmode=require`, and only trust public authorities.
 
 ### Watch options

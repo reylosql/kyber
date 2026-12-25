@@ -11,6 +11,7 @@ import type { Endpoint, Stream } from "./https.ts";
 import { Digest, digestIs, hash, hashOf, short } from "./digest.ts";
 import { applyEdits, diff, type Edit, follow, followSimple, type Layout, type Moved, type Placed, relay, type Script, script, splice, type Splice } from "./diff.ts";
 import type { StandardQueryV1 } from "./standard.ts";
+import { unref } from "./timers.ts";
 import { encode } from "./values.ts";
 
 /**
@@ -1324,7 +1325,7 @@ export class LiveManager {
         waiters.delete(done);
         resolve();
       };
-      const timer = ms > 0x7fffffff ? undefined : setTimeout(done, ms).unref();
+      const timer = ms > 0x7fffffff ? undefined : unref(setTimeout(done, ms));
       waiters.add(done);
     });
   }
@@ -1367,7 +1368,7 @@ export class LiveManager {
         if (sub.closed) throw new LiveError("The live query closed before it caught up");
         if (!retriable(e)) throw e;
         const left = deadline - Date.now();
-        if (left > 0) await new Promise((r) => setTimeout(r, Math.min(50, left)).unref());
+        if (left > 0) await new Promise((r) => unref(setTimeout(r, Math.min(50, left))));
         if (Date.now() >= deadline) throw timeout === undefined ? e : catchUpTimeout(timeout, e);
         // The deadline can still pass on the way into the next attempt.
         cause = e;
@@ -1664,11 +1665,11 @@ export class LiveManager {
         if (this.#ended || (!warming && !this.#subs.size)) await server.stop();
         // A client that never watches should not keep a standby session for its lifetime.
         if (warming && !this.#ended && !this.#subs.size) {
-          this.#idle = setTimeout(() => {
+          this.#idle = unref(setTimeout(() => {
             this.#server = undefined;
             this.#starting = undefined;
             void server.stop();
-          }, 30_000).unref();
+          }, 30_000));
         }
         return (this.#server = server);
       } catch (e) {
@@ -1717,7 +1718,7 @@ export class LiveManager {
   }
 
   #nextTick(sub: Subscription<any>, now: number): NodeJS.Timeout {
-    return setTimeout(() => this.#flush(sub), sub.throttle - (now % sub.throttle)).unref();
+    return unref(setTimeout(() => this.#flush(sub), sub.throttle - (now % sub.throttle)));
   }
 
   /** The worker has caught up, but the client hasn't shown this batch yet. Wait only for this one, not a later tick. */
@@ -2416,7 +2417,7 @@ function subscription(sub: Subscription<any>, channel: string) {
 async function nudgePrimary(link: Link, nudge: () => Promise<unknown>, done: () => boolean): Promise<void> {
   const deadline = Date.now() + NUDGE_MS;
   while (!done() && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, NUDGE_EVERY_MS).unref());
+    await new Promise((r) => unref(setTimeout(r, NUDGE_EVERY_MS)));
     if (done()) break;
     const waiting = await execute(link.sql, "select kyber.server()", [], true).then(
       (r) => (JSON.parse(r.rows[0]![0] ?? "{}") as { waiting?: unknown }).waiting !== undefined,
@@ -2722,7 +2723,7 @@ class Server {
     // being made, rather than being taken for a dropped one's and lost: within a bound, so that
     // a pool every connection of which waits here can still make them.
     if (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
-      await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
+      await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => unref(setTimeout(r, MAKING_WAIT_MS)))]);
     }
     if (bodies.some(([, id]) => id !== "0" && id !== "-1")) {
       this.#heard = true;
@@ -2843,7 +2844,7 @@ class Server {
   /** The rest of a page that waits first, as #applyBefore does: for the subscriptions being made, and for its whole results' columns' types. */
   async #applyWaiting(bodies: [string, string, Record<string, unknown>][], subs: boolean, wholes: boolean, h: PgHandle, epoch: string): Promise<void> {
     if (this.#making.size > 0 && bodies.some(([, id]) => id !== "0" && id !== "-1" && !this.#byId.has(id))) {
-      await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => setTimeout(r, MAKING_WAIT_MS).unref())]);
+      await Promise.race([Promise.allSettled([...this.#making]), new Promise((r) => unref(setTimeout(r, MAKING_WAIT_MS)))]);
     }
     if (subs) {
       this.#heard = true;
@@ -3137,7 +3138,7 @@ class Server {
       // No room for its request yet is the same: a worker reads those waiting with each pass.
       const noRoom = (e as { code?: string }).code === "53200";
       if ((transient(e) || noRoom) && !sub.closed && ((sub.resync && !noRoom) || ((this.#nudge || noRoom) && Date.now() < (this.#makingUntil ??= Date.now() + NUDGE_MS)))) {
-        await new Promise((r) => setTimeout(r, 200).unref());
+        await new Promise((r) => unref(setTimeout(r, 200)));
         return this.#subscribe(sub);
       }
       this.#fail(sub, await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));

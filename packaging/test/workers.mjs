@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,9 +16,9 @@ import { watch } from "kybersql/browser";
 const url = process.env.DATABASE_URL;
 if (!url) throw new Error("DATABASE_URL names a throwaway server");
 const deadline = setTimeout(() => {
-  console.error("not done within 120 s");
+  console.error("not done within 240 s");
   process.exit(1);
-}, 120_000);
+}, 240_000);
 deadline.unref();
 
 const until = async (/** @type {() => unknown} */ met, /** @type {string} */ what, ms = 20_000) => {
@@ -42,58 +43,86 @@ for (const [name, value] of [["ssl_cert_file", cert], ["ssl_key_file", key], ["s
 await admin`select pg_reload_conf()`;
 await admin`drop table if exists worker_todos`;
 await admin`create table worker_todos (id int primary key, title text not null)`;
-await admin`insert into worker_todos values (1, 'first')`;
 await admin`grant select, insert on worker_todos to kyber_scram`;
 
 const { port } = new URL(url);
 const as = `postgres://kyber_scram:secret@localhost:${port}/postgres?sslmode=require`;
 const held = async () => (await admin`select count(*)::int as n from pg_stat_activity where usename = 'kyber_scram'`)[0].n;
 
-const free = await new Promise((resolve) => {
-  const server = createServer().listen(0, "127.0.0.1", () => {
-    const { port } = /** @type {import("node:net").AddressInfo} */ (server.address());
-    server.close(() => resolve(port));
+const unused = () =>
+  new Promise((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = /** @type {import("node:net").AddressInfo} */ (server.address());
+      server.close(() => resolve(port));
+    });
   });
-});
-const base = `http://127.0.0.1:${free}`;
+
 let log = "";
-const worker = spawn(
-  "node_modules/.bin/wrangler",
-  ["dev", "workers.ts", "--ip", "127.0.0.1", "--port", `${free}`, "--compatibility-date", "2026-10-01", "--compatibility-flags", "nodejs_compat", "--var", `DATABASE_URL:${as}`],
-  // The runtime trusts public authorities alone, and this one besides.
-  { env: { ...process.env, NODE_EXTRA_CA_CERTS: ca, WRANGLER_SEND_METRICS: "false", CI: "1" }, stdio: ["ignore", "pipe", "pipe"], detached: true },
-);
-for (const out of [worker.stdout, worker.stderr]) out.on("data", (d) => void (log += d));
+/** Runs the Worker as of a compatibility date, and calls `check` with its address. */
+async function worker(/** @type {string} */ date, /** @type {(base: string) => Promise<void>} */ check) {
+  const port = await unused();
+  const child = spawn(
+    "node_modules/.bin/wrangler",
+    ["dev", "workers.ts", "--ip", "127.0.0.1", "--port", `${port}`, "--inspector-port", `${await unused()}`, "--compatibility-date", date, "--compatibility-flags", "nodejs_compat", "--var", `DATABASE_URL:${as}`],
+    // The runtime trusts public authorities alone, and this one besides.
+    { env: { ...process.env, NODE_EXTRA_CA_CERTS: ca, WRANGLER_SEND_METRICS: "false", CI: "1" }, stdio: ["ignore", "pipe", "pipe"], detached: true },
+  );
+  for (const out of [child.stdout, child.stderr]) out.on("data", (d) => void (log += d));
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    await until(() => fetch(base).then((r) => r.status === 404, () => child.exitCode !== null && Promise.reject(new Error("wrangler ended"))), "the Worker answered nothing", 60_000);
+    await check(base);
+  } finally {
+    if (child.exitCode === null && child.pid) {
+      const ended = once(child, "exit");
+      process.kill(-child.pid, "SIGTERM");
+      await ended;
+    }
+  }
+}
+
+/** A page reading `url`: what it holds, and what went wrong. */
+function page(/** @type {string} */ url) {
+  const at = { url, titles: "", errors: /** @type {unknown[]} */ ([]), leave: () => {} };
+  at.leave = watch(url, (v) => (at.titles = /** @type {{ title: string }[]} */ (v).map((t) => t.title).join()), { onStatus: (s) => s.error && at.errors.push(s.error) });
+  return at;
+}
 
 try {
-  await until(() => fetch(base).then((r) => r.status === 404, () => worker.exitCode !== null && Promise.reject(new Error("wrangler ended"))), "the Worker answered nothing", 60_000);
+  // The oldest compatibility date kybersql takes, the first with FinalizationRegistry, whose timers are numbers and whose WebSockets the Worker closes itself; and a recent one.
+  for (const date of ["2025-05-05", "2026-10-01"]) {
+    await admin`truncate worker_todos`;
+    await admin`insert into worker_todos values (1, 'first')`;
+    await worker(date, async (base) => {
+      const { session, rows } = await (await fetch(`${base}/query`)).json();
+      assert.deepEqual({ ssl: session.ssl, user: session.user }, { ssl: true, user: "kyber_scram" });
+      assert.deepEqual(rows, [{ id: 1, title: "first" }, { id: 2, title: "from a Worker" }]);
+      console.log(`ok: as of ${date}, a query and a transaction, over ${session.tls} with a password`);
 
-  const { session, rows } = await (await fetch(`${base}/query`)).json();
-  assert.deepEqual({ ssl: session.ssl, user: session.user }, { ssl: true, user: "kyber_scram" });
-  assert.deepEqual(rows, [{ id: 1, title: "first" }, { id: 2, title: "from a Worker" }]);
-  console.log(`ok: a query and a transaction, over ${session.tls} with a password`);
+      const failed = await (await fetch(`${base}/error`)).json();
+      assert.equal(failed.code, "22012");
+      assert.match(failed.stack, /^PostgresError: division by zero\n\s+at Object\.fetch /);
+      console.log(`ok: as of ${date}, an error names the Worker's line`);
 
-  const failed = await (await fetch(`${base}/error`)).json();
-  assert.equal(failed.code, "22012");
-  assert.match(failed.stack, /^PostgresError: division by zero\n\s+at Object\.fetch /);
-  console.log("ok: an error names the Worker's line");
-
-  let id = 2;
-  for (const path of [`${base}/sse`, `${base.replace("http", "ws")}/websocket`]) {
-    /** @type {{ id: number, title: string }[]} */
-    let todos = [];
-    /** @type {unknown[]} */
-    const errors = [];
-    const stop = watch(path, (v) => (todos = /** @type {any} */ (v)), { onStatus: (s) => s.error && errors.push(s.error) });
-    await until(() => todos.length === id, `${path} sent no result: ${errors}`);
-    await admin`insert into worker_todos values (${++id}, 'live')`;
-    await until(() => todos.length === id && todos.at(-1)?.title === "live", `${path} sent no change`);
-    assert.deepEqual(errors, []);
-    console.log(`ok: ${new URL(path).pathname} sent the result, then a change`);
-    await until(async () => (await held()) === 1, `${path} holds more than one connection`);
-    stop();
-    // The runtime says a reader has gone when it is next written to, which the 15 s heartbeat does.
-    await until(async () => (await held()) === 0, `${path} left connections open`, 40_000);
+      // Two pages on each transport at once, each a request of its own to one Worker, which may share nothing that reads, writes or waits.
+      const urls = [`${base}/sse`, `${base.replace("http", "ws")}/websocket`];
+      // By addresses of their own: one process reads one address over one connection.
+      const [first, second] = ["first", "second"].map((which) => urls.map((url) => page(`${url}?${which}`)));
+      const pages = [...first, ...second];
+      const hold = (/** @type {typeof pages} */ some, /** @type {string} */ titles, ms = 20_000) => until(() => some.every((p) => p.titles === titles), `a page didn't get ${titles}: ${some.map((p) => `${p.url} holds ${p.titles}`).join("; ")}`, ms);
+      await hold(pages, "first,from a Worker");
+      await new Promise((r) => setTimeout(r, 17_000)); // Past the 15 s heartbeat.
+      await admin`insert into worker_todos values (3, 'past a heartbeat')`;
+      await hold(pages, "first,from a Worker,past a heartbeat");
+      for (const p of first) p.leave();
+      await admin`insert into worker_todos values (4, 'after the first left')`;
+      await hold(second, "first,from a Worker,past a heartbeat,after the first left");
+      assert.deepEqual(pages.flatMap((p) => p.errors), []);
+      for (const p of second) p.leave();
+      // The runtime says a reader has gone when it is next written to, as the heartbeat does.
+      await until(async () => (await held()) === 0, "the pages left connections open", 40_000);
+      console.log(`ok: as of ${date}, two pages each on sse() and websocket() got every change, and left no connection`);
+    });
   }
 
   // A CommonJS bundle, as AWS Lambda's tools make by default.
@@ -104,6 +133,5 @@ try {
   console.error(log);
   throw e;
 } finally {
-  if (worker.exitCode === null && worker.pid) process.kill(-worker.pid, "SIGTERM");
   await admin.end();
 }

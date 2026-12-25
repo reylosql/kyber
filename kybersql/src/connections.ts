@@ -9,6 +9,7 @@
 //   await sql.as({ settings: conn.settings })`insert into cursors (x, y) values (${x}, ${y})`;
 //   await conn.close();                                   // its cursor rows go too
 import { execute, type PgClient } from "./client.ts";
+import { unref } from "./timers.ts";
 
 /** One of the app's clients, as a row of kyber.connections. */
 export interface Connection {
@@ -139,7 +140,7 @@ export class Connections {
       );
     }, (this.#lapse * 1000) / 3);
     // The proxy does not keep the process alive: a process that ends without end() lets it lapse.
-    timer.unref();
+    unref(timer);
     this.#timer = timer;
   }
 

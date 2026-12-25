@@ -18,6 +18,7 @@ import { asked, type Foreign, type Open, type Own, type Queries, type ResultOf, 
 import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
 import { type Changes, type Edit, type Events, HAVE, type LiveResponse, type LiveSent } from "./wire.ts";
 import { type Deadline, type LiveBatch, type LiveQuery, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
+import { unref } from "./timers.ts";
 
 /** A `Response` for a `Request`, and nothing where it writes to what it was given. */
 type Answer<To, T> = To extends Request ? LiveResponse<T> : LiveSent<T>;
@@ -231,10 +232,6 @@ interface Outlet {
 
 type Joined = [seat: Seat, feed: Feed];
 
-/** Every viewer, for the one timer that writes to each quiet connection. */
-const viewers = new Set<Viewer>();
-let beating: NodeJS.Timeout | undefined;
-
 class Viewer {
   readonly #outlet: Outlet;
   readonly #options: ServeOptions;
@@ -243,6 +240,8 @@ class Viewer {
   /** Whether what it was sent is no longer what the next change applies to: the whole result goes next. */
   #stale = false;
   #retry: NodeJS.Timeout | undefined;
+  /** Its own: a Cloudflare Worker ties a timer to the request that made it, and lets it write to no other's connection. */
+  #beating: NodeJS.Timeout | undefined;
   #size = 0;
 
   constructor(outlet: Outlet, options: ServeOptions) {
@@ -258,10 +257,7 @@ class Viewer {
     this.#feeds = feeds;
     // It left while its queries opened.
     if (this.#done) return this.#unseat();
-    viewers.add(this);
-    beating ??= setInterval(() => {
-      for (const v of viewers) v.#send((outlet) => outlet.beat());
-    }, BEAT_MS).unref();
+    this.#beating = unref(setInterval(() => this.#send((outlet) => outlet.beat()), BEAT_MS));
     const value = this.#value();
     this.#write(have && have === value.hash ? OK : value);
   }
@@ -296,13 +292,13 @@ class Viewer {
 
   /** A viewer that fell behind is sent the result as it is once it has read what it was sent, and none of what came between. */
   #catchUp(): void {
-    this.#retry ??= setTimeout(() => {
+    this.#retry ??= unref(setTimeout(() => {
       this.#retry = undefined;
       if (this.#done) return;
       if (this.#outlet.queued() > 0) return this.#catchUp();
       this.#stale = false;
       this.#write(this.#value());
-    }, 50).unref();
+    }, 50));
   }
 
   /** One of its queries ended, and it with that. Whether its app hears why. */
@@ -319,8 +315,7 @@ class Viewer {
     if (this.#done) return;
     this.#done = true;
     clearTimeout(this.#retry);
-    viewers.delete(this);
-    if (!viewers.size) beating = void clearInterval(beating);
+    clearInterval(this.#beating);
     this.#unseat();
   }
 
@@ -483,7 +478,11 @@ function socketViewer(to: ServerSocket, options: ServeOptions): Viewer {
     else viewer.leave();
   };
   const viewer: Viewer = new Viewer({ queued: () => to.getBufferedAmount?.() ?? to.bufferedAmount ?? 0, write: (frame) => send(frame.message), beat: () => send(BEAT.message), end: () => void to.close(1000) }, options);
-  to.addEventListener?.("close", () => viewer.leave());
+  to.addEventListener?.("close", () => {
+    viewer.leave();
+    // Still closing: a Cloudflare Worker with a compatibility date before 2026-04-07 answers a close itself, or keeps the request open and all it holds.
+    if (to.readyState === 2) to.close();
+  });
   // A browser that sends what is no frame: with nobody listening, `ws` would end the process.
   to.addEventListener?.("error", () => viewer.leave());
   return viewer;

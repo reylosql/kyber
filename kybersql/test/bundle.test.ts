@@ -2,7 +2,7 @@
 // Node's in what a browser loads. A bundler drops a module no import reaches (`sideEffects` in package.json), so
 // this follows the imports that remain once types are gone. No database and no bundler.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 
@@ -58,4 +58,8 @@ test("the client loads from a module with no address, and an error there names t
     assert.match(written(sql`select 1`), /^Error\n.*bundle\.test\.ts[^\n]*$/, `sql${copy}`);
     assert.match(written(sql.as({ role: "ada" })`select 1`), /^Error\n.*bundle\.test\.ts[^\n]*$/, `sql.as()${copy}`);
   }
+});
+
+test("a timer is unreferenced through unref(), which takes a runtime's whose timers are numbers", () => {
+  for (const file of readdirSync(src)) if (file !== "timers.ts") assert.doesNotMatch(readFileSync(new URL(file, src), "utf8"), /\.unref\b/, file);
 });
