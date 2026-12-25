@@ -14,7 +14,7 @@ Kyber runs on any vanilla Postgres 14 to 19, including Docker (`ghcr.io/reylosql
 </Accordion>
 <Accordion title="How do live queries reach the browser, and who handles auth?" id="faq-server-only">
 
-Kyber runs in Postgres and your backend process, not directly in the browser. Use `sse()` or `websocket()` with `useLive()` or `live()` to stream results and row edits over SSE or WebSockets; your backend still owns authentication, mutations, and any offline caching. See [Server-sent events](/docs/server-sent-events) and [Scaling & fan-out](/docs/scaling).
+Kyber runs in Postgres and your backend process, not directly in the browser. Use `sse()` or `websocket()` with `useLive()` or `watch()` to stream results and row edits over SSE or WebSockets; your backend still owns authentication, mutations, and any offline caching. See [Server-sent events](/docs/server-sent-events) and [Scaling & fan-out](/docs/scaling).
 
 </Accordion>
 <Accordion title="Why not just use LISTEN/NOTIFY?" id="faq-listen-notify">

@@ -36,7 +36,7 @@ test("a browser loads the client and what it is sent, and React where it asked f
 });
 
 test("what an app may import of each is what its docs name", async () => {
-  assert.deepEqual(Object.keys(await import("../src/browser.ts")).sort(), ["ServedError", "live"]);
+  assert.deepEqual(Object.keys(await import("../src/browser.ts")).sort(), ["ServedError", "watch"]);
   assert.deepEqual(Object.keys(await import("../src/react.ts")).sort(), ["ServedError", "useLive"]);
   assert.deepEqual(Object.keys(await import("../src/tanstack-db.ts")).sort(), ["ServedError", "kyberCollectionOptions"]);
 });

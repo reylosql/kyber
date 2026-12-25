@@ -8,7 +8,7 @@ import { after, afterEach, before, describe, test } from "node:test";
 import { createCollection } from "@tanstack/db";
 import { WebSocketServer } from "ws";
 import postgres, { type Sql, sse, websocket } from "../src/index.ts";
-import { live } from "../src/browser.ts";
+import { watch } from "../src/browser.ts";
 import { kyberCollectionOptions, ServedError } from "../src/tanstack-db.ts";
 import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, liveSkip, randomFrom, sleep } from "./helpers.ts";
@@ -237,8 +237,8 @@ describe("kyberCollectionOptions", { skip }, () => {
     await insert({ id: 1, title: "a", done: false });
     const requests = asked;
     let seen: Todo[] = [];
-    const stop = live<Todo[]>(`${base}/todos`, (list) => void (seen = list));
-    await until(() => seen.length === 1, "live() read nothing");
+    const stop = watch<Todo[]>(`${base}/todos`, (list) => void (seen = list));
+    await until(() => seen.length === 1, "watch() read nothing");
     const c = collect();
     await c.preload();
     assert.equal(asked, requests + 1);
@@ -246,7 +246,7 @@ describe("kyberCollectionOptions", { skip }, () => {
     assert.equal(seen.length, 2);
     await c.cleanup();
     await sql`delete from todos where id = 1`;
-    await until(() => seen.length === 1, "live() ended with the collection");
+    await until(() => seen.length === 1, "watch() ended with the collection");
     stop();
   });
 
@@ -285,14 +285,14 @@ describe("kyberCollectionOptions", { skip }, () => {
   test("a new collection asks a server that refused what else reads its URL, and does not end on that refusal", async () => {
     await insert({ id: 1, title: "a", done: false });
     const states: string[] = [];
-    const stop = live<Todo[]>(`${base}/todos`, () => {}, { onStatus: ({ status }) => void states.push(status) });
-    await until(() => states.at(-1) === "live", "live() read nothing");
+    const stop = watch<Todo[]>(`${base}/todos`, () => {}, { onStatus: ({ status }) => void states.push(status) });
+    await until(() => states.at(-1) === "live", "watch() read nothing");
     refuse = 401;
     for (const res of open) res.destroy();
-    await until(() => states.at(-1) === "error", "live() was not refused");
+    await until(() => states.at(-1) === "error", "watch() was not refused");
     refuse = 0;
     const second: string[] = [];
-    const stopSecond = live<Todo[]>(`${base}/todos`, () => {}, { onStatus: ({ status }) => void second.push(status) });
+    const stopSecond = watch<Todo[]>(`${base}/todos`, () => {}, { onStatus: ({ status }) => void second.push(status) });
     const c = collect();
     await c.preload();
     assert.deepEqual(rows(c), await fresh());

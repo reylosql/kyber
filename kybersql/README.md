@@ -296,7 +296,7 @@ wss.on("connection", (socket) => {
 });
 ```
 
-Read either transport in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `live()` from `kybersql/browser`:
+Read either transport in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `watch()` from `kybersql/browser`:
 
 ```tsx
 import { useLive } from "kybersql/react";

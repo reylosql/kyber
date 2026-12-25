@@ -124,15 +124,15 @@ Browsers cannot send headers on a WebSocket, so passing `headers` with a `wss://
 
 ## Plain JavaScript
 
-Outside React, call `live()` with a callback that gets the whole result when it arrives and again after every change:
+Outside React, call `watch()` with a callback that gets the whole result when it arrives and again after every change:
 
 ```ts twoslash
 type Todo = { id: number; title: string };
 declare function render(todos: Todo[]): void;
 // ---cut---
-import { live } from "kybersql/browser";
+import { watch } from "kybersql/browser";
 
-const stop = live<Todo[]>("/api/todos", render, {
+const stop = watch<Todo[]>("/api/todos", render, {
   onStatus({ status, error }) {
     console.log(status, error);
   },
