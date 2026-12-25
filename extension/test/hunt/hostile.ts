@@ -84,6 +84,12 @@ const liveOn = (query: string, o: Parameters<typeof subscribe>[1] = {}): Live =>
 const must = (cond: boolean, what: string) => {
   if (!cond) throw new Error(what);
 };
+/** Server settings, set or reset, then reloaded. Before Postgres 17, ALTER SYSTEM refuses the setting of a library its session has not loaded, so this loads kyber; and a change refused fails the case, which would pass without the limit it is there to cross. */
+const configure = (change: Record<string, string | null>) => {
+  const statements = Object.entries(change).map(([name, value]) => (value === null ? `alter system reset ${name};` : `alter system set ${name} = ${lit(value)};`));
+  const r = q(`load 'kyber'; ${statements.join(" ")} select pg_reload_conf();`, { db: "postgres" });
+  must(r.ok, `the server refused ${statements.join(" ")} ${r.err.slice(0, 160)}`);
+};
 /** Whether kyber is preloaded here: loss windows, expiry, connections and coalesced writes need it, and without it a tracked table's rows never wait in shared memory. */
 const preloaded = (): boolean => (JSON.parse(q(`select kyber.server()`).out || "{}") as { preloaded?: boolean }).preloaded === true;
 /** Whether this is a server with the commit ring (patches/postgres-18-kyber-core.patch) and the worker reads it: it needs no replication slot, and reads an unlogged table's rows as it reads any other's. */
@@ -549,10 +555,10 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
   must(await drained(90_000), "a full queue drains");
   must(Number(q(`select count(*) from h_co_q`).out) >= 8000, "the full queue's writes landed");
   // Memory: a limit lowered under held writes, and a transaction past it.
-  q(`alter system set kyber.coalesce_memory = 1; select pg_reload_conf()`);
+  configure({ "kyber.coalesce_memory": "1" });
   await sleep(300);
   q(`insert into h_co (id, v) select g, repeat('m', 5000) from generate_series(1, 1000) g`);
-  q(`alter system reset kyber.coalesce_memory; select pg_reload_conf()`);
+  configure({ "kyber.coalesce_memory": null });
   must(await drained(), "held writes after the memory limit moved");
   // The sweeper killed with writes held, and a write after it.
   q(`select kyber.loss_window('h_co', '1 minute', true); insert into h_co (id, v) values (4000, 'k')`);
@@ -670,11 +676,11 @@ test("tracked unlogged tables: every relation, every statement's shape, DDL and 
   await follows("h_un", "a live query on a tracked table after forged messages");
   // A transaction past the memory limit reaches every query on its tables instead.
   const before = held ? stat() : null;
-  q(`alter system set kyber.tracked_memory = 1; select pg_reload_conf()`);
+  configure({ "kyber.tracked_memory": "1" });
   await sleep(300);
   // Random hex, which does not compress: 2,000 rows of 1,280 bytes.
   q(`insert into h_un (id, v) select g, (select string_agg(md5(random()::text || i || g), '') from generate_series(1, 40) i) from generate_series(50000, 51999) g`);
-  q(`alter system reset kyber.tracked_memory; select pg_reload_conf()`);
+  configure({ "kyber.tracked_memory": null });
   if (before) must(stat().whole > before.whole, "a transaction past the limit");
   await follows("h_un", "a live query after a transaction past the limit");
   // A full table of waiting transactions: the worker stopped while more commit than there is room for.
@@ -912,9 +918,7 @@ test("a statement and parameters whose key passes a gigabyte reach only their ow
 
 // ---------- the delta path and its keyed probe
 test("the keyed probe under concurrent DDL, with probation and scrub forced on", () => {
-  q(`alter system set kyber.delta_probation = '32'`);
-  q(`alter system set kyber.delta_scrub_share = '50'`);
-  q(`select pg_reload_conf()`);
+  configure({ "kyber.delta_probation": "32", "kyber.delta_scrub_share": "50" });
   q(`drop table if exists h_p cascade;
      create table h_p (id int primary key, g int not null, v text, n int, big text);
      alter table h_p alter big set storage external;
@@ -953,9 +957,7 @@ test("the keyed probe under concurrent DDL, with probation and scrub forced on",
   q(`insert into h_p values (9999, 0, 'sentinel', 0, 'z') on conflict (id) do nothing; update h_p set v = 'final' where id = 9999;`);
   must(read(lives[0]!, 20_000).length > 0 || serverState().worker === 0, "the whole-table live query stopped catching up");
   for (const l of lives) q(`select kyber.unsubscribe(${l.id})`);
-  q(`alter system reset kyber.delta_probation`);
-  q(`alter system reset kyber.delta_scrub_share`);
-  q(`select pg_reload_conf()`);
+  configure({ "kyber.delta_probation": null, "kyber.delta_scrub_share": null });
 });
 test("a partitioned table on the probe, with rows moving across partitions under writes", () => {
   q(`drop table if exists h_part cascade;
@@ -1108,8 +1110,7 @@ test("db.as settings that are hostile: huge values, injection, and ones the work
 
 // ---------- delivery, in shared memory
 const setting = async (name: string, value: string | null) => {
-  q(value === null ? `alter system reset ${name}` : `alter system set ${name} = '${value}'`, { db: "postgres" });
-  q(`select pg_reload_conf()`, { db: "postgres" });
+  configure({ [name]: value });
   await sleep(300);
 };
 const undelivered = () => (JSON.parse(q(`select kyber.server()`).out) as { undelivered_bytes: number }).undelivered_bytes;
@@ -1321,7 +1322,7 @@ const restartServer = (change: Record<string, string | null>) => {
   q(`select pg_terminate_backend(pid) from pg_stat_activity where backend_type = 'kyber worker'`, { db: "postgres" });
   for (let i = 0; i < 20 && q(`select 1 from pg_replication_slots where active limit 1`, { db: "postgres" }).out !== ""; i++) spawnSync("sleep", ["0.2"]);
   q(`select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name like 'kyber_worker%' and not active`, { db: "postgres" });
-  for (const [name, value] of Object.entries(change)) q(value === null ? `alter system reset ${name}` : `alter system set ${name} = '${value}'`, { db: "postgres" });
+  configure(change);
   const data = q(`show data_directory`, { db: "postgres" }).out;
   const r = spawnSync(join(bin, "pg_ctl"), ["-D", data, "-m", "fast", "-w", "restart", "-o", `-p ${port} -k /tmp`, "-l", log], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`could not restart: ${r.stdout} ${r.stderr}`);
@@ -1462,7 +1463,7 @@ test("a function replaced under a live query delivers the new result, with no ta
 });
 test("a row decoded from before an ALTER TYPE that a rerun has already seen", async () => {
   // A rerun gives up on a lock after kyber.rerun_lock_timeout and on its run after kyber.rerun_timeout: this one has to stay blocked.
-  q(`alter system set kyber.rerun_lock_timeout = 0; alter system set kyber.rerun_timeout = 0; select pg_reload_conf();`);
+  configure({ "kyber.rerun_lock_timeout": "0", "kyber.rerun_timeout": "0" });
   await sleep(300);
   try {
     q(`drop table if exists h_at, h_at_lock; create table h_at_lock (id int primary key); insert into h_at_lock values (1); create table h_at (id int primary key, a int, c int, b text); create index on h_at (a); insert into h_at select g, g, g, 'x' from generate_series(1, 200) g; analyze h_at;`);
@@ -1485,7 +1486,7 @@ test("a row decoded from before an ALTER TYPE that a rerun has already seen", as
     read(l, 3000);
   } finally {
     await up();
-    q(`alter system reset kyber.rerun_lock_timeout; alter system set kyber.rerun_timeout = '5s'; select pg_reload_conf();`);
+    configure({ "kyber.rerun_lock_timeout": null, "kyber.rerun_timeout": "5s" });
   }
 });
 test("TOAST: the value kept unchanged, compressed, and external on both sides of an update", () => {
@@ -1720,7 +1721,7 @@ const run = async (): Promise<void> => {
   q(`create extension kyber; create table canary (id int primary key, v text); insert into canary values (1, 'a'); grant select on canary to public; drop role if exists h_m; create role h_m login;`);
   q(`drop role if exists h_gone; alter system set max_prepared_transactions = 10; alter system set fsync = off;`, { db: "postgres" });
   // A limit the test cluster lifts, for a hostile query to meet: 5 s, since the timeout is wall-clock time, and on a sanitized build at load even a query of no rows took more than a second.
-  q(`alter system set kyber.rerun_timeout = '5s'; select pg_reload_conf();`, { db: "postgres" });
+  configure({ "kyber.rerun_timeout": "5s" });
   const only = args.only ? new RegExp(args.only) : null;
   const rows: { name: string; result: string; detail: string; seconds: number }[] = [];
   let bad = 0;
