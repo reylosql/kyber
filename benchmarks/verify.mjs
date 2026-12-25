@@ -824,7 +824,8 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
   const three = (runs, rivals) => [against(updates, runs.mw, rivals), against(rename, runs.rm, rivals), against(bytes, runs.wire, rivals)];
   const hosted = { mw: [hoLb.groups, hoMw.groups], rm: hoRm.byMode, wire: hoWire };
   const selfHosted = { mw: [shLb.groups, shMw.groups, brefMw.groups], rm: shRm.byMode, wire: shWire };
-  const delivered = (groups, mode) => Number((100 * groups.get(`1:paced:60:${mode}`).send.length / groups.get(`1:paced:60:${mode}`).offered).toFixed(1));
+  // SQL Connect's session timed its trials itself, and its page charts the rate at 60 writes a second.
+  const updatesAt60 = (groups, mode) => Number((groups.get(`1:paced:60:${mode}`).send.length * 1000 / groups.get(`1:paced:60:${mode}`).elapsed).toFixed(2));
   const notify = (figure) => ({ "Kyber (1,000 live queries)": figure("kyber"), "NOTIFY trigger (no refetch)": figure("notify") });
   const matchups = {
     neon: three(hosted, { "Neon Realtime": "neon" }),
@@ -832,7 +833,7 @@ if (existsSync(join(BENCH_DIR, "..", "site"))) {
     supabase: three(selfHosted, { Broadcast: "broadcast", "Postgres Changes": "changes" }),
     firestore: three(hosted, { "Cloud Firestore": "firestore" }),
     "sql-connect": [
-      against(delivered, scGroups, { "SQL Connect": "sqlconnect" }),
+      against(updatesAt60, scGroups, { "SQL Connect": "sqlconnect" }),
       { Kyber: rename(scRooms, "kyber"), "SQL Connect": rename(scRooms, "sqlconnect-routed") },
       against(bytes, scWire, { "SQL Connect": "sqlconnect" }),
     ],

@@ -162,12 +162,12 @@ export const BENCH_VERSUS = {
     name: 'Firebase SQL Connect',
     metrics: [
       {
-        title: 'Live updates delivered',
+        title: 'Live updates per second',
         sub: 'A live top 10, at 60 writes a second.',
-        unit: 'percent',
+        unit: 'per-second',
         when: 'at 60 writes/s',
         lead: { over: 'SQL Connect', text: 'more updates' },
-        rows: [{ name: 'Kyber', value: 100 }, { name: 'SQL Connect', value: 2.1 }],
+        rows: [{ name: 'Kyber', value: 60 }, { name: 'SQL Connect', value: 1.24 }],
       },
       { ...JOINS, lead: { over: 'SQL Connect', text: 'faster' }, rows: [{ name: 'Kyber', value: 1.59 }, { name: 'SQL Connect', value: 38.38 }] },
       { ...BYTES, lead: { over: 'SQL Connect', text: 'fewer bytes' }, rows: [{ name: 'Kyber', value: 235.3 }, { name: 'SQL Connect', value: 88895.8 }] },
@@ -203,7 +203,7 @@ export const benchRowKey = (row: BenchRow): string => (row.detail ? `${row.name}
 const whole = (n: number) => Math.round(n).toLocaleString('en-US');
 
 export function benchLabel(value: number, unit: BenchUnit): string {
-  if (unit === 'per-second') return `${whole(value)}/s`;
+  if (unit === 'per-second') return `${value < 10 ? value.toFixed(1) : whole(value)}/s`;
   if (unit === 'ms') return `${value.toFixed(2)} ms`;
   if (unit === 'percent') return `${value.toFixed(1)}%`;
   return value >= 1000 ? `${(value / 1000).toFixed(1)} KB` : `${whole(value)} B`;
