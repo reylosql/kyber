@@ -2954,6 +2954,21 @@ typedef struct DeltaQuery
 } DeltaQuery;
 
 /*
+ * What a reader's statement calls, which says whether a function's message reaches it, by the rule a sweep reaches kept plans by (functions_reach): one for a function it calls does, and any does once it can reach code no list of functions says.
+ *
+ * The parse that began the list saw every message counted by then, so the list cannot say what one of those changed: a function dropped is not in it, and the parse found another of its name. Until `from` every function's message reaches the reader. What a later parse adds needs no such count: the list already holds what the earlier ones called (note_calls).
+ *
+ * A function of the same name as one it calls, made since, does not reach it: a kept plan calls what its parse found, and a fresh parse that found the new one calls it.
+ */
+typedef struct Calls
+{
+	bool		known;
+	int			n;
+	Oid		   *fns;
+	uint64		from;			/* the messages counted when the parse that began it was made */
+} Calls;
+
+/*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
  * settings and parameter types: the queries a thousand subscribers watch with a thousand parameters
  * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand identities hold one plan too: Postgres itself reads no such setting, and a function that does runs after planning, unless it is folded into the plan (statement_folds). The delta path's expressions call only built-in immutable functions, so that it reads no such setting either.
@@ -2989,11 +3004,9 @@ typedef struct KeptPlan
 	bool		resting;		/* off the path for now: its queries run, and their runs seed nothing */
 	int			partial_runs;	/* resting, its runs in a row whose commits left a row of the result as it was */
 	TimestampTz rest_since;		/* when it went to rest */
-	/* What its statement calls, by every fresh parse of it since a sweep last let go of its plan (note_calls): a function's message reaches its queries only where it is for one of these, or for a function of one of their names (functions_reach). Not known, every such message does: it has had no such parse, or one could reach code no list of functions says (calls_open). */
-	bool		calls_known;
+	/* What its statement calls, by every parse of it since a sweep last let go of its plan (note_calls, note_plan_calls): a function's message reaches its queries only where it is for one of these, or for a function of one of their names (functions_reach). Not known, every such message does: it has had no such parse, or one could reach code no list of functions says (calls_open). */
+	Calls		calls;
 	bool		calls_open;
-	int			ncalls;
-	Oid		   *calls;
 	bool		reached;		/* the last messages on functions reached it */
 } KeptPlan;
 
@@ -4633,6 +4646,7 @@ typedef enum FaultGate
 {
 	GATE_BATCH,					/* a batch's snapshot taken and caught up with, before its first turn */
 	GATE_STARTED,				/* a run's executor started, before its first row */
+	GATE_VERIFIED,				/* a run's kept plan known to be what a fresh parse makes, before it is made, or made again */
 } FaultGate;
 
 static void
@@ -4642,6 +4656,9 @@ fault_gate(FaultGate gate)
 		return;
 	DirectFunctionCall1(pg_advisory_lock_shared_int8, Int64GetDatum((int64) kyber_gates + gate));
 	DirectFunctionCall1(pg_advisory_unlock_shared_int8, Int64GetDatum((int64) kyber_gates + gate));
+	/* The parse that comes next takes in what committed meanwhile, as one that opens a catalog does, for a row no cache holds. */
+	if (gate == GATE_VERIFIED)
+		AcceptInvalidationMessages();
 }
 #endif
 
@@ -5569,8 +5586,8 @@ release_kept(LiveQuery *q)
 	}
 	if (k->relations)
 		pfree(k->relations);
-	if (k->calls)
-		pfree(k->calls);
+	if (k->calls.fns)
+		pfree(k->calls.fns);
 	pfree(k->ptypes);
 	pfree(k->key);
 	pfree(k);
@@ -9503,21 +9520,6 @@ statement_folds(SPIPlanPtr plan)
 	return false;
 }
 
-/*
- * What a reader's statement calls, which says whether a function's message reaches it, by the rule a sweep reaches kept plans by (functions_reach): one for a function it calls does, and any does once it can reach code no list of functions says.
- *
- * The parse that made the list saw every message counted by then, so it cannot say what one of those changed: a function dropped is not in it, and the parse found another of its name. Until `from` every function's message reaches the reader. A kept plan's list needs none, holding what its earlier parses called too (note_calls).
- *
- * A function of the same name as one it calls, made since, does not reach it: a kept plan calls what its parse found, and a fresh parse that found the new one calls it.
- */
-typedef struct Calls
-{
-	bool		known;
-	int			n;
-	Oid		   *fns;
-	uint64		from;
-} Calls;
-
 /* What a fresh parse calls (kyber_query_calls), asked as soon as it is made: the plan cache can parse a plan's statement again as it runs, and then says only what that parse found. Its list is in `cxt`. */
 static Calls
 calls_of_parse(SPIPlanPtr fresh, MemoryContext cxt)
@@ -9547,23 +9549,28 @@ calls_of_parse(SPIPlanPtr fresh, MemoryContext cxt)
 static Calls
 calls_of_kept(KeptPlan *k)
 {
-	Calls		c = {false, 0, NULL, 0};
+	Calls		none = {false, 0, NULL, 0};
 
-	if (k != NULL && k->calls_known)
-	{
-		c.known = true;
-		c.n = k->ncalls;
-		c.fns = k->calls;
-	}
-	return c;
+	return k != NULL ? k->calls : none;
+}
+
+/* Lets go of what a kept plan's parses found its statement calls: the next one begins the list again. */
+static void
+forget_calls(KeptPlan *k)
+{
+	if (k->calls.fns)
+		pfree(k->calls.fns);
+	memset(&k->calls, 0, sizeof(k->calls));
+	k->calls_open = false;
 }
 
 /*
- * Adds what a fresh parse of a kept plan's statement calls to what its earlier ones did, until a sweep lets go of the plan (sweep_catalog_changes). A parse made after a function was dropped, or renamed out of the way of another of its name, no longer names it, and the message that says so has still to reach the run it came in, whose rows are its batch's snapshot's, and at the next sweep every other query of the statement, whose results came of the function.
+ * Adds what a fresh parse of a kept plan's statement calls to what its earlier ones did, until a sweep lets go of the plan (sweep_catalog_changes). A parse made after a function was dropped, or renamed out of the way of another of its name, no longer names it, and the message that says so has still to reach the run it came in, whose rows are its batch's snapshot's, and at the next sweep every other query of the statement, whose results came of the function. The first parse after a sweep has no earlier one to say so, as a query's first has none: it begins the list, with its count (Calls.from).
  */
 static void
 note_calls(KeptPlan *k, Calls *fresh)
 {
+	Calls	   *c = &k->calls;
 	List	   *more = NIL;
 	int			i;
 
@@ -9571,11 +9578,7 @@ note_calls(KeptPlan *k, Calls *fresh)
 		return;
 	if (!fresh->known)
 	{
-		if (k->calls)
-			pfree(k->calls);
-		k->calls = NULL;
-		k->ncalls = 0;
-		k->calls_known = false;
+		forget_calls(k);
 		k->calls_open = true;
 		return;
 	}
@@ -9584,23 +9587,41 @@ note_calls(KeptPlan *k, Calls *fresh)
 		bool		held = false;
 		int			j;
 
-		for (j = 0; j < k->ncalls && !held; j++)
-			held = k->calls[j] == fresh->fns[i];
+		for (j = 0; j < c->n && !held; j++)
+			held = c->fns[j] == fresh->fns[i];
 		if (!held)
 			more = lappend_oid(more, fresh->fns[i]);
 	}
 	if (more != NIL)
 	{
-		Size		size = sizeof(Oid) * (k->ncalls + list_length(more));
+		Size		size = sizeof(Oid) * (c->n + list_length(more));
 		ListCell   *lc;
 
-		k->calls = k->calls ? repalloc(k->calls, size) : MemoryContextAlloc(worker_cxt, size);
+		c->fns = c->fns ? repalloc(c->fns, size) : MemoryContextAlloc(worker_cxt, size);
 		foreach(lc, more)
-			k->calls[k->ncalls++] = lfirst_oid(lc);
+			c->fns[c->n++] = lfirst_oid(lc);
 		list_free(more);
 	}
 	/* Once nothing more can raise: a list cut short by an error is not known. */
-	k->calls_known = true;
+	if (!c->known)
+		c->from = fresh->from;
+	c->known = true;
+}
+
+/*
+ * Adds what `plan`, the kept plan of k's that a run or a family read by, was itself parsed as. It is parsed after the fresh parse that verified it (prepare_kept_plan, prepare_wide_plan), and again by the plan cache once the worker has emptied its caches, so a function made in between can be in it and in no fresh parse: its message, counted since the run began (`seen`), is then for one the statement calls. With none counted since, it is what the fresh parse was. A probe needs none of this: it gives way where its plan is no longer the one classified, compared whole (kyber_delta_tie).
+ */
+static void
+note_plan_calls(KeptPlan *k, SPIPlanPtr plan, uint64 seen)
+{
+	Calls		calls;
+
+	if (invalidations == seen || k->calls_open)
+		return;
+	calls = calls_of_parse(plan, CurrentMemoryContext);
+	note_calls(k, &calls);
+	if (calls.fns)
+		pfree(calls.fns);
 }
 
 /*
@@ -12636,6 +12657,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			 */
 			if (!kept_verified(k))
 				verify_kept_types(q, batch, seen);
+#ifdef KYBER_FAULTS
+			fault_gate(GATE_VERIFIED);
+#endif
 			prepare_kept_plan(q);
 			wide = wide && kept_plan_settled(k);
 			if (wide)
@@ -12825,7 +12849,10 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 					List	   *depends = kyber_capture_depends(CurrentMemoryContext, &complete);
 
 					if (kept)
+					{
+						note_plan_calls(q->kept, ran_wide ? q->kept->wide : plan, seen);
 						calls = calls_of_kept(q->kept);
+					}
 					outrun = run_outrun(q, &calls, depends, complete);
 					list_free(depends);
 					if (outrun)
@@ -17451,9 +17478,15 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		AcceptInvalidationMessages();
 		seen = invalidations;
 		verified = kept_verified(k);
+#ifdef KYBER_FAULTS
+		if (verified)
+			fault_gate(GATE_VERIFIED);
+#endif
 		ps = linitial(SPI_plan_get_plan_sources(k->plan));
 		/* It plans inside the limits, if the plan cache finds it stale. */
 		cplan = verified && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
+		if (cplan != NULL)
+			note_plan_calls(k, k->plan, seen);
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
 		/* A parameter's value is read in its query's turn, by its type's input, and by whatever that runs. */
@@ -21415,9 +21448,9 @@ functions_reach(void)
 				KeptPlan   *k = lfirst(lc);
 				int			i;
 
-				k->reached = !k->calls_known;
-				for (i = 0; !k->reached && i < k->ncalls; i++)
-					k->reached = function_changed(k->calls[i]) || list_member_oid(named, k->calls[i]);
+				k->reached = !k->calls.known;
+				for (i = 0; !k->reached && i < k->calls.n; i++)
+					k->reached = function_changed(k->calls.fns[i]) || list_member_oid(named, k->calls.fns[i]);
 			}
 		}
 	}
@@ -21537,11 +21570,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 
 			if (!every && !(by_functions && k->reached) && !list_member_oid(by_settings, k->role))
 				continue;
-			if (k->calls)
-				pfree(k->calls);
-			k->calls = NULL;
-			k->ncalls = 0;
-			k->calls_known = k->calls_open = false;
+			forget_calls(k);
 			if (k->plan)
 				free_kept_plan(k->plan);
 			k->plan = NULL;
