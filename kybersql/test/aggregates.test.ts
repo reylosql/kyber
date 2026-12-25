@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, randomFrom, restartWorker, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, randomFrom, restartWorker, sameAsRun, sleep, untilChecked } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -15,7 +15,7 @@ const skip = await liveSkip(url);
 const onStandby = Boolean(process.env.KYBER_TEST_LIVE);
 const primaryOnly = skip || (onStandby && "KYBER_TEST_LIVE runs the oracles alone");
 
-type Server = { queries: number; reruns: number; deltas: number; delta_queries: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; delta_breaks: number; probes: number; maintained: number; folds: number; member_seeds: number; whole_folds: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
+type Server = { preloaded: boolean; queries: number; reruns: number; deltas: number; delta_queries: number; delta_checks: number; delta_mismatches: number; delta_revalidations: number; delta_breaks: number; probes: number; maintained: number; folds: number; member_seeds: number; whole_folds: number; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
 type Live = { data: unknown; repairCount: number; sync(options?: { timeout?: number }): Promise<void>; close(): Promise<void> };
 type Identity = "default" | "full" | "index";
 
@@ -794,7 +794,12 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         const b = await server();
         if (kind === "logged") assert.ok(b.maintained + b.folds > a.maintained + a.folds, `${kind}: kept aggregates moved`);
         // The checks, each second, would repair a wrong state by a run: what they found counts.
-        for (let i = 0; i < 300 && (await server()).delta_checks === b.delta_checks; i++) await sleep(100);
+        // Without the preload a tracked table's rows never reach the worker: a write to it runs its queries, and nothing is checked.
+        if (kind === "logged" || b.preloaded)
+          await untilChecked(server, async () => {
+            await sql.query(`update ${t} set n = n + 1 where key = 12`);
+            for (const live of lives) await live.sync();
+          });
         assert.equal((await server()).delta_mismatches, a.delta_mismatches, `${kind}: no check found a difference`);
         await lives[0]!.close();
         await closed(lives[1]!);

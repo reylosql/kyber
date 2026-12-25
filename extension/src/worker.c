@@ -508,9 +508,10 @@ kyber_shmem_startup(void)
 }
 
 /*
- * Without the preload: the same memory, in a segment made by the first process that asks and kept until the
- * server restarts. A server nobody asks maps nothing. kyber.max_databases is a setting of the preload, so the
- * table has its default size.
+ * Without the preload: the same memory, in a segment made as the first live query starts and kept until the
+ * server restarts. Whatever only looks (kyber.server(), kyber.next(), kyber.unsubscribe()) finds none before
+ * that and makes none, so a server that runs no live query maps nothing, however often monitoring polls it.
+ * kyber.max_databases is a setting of the preload, so the table has its default size.
  */
 static bool kyber_preloaded = false;
 
@@ -526,14 +527,45 @@ init_segment(void *memory)
 	kyber_delivery_bind((char *) memory + MAXALIGN(KYBER_SHARED_SIZE()), true);
 }
 
-#if PG_VERSION_NUM < 170000
 /*
- * What the DSM registry does from Postgres 17: the segment's handle, in the room a server keeps spare in its
- * main shared memory for just such late requests. It takes four bytes of that, and a restart forgets it
- * along with the segment.
+ * The segment, or NULL when there is none and `create` does not ask for one.
+ *
+ * What says there is one is a few bytes of the room a server keeps spare in its main shared memory for such
+ * late requests, which a restart forgets along with the segment.
+ */
+#if PG_VERSION_NUM >= 170000
+/*
+ * The DSM registry has the segment's handle, and either makes a segment or attaches the one it has: it cannot
+ * say which it would do. So a word says that it has one, set once it does. A look between the two finds none,
+ * as one a moment earlier would have. The registry is asked with no lock held: it takes locks of its own, and
+ * runs other extensions' code under them.
  */
 static void *
-named_segment(Size size, bool *found)
+named_segment(Size size, bool create, bool *found)
+{
+	pg_atomic_uint32 *made;
+	bool		had;
+	void	   *segment;
+
+	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
+	made = ShmemInitStruct("kyber segment made", sizeof(pg_atomic_uint32), &had);
+	if (!had)
+		pg_atomic_init_u32(made, 0);
+	LWLockRelease(AddinShmemInitLock);
+	if (!create && pg_atomic_read_u32(made) == 0)
+		return NULL;
+#if PG_VERSION_NUM >= 190000
+	segment = GetNamedDSMSegment("kyber", size, init_segment, found, NULL);
+#else
+	segment = GetNamedDSMSegment("kyber", size, init_segment, found);
+#endif
+	pg_atomic_write_u32(made, 1);
+	return segment;
+}
+#else
+/* Before the registry: the segment's handle itself. */
+static void *
+named_segment(Size size, bool create, bool *found)
 {
 	dsm_handle *handle;
 	bool		had;
@@ -544,9 +576,17 @@ named_segment(Size size, bool *found)
 	if (!had)
 		*handle = DSM_HANDLE_INVALID;
 	*found = *handle != DSM_HANDLE_INVALID;
+	if (!*found && !create)
+	{
+		LWLockRelease(AddinShmemInitLock);
+		return NULL;
+	}
 	if (*found)
 	{
-		segment = dsm_attach(*handle);
+		/* Mapped already where this session refused its version before (attach_shared), and to attach it twice is an error. */
+		segment = dsm_find_mapping(*handle);
+		if (segment == NULL)
+			segment = dsm_attach(*handle);
 		if (segment == NULL)
 			elog(ERROR, "could not map kyber's dynamic shared memory segment");
 	}
@@ -563,20 +603,17 @@ named_segment(Size size, bool *found)
 }
 #endif
 
+/* Leaves `shared` NULL when there is no segment and `create` does not ask for one. */
 static void
-attach_shared(void)
+attach_shared(bool create)
 {
 	bool		found;
 	KyberShared *memory;
 	Size		size = add_size(MAXALIGN(KYBER_SHARED_SIZE()), kyber_delivery_shmem_size());
 
-#if PG_VERSION_NUM >= 190000
-	memory = GetNamedDSMSegment("kyber", size, init_segment, &found, NULL);
-#elif PG_VERSION_NUM >= 170000
-	memory = GetNamedDSMSegment("kyber", size, init_segment, &found);
-#else
-	memory = named_segment(size, &found);
-#endif
+	memory = named_segment(size, create, &found);
+	if (memory == NULL)
+		return;
 	if (memory->version != KYBER_SHARED_VERSION)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -615,7 +652,7 @@ static void
 require_shared(void)
 {
 	if (shared == NULL)
-		attach_shared();
+		attach_shared(true);
 }
 
 static KyberDb *my_db = NULL;
@@ -802,6 +839,9 @@ claim_slot(KyberDb *db, Oid dboid)
  * whether the caller starts the worker, the slot marked as starting in the same critical section,
  * so no other database can take it over in between, and *launched which launch that is. A client
  * still waiting on a slot taken over finds another database's name on it and subscribes again.
+ *
+ * Only a claim makes the memory the slots are in. Without `launch` this looks, and where there is
+ * none (attach_shared) there is no slot, and `shared` stays NULL.
  */
 static KyberDb *
 find_db(Oid dboid, bool *launch, uint64 *launched)
@@ -810,6 +850,10 @@ find_db(Oid dboid, bool *launch, uint64 *launched)
 	TimestampTz now = launch ? GetCurrentTimestamp() : 0;
 	int			i;
 
+	if (shared == NULL)
+		attach_shared(launch != NULL);
+	if (shared == NULL)
+		return NULL;
 	SpinLockAcquire(&shared->mutex);
 	for (i = 0; i < kyber_max_databases && db == NULL; i++)
 		if (shared->dbs[i].dboid == dboid)
@@ -1737,7 +1781,6 @@ kyber_subscribe(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.subscribe takes a channel and a query")));
 	channel = PG_GETARG_INT64(0);
 	query = PG_GETARG_TEXT_PP(1);
-	require_shared();
 	refuse_in_worker();
 	if (!SearchSysCacheExists1(AUTHOID, ObjectIdGetDatum(role)))
 		ereport(ERROR,
@@ -1796,7 +1839,6 @@ kyber_unsubscribe(PG_FUNCTION_ARGS)
 	KyberDb    *db;
 	uint64		epoch;
 
-	require_shared();
 	refuse_in_worker();
 	db = find_db(MyDatabaseId, NULL, NULL);
 	if (db == NULL)
@@ -2052,7 +2094,6 @@ kyber_next(PG_FUNCTION_ARGS)
 		RegisterSubXactCallback(read_before_subxact, NULL);
 		read_callbacks = true;
 	}
-	require_shared();
 	refuse_in_worker();
 	if (nudge)
 		for_sub = -for_sub;
@@ -2102,8 +2143,9 @@ kyber_next(PG_FUNCTION_ARGS)
 		/* A client that waits for a position or a proof sleeps on what says the worker got further; any other, on its own channel. */
 		if (db != NULL && (wake_for_proof || !XLogRecPtrIsInvalid(until)))
 			ConditionVariablePrepareToSleep(&db->cv);
-		/* How far the worker got, read before the queue: every result before it is there. */
-		SpinLockAcquire(&shared->mutex);
+		/* How far the worker got, read before the queue: every result before it is there. With no slot there may be no memory (find_db), and nothing here reads any. */
+		if (db != NULL)
+			SpinLockAcquire(&shared->mutex);
 		/* A slot another database took over (find_db) runs no worker of this one's. */
 		ours = db != NULL && db->dboid == MyDatabaseId;
 		current = ours && db->pid != 0 ? db->epoch : 0;
@@ -2147,7 +2189,8 @@ kyber_next(PG_FUNCTION_ARGS)
 			if (!caught_up)
 				worker = db->latch;
 		}
-		SpinLockRelease(&shared->mutex);
+		if (db != NULL)
+			SpinLockRelease(&shared->mutex);
 		/*
 		 * The worker restarted, or never ran, before this call or while it waited: every
 		 * subscription must be made again.
@@ -2592,23 +2635,26 @@ kyber_server(PG_FUNCTION_ARGS)
 	SlotState	slot;
 	TimestampTz slot_since;
 	pid_t		worker_pid;
-	uint64		bytes;
-	uint64		request_bytes;
-	uint64		evictions;
+	uint64		bytes = 0;
+	uint64		request_bytes = 0;
+	uint64		evictions = 0;
 	uint64		recycles;
 	TimestampTz recycled_at;
 
 	refuse_in_worker();
-	require_shared();
 	initStringInfo(&s);
 	db = find_db(MyDatabaseId, NULL, NULL);
-	kyber_delivery_stats(&bytes, &request_bytes, &evictions);
+	/* With no memory, no live query has started on this server: nothing is queued, and nothing was evicted. */
+	if (shared != NULL)
+		kyber_delivery_stats(&bytes, &request_bytes, &evictions);
 	/* Copied under the lock and written out after it: an allocation that fails under a spinlock would leave it held. */
 	memset(&copy, 0, sizeof(copy));
-	SpinLockAcquire(&shared->mutex);
-	if (db)
+	if (db != NULL)
+	{
+		SpinLockAcquire(&shared->mutex);
 		copy = *db;
-	SpinLockRelease(&shared->mutex);
+		SpinLockRelease(&shared->mutex);
+	}
 	slot = db && copy.pid != 0 ? copy.slot : SLOT_NONE;
 	slot_since = copy.slot_since;
 	worker_pid = copy.pid;
@@ -2954,6 +3000,21 @@ typedef struct DeltaQuery
 } DeltaQuery;
 
 /*
+ * What a reader's statement calls, which says whether a function's message reaches it, by the rule a sweep reaches kept plans by (functions_reach): one for a function it calls does, and any does once it can reach code no list of functions says.
+ *
+ * The parse that began the list saw every message counted by then, so the list cannot say what one of those changed: a function dropped is not in it, and the parse found another of its name. Until `from` every function's message reaches the reader. What a later parse adds needs no such count: the list already holds what the earlier ones called (note_calls).
+ *
+ * A function of the same name as one it calls, made since, does not reach it: a kept plan calls what its parse found, and a fresh parse that found the new one calls it.
+ */
+typedef struct Calls
+{
+	bool		known;
+	int			n;
+	Oid		   *fns;
+	uint64		from;			/* the messages counted when the parse that began it was made */
+} Calls;
+
+/*
  * A plan kept across reruns (SPI_keepplan), shared by every query with the same statement, role,
  * settings and parameter types: the queries a thousand subscribers watch with a thousand parameters
  * hold one plan, which the plan cache keeps valid as tables change. A placeholder setting (one no module defines, as `request.jwt.claims` or `app.user`) counts by its name alone, so a thousand identities hold one plan too: Postgres itself reads no such setting, and a function that does runs after planning, unless it is folded into the plan (statement_folds). The delta path's expressions call only built-in immutable functions, so that it reads no such setting either.
@@ -2989,10 +3050,9 @@ typedef struct KeptPlan
 	bool		resting;		/* off the path for now: its queries run, and their runs seed nothing */
 	int			partial_runs;	/* resting, its runs in a row whose commits left a row of the result as it was */
 	TimestampTz rest_since;		/* when it went to rest */
-	/* What its statement calls, as of its last fresh parse (kyber_query_calls): a function's message reaches its queries only where it is for one of these, or for a function of one of their names (functions_reach). Not known, every such message does. */
-	bool		calls_known;
-	int			ncalls;
-	Oid		   *calls;
+	/* What its statement calls, by every parse of it since a sweep last let go of its plan (note_calls, note_plan_calls): a function's message reaches its queries only where it is for one of these, or for a function of one of their names (functions_reach). Not known, every such message does: it has had no such parse, or one could reach code no list of functions says (calls_open). */
+	Calls		calls;
+	bool		calls_open;
 	bool		reached;		/* the last messages on functions reached it */
 } KeptPlan;
 
@@ -4632,6 +4692,7 @@ typedef enum FaultGate
 {
 	GATE_BATCH,					/* a batch's snapshot taken and caught up with, before its first turn */
 	GATE_STARTED,				/* a run's executor started, before its first row */
+	GATE_VERIFIED,				/* a run's kept plan known to be what a fresh parse makes, before it is made, or made again */
 } FaultGate;
 
 static void
@@ -4641,6 +4702,9 @@ fault_gate(FaultGate gate)
 		return;
 	DirectFunctionCall1(pg_advisory_lock_shared_int8, Int64GetDatum((int64) kyber_gates + gate));
 	DirectFunctionCall1(pg_advisory_unlock_shared_int8, Int64GetDatum((int64) kyber_gates + gate));
+	/* The parse that comes next takes in what committed meanwhile, as one that opens a catalog does, for a row no cache holds. */
+	if (gate == GATE_VERIFIED)
+		AcceptInvalidationMessages();
 }
 #endif
 
@@ -5532,7 +5596,6 @@ statement_unref(Statement *st)
 
 static void key_part(StringInfo k, const char *v);
 static bool statement_folds(SPIPlanPtr plan);
-static void note_calls(KeptPlan *k, SPIPlanPtr fresh);
 
 /* A query lets go of its kept plan; the last to hold one frees it. */
 static void
@@ -5569,8 +5632,8 @@ release_kept(LiveQuery *q)
 	}
 	if (k->relations)
 		pfree(k->relations);
-	if (k->calls)
-		pfree(k->calls);
+	if (k->calls.fns)
+		pfree(k->calls.fns);
 	pfree(k->ptypes);
 	pfree(k->key);
 	pfree(k);
@@ -9503,10 +9566,11 @@ statement_folds(SPIPlanPtr plan)
 	return false;
 }
 
-/* What a fresh parse of a kept plan's statement calls (kyber_query_calls), which the kept plan's own parse is. */
-static void
-note_calls(KeptPlan *k, SPIPlanPtr fresh)
+/* What a fresh parse calls (kyber_query_calls), asked as soon as it is made: the plan cache can parse a plan's statement again as it runs, and then says only what that parse found. Its list is in `cxt`. */
+static Calls
+calls_of_parse(SPIPlanPtr fresh, MemoryContext cxt)
 {
+	Calls		c = {false, 0, NULL, 0};
 	List	   *queries = NIL;
 	List	   *fns;
 	bool		open;
@@ -9515,19 +9579,95 @@ note_calls(KeptPlan *k, SPIPlanPtr fresh)
 	foreach(lc, SPI_plan_get_plan_sources(fresh))
 		queries = list_concat(queries, ((CachedPlanSource *) lfirst(lc))->query_list);
 	fns = kyber_query_calls(queries, &open);
-	if (k->calls)
-		pfree(k->calls);
-	k->calls = NULL;
-	k->ncalls = 0;
-	k->calls_known = !open;
-	if (!open && fns != NIL)
+	c.known = !open;
+	if (fns != NIL)
 	{
-		k->calls = MemoryContextAlloc(worker_cxt, sizeof(Oid) * list_length(fns));
+		c.fns = MemoryContextAlloc(cxt, sizeof(Oid) * list_length(fns));
 		foreach(lc, fns)
-			k->calls[k->ncalls++] = lfirst_oid(lc);
+			c.fns[c.n++] = lfirst_oid(lc);
 	}
+	c.from = invalidations;
 	list_free(fns);
 	list_free(queries);
+	return c;
+}
+
+static Calls
+calls_of_kept(KeptPlan *k)
+{
+	Calls		none = {false, 0, NULL, 0};
+
+	return k != NULL ? k->calls : none;
+}
+
+/* Lets go of what a kept plan's parses found its statement calls: the next one begins the list again. */
+static void
+forget_calls(KeptPlan *k)
+{
+	if (k->calls.fns)
+		pfree(k->calls.fns);
+	memset(&k->calls, 0, sizeof(k->calls));
+	k->calls_open = false;
+}
+
+/*
+ * Adds what a fresh parse of a kept plan's statement calls to what its earlier ones did, until a sweep lets go of the plan (sweep_catalog_changes). A parse made after a function was dropped, or renamed out of the way of another of its name, no longer names it, and the message that says so has still to reach the run it came in, whose rows are its batch's snapshot's, and at the next sweep every other query of the statement, whose results came of the function. The first parse after a sweep has no earlier one to say so, as a query's first has none: it begins the list, with its count (Calls.from).
+ */
+static void
+note_calls(KeptPlan *k, Calls *fresh)
+{
+	Calls	   *c = &k->calls;
+	List	   *more = NIL;
+	int			i;
+
+	if (k->calls_open)
+		return;
+	if (!fresh->known)
+	{
+		forget_calls(k);
+		k->calls_open = true;
+		return;
+	}
+	for (i = 0; i < fresh->n; i++)
+	{
+		bool		held = false;
+		int			j;
+
+		for (j = 0; j < c->n && !held; j++)
+			held = c->fns[j] == fresh->fns[i];
+		if (!held)
+			more = lappend_oid(more, fresh->fns[i]);
+	}
+	if (more != NIL)
+	{
+		Size		size = sizeof(Oid) * (c->n + list_length(more));
+		ListCell   *lc;
+
+		c->fns = c->fns ? repalloc(c->fns, size) : MemoryContextAlloc(worker_cxt, size);
+		foreach(lc, more)
+			c->fns[c->n++] = lfirst_oid(lc);
+		list_free(more);
+	}
+	/* Once nothing more can raise: a list cut short by an error is not known. */
+	if (!c->known)
+		c->from = fresh->from;
+	c->known = true;
+}
+
+/*
+ * Adds what `plan`, the kept plan of k's that a run or a family read by, was itself parsed as. It is parsed after the fresh parse that verified it (prepare_kept_plan, prepare_wide_plan), and again by the plan cache once the worker has emptied its caches, so a function made in between can be in it and in no fresh parse: its message, counted since the run began (`seen`), is then for one the statement calls. With none counted since, it is what the fresh parse was. A probe needs none of this: it gives way where its plan is no longer the one classified, compared whole (kyber_delta_tie).
+ */
+static void
+note_plan_calls(KeptPlan *k, SPIPlanPtr plan, uint64 seen)
+{
+	Calls		calls;
+
+	if (invalidations == seen || k->calls_open)
+		return;
+	calls = calls_of_parse(plan, CurrentMemoryContext);
+	note_calls(k, &calls);
+	if (calls.fns)
+		pfree(calls.fns);
 }
 
 /*
@@ -9657,71 +9797,13 @@ probe_relations(PlannedStmt *stmt, const Oid *ptypes, int nptypes)
 	return list_concat_unique_oid(with_storage(rels), kyber_plan_type_relations(stmt, ptypes, nptypes));
 }
 
-/*
- * What a reader's statement calls, which says whether a function's message reaches it, by the rule a sweep reaches kept plans by (functions_reach): one for a function it calls does, and any does once it can reach code no list of functions says. A kept plan's are its last fresh parse's (note_calls), which the plan cache's parse with the same types is; a fresh parse's are found from its plan when a function's message first asks. Neither: every function's message reaches it.
- *
- * A function of the same name as one it calls, made since, does not: a kept plan calls what its parse found, and a fresh parse that found the new one calls it.
- */
-typedef struct Calls
-{
-	SPIPlanPtr	plan;			/* whose parse is still to be asked */
-	bool		known;
-	int			n;
-	Oid		   *fns;
-} Calls;
-
-static Calls
-calls_of_plan(SPIPlanPtr plan)
-{
-	Calls		c = {plan, false, 0, NULL};
-
-	return c;
-}
-
-static Calls
-calls_of_kept(KeptPlan *k)
-{
-	Calls		c = {NULL, false, 0, NULL};
-
-	if (k != NULL && k->calls_known)
-	{
-		c.known = true;
-		c.n = k->ncalls;
-		c.fns = k->calls;
-	}
-	return c;
-}
-
-/* Whether a message on the function, aggregate or language whose hash in `cacheid` is `hash` reaches a reader that calls `c`. */
+/* Whether the message counted `at`, on the function, aggregate or language whose hash in `cacheid` is `hash`, reaches a reader that calls `c`. */
 static bool
-calls_reach(Calls *c, int cacheid, uint32 hash)
+calls_reach(Calls *c, uint64 at, int cacheid, uint32 hash)
 {
 	int			i;
 
-	if (c == NULL)
-		return true;
-	if (c->plan != NULL)
-	{
-		List	   *queries = NIL;
-		List	   *fns;
-		bool		open;
-		ListCell   *lc;
-
-		foreach(lc, SPI_plan_get_plan_sources(c->plan))
-			queries = list_concat(queries, ((CachedPlanSource *) lfirst(lc))->query_list);
-		fns = kyber_query_calls(queries, &open);
-		c->plan = NULL;
-		c->known = !open;
-		if (!open && fns != NIL)
-		{
-			c->fns = palloc(sizeof(Oid) * list_length(fns));
-			foreach(lc, fns)
-				c->fns[c->n++] = lfirst_oid(lc);
-		}
-		list_free(fns);
-		list_free(queries);
-	}
-	if (!c->known)
+	if (c == NULL || !c->known || at <= c->from)
 		return true;
 	/* Every function a known one calls is Postgres's own, in C. */
 	if (cacheid == LANGOID)
@@ -9736,6 +9818,8 @@ calls_reach(Calls *c, int cacheid, uint32 hash)
  * What the message that brought the count to `c` can change: a relation, by its OID, NAMES_NOTHING or NAMES_ANYTHING.
  *
  * Of what a probe or a run read, a message decoding replays says nothing: the queue brings the same one once the commit shows, and before that nothing reads what it changed. Nor does a type's or a relation's name, where no run depends on it: every CREATE TEMP TABLE writes one of each, and a run says what it depends on before it is asked about (kyber_capture_watches). Nor a function's, where the reader does not call it (`calls`, NULL for every function). What a fresh parse would make of the statement (`parse`) is another question. A type that no run watched, or a function the statement did not call, can be one its names find first, so any type and any function counts, and a replay as its message does.
+ *
+ * A type dropped, or renamed out of the way of another of its name, before a first run's parse is in nothing that run or an earlier one watched: that result can be of the later type over the rows of the snapshot, until the commits between the two reach it. Any type's message counted there would cost each first run three more under temporary tables.
  */
 static int64
 message_names(uint64 c, bool parse, Calls *calls)
@@ -9754,7 +9838,7 @@ message_names(uint64 c, bool parse, Calls *calls)
 	if (cacheid == AUTHOID)
 		return NAMES_ANYTHING;
 	if (cacheid == PROCOID || cacheid == AGGFNOID || cacheid == LANGOID)
-		return parse || calls_reach(calls, cacheid, (uint32) key) ? NAMES_ANYTHING : NAMES_NOTHING;
+		return parse || calls_reach(calls, c, cacheid, (uint32) key) ? NAMES_ANYTHING : NAMES_NOTHING;
 	if (parse && cacheid == TYPEOID)
 		return NAMES_ANYTHING;
 	return hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL ? NAMES_ANYTHING : NAMES_NOTHING;
@@ -9862,6 +9946,17 @@ run_invalidated(uint64 from, uint64 upto, List *depends, bool complete, Calls *c
 	moved = invalidated_any_of(from, upto, rels, false, calls);
 	list_free(rels);
 	return moved;
+}
+
+/*
+ * The same of a result in hand, which a run of the kept plan k returned. What the statement calls is asked for here, after the run and for every reader alike: a run can parse its statement again, which frees the list that was there and makes the one that says what the run called (note_calls).
+ */
+static bool
+result_invalidated(KeptPlan *k, LiveResult *result, uint64 from, uint64 upto)
+{
+	Calls		calls = calls_of_kept(k);
+
+	return run_invalidated(from, upto, result->depends, result->depends_complete, &calls);
 }
 
 /*
@@ -11489,7 +11584,6 @@ static void
 delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp, DeltaPlan *seeded)
 {
 	KeptPlan   *k = q->kept;
-	Calls		calls = calls_of_plan(plan);
 	bool		own;
 	bool		own_same;
 
@@ -11499,7 +11593,7 @@ delta_after_run(LiveQuery *q, SPIPlanPtr plan, LiveResult *result, uint64 stamp,
 		delta_revalidations++;
 		q->unseeded = false;
 	}
-	if (k == NULL || seeded == NULL || run_invalidated(stamp, UNTIL_NOW, result->depends, result->depends_complete, &calls))
+	if (k == NULL || seeded == NULL || result_invalidated(k, result, stamp, UNTIL_NOW))
 	{
 		q->unseeded = k != NULL && seeded != NULL;
 		result->keys = NULL;
@@ -12072,6 +12166,7 @@ verify_kept_types(LiveQuery *q, MemoryContext batch, uint64 seen)
 	SPIPrepareOptions opts;
 	SPIPlanPtr	fresh;
 	VarParams	vp = {NULL, 0};
+	Calls		calls;
 
 	one_offs++;
 	memset(&opts, 0, sizeof(opts));
@@ -12088,7 +12183,8 @@ verify_kept_types(LiveQuery *q, MemoryContext batch, uint64 seen)
 		elog(ERROR, "kyber: the parameters' types changed");
 	/* A function redefined since may now fold a setting: each value gets its own plan. */
 	k->folds = statement_folds(fresh);
-	note_calls(k, fresh);
+	calls = calls_of_parse(fresh, batch);
+	note_calls(k, &calls);
 	if (k->any_identity && k->folds)
 		elog(ERROR, "kyber: the statement now folds a setting");
 	SPI_freeplan(fresh);
@@ -12564,6 +12660,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		Oid		   *types;
 		int			ntypes;
 		uint64		seen;
+		Calls		calls = {false, 0, NULL, 0};	/* a fresh parse's */
 		int			i;
 		char	   *coarse = NULL;
 		RowsDest	dest;
@@ -12606,6 +12703,9 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			 */
 			if (!kept_verified(k))
 				verify_kept_types(q, batch, seen);
+#ifdef KYBER_FAULTS
+			fault_gate(GATE_VERIFIED);
+#endif
 			prepare_kept_plan(q);
 			wide = wide && kept_plan_settled(k);
 			if (wide)
@@ -12631,6 +12731,7 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 			if (plan == NULL)
 				elog(ERROR, "kyber: could not prepare the query: %s", SPI_result_code_string(SPI_result));
 			refuse_but_one_select(plan);
+			calls = calls_of_parse(plan, batch);
 			/* The parameters' types are the ones the parse inferred, as the extended protocol infers them. */
 			if (vp.n != q->nparams)
 				ereport(ERROR, (errmsg("the query takes %d parameters, and %d were given", vp.n, q->nparams)));
@@ -12792,8 +12893,12 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 				{
 					bool		complete;
 					List	   *depends = kyber_capture_depends(CurrentMemoryContext, &complete);
-					Calls		calls = kept ? calls_of_kept(q->kept) : calls_of_plan(plan);
 
+					if (kept)
+					{
+						note_plan_calls(q->kept, ran_wide ? q->kept->wide : plan, seen);
+						calls = calls_of_kept(q->kept);
+					}
 					outrun = run_outrun(q, &calls, depends, complete);
 					list_free(depends);
 					if (outrun)
@@ -12851,12 +12956,12 @@ run_attempt(LiveQuery *q, MemoryContext batch, StringInfo readset, ErrorData **e
 		{
 			keep_types(q, ntypes, types, plan);
 			keep_relations(q->kept, plan);
+			note_calls(q->kept, &calls);
 			/* This parse inferred the kept plan's types, with nothing since that could change them: the kept plan needs no parse of its own to say so. */
 			if (invalidated_since(seen, UNTIL_NOW, true, NULL) != SINCE_ANYTHING && !run_invalidated(seen, UNTIL_NOW, result->depends, result->depends_complete, NULL))
 			{
 				q->kept->verified = invalidations;
 				q->kept->plan_mode = plan_cache_mode;
-				note_calls(q->kept, plan);
 			}
 		}
 		delta_after_run(q, plan, result, seen, dest.seed);
@@ -15833,10 +15938,9 @@ static void
 check_stopped_before(LiveQuery *q, LiveResult *result, uint64 before)
 {
 	uint64		from = q->delta->check_from;
-	Calls		calls = calls_of_kept(q->kept);
 
 	q->delta->check_from = 0;
-	if (from != 0 && result != NULL && run_invalidated(from, before, result->depends, result->depends_complete, &calls))
+	if (from != 0 && result != NULL && result_invalidated(q->kept, result, from, before))
 		delta_revalidations++;
 }
 
@@ -15857,7 +15961,6 @@ delta_check(LiveQuery *q, MemoryContext batch)
 	LiveResult *result;
 	uint64		before = batch_invalidations;
 	bool		may_yield = check_can_yield(q);	/* as it starts: the pause below stands for the time it reads */
-	Calls		calls = calls_of_kept(q->kept);
 
 #ifdef KYBER_FAULTS
 	fault_pause(kyber_check_pause, "kyber.check_pause");
@@ -15887,7 +15990,7 @@ delta_check(LiveQuery *q, MemoryContext batch)
 		return;
 	}
 	check_stopped_before(q, result, before);
-	if (may_yield && result != NULL && check_should_yield() && !run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete, &calls))
+	if (may_yield && result != NULL && check_should_yield() && !result_invalidated(q->kept, result, before, UNTIL_NOW))
 	{
 		check_gave_way(q);
 		return;
@@ -16048,7 +16151,6 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 	DeltaQuery *d = q->delta;
 	bool		by_scrub = d->scrub_turn;
 	bool		moved;
-	Calls		calls = calls_of_kept(q->kept);
 
 	d->check = false;
 	d->scrub_turn = false;
@@ -16067,7 +16169,7 @@ delta_check_judge(LiveQuery *q, LiveResult *result, uint64 before)
 		dlist_push_tail(&scrub_rounds, &d->rounds_node);
 	}
 	/* It fails, or what it depended on moved under it (run_invalidated): the query's own run says what is true now. One an invalidation met is a run the invalidation cost, as a probe's is. */
-	moved = result != NULL ? run_invalidated(before, UNTIL_NOW, result->depends, result->depends_complete, &calls) : invalidations != before;
+	moved = result != NULL ? result_invalidated(q->kept, result, before, UNTIL_NOW) : invalidations != before;
 	if (result == NULL || moved)
 	{
 		if (moved)
@@ -17176,7 +17278,7 @@ probation_turn(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 			kyber_groups_reset(q->delta->groups);
 		return;
 	}
-	if (q->dead || kept_results == kept || (result != NULL ? run_invalidated(seen, UNTIL_NOW, result->depends, result->depends_complete, NULL) : invalidations != seen) || k->delta != p || q->result == NULL)
+	if (q->dead || kept_results == kept || (result != NULL ? result_invalidated(k, result, seen, UNTIL_NOW) : invalidations != seen) || k->delta != p || q->result == NULL)
 	{
 		if (q->delta != NULL)
 			kyber_groups_reset(q->delta->groups);
@@ -17422,9 +17524,15 @@ run_family(FamilyMember *members, int n, MemoryContext results, instr_time batch
 		AcceptInvalidationMessages();
 		seen = invalidations;
 		verified = kept_verified(k);
+#ifdef KYBER_FAULTS
+		if (verified)
+			fault_gate(GATE_VERIFIED);
+#endif
 		ps = linitial(SPI_plan_get_plan_sources(k->plan));
 		/* It plans inside the limits, if the plan cache finds it stale. */
 		cplan = verified && generic_plan_chosen(ps, plan_cache_mode) ? SPI_plan_get_cached_plan(k->plan) : NULL;
+		if (cplan != NULL)
+			note_plan_calls(k, k->plan, seen);
 		stmt = cplan && list_length(cplan->stmt_list) == 1 ? linitial_node(PlannedStmt, cplan->stmt_list) : NULL;
 		can_share = stmt != NULL && kyber_plan_shares_a_run(stmt);
 		/* A parameter's value is read in its query's turn, by its type's input, and by whatever that runs. */
@@ -21386,9 +21494,9 @@ functions_reach(void)
 				KeptPlan   *k = lfirst(lc);
 				int			i;
 
-				k->reached = !k->calls_known;
-				for (i = 0; !k->reached && i < k->ncalls; i++)
-					k->reached = function_changed(k->calls[i]) || list_member_oid(named, k->calls[i]);
+				k->reached = !k->calls.known;
+				for (i = 0; !k->reached && i < k->calls.n; i++)
+					k->reached = function_changed(k->calls.fns[i]) || list_member_oid(named, k->calls.fns[i]);
 			}
 		}
 	}
@@ -21508,11 +21616,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 
 			if (!every && !(by_functions && k->reached) && !list_member_oid(by_settings, k->role))
 				continue;
-			if (k->calls)
-				pfree(k->calls);
-			k->calls = NULL;
-			k->ncalls = 0;
-			k->calls_known = false;
+			forget_calls(k);
 			if (k->plan)
 				free_kept_plan(k->plan);
 			k->plan = NULL;
@@ -22420,6 +22524,7 @@ kyber_worker_main(Datum arg)
 	}
 #endif
 	/* A worker that ends here, its build's memory not the sessions' (KYBER_SHARED_VERSION), cannot give up `starting`: the backend that launched it does (await_worker). */
+	/* It asks for the memory rather than looking: the session that launched it may run a build from before the word that says there is some (named_segment). */
 	require_shared();
 	my_db = find_db(dboid, NULL, NULL);
 	if (my_db == NULL)

@@ -55,7 +55,9 @@ check canaries "$here/canary.sh" "$bin" "$((port + 1))"
 "$root/scripts/cluster.sh" stop "$port" > /dev/null 2>&1
 if [ -n "${HUNT_NO_PRELOAD:-}" ]; then "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; else KYBER_PRELOAD=1 "$root/scripts/cluster.sh" start "$bin" "$port" > /dev/null 2>&1; fi
 psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -X -q "$@"; }
-psql_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000"
+# Server settings, reloaded. Before Postgres 17, ALTER SYSTEM refuses the setting of a library its session has not loaded, so this loads kyber; it fails at the first one refused.
+settings_() { psql_ -v ON_ERROR_STOP=1 -c "load 'kyber'" "$@" -c "select pg_reload_conf()" > /dev/null; }
+settings_ -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set max_wal_size = '4GB'" -c "alter system set max_prepared_transactions = 10" -c "alter system set kyber.rerun_timeout = 30000" || { echo "the server refused the hunt's settings"; exit 2; }
 # Probation, off by default, holds each statement's first changes on the delta path against runs at the same snapshot: the hunt's detector of a wrong built result (report.ts). In postgresql.conf, so that a part's ALTER SYSTEM RESET of it comes back here.
 echo "kyber.delta_probation = 64" >> "/tmp/kyber-cluster-$port/postgresql.conf"
 IFS=';' read -ra settings <<< "${HUNT_SETTINGS:-}"
@@ -63,7 +65,7 @@ for setting in ${settings[@]+"${settings[@]}"}; do
   name="$(printf '%s' "${setting%%=*}" | tr -d ' ')"
   [ -n "$name" ] || continue
   value="$(printf '%s' "${setting#*=}" | sed -E 's/^ +//; s/ +$//')"
-  psql_ -c "alter system set $name = '$value'" || { echo "HUNT_SETTINGS: $setting is not a setting this server takes"; exit 2; }
+  settings_ -c "alter system set $name = '$value'" || { echo "HUNT_SETTINGS: $setting is not a setting this server takes"; exit 2; }
 done
 # HUNT_BESIDE=1 runs pgaudit, pg_stat_statements and auto_explain beside kyber.
 [ -z "${HUNT_BESIDE:-}" ] || "$root/scripts/beside.sh" "$bin" "$port" || exit 2
@@ -138,9 +140,9 @@ psql_ -c "alter system reset debug_logical_replication_streaming" -c "alter syst
 check fuzz-crash nub_ "$here/fuzz.ts" --url "$url" --seed 2000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --crash --chaos --out "$results/fuzz-crash"
 for _ in $(seq 1 120); do "$bin/pg_isready" -q -h /tmp -p "$port" -U postgres && break; sleep 1; done
 # Every limit tight, so that bursts cross them: a query they end is told, and the rest go on.
-psql_ -c "alter system set kyber.max_worker_memory = '16MB'" -c "alter system set kyber.delivery_memory = '8MB'" -c "alter system set kyber.max_result_rows = 200" -c "alter system set kyber.rerun_max_share = 50" -c "select pg_reload_conf()" > /dev/null
+settings_ -c "alter system set kyber.max_worker_memory = '16MB'" -c "alter system set kyber.delivery_memory = '8MB'" -c "alter system set kyber.max_result_rows = 200" -c "alter system set kyber.rerun_max_share = 50" || { echo "  FAIL: the server refused fuzz-limits' settings" | tee -a "$results/summary.txt"; fail=1; }
 check fuzz-limits nub_ "$here/fuzz.ts" --url "$url" --seed 3000 --seeds "$(( ${HUNT_FUZZ_SEEDS:-20} / 2 + 1 ))" --rounds "${HUNT_FUZZ_ROUNDS:-10}" --ddl --log "$log" --out "$results/fuzz-limits"
-psql_ -c "alter system reset kyber.max_worker_memory" -c "alter system reset kyber.delivery_memory" -c "alter system reset kyber.max_result_rows" -c "alter system reset kyber.rerun_max_share" -c "select pg_reload_conf()" > /dev/null
+settings_ -c "alter system reset kyber.max_worker_memory" -c "alter system reset kyber.delivery_memory" -c "alter system reset kyber.max_result_rows" -c "alter system reset kyber.rerun_max_share"
 case "$version" in
   14*|15*) ;;
   *) check standby "$here/standby.sh" "$bin" "$((port + 2))" "$results/standby" "$(( ${HUNT_FUZZ_SEEDS:-20} / 5 + 1 ))" ;;

@@ -1719,17 +1719,22 @@ async function databaseUrl(admin: Client, wanted: Workload[], mixed: boolean) {
   await db.end();
   return url;
 }
-async function serverSettings(admin: Client, wanted: Workload[]) {
+/** Server settings, changed and reloaded in one session that loads kyber first: before Postgres 17, ALTER SYSTEM refuses the setting of a library its session has not loaded. */
+async function alterSystem(changes: string[]) {
+  const one = new Postgres(baseUrl, { max: 1 });
+  try {
+    for (const s of ["load 'kyber'", ...changes.map((c) => `alter system ${c}`), "select pg_reload_conf()"]) await one.query(s);
+  } finally {
+    await one.end();
+  }
+}
+async function serverSettings(wanted: Workload[]) {
   const settings: Record<string, string> = {};
   for (const w of wanted) Object.assign(settings, w.server);
-  for (const [k, v] of Object.entries(settings)) await admin.query(`alter system set ${k} = ${lit(v)}`);
-  await admin.query("select pg_reload_conf()");
+  await alterSystem(Object.entries(settings).map(([k, v]) => `set ${k} = ${lit(v)}`));
   return Object.keys(settings);
 }
-async function resetSettings(admin: Client, names: string[]) {
-  for (const k of names) await admin.query(`alter system reset ${k}`);
-  await admin.query("select pg_reload_conf()");
-}
+const resetSettings = (names: string[]) => alterSystem(names.map((k) => `reset ${k}`));
 
 type Result = {
   name: string;
@@ -1940,7 +1945,7 @@ const endAll = async (clients: Client[]) => {
 async function runOne(w: Workload, admin: Client, log: string): Promise<Result> {
   say(`[${w.name}] starting`);
   const started = performance.now();
-  const names = await serverSettings(admin, [w]);
+  const names = await serverSettings([w]);
   const url = await databaseUrl(admin, [w], false);
   const clients: Client[] = [];
   const dbAdmin = new Postgres(url, { max: 4 });
@@ -1990,7 +1995,7 @@ async function runOne(w: Workload, admin: Client, log: string): Promise<Result> 
   await endAll(clients);
   await dbAdmin.end();
   await dropDatabase(admin);
-  await resetSettings(admin, names);
+  await resetSettings(names);
   print(res);
   return res;
 }
@@ -2001,7 +2006,7 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
   const only = args["mixed-workloads"]?.split(",");
   const chosen = wanted.filter((w) => w.name !== "idle" && (!only || only.includes(w.name)));
   say(`[mixed] ${chosen.map((w) => w.name).join(", ")}, ${minutes} min`);
-  const names = await serverSettings(admin, [{ name: "x", server: { "kyber.delivery_memory": "16MB" }, setup: async () => {}, round: async () => 0 }]);
+  const names = await serverSettings([{ name: "x", server: { "kyber.delivery_memory": "16MB" }, setup: async () => {}, round: async () => 0 }]);
   const url = await databaseUrl(admin, chosen, true);
   const clients: Client[] = [];
   const dbAdmin = new Postgres(url, { max: 8 });
@@ -2058,7 +2063,7 @@ async function runMixed(wanted: Workload[], admin: Client, log: string, minutes:
   await endAll(clients);
   await dbAdmin.end();
   await dropDatabase(admin);
-  await resetSettings(admin, names);
+  await resetSettings(names);
   print(res);
   return res;
 }

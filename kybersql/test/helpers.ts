@@ -35,6 +35,32 @@ export async function probationBuilt(admin: Postgres): Promise<boolean> {
 }
 
 /**
+ * Makes changes until the worker has held `n` of them to a run on probation: every one agreed, or the one that did not ended it, since that takes the statement off the path. A change made is no change judged. An autovacuum, another file's DDL or a reload can meet its run or make it a run of its own, and the worker then judges the next change in its place, so a test that counts its writes as judgements fails on what it does not test. At most twice as many changes and eight, so that a build whose probation judges nothing still fails. Returns how many the worker judged, by whether they agreed.
+ */
+export async function onProbation(server: () => Promise<{ probation_passes: number; probation_failures: number }>, n: number, change: (i: number) => PromiseLike<unknown>): Promise<{ passes: number; failures: number }> {
+  const a = await server();
+  for (let i = 0; ; i++) {
+    const b = await server();
+    const judged = { passes: b.probation_passes - a.probation_passes, failures: b.probation_failures - a.probation_failures };
+    if (judged.failures > 0 || judged.passes >= n) return judged;
+    if (i === 2 * n + 8) throw new Error(`${i} changes on probation, and ${judged.passes} of the ${n} wanted were held to a run`);
+    await change(i);
+  }
+}
+
+/**
+ * Makes changes until the worker has held a query's rows to a run since, for a test that wants its rows checked as its changes left them. A check comes of a change the path took, and once it has come there is no other until the next change or the next round: a test that reads the count after its last change and waits for it to move waits for nothing where the check came first. So each wait makes a change of its own, after the count is read, and makes another where an invalidation sent that one to a run or a check waits for the change after it.
+ */
+export async function untilChecked(server: () => Promise<{ delta_checks: number }>, change: (i: number) => PromiseLike<unknown>): Promise<void> {
+  const { delta_checks } = await server();
+  for (let i = 0; i < 15; i++) {
+    await change(i);
+    for (const deadline = Date.now() + 2_000; Date.now() < deadline; await sleep(50)) if ((await server()).delta_checks > delta_checks) return;
+  }
+  throw new Error("15 changes, two seconds apart, and the worker checked nothing");
+}
+
+/**
  * Whether the worker reads commits from Postgres's commit ring (Gear 2: a Postgres patched with patches/postgres-18-kyber-core.patch), where every old
  * row is whole, a query hears a commit by what its last run locked and the keys its held rows hold, and no check runs between changes.
  */

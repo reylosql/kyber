@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep, untilChecked } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -708,10 +708,9 @@ describe("the delta path", { skip }, () => {
     const events = reader.drain().flatMap((x) => x.events.map((e) => e.kind));
     assert.ok(events.includes("added") && events.includes("removed") && events.includes("changed"), "the events follow the edits");
     const s = await server();
-    let now = s;
-    for (const deadline = Date.now() + 10_000; now.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
-    assert.ok(now.delta_checks > s.delta_checks, "it was checked");
-    assert.equal(now.delta_mismatches, s.delta_mismatches, "and found right");
+    await untilChecked(server, () => bag(() => sql.query(`update ${t} set n = n + 1 where id = ${d}`), delta, "the wide row again, until a check"));
+    assert.equal((await server()).delta_mismatches, s.delta_mismatches, "it was found right");
+    reader.drain();
     await reader.none(100);
     assert.equal(live.repairCount, 0);
     await live.close();
@@ -948,13 +947,11 @@ describe("the delta path", { skip }, () => {
     await sql.query(`update ${o} set name = name || '!' where id = 7`);
     await fresh("a joined row changed");
     // Checks hold the rows, as changes left them, against runs: the next change waits for one, however slow the build.
-    const unchecked = await server();
-    for (let now = unchecked, deadline = Date.now() + 30_000; now.delta_checks === unchecked.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
-    await sql.query(`update ${t} set n = n + 1 where id = 2000`);
+    await untilChecked(server, () => write(`update ${t} set n = n + 1 where id = 500`));
+    await sql.query(`update ${t} set n = n + 1 where id = 500`);
     await fresh("after the checks");
     const end = await server();
     assert.ok(end.deltas - start.deltas >= 300, `the changes took the path: ${end.deltas - start.deltas} deltas`);
-    assert.ok(end.delta_checks > start.delta_checks, "checks ran");
     assert.equal(end.delta_mismatches, start.delta_mismatches, "no check found a difference");
     assert.equal(live.repairCount + window.repairCount, 0);
     await Promise.all([live.close(), window.close()]);
@@ -977,11 +974,9 @@ describe("the delta path", { skip }, () => {
     for (let g = 1; g <= 240; g++) await step(`insert into ${t} values ('c${String(g).padStart(3, "0")}', ${g % 3}, ${g})`, `c${g} comes`);
     // The worker holds the rows, as the changes left them, against runs: the next change waits for a check, however slow the build.
     const before = await server();
-    for (let now = before, deadline = Date.now() + 30_000; now.delta_checks === before.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
+    await untilChecked(server, () => step(`update ${t} set k = k + 1 where id = 'c007'`, "until a check"));
     await step(`update ${t} set k = k + 1 where id = 'c007'`, "after the checks");
-    const end = await server();
-    assert.ok(end.delta_checks > before.delta_checks, "checks ran");
-    assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
+    assert.equal((await server()).delta_mismatches, before.delta_mismatches, "no check found a difference");
     // A key past what a read set holds whole (157 bytes of one column) is held as its digest, and its row takes its changes on the path as any other.
     await step(`insert into ${t} values (repeat('z', 300), 2, 8)`, "a key too long to hold whole");
     await step(`update ${t} set k = 1000 where id in (repeat('z', 300), 'b12345')`, "its row and one of a packed key move");
@@ -1034,11 +1029,9 @@ describe("the delta path", { skip }, () => {
     await step(`insert into ${t} select ${href("g")}, 1, g from generate_series(100, 1000) g where g % 40 = 1`, "and come back under the same keys");
     // The worker holds the rows, as the changes left them, against runs: the next change waits for a check, however slow the build.
     const before = await server();
-    for (let now = before, deadline = Date.now() + 30_000; now.delta_checks === before.delta_checks && Date.now() < deadline; await sleep(100)) now = await server();
+    await untilChecked(server, () => step(`update ${t} set k = k + 1 where id = ${href(1)}`, "until a check"));
     await step(`update ${t} set k = k + 1 where id = ${href(1)}`, "after the checks");
-    const end = await server();
-    assert.ok(end.delta_checks > before.delta_checks, "checks ran");
-    assert.equal(end.delta_mismatches, before.delta_mismatches, "no check found a difference");
+    assert.equal((await server()).delta_mismatches, before.delta_mismatches, "no check found a difference");
     await live.close();
     // Keys all of one length are held as their bytes alone, until one too long to hold whole comes.
     const m = "delta_long_mixed";
@@ -1916,14 +1909,16 @@ describe("the delta path", { skip }, () => {
       await live.sync();
       // Past what its first run put it off for, at most three times 10 ms here: a change within that wait would end it early and take what was left back out of the count.
       await sleep(50);
-      const a = await server();
-      for (let i = 0; i < 4; i++) {
+      const judged = await onProbation(server, 4, async (i) => {
+        const a = await server();
         await sql.query(`update ${t} set title = 'probation ${i}' where id = ${27 + 40 * i}`);
         await live.sync();
-      }
+        const b = await server();
+        if (b.probation_passes > a.probation_passes) assert.equal(b.run_wait_ms - a.run_wait_ms, 0, `the run of change ${i + 1}, on probation, put the query off for nothing`);
+        else await sleep(50); // a run like any other, which put it off
+      });
+      assert.deepEqual(judged, { passes: 4, failures: 0 }, "four changes on probation, each run");
       const b = await server();
-      assert.deepEqual([b.probation_passes - a.probation_passes, b.probation_failures - a.probation_failures], [4, 0], "four changes on probation, each run");
-      assert.equal(b.run_wait_ms - a.run_wait_ms, 0, "and none of their runs put the query off");
       await sameAsRun(live.data, sql, text, [27]);
       // A first run is a run like any other.
       const other = await sql.watch(text, [28]);
@@ -2514,12 +2509,8 @@ describe("the delta path", { skip }, () => {
     const live = await sql.watch<{ id: number }>(text, [], { key: (r) => r.id });
     const reader = new Reader(live);
     await reader.next();
-    const s = await server();
-    await same(live, text, [], () => sql.query(`update ${t} set title = 'a' where id = 33`), delta, "warm");
     // Its check first, a second on: one that comes while the lock waits runs the query whole once the lock is gone, the blocked change with it.
-    let checked = s;
-    for (const deadline = Date.now() + 10_000; checked.delta_checks === s.delta_checks && Date.now() < deadline; await sleep(100)) checked = await server();
-    assert.ok(checked.delta_checks > s.delta_checks, "the warm change was checked");
+    await untilChecked(server, (i) => same(live, text, [], () => sql.query(`update ${t} set title = 'a${i}' where id = 33`), delta, "warm"));
     reader.drain();
     const other = await table();
     const otherText = `select id, title from ${other} where owner = 33 order by id`;
@@ -2587,22 +2578,14 @@ describe("the delta path", { skip }, () => {
     await reader.next();
     await live.sync();
     const a = await server();
-    // A delta queues the check: a write an invalidation from elsewhere sent to a run does not, so it writes until one took.
-    for (let i = 0; i < 5 && (await server()).deltas === a.deltas; i++) {
+    await untilChecked(server, async () => {
       await sql.query(`update ${t} set n = n + 1 where id = 26`);
       await live.sync();
-    }
+    });
     assert.ok(reader.drain().length >= 1);
-    const deadline = Date.now() + 10_000;
-    let b = await server();
-    while (b.delta_checks === a.delta_checks && Date.now() < deadline) {
-      await sleep(100);
-      b = await server();
-    }
-    assert.ok(b.delta_checks > a.delta_checks, "it was checked");
-    const ran = await server();
+    const b = await server();
     await sleep(300);
-    assert.equal((await server()).reruns, ran.reruns, "a check is no rerun");
+    assert.equal((await server()).reruns, b.reruns, "a check is no rerun");
     assert.equal(b.delta_mismatches, a.delta_mismatches);
     await reader.none(100);
     assert.equal(live.repairCount, 0);
@@ -2663,8 +2646,8 @@ describe("the delta path", { skip }, () => {
   faultsTest("a result built wrong on probation is never delivered: the run's is, and its statement stays on runs while the server is up", { timeout: 60_000 }, async (t) => {
     const tab = await table();
     const text = `select id, title from ${tab} where owner = 26 order by id`;
-    // The worker reads the settings when it starts: one value built wrong, and each statement's first three changes on probation.
-    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    // The worker reads the settings when it starts: every value built wrong until a run finds one, and each statement's first three changes on probation.
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 20");
     await admin.query("alter database kyber_test_delta set kyber.delta_probation = 3");
     await restart();
     try {
@@ -2673,10 +2656,11 @@ describe("the delta path", { skip }, () => {
       await live.sync();
       reader.drain();
       const a = await server();
-      await same(live, text, [], () => sql.query(`update ${tab} set title = 'changed' where id = 26`), rerun, "the change built wrong is run");
+      let title = "";
+      const wrong = await onProbation(server, 1, (i) => same(live, text, [], () => sql.query(`update ${tab} set title = $1 where id = 26`, [(title = `changed ${i}`)]), rerun, "the change built wrong is run"));
       const b = await server();
-      assert.equal(reader.drain().at(-1)!.value.find((r) => r.id === 26)?.title, "changed", "the state delivered is the run's");
-      assert.deepEqual([b.probation_failures - a.probation_failures, b.off_path - a.off_path], [1, 1], "counted, and the statement is off the path");
+      assert.equal(reader.drain().at(-1)!.value.find((r) => r.id === 26)?.title, title, "the state delivered is the run's");
+      assert.deepEqual([wrong.failures, b.off_path - a.off_path], [1, 1], "counted, and the statement is off the path");
       assert.deepEqual(b.off_path_statements[0], { statement: text, why: "probation" }, "which kyber.server() names, with what found it");
       await same(live, text, [], () => sql.query(`update ${tab} set title = 'again' where id = 66`), rerun, "off the path, it runs");
       // A new worker, with no fault planted: the statement stays off, and another goes through its probation and onto the path.
@@ -2687,11 +2671,9 @@ describe("the delta path", { skip }, () => {
       const other = `select id, title from ${tab} where owner = 25 order by id`;
       const second = await sql.watch(other, []);
       await second.sync();
-      const c = await server();
-      for (const id of [25, 65, 105]) await same(second, other, [], () => sql.query(`update ${tab} set title = 'p${id}' where id = ${id}`), rerun, `change ${id} on probation`);
-      const d = await server();
-      assert.deepEqual([d.probation_passes - c.probation_passes, d.probation_failures - c.probation_failures], [3, 0], "each agreed with its run");
-      await same(second, other, [], () => sql.query(`update ${tab} set title = 'on' where id = 145`), delta, "after its probation, it is on the path");
+      const judged = await onProbation(server, 3, (i) => same(second, other, [], () => sql.query(`update ${tab} set title = 'p${i}' where id = ${25 + 40 * i}`), rerun, `change ${i + 1} on probation`));
+      assert.deepEqual(judged, { passes: 3, failures: 0 }, "each agreed with its run");
+      await same(second, other, [], () => sql.query(`update ${tab} set title = 'on' where id = 825`), delta, "after its probation, it is on the path");
       await second.close();
       await live.close();
     } finally {
@@ -2759,25 +2741,27 @@ describe("the delta path", { skip }, () => {
     const text = `select id, title from ${tab} where owner = 21 order by id`;
     const asReader = sql.as({ role: "kyber_delta_reader" });
     const asMember = sql.as({ role: "kyber_delta_member" });
-    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 20");
     await admin.query("alter database kyber_test_delta set kyber.delta_probation = 2");
     await restart();
     try {
       const b = await asReader.watch<{ id: number; title: string | null }>(text, []);
       await b.sync();
       // Two changes the reader sees, on rows with no title: its probation passes, and no fault is spent.
-      for (const id of [21, 101]) await costs(b, () => sql.query(`update ${tab} set title = null where id = ${id}`), rerun, `the reader's probation, ${id}`);
+      const judged = await onProbation(server, 2, (i) => costs(b, () => sql.query(`update ${tab} set title = null where id = ${21 + 80 * i}`), rerun, `the reader's probation, change ${i + 1}`));
+      assert.deepEqual(judged, { passes: 2, failures: 0 });
       await sameAsRun(b.data, asReader, text);
       const a = await asMember.watch<{ id: number; title: string | null }>(text, []);
       await a.sync();
-      const before = await server();
       // A change the member sees with its title: the member's probation finds the planted fault.
-      await sql.query(`update ${tab} set title = 'changed' where id = 61`);
-      await a.sync();
-      await b.sync();
+      const wrong = await onProbation(server, 1, async (i) => {
+        await sql.query(`update ${tab} set title = 'changed ${i}' where id = 61`);
+        await a.sync();
+        await b.sync();
+      });
       let after = await server();
       for (const deadline = Date.now() + 5000; after.delta_queries > 0 && Date.now() < deadline; await sleep(20)) after = await server();
-      assert.equal(after.probation_failures - before.probation_failures, 1, "the member's probation caught it");
+      assert.equal(wrong.failures, 1, "the member's probation caught it");
       assert.equal(after.delta_queries, 0, "and neither query is on the path, the reader's no more than the member's");
       await costs(b, () => sql.query(`update ${tab} set title = null where id = 181`), { reruns: 2, deltas: 0 }, "a change both read runs for both");
       await a.sync();
@@ -4252,25 +4236,27 @@ describe("the delta path", { skip }, () => {
     // Rows with no title carry no text value to build wrong: the statement's own probation spends no fault.
     await sql.query(`update ${tab} set title = null where owner = 36 and id <= 1000`);
     const text = `select id, title, n from ${tab} where owner = 36 and n >= $1 order by id`;
-    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 1");
+    await admin.query("alter database kyber_test_delta set kyber.delta_faults = 20");
     await admin.query("alter database kyber_test_delta set kyber.delta_probation = 8");
     await restart();
     try {
       const first = await sql.watch<{ id: number; title: string | null; n: number }>(text, [0]);
       await first.sync();
       const a = await server();
-      for (let i = 0; i < 8; i++) await costs(first, () => sql.query(`update ${tab} set n = n + 1 where id = 36`), rerun, `the statement's probation, change ${i + 1}, probed alone`);
+      const judged = await onProbation(server, 8, (i) => costs(first, () => sql.query(`update ${tab} set n = n + 1 where id = 36`), rerun, `the statement's probation, change ${i + 1}, probed alone`));
       const b = await server();
-      assert.deepEqual([b.probation_passes - a.probation_passes, b.probation_failures - a.probation_failures, b.family_probes - a.family_probes], [8, 0, 0], "eight changes on probation, none a family's");
+      assert.deepEqual([judged, b.family_probes - a.family_probes], [{ passes: 8, failures: 0 }, 0], "eight changes on probation, none a family's");
       // Five queries more: a change with a title reaches all six, in one family probe, the first of the family's own probation.
       const lives = [first, ...(await Promise.all([-1, -2, -3, -4, -5].map((p) => sql.watch<{ id: number; title: string | null; n: number }>(text, [p]))))];
       await Promise.all(lives.map((l) => l.sync()));
       const c = await server();
-      await sql.query(`update ${tab} set title = 'changed' where id = 1036`);
-      await Promise.all(lives.map((l) => l.sync()));
+      const wrong = await onProbation(server, 1, async (i) => {
+        await sql.query(`update ${tab} set title = 'changed ${i}' where id = 1036`);
+        await Promise.all(lives.map((l) => l.sync()));
+      });
       const d = await server();
       assert.ok(d.family_probes - c.family_probes >= 1, "a family probe worked them out");
-      assert.deepEqual([d.probation_failures - c.probation_failures, d.off_path - c.off_path], [1, 1], "its probation caught the value built wrong, and the statement is off the path");
+      assert.deepEqual([wrong.failures, d.off_path - c.off_path], [1, 1], "its probation caught the value built wrong, and the statement is off the path");
       for (const [i, l] of lives.entries()) await sameAsRun(l.data, sql, text, [i === 0 ? 0 : -i], `query ${i}: what it holds is a fresh run's`);
       assert.equal(lives.reduce((n, l) => n + l.repairCount, 0), 0, "no state built wrong reached a client");
       await Promise.all(lives.map((l) => l.close()));

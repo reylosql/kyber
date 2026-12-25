@@ -3,13 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, type OwnServer, ownServer, ownServerSkip, sameAsRun, sleep } from "./helpers.ts";
+import { faultsTest, onProbation, type OwnServer, ownServer, ownServerSkip, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
 
 type Body = { seq: string; sub: string; body: string };
-type State = { worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; undelivered_bytes: number; request_bytes: number; evictions: number; processed: string };
+type State = { worker: number; epoch: number; queries: number; subscriptions: number; reruns: number; undelivered_bytes: number; request_bytes: number; evictions: number; processed: string; probation_passes: number; probation_failures: number };
 const lsn = (text: string) => {
   const [hi, lo] = text.split("/");
   return (BigInt(`0x${hi}`) << 32n) | BigInt(`0x${lo}`);
@@ -285,7 +285,7 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
 
   // A probation failure is a bug's evidence, and a server log travels further than the rows it is about: at WARNING it says how the two results differ by counts and short hashes of the keys, and gives the keys' values and the columns that differ only at DEBUG1.
   faultsTest("a result built wrong on probation is logged by counts and key hashes, its values only at DEBUG1, which a build with -DKYBER_FAULTS plants", { timeout: 60_000 }, async (t) => {
-    const settings = { "kyber.delta_faults": "1", "kyber.delta_probation": "3", "kyber.delta_check_seconds": "0", "kyber.delta_scrub_share": "0" };
+    const settings = { "kyber.delta_faults": "20", "kyber.delta_probation": "3", "kyber.delta_check_seconds": "0", "kyber.delta_scrub_share": "0" };
     for (const [level, values] of [["warning", false], ["debug1", true]] as const) {
       await fresh({ ...settings, log_min_messages: level });
       const db = open("postgres", "victim");
@@ -293,14 +293,17 @@ describe("tenants of one server", { skip, concurrency: false }, () => {
       const live = await db.watch<{ id: number; v: string }>(text, [], { key: (r) => r.id });
       await live.sync();
       const from = readFileSync(server.log).length;
-      await db.query(`update t set v = '${level}-changed' where id = 5`);
+      let value = "";
+      await onProbation(() => state(db), 1, async (i) => {
+        await db.query("update t set v = $1 where id = 5", [(value = `${level}-changed ${i}`)]);
+        await live.sync();
+      });
       await until("the probation failure is logged", () => readFileSync(server.log).subarray(from).toString().includes("on probation is not what a run of it returns"));
-      await live.sync();
       await sameAsRun(live.data, db, text, `${level}: the run's result was delivered`);
       const log = readFileSync(server.log).subarray(from).toString();
       assert.match(log, /The delta path built 10 rows and the run returned 10: 0 keys only in what it built, 0 only in the run, 1 whose rows differ \(~[0-9a-f]{8}\)\. The batch's snapshot: xmin \d+, xmax \d+, \d+ in progress\./, `${level}: the warning counts the difference`);
-      assert.equal(log.includes(`${level}-changed`), values, `${level}: the rows' values are in the log only at DEBUG1`);
-      if (values) assert.match(log, new RegExp(`kyber: probation, key [0-9a-f]{8} \\(.*5.*\\): differs in v, built "${level}-changed~", run "${level}-changed"`), "and which column differs, with both values");
+      assert.equal(log.includes(value), values, `${level}: the rows' values are in the log only at DEBUG1`);
+      if (values) assert.match(log, new RegExp(`kyber: probation, key [0-9a-f]{8} \\(.*5.*\\): differs in v, built "${value}~", run "${value}"`), "and which column differs, with both values");
       await live.close();
       await db.query("update t set v = 'row' where id = 5");
     }

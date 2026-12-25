@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, restartWorker, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onProbation, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -12,7 +12,7 @@ const [A, A2, R, MEMBER, RMEMBER, STATS, NOBODY] = ["a", "a2", "r", "member", "r
 const roles = [MEMBER, RMEMBER, A, A2, R, STATS, NOBODY];
 const HIDDEN = "<insufficient privilege>";
 const secret = "TENANT_B_SECRET_LITERAL";
-type Report = { coarse: number; coarse_queries: { statement: string; tables: string; queries: number }[]; off_path: number; off_path_statements: { statement: string; why: string }[] };
+type Report = { coarse: number; coarse_queries: { statement: string; tables: string; queries: number }[]; probation_passes: number; probation_failures: number; off_path: number; off_path_statements: { statement: string; why: string }[] };
 
 describe("what kyber.server() shows of another role's statements", { skip }, () => {
   const at = (user?: string) => Object.assign(new URL(url!), { pathname: `/${name}`, ...(user ? { username: user } : {}) }).href;
@@ -110,16 +110,18 @@ describe("what kyber.server() shows of another role's statements", { skip }, () 
   });
   faultsTest("a statement a result built wrong takes off the delta path is named only to who could read its text", { timeout: 60_000 }, async (t) => {
     const restart = () => restartWorker(admin, name);
-    // One value built wrong, and each statement's first change on probation, where a run finds it.
-    await admin.query(`alter database ${name} set kyber.delta_faults = 1`);
+    // Each value built wrong, and each statement's first change on probation, where a run finds it.
+    await admin.query(`alter database ${name} set kyber.delta_faults = 20`);
     await admin.query(`alter database ${name} set kyber.delta_probation = 1`);
     await restart();
     const offText = `select id, note from dz where note <> '${secret}' order by id`;
     try {
       const live = await as(A).watch<{ id: number; note: string }>(offText, [], { key: (r) => r.id });
       const before = (await report(sql)).off_path;
-      await sql.query("update dz set note = 'y' where id = 1");
-      await live.sync();
+      await onProbation(() => report(sql), 1, async (i) => {
+        await sql.query(`update dz set note = 'y${i}' where id = 1`);
+        await live.sync();
+      });
       await until(sql, (r) => r.off_path === before + 1);
       const shown = { statement: offText, why: "probation" };
       for (const who of [A, MEMBER, STATS]) assert.deepEqual((await report(as(who))).off_path_statements[0], shown, who);
