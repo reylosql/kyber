@@ -15,7 +15,7 @@ await using live = await sql`select id, title from todos where owner = ${owner} 
 });
 ```
 
-Part of [Kyber](../README.md), `kybersql` wraps [postgres.js](https://github.com/porsager/postgres) 4.1's `postgres()` (exported as both named and default export, so existing postgres.js imports only need a package rename).
+Part of [Kyber](../README.md), `kybersql` wraps [postgres.js](https://github.com/porsager/postgres) 4.4's `postgres()` (exported as both named and default export, so existing postgres.js imports only need a package rename).
 
 - **Postgres:** preview supporting Postgres 14 to 19 (some hosted providers may not allow arbitrary extension installations). Live queries require the [kyber](../extension/README.md) extension in the database; ordinary queries work on any Postgres.
 - **Node:** runs on Node 18.18+ (18 line) and 20.4+. Examples using `await using` run directly on Node 24+; on older Node, compile TypeScript to ES2022 or lower.
@@ -37,7 +37,7 @@ postgres(url, { watchUrl: standbyUrl });                             // live que
 const conn = await sql.openConnection();                             // rows that end with one of the app's clients
 ```
 
-Everything else is upstream postgres.js 4.1.1 — helpers, `sql.begin()`, `reserve()`, `listen()`, `subscribe()`, errors, and types — and the postgres.js test suite passes against `kybersql`.
+Everything else is upstream postgres.js 4.4.0 — helpers, `sql.begin()`, `reserve()`, `listen()`, `subscribe()`, errors, and types — and the postgres.js test suite passes against `kybersql`.
 
 Live queries decode rows using the client's parsers, `types`, `transform`, and `.parsers()`, and cast typed parameters (`Date`, `Buffer`, `sql.json()`) in the SQL text. Because a live query watches a single result set, `.watch()` refuses:
 

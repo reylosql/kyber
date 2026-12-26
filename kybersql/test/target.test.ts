@@ -23,6 +23,7 @@ const KINDS: Kind[] = [
 /** Which kinds each value settles on, as libpq's documentation has it. */
 const SETTLES: Record<string, string[]> = {
   "": ["primary", "read-only primary", "standby", "read-only standby"],
+  any: ["primary", "read-only primary", "standby", "read-only standby"],
   "read-write": ["primary"],
   "read-only": ["read-only primary", "standby", "read-only standby"],
   primary: ["primary", "read-only primary"],

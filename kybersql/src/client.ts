@@ -1,4 +1,4 @@
-// The connection to Postgres: kybersql sends every statement through postgres.js 4.1, which owns the
+// The connection to Postgres: kybersql sends every statement through postgres.js 4.4, which owns the
 // sockets, TLS, authentication, the pool, pipelining and the protocol. What kybersql keeps is how a
 // live query goes in and how its rows come out.
 //
