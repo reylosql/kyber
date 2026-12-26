@@ -101,7 +101,7 @@ try {
 
       const failed = await (await fetch(`${base}/error`)).json();
       assert.equal(failed.code, "22012");
-      assert.match(failed.stack, /^PostgresError: division by zero\n\s+at Object\.fetch /);
+      assert.match(failed.stack, /^PostgresError: division by zero\n\s+at async Object\.fetch /);
       console.log(`ok: as of ${date}, an error names the Worker's line`);
 
       // Two pages on each transport at once, each a request of its own to one Worker, which may share nothing that reads, writes or waits.
