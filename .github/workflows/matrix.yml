@@ -14,10 +14,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to a branch replaces the run of the last one.
+# A newer push to a branch replaces the run of the last one. On main it waits for that run to end, so that merges close together don't leave main unchecked, and takes the place of any push already waiting.
 concurrency:
   group: matrix-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   tested:
