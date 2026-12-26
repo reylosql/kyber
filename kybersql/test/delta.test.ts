@@ -120,6 +120,8 @@ describe("the delta path", { skip }, () => {
       seen = now;
     }
   };
+  /** Whether a run came since `a`, in a case whose one change should take the path: a catalog message nothing in the test sent costs one wherever it lands, counted as an invalidation's (another session's DDL, an emptied queue) or not (a role's, a reload's). The test makes its case again, three times at most, so that what always costs a run still fails. */
+  const outrun = (a: Server, b: Server) => b.reruns > a.reruns;
   /** Writes one after another, each reflected before the next, returning the worker's figures then. Each sync allows for what the turn before it was charged, which it waits out, on top of its own time: load can stretch that wait past a sync's usual allowance. */
   const writer = async (live: { sync(options?: { timeout?: number }): Promise<void> }) => {
     let seen = await server();
@@ -1686,9 +1688,8 @@ describe("the delta path", { skip }, () => {
     await sql.query(`analyze ${t}`);
     const text = `select id, md5(repeat(title, 300000)) as sum, n from ${t} where owner = 25 order by id limit 3`;
     const live = await sql.watch<{ n: number }>(text, [], { key: (r: any) => r.id });
-    // The first probe plans the probe, which a statement does once; the rule weighs probes once three more are measured.
-    await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, "the first change is probed");
-    for (let i = 0; i < 3; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, measured ${i + 1}`);
+    // The rule weighs probes once three are measured, and one that planned measures nothing: the first, and any that comes after a catalog message, which no counter says. So more changes than the four it takes undisturbed.
+    for (let i = 1; i <= 8; i++) await same(live, text, [], () => sql.query(`update ${t} set n = n + 1 where id = 25`), delta, `one change costs less than a run, ${i}`);
     // The window is owner 25's first three rows: a write past them cannot reach it, so the storm is fifty rows arriving in it.
     const a = await server();
     await sql.query(`insert into ${t} (id, owner, title) select g, 25, 't' || g from generate_series(-50, -1) g`);
@@ -2853,27 +2854,47 @@ describe("the delta path", { skip }, () => {
       try {
         const live = await sql.watch(text, []);
         await live.sync();
-        // A change the path takes, then the commit once its check is seen in kyber.check_pause. A check that ended unseen, the test held up longer than the pause, is followed by another change's.
+        // Waits for the change itself: a sync() needs the worker's answer, and one that comes in the pause waits it out, a check giving way to a commit alone.
+        let last: { was: Server; id: number; title: string } | undefined;
+        const write = async (id: number, title: string) => {
+          last = { was: await server(), id, title };
+          await sql.query(`update ${tab} set title = '${title}' where id = ${id}`);
+        };
+        const delivered = async () => {
+          if (last === undefined) return;
+          const { was, id, title } = last;
+          for (const deadline = Date.now() + 15_000; ; await sleep(5)) {
+            const now = await server();
+            if (now.deltas + now.reruns > was.deltas + was.reruns && live.data.some((row) => row.id === id && row.title === title)) return;
+            assert.ok(Date.now() < deadline, `${what}: the change of row ${id} delivered`);
+          }
+        };
         const pausing = async () => (await admin.query("select 1 from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and query = 'kyber.check_pause' and wait_event = 'PgSleep'")).length > 0;
-        let a: Server | undefined;
-        for (let i = 0; a === undefined; i++) {
-          const seen = await byPath((n) => sql.query(`update ${tab} set title = 'checked ${i}.${n}' where id = 19`), () => live.sync(), 1, `${what}: a change by the path, whose check comes after`);
-          let paused = false;
-          for (const deadline = Date.now() + 15_000; !(paused = await pausing()) && (await server()).delta_checks === seen.delta_checks && Date.now() < deadline; ) await sleep(10);
-          const now = await server();
-          if (paused && now.delta_checks === seen.delta_checks) a = now;
-          else assert.ok(i < 3, `${what}: its check seen in its pause, not ${now.delta_checks - seen.delta_checks} ended unseen`);
+        for (let attempt = 0; ; attempt++) {
+          // A change the path takes, then the commit once its check is seen in kyber.check_pause. A check that ended unseen, the test held up longer than the pause, is followed by another change's.
+          let a: Server | undefined;
+          for (let i = 0; a === undefined; i++) {
+            const seen = await byPath((n) => write(19, `checked ${attempt}.${i}.${n}`), delivered, 1, `${what}: a change by the path, whose check comes after`);
+            let paused = false;
+            for (const deadline = Date.now() + 15_000; !(paused = await pausing()) && (await server()).delta_checks === seen.delta_checks && Date.now() < deadline; ) await sleep(10);
+            const now = await server();
+            if (paused && now.delta_checks === seen.delta_checks) a = now;
+            else assert.ok(i < 3, `${what}: its check seen in its pause, not ${now.delta_checks - seen.delta_checks} ended unseen`);
+          }
+          await write(20, `while it is checked ${attempt}`);
+          await delivered();
+          const b = await server();
+          // The check pauses again before it runs whole.
+          let c = b;
+          for (const deadline = Date.now() + 15_000; c.delta_checks === a.delta_checks && !outrun(a, c) && Date.now() < deadline; await sleep(50)) c = await server();
+          if (outrun(a, c) && attempt < 3) continue;
+          assert.equal(b.delta_checks, a.delta_checks, `${what}: the commit was delivered before the check ended`);
+          assert.equal(b.deltas - a.deltas, 1, `${what}: by the path, not ${b.reruns - a.reruns} runs (${b.delta_revalidations - a.delta_revalidations} an invalidation's)`);
+          assert.equal(c.delta_checks - a.delta_checks, 1, `${what}: the check ran whole once the worker was free`);
+          assert.equal(c.delta_mismatches, a.delta_mismatches);
+          assert.equal(c.reruns, a.reruns, `${what}: and sent nothing to a run`);
+          break;
         }
-        await sql.query(`update ${tab} set title = 'while it is checked' where id = 20`);
-        await live.sync({ timeout: 10_000 });
-        const b = await server();
-        assert.equal(b.delta_checks, a.delta_checks, `${what}: the commit was delivered before the check ended`);
-        assert.equal(b.deltas - a.deltas, 1, `${what}: by the path, not ${b.reruns - a.reruns} runs (${b.delta_revalidations - a.delta_revalidations} an invalidation's)`);
-        let c = b;
-        for (const deadline = Date.now() + 15_000; c.delta_checks === a.delta_checks && Date.now() < deadline; await sleep(50)) c = await server();
-        assert.equal(c.delta_checks - a.delta_checks, 1, `${what}: the check ran whole once the worker was free`);
-        assert.equal(c.delta_mismatches, a.delta_mismatches);
-        assert.equal(c.reruns, a.reruns, `${what}: and sent nothing to a run`);
         await sameAsRun(live.data, sql, text);
         await live.close();
       } finally {
@@ -3020,8 +3041,7 @@ describe("the delta path", { skip }, () => {
           const b = await server();
           assert.equal(live.data.length, after, `${what}: reflected`);
           assert.ok(states.every((n) => n === 40 || n === after), `${what}: every state delivered is one Postgres returned, all 40 rows or ${after}: ${JSON.stringify(states)}`);
-          // A message nothing here sent, which names no relation (one that empties the caches, as a queue that filled while the probe was paused does), sends the probe to a run counted as an invalidation's: the case is made again.
-          if (probed && b.deltas === a.deltas && b.delta_revalidations > a.delta_revalidations && attempt < 3) {
+          if (probed && outrun(a, b) && attempt < 3) {
             await live.close();
             continue;
           }
@@ -3057,25 +3077,33 @@ describe("the delta path", { skip }, () => {
     await restart();
     try {
       for (const { ddl, probed } of cases) {
-        const live = await sql.watch<{ id: number; v: string }>(text, [1]);
-        const reader = new Reader(live);
-        await live.sync();
-        assert.equal(live.data.length, 10);
-        await same(live, text, [1], () => sql.query("update delta_ty set v = v where id = 5"), delta, `${ddl}: a change by the path, its probe paused`);
-        reader.drain();
-        const a = await server();
-        // The change commits, the worker takes its batch's snapshot and pauses before its probe; the type changes meanwhile.
-        await sql.query("update delta_ty set v = v where id = 9");
-        await sleep(300);
-        await sql.query(ddl);
-        await live.sync();
-        const shapes = reader.drain().map((b) => [...new Set(b.value.map((r) => r.v.split(",").length))]);
-        const b = await server();
-        await sameAsRun(live.data, sql, text, [1], `${ddl}: the result is a fresh run's`);
-        assert.ok(shapes.every((s) => s.length === 1), `${ddl}: every state delivered has all its rows in one shape of the type: ${JSON.stringify(shapes)}`);
-        assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${ddl}: the probe went on` : `${ddl}: the change after the snapshot went to a run`);
-        if (!probed) assert.ok(b.delta_revalidations > a.delta_revalidations, `${ddl}: the run it gave way to is counted as an invalidation's`);
-        await live.close();
+        for (let attempt = 0; ; attempt++) {
+          const live = await sql.watch<{ id: number; v: string }>(text, [1]);
+          const reader = new Reader(live);
+          await live.sync();
+          assert.equal(live.data.length, 10);
+          await same(live, text, [1], () => sql.query("update delta_ty set v = v where id = 5"), delta, `${ddl}: a change by the path, its probe paused`);
+          reader.drain();
+          const a = await server();
+          // The change commits, the worker takes its batch's snapshot and pauses before its probe; the type changes meanwhile.
+          await sql.query("update delta_ty set v = v where id = 9");
+          await sleep(300);
+          await sql.query(ddl);
+          await live.sync();
+          const shapes = reader.drain().map((b) => [...new Set(b.value.map((r) => r.v.split(",").length))]);
+          const b = await server();
+          await sameAsRun(live.data, sql, text, [1], `${ddl}: the result is a fresh run's`);
+          assert.ok(shapes.every((s) => s.length === 1), `${ddl}: every state delivered has all its rows in one shape of the type: ${JSON.stringify(shapes)}`);
+          if (probed && outrun(a, b) && attempt < 3) {
+            await live.close();
+            await sql.query("alter type delta_ty_other drop attribute z");
+            continue;
+          }
+          assert.equal(b.deltas - a.deltas, probed ? 1 : 0, probed ? `${ddl}: the probe went on` : `${ddl}: the change after the snapshot went to a run`);
+          if (!probed) assert.ok(b.delta_revalidations > a.delta_revalidations, `${ddl}: the run it gave way to is counted as an invalidation's`);
+          await live.close();
+          break;
+        }
       }
     } finally {
       await admin.query("alter database kyber_test_delta reset kyber.probe_pause");
