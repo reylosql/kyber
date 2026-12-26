@@ -473,14 +473,16 @@ describe("catalog changes under a live query", { skip }, () => {
   test("kyber.server() counts the times every query ran again for what no commit's rows say, by why", async () => {
     await run(sql, `${table("q6")}; create type q6a as (a int); create function q6slow() returns int language plpgsql stable as $$ begin perform sum(i) from generate_series(1, 6000000) i; return 1; end $$`);
     const live = await sql.watch<{ id: number }>(list("q6"), []);
+    // A build with sanitizers takes seconds over each run of the slow query below, and this one waits its turn behind two.
+    const caughtUp = () => live.sync({ timeout: 60_000 });
     /** What a change moves, once the live query has run for it. Another session on the server can move the count too, so a change that moved something else is made again, by its next number. */
     const moves = async (expected: Record<string, number>, change: (n: number) => PromiseLike<unknown>, what: string) => {
       for (let n = 1; ; n++) {
-        await live.sync();
+        await caughtUp();
         const a = (await server()).reruns_of_all;
         const since = async () => Object.fromEntries(Object.entries((await server()).reruns_of_all).map(([why, m]) => [why, m - a[why]!]).filter(([, m]) => m));
         await change(n);
-        await live.sync();
+        await caughtUp();
         // A reload is no commit, so sync() waits for nothing of it.
         for (let i = 0; expected.settings && i < 200 && !(await since()).settings; i++) await sleep(10);
         const moved = await since();
