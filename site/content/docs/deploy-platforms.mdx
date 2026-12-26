@@ -4,11 +4,14 @@ description: Run the official Kyber Postgres container on Fly.io, Railway, Rende
 ---
 
 
-Any platform that runs custom Docker images with a persistent disk can host Kyber using `ghcr.io/reylosql/kyber:18`. On Postgres 18+, mount persistent disks at `/var/lib/postgresql`; on Postgres 14–17, mount `/var/lib/postgresql/data` and set `PGDATA=/var/lib/postgresql/data/pgdata` so `initdb` stays clear of ext4 `lost+found`.
+Any platform that runs custom Docker images with a persistent disk can host Kyber. Use `ghcr.io/reylosql/kyber:18`, and mount the disk by Postgres version:
+
+- **Postgres 18+:** `/var/lib/postgresql`.
+- **Postgres 14–17:** `/var/lib/postgresql/data`, with `PGDATA=/var/lib/postgresql/data/pgdata` so `initdb` stays clear of ext4 `lost+found`.
 
 ## Fly.io
 
-Run `ghcr.io/reylosql/kyber:18-0.3.0` as a private Fly Machines app backed by a Fly Volume. Leaving `[http_service]` and `[[services]]` out keeps Postgres off the public internet, reachable from your other Fly apps over 6PN private networking:
+Run `ghcr.io/reylosql/kyber:18-0.3.0` as a private Fly Machines app backed by a Fly Volume. Leave out `[http_service]` and `[[services]]` to keep Postgres off the public internet. Your other Fly apps still reach it over 6PN private networking:
 
 ```toml title="fly.toml"
 app = "my-kyber-db"
@@ -87,6 +90,6 @@ On Hetzner, EC2, GCE, or DigitalOcean, install the PGDG `.deb` package ([Linux &
 Recommended VM defaults:
 
 - **WAL cap:** set `max_slot_wal_keep_size` (for example, `1GB` to `4GB`) so a stalled worker cannot fill the disk.
-- **Memory budget:** each active database worker defaults to 1/16 of host RAM (minimum 16 MB); lower `kyber.max_worker_memory` if several databases run live queries on the same VM.
+- **Memory budget:** each active database worker defaults to 1/16 of host RAM (minimum 16 MB). Lower `kyber.max_worker_memory` if several databases run live queries on the same VM.
 - **Network and TLS:** restrict port `5432` to private VPC traffic via firewall rules and enable TLS with [post-quantum key exchange](/docs/deploy/production#post-quantum-tls) on Postgres 18+.
 - **Storage and standbys:** put `PGDATA` on a dedicated SSD with snapshots, and add a [physical standby](/docs/replicas) to keep live queries off the primary.
