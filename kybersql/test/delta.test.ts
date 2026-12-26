@@ -2,11 +2,11 @@
 // it, and that each hazard of doing so gives exactly what a rerun would. A database of its own, so
 // that the worker's counters count these tests alone.
 import assert from "node:assert/strict";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe, test as testOnce } from "node:test";
 import { Digest } from "../src/digest.ts";
 import postgres, { LiveError, type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep, untilChecked } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onProbation, onRing, probationBuilt, randomFrom, Reader, restartWorker, runDelayMs, sameAsRun, sameRows, sleep, steadyTests, untilChecked } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -19,6 +19,7 @@ describe("the delta path", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
+  const { test, faultsTest } = steadyTests(() => sql);
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta'")).length > 0; i++) await sleep(50);
@@ -1391,7 +1392,7 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  test("permissions: a table's revoked, and a role's membership revoked", async () => {
+  testOnce("permissions: a table's revoked, and a role's membership revoked", async () => {
     const t = await table();
     await sql.query(`grant usage on schema public to kyber_delta_reader`);
     await sql.query(`grant select on ${t} to kyber_delta_reader`);
@@ -1581,7 +1582,7 @@ describe("the delta path", { skip }, () => {
     await Promise.all(lives.map((l) => l.close()));
   });
 
-  test("a setting a reload changes, which the classification had folded, classifies it anew", async () => {
+  testOnce("a setting a reload changes, which the classification had folded, classifies it anew", async () => {
     const t = await table();
     await sql.query(`update ${t} set title = 'x' where owner = 35`);
     const text = `select id, title from ${t} where owner = 35 and title = any('{a,NULL}'::text[]) order by id`;

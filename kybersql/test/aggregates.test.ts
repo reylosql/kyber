@@ -5,9 +5,9 @@
 // the worker's counters count these tests alone and each setting meets no other test. With KYBER_TEST_LIVE also
 // set, the oracles alone run, watched on that standby of the server.
 import assert from "node:assert/strict";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, randomFrom, restartWorker, sameAsRun, sleep, untilChecked } from "./helpers.ts";
+import { dropWithWorker, liveSkip, randomFrom, restartWorker, sameAsRun, sleep, steadyTests, untilChecked } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -118,7 +118,7 @@ function database(name: string, settings: Record<string, string | number>) {
     }
     return -1;
   };
-  return { admin, sql, server, create, end, table, closed, cost, steady, foldWhole, here };
+  return { admin, sql, server, create, end, table, closed, cost, steady, foldWhole, here, ...steadyTests(() => sql, () => replica?.worker ?? sql) };
 }
 
 /** The statements a table's fuzz watches together: scalar and grouped, one and several aggregates, HAVING, a LIMIT, a parameter, and ones that stay on runs. */
@@ -511,7 +511,7 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
     "kyber.delta_scrub_share": 0,
     "kyber.rerun_max_share": 25,
   });
-  const { sql, server, table, closed, cost, steady, foldWhole } = db;
+  const { sql, server, table, closed, cost, steady, foldWhole, test, faultsTest } = db;
   before(db.create);
   after(db.end);
 
@@ -2149,7 +2149,7 @@ describe("aggregates by group probes alone (kyber.delta_aggregates = probe)", { 
   before(db.create);
   after(db.end);
   for (const identity of ["full", "default"] as const)
-    test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
+    db.test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 600_000 }, async () => {
       const t = await db.table(identity);
       await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120), 7 + identity.length);
       const s = await db.server();
@@ -2165,7 +2165,7 @@ describe("aggregates under the settings a server starts with: checks and the scr
   before(db.create);
   after(db.end);
   for (const identity of ["full", "default"] as const)
-    test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 900_000 }, async () => {
+    db.test(`write after write, every state is a fresh run's: replica identity ${identity}`, { timeout: 900_000 }, async () => {
       const t = await db.table(identity);
       await fuzz(db, t, Number(process.env.KYBER_AGG_ROUNDS ?? 120) * 2, 11 + identity.length);
       const s = await db.server();
@@ -2188,7 +2188,7 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     await capped.end();
   });
 
-  test("kyber.delta_aggregates = off: an aggregate statement runs, as before", () => off.steady(async () => {
+  off.test("kyber.delta_aggregates = off: an aggregate statement runs, as before", () => off.steady(async () => {
     const t = await off.table("full");
     const text = `select room, count(*) as c from ${t} group by room order by room`;
     const live = (await off.sql.watch(text)) as Live;
@@ -2198,7 +2198,7 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     await live.close();
   }));
 
-  test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async () => {
+  capped.test("a table of more rows than kyber.delta_members: inserts go by the path, and a change that does not say its old group runs", async () => {
     // On the commit ring every old row is whole, so each change says its old group and goes by the path, whatever kyber.delta_members holds.
     const ring = capped.here.ring;
     await capped.steady(async () => {
@@ -2226,7 +2226,7 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     });
   });
 
-  test("rows that come and go are forgotten as they go: a statement of few rows never comes to hold kyber.delta_members of them", async (context) => {
+  capped.test("rows that come and go are forgotten as they go: a statement of few rows never comes to hold kyber.delta_members of them", async (context) => {
     if (capped.here.ring) return context.skip("counted on logical decoding: the commit ring holds every old row whole, so none is remembered");
     await capped.steady(async () => {
       const t = await capped.table("default");
@@ -2247,7 +2247,7 @@ describe("aggregates off the path, and a membership map past its limit", { skip:
     });
   });
 
-  test("a table of more rows than kyber.delta_members, under a key that implies the statement's other columns: from the first change that needs one of its rows, each names the groups to read again", async (context) => {
+  capped.test("a table of more rows than kyber.delta_members, under a key that implies the statement's other columns: from the first change that needs one of its rows, each names the groups to read again", async (context) => {
     if (capped.here.ring) return context.skip("counted on logical decoding: on the commit ring a statement's implied columns are no part of its key");
     await capped.steady(async () => {
       const t = await capped.table("default");

@@ -4,10 +4,10 @@
 // alike, and that whatever it cannot show sends the statement to a run. A database of its own, so that the worker's counters
 // count these tests alone.
 import assert from "node:assert/strict";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onProbation, onRing, probationBuilt, restartWorker, sameAsRun, sleep, untilChecked } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onProbation, onRing, probationBuilt, restartWorker, sameAsRun, sleep, steadyTests, untilChecked } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -22,6 +22,7 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6 });
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
+  const { test, faultsTest } = steadyTests(() => sql);
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
     for (let i = 0; i < 100 && (await admin.query(`select 1 from pg_replication_slots where database = '${name}'`)).length > 0; i++) await sleep(50);
@@ -257,7 +258,9 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
       await sameAsRun(live.data, sql, text, `${n} rows left within a tick or so: a fresh run's`);
       return { reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas, revalidations: b.delta_revalidations - a.delta_revalidations };
     };
-    const five = await burst(5);
+    let five = await burst(5);
+    // An invalidation can send the first row's turn, or this one, to a run that does not know the window was left short, and reads no further than it: the next turn finds that out.
+    for (let i = 0; i < 3 && five.deltas === 0; i++) five = await burst(5);
     if (!ring) assert.ok(five.reruns <= five.revalidations && five.deltas >= 1, `five rows left in a few turns, each filled from the reserve: ${JSON.stringify(five)}`);
     // 27 rows are left past the window, and 40 leave it.
     const forty = await burst(40);

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sameAsRun, sleep, steadyTests } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -16,6 +16,7 @@ describe("runs in parallel", { skip: server }, () => {
   const sql = new Postgres(db, { max: 4, onnotice: () => {} });
   type Counts = { reruns: number; parallel_runs: number };
   const counts = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Counts;
+  const { test: steadyTest } = steadyTests(() => sql);
   const until = async (what: string, ok: () => Promise<boolean>, ms = 20_000) => {
     const deadline = Date.now() + ms;
     while (!(await ok())) {
@@ -121,7 +122,7 @@ describe("runs in parallel", { skip: server }, () => {
     }
   });
 
-  test("a query with parameters runs serial until the plan cache has settled its kept plan, which a family of it reads, and then in parallel", async () => {
+  steadyTest("a query with parameters runs serial until the plan cache has settled its kept plan, which a family of it reads, and then in parallel", async () => {
     const text = "select k, sum(f) as s, count(*)::int as n from t where f > $1 group by k order by k";
     const write = (i: number) => sql.query(`update t set f = f + 1 where id = ${200 + i}`);
     const start = await counts();
@@ -148,7 +149,7 @@ describe("runs in parallel", { skip: server }, () => {
     }
   });
 
-  test("a filtered query whose run kept its rows' keys stays serial, and a write those keys and terms miss runs nothing", async () => {
+  steadyTest("a filtered query whose run kept its rows' keys stays serial, and a write those keys and terms miss runs nothing", async () => {
     await sql.query("update t set k = 2 where id <= 300");
     const start = await counts();
     const live = await sql.watch<{ id: number }>("select id from t where k = 2 order by id", []);
@@ -170,7 +171,7 @@ describe("runs in parallel", { skip: server }, () => {
     }
   });
 
-  test("a parallel run whose scan returned few enough rows to keep the keys of runs serial again, and keeps them", async () => {
+  steadyTest("a parallel run whose scan returned few enough rows to keep the keys of runs serial again, and keeps them", async () => {
     const start = await counts();
     const live = await sql.watch<{ s: number; n: number }>("select sum(f) as s, count(*)::int as n from t where k = 1", []);
     try {

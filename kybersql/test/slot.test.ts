@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { decodeLogically, dropWithWorker, liveSkip, raceWorkerStart, Reader } from "./helpers.ts";
+import { decodeLogically, dropWithWorker, liveSkip, raceWorkerStart, Reader, steadyTests } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -27,6 +27,7 @@ describe("the worker's slot", { skip: skipped }, () => {
   describe("a transaction past logical_decoding_work_mem", () => {
     const name = "kyber_test_streamed";
     let sql: Postgres;
+    const { test } = steadyTests(() => sql);
     /** Every stream the worker's slot has started. */
     const streams = async (): Promise<number> => {
       await admin.query("select pg_stat_clear_snapshot()");

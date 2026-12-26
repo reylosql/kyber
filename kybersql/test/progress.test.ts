@@ -2,10 +2,24 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
+import { decodeLogically, dropWithWorker, faultsTest, liveSkip, onRing, outsideReruns, Reader, sameAsRun, sleep, startingOver, warmProofs } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
+
+/** The body of a test of what runs in one batch, in a database it makes and drops: from its start again where a run of every query, which something outside it set off, took that batch's place. */
+const inItsOwn = (name: string, body: (name: string) => Promise<void>) => {
+  const count = async () => {
+    const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 1 });
+    try {
+      return await outsideReruns(db);
+    } finally {
+      await db.end();
+    }
+  };
+  // Nothing is counted before the body has made it.
+  return startingOver(() => count().catch(() => ({ queries: 0, all: { settings: 0, roles: 0, missed: 0 } })), () => body(name));
+};
 
 test("an await no delivery answers costs one trip cold and none once proofs come, and a rollback's is refused", { skip }, async () => {
   const db = new Postgres(url!, { max: 4 });
@@ -253,9 +267,8 @@ faultsTest("waiting for decoding after DDL costs neither an expensive query nor 
   }
 });
 
-faultsTest("a commit a batch's snapshot shows before decoding reaches it is named by the run that shows it, right after a catalog change too", { skip, timeout: 180_000 }, async (t) => {
+faultsTest("a commit a batch's snapshot shows before decoding reaches it is named by the run that shows it, right after a catalog change too", { skip, timeout: 180_000 }, inItsOwn("kyber_test_named", async (name) => {
   const admin = new Postgres(url!, { max: 1 });
-  const name = "kyber_test_named";
   try {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
@@ -360,11 +373,10 @@ faultsTest("a commit a batch's snapshot shows before decoding reaches it is name
   } finally {
     await admin.end();
   }
-});
+}));
 
-faultsTest("a commit a batch's snapshot does not show, which writes what a run in that batch reads for the first time, reaches its query", { skip, timeout: 180_000 }, async () => {
+faultsTest("a commit a batch's snapshot does not show, which writes what a run in that batch reads for the first time, reaches its query", { skip, timeout: 180_000 }, inItsOwn("kyber_test_caught", async (name) => {
   const admin = new Postgres(url!, { max: 1 });
-  const name = "kyber_test_caught";
   try {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
@@ -481,7 +493,7 @@ faultsTest("a commit a batch's snapshot does not show, which writes what a run i
   } finally {
     await admin.end();
   }
-});
+}));
 
 /**
  * A commit the batch's snapshot does not show writes the org a probe in that batch reads for the first time. Made while
