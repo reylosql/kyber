@@ -109,7 +109,7 @@ export function Todos() {
 }
 ```
 
-A WebSocket sends the same events as [`sse()`](/docs/server-sent-events), and `websocket()` takes the same [queries](/docs/server-sent-events#multiple-queries) and [options](/docs/server-sent-events#throttling-expiry-and-errors) after the socket. Its one advantage is that a page can hold more than the six connections HTTP/1.1 allows.
+A WebSocket sends the same events as [`sse()`](/docs/server-sent-events), and `websocket()` takes the same [queries](/docs/server-sent-events#multiple-queries) and [options](/docs/server-sent-events#throttling-expiry-and-errors) after the socket. The WebSocket's one advantage is that a page can hold more than the six connections HTTP/1.1 allows.
 
 ## Origin checks
 
@@ -134,7 +134,7 @@ new WebSocketServer({ port: 3000 }).on("connection", (socket, req) => {
 
 ## Signed-in users
 
-A browser cannot send an `Authorization` header with a WebSocket, so read the token from a cookie and run the query [as that user](/docs/server-sent-events#signed-in-users):
+A browser cannot send an `Authorization` header with a WebSocket. Read the token from a cookie and run the query [as that user](/docs/server-sent-events#signed-in-users):
 
 ```ts twoslash title="server.ts"
 // @filename: auth.ts
@@ -166,7 +166,7 @@ new WebSocketServer({ port: 3000 }).on("connection", async (socket, req) => {
 
 ## Disconnects and errors
 
-- Closing the page ends the live query right away, or within 15 seconds on Bun because Bun notifies only its own close handler.
-- The socket belongs to the query, and anything the browser sends is ignored.
+- Closing the page ends the live query right away. On Bun it can take up to 15 seconds, because Bun notifies only its own close handler.
+- The socket belongs to the query. Anything the browser sends is ignored.
 - When a query cannot start, the socket closes with code 1011 and the browser tries again.
 - To turn a browser away, close the socket with code 1008. The hook stops with status `"error"` and does not reconnect. A close reason, as in `socket.close(1008, "sign in first")`, is included in `error.message`.

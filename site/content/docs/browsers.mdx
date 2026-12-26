@@ -32,7 +32,7 @@ Components reading the same URL share one connection. Unchanged rows keep the sa
 
 ## Inferred row types
 
-Pass `typeof` your route handler to infer the rows as the browser receives them, or write the type out when the server is not TypeScript:
+Pass `typeof` your route handler to infer the rows as the browser receives them. When the server is not TypeScript, write the type out:
 
 ```ts twoslash
 // @filename: app/api/events/route.ts
@@ -83,7 +83,7 @@ The `status` field reports the connection state:
 | `"live"` | Following every commit. |
 | `"error"` | The route answered with a `4xx`, or closed a WebSocket with code 1008, which counts as a 403. The hook has stopped trying. |
 
-The hook reconnects on its own, waiting up to 10 seconds between tries and retrying right away when the browser comes back online. Status codes 408, 425, and 429 retry too.
+The hook reconnects on its own. It waits up to 10 seconds between tries, and retries right away when the browser comes back online. Status codes 408, 425, and 429 retry too.
 
 When Postgres ends the query, `error.code` holds the SQLSTATE, such as `28000` after `expiresAt` passes.
 
@@ -101,7 +101,7 @@ const { data: todos } = useLive<Todo[]>(listId && `/api/lists/${listId}`);
 
 ## Auth headers and cookies
 
-Same-origin cookies are sent automatically. Pass `headers` for a token, using a function when you want each reconnect to pick up a renewed token:
+Same-origin cookies are sent automatically. For a token, pass `headers`. Use a function when you want each reconnect to pick up a renewed token:
 
 ```ts twoslash
 import { useLive } from "kybersql/react";
@@ -124,7 +124,7 @@ Browsers cannot send headers on a WebSocket, so passing `headers` with a `wss://
 
 ## Plain JavaScript
 
-Outside React, call `watch()` with a callback that gets the whole result when it arrives and again after every change:
+Outside React, call `watch()` with a callback. The callback gets the whole result when it arrives and again after every change:
 
 ```ts twoslash
 type Todo = { id: number; title: string };

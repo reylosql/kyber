@@ -173,7 +173,7 @@ Each client process picks a random channel ID from `1` to `2⁶³ − 1` and run
 
 **Lease.** A channel loses its subscriptions when:
 
-- the client acknowledges nothing for 60 seconds while bodies are queued;
+- the client stops calling `kyber.next()` for 60 seconds, or acknowledges nothing that long while bodies are queued;
 - the channel falls too far behind or gets evicted under memory pressure.
 
 Each loss increments the lease number. `kyber.subscribe` returns the active lease, and `kyber.next` reports a loss on sub `0` as `{"expired":true,"told":<lease>,"epoch":<epoch>}`. Track `told` (the newest lease seen):

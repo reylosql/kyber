@@ -4,7 +4,7 @@ description: Subscribe to any Postgres SELECT over your existing connection, str
 ---
 
 
-A live query runs inside Postgres, [updating eligible queries incrementally](/docs/how-it-works#incremental-maintenance) without full reruns, and delivers an initial snapshot followed by commit-ordered row edits over your existing connection. Subscribe on a client-chosen channel with `kyber.subscribe()` and stream updates with `kyber.next()`, or call `sql.watch` in `kybersql`:
+A live query runs inside Postgres and delivers an initial snapshot, then commit-ordered row edits, over your existing connection. Subscribe on a channel you pick with `kyber.subscribe()` and stream updates with `kyber.next()`. In `kybersql`, call `sql.watch`:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -132,19 +132,28 @@ loop {
 </Tab>
 </Tabs>
 
-Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`) followed by sequential row edits (`["a", index, row]`, `["r", index]`, `["m", from, to]`), transaction IDs (`txids`), and an FNV-1a row digest. See [SQL protocol](/docs/protocol) for the full wire format.
+Every subscription delivers one initial snapshot (`{"cols": ..., "rows": ...}`), then row edits, each applied to the result of the one before:
+
+- **Add:** `["a", index, row]`
+- **Remove:** `["r", index]`
+- **Move:** `["m", from, to]`
+
+Snapshots and edits both carry transaction IDs (`txids`) and an FNV-1a row digest. See [SQL protocol](/docs/protocol) for the full wire format. Eligible queries [update incrementally](/docs/how-it-works#incremental-maintenance), without full reruns.
 
 ## Row identity and `key`
 
-Server edits and client events apply sequentially within each batch. Moving one row past a thousand others produces a single edit.
+Within each batch, server edits and client events apply one after another. Moving one row past a thousand others is a single edit.
 
-- **Server-side matching.** Postgres matches rows by full row content, so updating a row in place arrives over `kyber.next()` as a remove (`["r", i]`) followed by an add (`["a", i, row]`).
-- **Client-side `key` option (`kybersql`).** When watching plain SQL in `kybersql`, pass `key` on `.watch({ key })` or `sql.watch(text, params, { key })` so in-place updates emit `changed` (with `previous`, `oldIndex`, and `newIndex`). Standard Queries (such as a Reylo `.sql` import) infer their unique key automatically from the schema.
-- **Transaction IDs and total order.** Every body and event includes `txids` (`pg_current_xact_id()::text`). Queries reading rows their role cannot all see (under row-level security, another role's `security_barrier` view, or a `SECURITY DEFINER` function) always return empty `txids` and send nothing for unchanged commits, while `awaitTxId()` and `sync()` still work. End a watched `ORDER BY` with a unique column to fix every row's index, since tied rows arrive in run order.
+- **Server-side matching.** Postgres matches rows by their full content. A row updated in place arrives over `kyber.next()` as a remove (`["r", i]`), then an add (`["a", i, row]`).
+- **Client-side `key` option (`kybersql`).** When you watch plain SQL, pass `key` to `.watch({ key })` or `sql.watch(text, params, { key })`. In-place updates then emit `changed`, with `previous`, `oldIndex`, and `newIndex`. Standard Queries, such as a Reylo `.sql` import, infer their unique key from the schema.
+- **Transaction IDs.** Every result body and event includes `txids` (`pg_current_xact_id()::text`). They are always empty for a query that reads rows its role cannot all see: under row-level security, through another role's `security_barrier` view, or through a `SECURITY DEFINER` function. Such a query sends nothing for a commit that leaves its result unchanged. `awaitTxId()` and `sync()` still work.
+- **Total order.** End a watched `ORDER BY` with a unique column to fix every row's index. Tied rows arrive in run order.
 
 ## Handle, batches, and options
 
-In TypeScript, `kybersql` wraps `kyber.subscribe()` and `kyber.next()` in a `LiveQuery` handle with typed row decoding, local diffing, and reconnect recovery. Nothing is delivered before `watch` resolves, so a `for await` loop or callback handler misses no events:
+In TypeScript, `kybersql` wraps `kyber.subscribe()` and `kyber.next()` in a `LiveQuery` handle. The handle decodes typed rows, diffs them locally, and reconnects after a drop.
+
+Nothing is delivered before `watch` resolves. Callbacks miss no events, and neither does a `for await` loop started before the next `await`:
 
 <Tabs items={["Async iterator & batches", "Callbacks"]}>
 <Tab value="Async iterator & batches">
@@ -208,22 +217,23 @@ await using live = await sql<Todo[]>`
 </Tab>
 </Tabs>
 
-Of these options, `key`, `share`, `signal`, `onError`, `onWaiting`, and the row callbacks are `kybersql` client conveniences, while `throttle` and `expiresAt` map directly to the server-side `kyber.throttle` and `kyber.expires_at` settings in `kyber.subscribe()`. You can also pass a Standard Query such as a Reylo `.sql` import (`sql.watch(listTodos, { owner })`).
+You can also pass a Standard Query, such as a Reylo `.sql` import: `sql.watch(listTodos, { owner })`.
 
 <Details summary="Failures, reconnects, and slow readers">
 
-- **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume reading `kyber.next()` with the same channel, `after`, and `epoch`; `kybersql` reconnects automatically, sets `status` to `connecting`, and delivers a full snapshot with `resynced: true` on `live.batches()` after slot loss or worker restarts. Reconnects and resubscriptions replay the original role and settings rather than reauthenticating expired JWTs; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
-- **Terminal errors.** A runtime SQL error, revoked role grant, dropped extension, or passed `expiresAt` (code `28000`) emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error`, `onError` runs, and pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
-- **Slow readers.** On the server, an unacknowledged channel expires after 60 seconds and emits `{"expired":true}` on sub `0`. In `kybersql`, unread async iterators buffer up to ~256 MB before throwing `LiveError` while `live.data` keeps running.
-- **Warnings.** Slow reruns and share-throttled queries emit `{"warning": ...}` bodies (surfaced as `KyberWarning` at most once per minute in `kybersql`).
+- **Disconnects.** A dropped connection is not a failure. Any client can reconnect and resume `kyber.next()` with the same channel, `after`, and `epoch`. `kybersql` reconnects for you, with `status` set to `connecting`. After slot loss or a worker restart, it delivers a full snapshot with `resynced: true` on `live.batches()`.
+- **Original identity.** Reconnects and resubscriptions replay the original role and settings, without reauthenticating expired JWTs. See [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
+- **Terminal errors.** A runtime SQL error, a revoked role grant, a dropped extension, or a passed `expiresAt` (code `28000`) emits `{"error": ..., "code": ...}` and ends the subscription. In `kybersql`, `status` becomes `error` and `onError` runs. Pending iterators, `sync()`, and `awaitTxId()` reject with `LiveError`.
+- **Slow readers.** A channel expires if its client stops calling `kyber.next()` for 60 seconds, or acknowledges nothing that long while deliveries are queued. The server then emits `{"expired":true}` on sub `0`. In `kybersql`, an unread async iterator buffers up to ~256 MB, then throws `LiveError`. `live.data` keeps updating.
+- **Warnings.** Slow reruns, and reruns delayed by a lock or their share of the worker, emit `{"warning": ...}` bodies. `kybersql` raises a `KyberWarning` at most once a minute per live query.
 
 </Details>
 
-To stream a live query straight to a browser over SSE or WebSockets instead of wiring up `.watch()` by hand, use `sse()` or `websocket()` with `useLive()` (see [Server-sent events](/docs/server-sent-events)).
+To stream a live query to a browser over SSE or WebSockets, use `sse()` or `websocket()` with `useLive()`. See [Server-sent events](/docs/server-sent-events).
 
 ## Throttled updates
 
-To limit how often a busy query delivers updates, set `kyber.throttle` (milliseconds, up to `60000`) in `kyber.subscribe()`'s `settings` array, or pass `throttle` in `kybersql`:
+To limit how often a busy query delivers, set `kyber.throttle` in the settings of `kyber.subscribe()`. It takes milliseconds, up to 60,000. In `kybersql`, pass `throttle`:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -295,11 +305,11 @@ let sub = db.query_one(
 </Tab>
 </Tabs>
 
-Commits that arrive between ticks are combined into one batch of net changes. Read-your-writes waits for the next tick to deliver.
+Commits between ticks arrive as one batch of net changes. Read-your-writes waits for the next tick.
 
 ## Expiring subscriptions
 
-To end a live query at a set time, set `kyber.expires_at` to epoch seconds (a JWT's `exp`) or a `timestamptz`, or pass `expiresAt` in `kybersql`:
+To end a live query at a set time, set `kyber.expires_at` to epoch seconds (a JWT's `exp`) or a `timestamptz`. In `kybersql`, pass `expiresAt`:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -373,14 +383,14 @@ let sub = db.query_one(
 
 How deadlines behave:
 
-- **Accepted formats:** In `kybersql`, `expiresAt` accepts epoch seconds (such as a JWT's `exp`), a `Date`, a `Temporal.Instant`, or an ISO 8601 string with an offset; epoch milliseconds are refused. Setting `expiresAt` on `sql.as()` covers every watch on that identity, and the earlier deadline wins.
-- **Server-side cutoff:** At the deadline (by Postgres's clock, with or without new commits), the worker ends the subscription with an error (code `28000`). A delivery already being written in that pass can land just after the deadline.
-- **No revival on reconnect:** Subscribing again past the deadline (after a reconnect or worker restart) ends immediately with the same error.
-- **Client handling and sharing:** In `kybersql`, `status` becomes `error` and readers throw `LiveError`. Subscriptions with different deadlines share one query and one rerun; see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle) for pairing deadlines with verified sessions.
+- **Accepted formats:** In `kybersql`, `expiresAt` takes epoch seconds (such as a JWT's `exp`), a `Date`, a `Temporal.Instant`, or an ISO 8601 string with an offset. Epoch milliseconds are refused. Set `expiresAt` on `sql.as()` to cover every watch on that identity. If a watch sets its own too, the earlier one wins.
+- **Server-side cutoff:** At the deadline, by Postgres's clock, the worker ends the subscription with an error (code `28000`), with or without new commits. A delivery already being written in that pass can land just after the deadline.
+- **No revival on reconnect:** Subscribing again past the deadline, as after a reconnect or worker restart, ends immediately with the same error.
+- **Client handling and sharing:** In `kybersql`, `status` becomes `error` and readers throw `LiveError`. Subscriptions with different deadlines share one query and one rerun. To pair deadlines with verified sessions, see [Session, JWT, and revocation lifecycle](/docs/identities#session-jwt-and-revocation-lifecycle).
 
 ## Read-your-writes
 
-After committing a write, call `kyber.position()` to get a flushed WAL position past every visible commit, then pass that LSN as `until_lsn` to `kyber.next()` (with `for_sub` naming your subscription). In `kybersql`, `live.awaitTxId()` and `live.sync()` wrap this automatically:
+After your write commits, call `kyber.position()` for a flushed WAL position past every visible commit. Pass that LSN to `kyber.next()` as `until_lsn`, with `for_sub` naming your subscription. In `kybersql`, `live.awaitTxId()` and `live.sync()` do this for you:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -474,8 +484,12 @@ for row in db.query(
 </Tab>
 </Tabs>
 
-Read-your-writes finishes even when the transaction did not change the query's result or touched unrelated tables. In `kybersql`, `awaitTxId()` and `sync()` reject after `timeout` (10 seconds by default), and `awaitTxId()` also rejects if the transaction rolled back.
+Read-your-writes finishes even when the transaction did not change the query's result or touched unrelated tables.
+
+In `kybersql`, `awaitTxId()` and `sync()` reject after `timeout`, 10 seconds by default. `awaitTxId()` also rejects if the transaction rolled back.
 
 ## Shared subscriptions
 
-Inside Postgres, identical subscriptions (same SQL text, parameters, role, and settings) share a single rerun in the worker across clients and languages. In `kybersql`, identical `watch` calls on the same client also share one server subscription automatically (`share: true` by default); each handle keeps its own `data`, events, and `close()`, and unsubscribes on the server only when the last handle closes. Pass `share: false` to force an isolated subscription.
+Identical subscriptions share one rerun in the worker, across clients and languages. Identical means the same SQL text, parameters, role, and settings.
+
+In `kybersql`, identical watches on one client also share one server subscription (`share: true`, the default). Each handle keeps its own data, events, and `close()`. Closing the last handle unsubscribes on the server. Pass `share: false` to force an isolated subscription.
