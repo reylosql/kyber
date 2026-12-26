@@ -88,6 +88,51 @@ describe("the postgres.js-compatible sql", { skip }, () => {
     assert.deepEqual(row, { id: 1 });
   });
 
+  test("a value shaped like a template's strings is a value, never SQL, whatever sends it", async () => {
+    await sql`create table compat_shaped (id int)`;
+    // What JSON.parse can make of a request's body: strings by position, and a `raw` of them.
+    const body = JSON.parse('{"0":"(id) values (1)","length":1,"raw":["(id) values (1)"]}');
+    type Runs = (strings: TemplateStringsArray, ...args: never[]) => Promise<unknown>;
+    const insert = (s: unknown) => (s as Runs)`insert into compat_shaped ${(s as (x: unknown) => never)(body)}`;
+    const WAYS: Record<string, (c: typeof sql) => Promise<unknown>> = {
+      "a query": insert,
+      "a transaction": (c) => c.begin(insert),
+      "a savepoint": (c) => c.begin((tx) => tx.savepoint(insert)),
+      "a reserved connection": async (c) => {
+        const r = await c.reserve();
+        try {
+          return await insert(r);
+        } finally {
+          r.release();
+        }
+      },
+    };
+    for (const c of [sql, sql.as({ settings: { "app.who": "ada" } })])
+      for (const [way, run] of Object.entries(WAYS)) await assert.rejects(run(c as typeof sql), { code: "42703", message: 'column "0" of relation "compat_shaped" does not exist' }, way);
+    assert.equal((await sql`select 1 from compat_shaped`).length, 0);
+  });
+
+  test("a query of .transform(false) reads without the instance's transform, as an identity and live too", async () => {
+    const parsers = { 23: (x: string) => `read:${x}` };
+    const c = postgres(db, { max: 2, onnotice: () => {}, transform: { ...postgres.camel, value: { from: (x: unknown) => `${x}!` } } });
+    try {
+      for (const s of [c, c.as({ settings: { "app.who": "ada" } })]) {
+        const query = () => (s as typeof c)`select 1::int4 as snake_case`;
+        assert.deepEqual([...(await query())], [{ snakeCase: "1!" }]);
+        assert.deepEqual([...(await query().transform(false))], [{ snake_case: 1 }]);
+        if (noLive) continue;
+        // Live beside each other, on one text, and with one object of parsers.
+        await using live = await query().watch();
+        await using plain = await query().transform(false).watch();
+        await using parsed = await query().parsers(parsers).watch();
+        await using plainParsed = await query().parsers(parsers).transform(false).watch();
+        assert.deepEqual([live, plain, parsed, plainParsed].map((l) => l.initialData), [[{ snakeCase: "1!" }], [{ snake_case: 1 }], [{ snakeCase: "read:1!" }], [{ snake_case: "read:1" }]]);
+      }
+    } finally {
+      await c.end();
+    }
+  });
+
   for (const config of CONFIGS) {
     test(`${config.name}: a live query's rows are the awaited query's, first and after a change`, { skip: noLive }, async () => {
       const c = postgres(db, { max: 2, onnotice: () => {}, ...config.options } as never);
@@ -203,6 +248,50 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       r.release();
       const [own] = await one`select current_user as u, current_setting('app.who', true) as who`;
       assert.deepEqual(own, { u: "postgres", who: "" });
+    });
+
+    test("begin() and reserve() can be given up while they wait for a connection", async () => {
+      const held = await one.reserve();
+      try {
+        let ran = false;
+        const beginning = one.as(ada).begin(() => void (ran = true));
+        const reserving = one.as(ada).reserve().signal(AbortSignal.timeout(50));
+        await sleep(20);
+        void beginning.cancel();
+        await assert.rejects(beginning, { code: "57014" });
+        await assert.rejects(reserving, { code: "57014" });
+        await assert.rejects(one.reserve().signal(AbortSignal.abort()), { code: "57014" });
+        assert.equal(ran, false);
+      } finally {
+        held.release();
+      }
+      assert.equal((await one.as(ada)`select current_user as u`)[0]!.u, "kyber_compat_user");
+    });
+
+    test("cancel() on a transaction or a reserved connection stops its queries, and the session is put back", async () => {
+      const own = async () => assert.deepEqual((await one`select current_user as u, current_setting('app.who', true) as who`)[0], { u: "postgres", who: "" });
+      // Ten seconds, so that no stall of a loaded runner's passes for the end of the statement.
+      let tx: { cancel(): Promise<void> };
+      const stopped = one.as(ada).begin(async (t) => {
+        tx = t;
+        setTimeout(() => void t.cancel(), 200);
+        await t.savepoint((sp) => sp`select pg_sleep(10)`);
+      });
+      const t0 = performance.now();
+      await assert.rejects(stopped, { code: "57014" });
+      assert.ok(performance.now() - t0 < 5000, "rejected long before the statement's end");
+      await tx!.cancel();
+      await own();
+      const r = await one.as(ada).reserve();
+      const slow = later(r`select pg_sleep(10)`);
+      await sleep(200);
+      await r.cancel();
+      await assert.rejects(slow, { code: "57014" });
+      assert.equal((await r`select current_user as u`)[0]!.u, "kyber_compat_user");
+      // What puts the session back is in flight here, and is sent again where the cancel reaches it.
+      r.release();
+      await r.cancel();
+      await own();
     });
 
     test("a cursor and a batch run as the identity", async () => {
@@ -526,6 +615,13 @@ describe("the postgres.js-compatible sql", { skip }, () => {
         writeFileSync(join(dir, "two.sql"), "select current_user as u;\nselect current_setting('app.who', true) as who;\n");
         const [fu, fwho] = (await one.as(ada).file(join(dir, "two.sql"))) as unknown as unknown[][];
         assert.deepEqual([[...fu!], [...fwho!]], [[{ u: "kyber_compat_user" }], [{ who: "ada" }]]);
+        writeFileSync(join(dir, "marked.sql"), "\ufeffselect current_user as u");
+        assert.deepEqual([...(await one.as(ada).file(join(dir, "marked.sql")))], [{ u: "kyber_compat_user" }], "a byte order mark is not the statement's");
+        await one.as(ada).begin(async (tx) => {
+          const q = tx`select 1`;
+          assert.throws(() => tx.batch([q, q]), { code: "BATCH_EXECUTED" });
+          assert.throws(() => tx.batch([tx.file(join(dir, "marked.sql")) as never]), { code: "BATCH_UNSUPPORTED" });
+        });
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -669,6 +765,11 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       await using live = await query().watch();
       assert.deepEqual(live.initialData, [...awaited]);
       assert.deepEqual(live.initialData, [{ n: "text:1.50", i: 2 }]);
+      // A function of each column and its place.
+      const placed = () => sql`select 1 as x, 2 as y`.parsers((column, i) => (x) => `${column.name}${i}:${x}`);
+      await using second = await placed().watch();
+      assert.deepEqual(second.initialData, [...(await placed())]);
+      assert.deepEqual(second.initialData, [{ x: "x0:1", y: "y1:2" }]);
     });
 
     test("a database's DateStyle reaches its live rows as it reaches its awaited ones, style and order", async () => {

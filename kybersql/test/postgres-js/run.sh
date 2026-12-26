@@ -3,10 +3,10 @@
 #
 #   kybersql/test/postgres-js/run.sh [--stock] [--out <dir>] <port>
 #
-# The servers take <port> and <port>+1. --stock runs postgres.js itself. tests/unit imports postgres.js's files and always runs them; so do 29 of startup.js's 31 tests (`open` from src/startup.js).
+# The servers take <port> and <port>+1. --stock runs postgres.js itself. tests/unit imports postgres.js's files and always runs them; so do 37 of startup.js's 39 tests (`open` from src/startup.js).
 # Knobs: PG_BIN (default `pg_config --bindir`), PHASES (default "unit integration simulate"), SIM_RUNS (default 2000), FILTER (a test name substring), TIMEOUT_UNIT, TIMEOUT_INTEGRATION, TIMEOUT_SIMULATE (seconds: 300, 1500, 2400).
 # Needs git, coreutils `timeout`, openssl, node, and `nub install` in kybersql/. The source is a shallow clone in ${XDG_CACHE_HOME:-$HOME/.cache}/kyber/postgres-js-<version>, with suite.patch applied: the ports from PGPORT and PGPORT2, the two tests that start a child process loading POSTGRES_JS, and a JSON line per test from tests/test.js.
-# Noise with the stock client too, all three timing: at a load average near 500 on 10 cores, copy.js:172 timed out in 4 of 4 runs (draining its 1 GB COPY took 16-17 s, psql's own included; it passed at a load of 15), connection.js:874 failed 1 of 4 and connection.js:1502 2 of 4. Rerun any of them with FILTER before calling it a failure.
+# Noise with the stock client too, all three timing: at a load average near 500 on 10 cores, "Destroying a copy read stream frees the connection" timed out in 4 of 4 runs (draining its 1 GB COPY took 16-17 s, psql's own included; it passed at a load of 15), "A query cancelled while its connection starts up leaves the connection in the pool" failed 1 of 4 and "A query that times out while pipelined does not cancel the query after it" 2 of 4. Rerun any of them with FILTER before calling it a failure.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 stock=""
@@ -45,6 +45,11 @@ fi
   || { echo "$src is not at v$version: delete it" >&2; exit 2; }
 if git -C "$src" diff --quiet; then git -C "$src" apply "$here/suite.patch"; fi
 git -C "$src" diff | cmp -s - "$here/suite.patch" || { echo "$src has changes other than suite.patch: delete it" >&2; exit 2; }
+# A test that names 5432 itself would reach the server on it, whose data may matter. simulate.js opens no socket.
+if named="$(cd "$src" && grep -nE '543[23]' tests/*.js | grep -vE 'process\.env\.PGPORT|^tests/simulate\.js:')"; then
+  printf 'suite.patch must point these at PGPORT and PGPORT2:\n%s\n' "$named" >&2
+  exit 2
+fi
 
 if [ -n "$stock" ]; then label=stock; module=""; else label=kybersql; module="$here/kybersql.mjs"; fi
 if [ -n "$out" ]; then mkdir -p "$out"; out="$(cd "$out" && pwd)"; else out="$(mktemp -d)"; fi
@@ -119,10 +124,10 @@ phase() {
 for p in ${PHASES:-unit integration simulate}; do
   case "$p" in
     unit)
-      args=(tests/unit ${FILTER:+"$FILTER"})
+      args=(--harmony-temporal tests/unit ${FILTER:+"$FILTER"})
       phase unit "${TIMEOUT_UNIT:-300}" PGUSER=postgres ;;
     integration)
-      args=(tests/index.js ${FILTER:+"$FILTER"})
+      args=(--harmony-temporal tests/index.js ${FILTER:+"$FILTER"})
       phase integration "${TIMEOUT_INTEGRATION:-1500}" PGHOST=localhost PGPORT="$port" PGPORT2="$port2" \
         PGUSER=postgres PGSOCKET="$sock" ${module:+POSTGRES_JS="$module"} ;;
     simulate)

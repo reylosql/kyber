@@ -37,7 +37,6 @@ import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
 import { fromStandard, type ListResult } from "./statement.ts";
-import { openFor } from "./target.ts";
 import { decoderFor, encode } from "./values.ts";
 
 /** A postgres.js query, as kybersql reads, routes and copies it. */
@@ -49,11 +48,11 @@ interface Query extends Promise<any> {
   readonly tagged: boolean;
   executed: boolean;
   readonly settled: boolean;
-  /** Where the caller wrote it, which postgres.js appends to its error's stack. */
-  readonly origin?: string;
   /** Whether `query_timeout` ran out on it, which postgres.js then reports as QUERY_TIMEOUT. */
   timedOut?: boolean;
   isRaw?: boolean | "values";
+  /** Whether its rows leave out the instance's `transform`, by `.transform(false)`. */
+  untransformed?: boolean;
   ownParsers?: unknown;
   built?: Built | null;
   parts?: Query[];
@@ -82,9 +81,10 @@ interface Query extends Promise<any> {
 interface Built {
   text: string;
   values: unknown[];
+  /** Its parameters' types. postgres.js finds the statement it prepared for a query by these, joined, and `text`. */
   oids: number[];
-  /** Its parameters' types as text, by which, with `text`, postgres.js finds the statement it prepared for it. */
-  types: string;
+  /** Whether its text can differ from one run of its template to the next: postgres.js otherwise finds its statement by the template and the types alone. */
+  dynamic: boolean;
 }
 
 /** What runs a query: the pool's, a reserved connection's, a transaction's, or one of kybersql's. */
@@ -129,8 +129,8 @@ export type Options<T extends Record<string, pg.PostgresType> = {}> = pg.Options
   prepareWrites?: boolean;
   /**
    * Whether a statement with a signal runs on a connection of its own, which is closed if the signal
-   * aborts it: false by default. A cancel request names a connection, not a statement, and can arrive
-   * after the statement has ended, stopping the next one there instead. It applies outside a
+   * aborts it: false by default. On the pool's, an aborted statement keeps its connection from the
+   * next one until the server has answered and taken the cancel request. It applies outside a
    * transaction and a reserved connection. As an identity, a statement with a signal always runs so.
    */
   isolateCancels?: boolean;
@@ -161,6 +161,9 @@ type ParsedTypes<T extends Record<string, pg.PostgresType>> =
 
 /** A transaction's result, its promises awaited where it is a list of them, as postgres.js's `begin` resolves. */
 type Unwrapped<T> = T extends readonly any[] ? { -readonly [K in keyof T]: Awaited<T[K]> } : T;
+
+/** What `begin` and `reserve` return: a promise whose `cancel()` and `signal()` give up its place while it waits for a connection. */
+type Leasing<T> = pg.Leasing<T>;
 
 /** A Standard Query, such as a Reylo `.sql` import: its input in, its output back. */
 interface StandardCall {
@@ -222,9 +225,9 @@ export type Sql<TTypes extends Record<string, unknown> = {}> = Live<TTypes> & {
    * `end()`, or once the process stops renewing its proxy. Needs kyber preloaded.
    */
   openConnection(): Promise<Connection>;
-  begin<T>(cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Promise<Unwrapped<T>>;
-  begin<T>(options: string, cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Promise<Unwrapped<T>>;
-  reserve(): Promise<ReservedSql<TTypes>>;
+  begin<T>(cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Leasing<Unwrapped<T>>;
+  begin<T>(options: string, cb: (sql: TransactionSql<TTypes>) => T | Promise<T>): Leasing<Unwrapped<T>>;
+  reserve(): Leasing<ReservedSql<TTypes>>;
 } & pg.Sql<TTypes>;
 
 /**
@@ -350,17 +353,9 @@ function elsewhere(o: Record<string, unknown>): Record<string, unknown> {
   return rest;
 }
 
-/**
- * A postgres.js instance from a URL and options, as postgres.js reads both, which chooses its server
- * for `target_session_attrs` as libpq does (target.ts). Where postgres.js's own choice is not
- * libpq's, the instance is made again with an `open` that is.
- */
+/** A postgres.js instance from a URL and options, as postgres.js reads both. */
 function instance(url: string | undefined, options: Record<string, unknown>): PgSql {
-  const [u, o] = url === undefined ? [url, options] : connectionUrl(url, options);
-  const make = (given: Record<string, unknown>) => (u === undefined ? pg(given) : pg(u, given)) as unknown as PgSql;
-  const sql = make(o);
-  const open = o.open === undefined ? openFor(sql.options.target_session_attrs) : undefined;
-  return open ? make({ ...o, open }) : sql;
+  return (url === undefined ? pg(options) : pg(...connectionUrl(url, options))) as unknown as PgSql;
 }
 
 /** A Link (client.ts) to a postgres.js instance kybersql makes from a URL and options. */
@@ -476,6 +471,7 @@ export declare namespace postgres {
   export import JSONValue = pg.JSONValue;
   export import kebab = pg.kebab;
   export import LargeObject = pg.LargeObject;
+  export import Leasing = pg.Leasing;
   export import ListenMeta = pg.ListenMeta;
   export import ListenRequest = pg.ListenRequest;
   export import MaybeRow = pg.MaybeRow;
@@ -526,46 +522,9 @@ export declare namespace postgres {
 /** What an `sql` of kybersql's copies from the one postgres.js made: everything but a function's own. */
 const FUNCTION_OWN = new Set<string | symbol>(["length", "name", "prototype", "arguments", "caller"]);
 
-/** Where each query written as a template was written, by its strings, as postgres.js keeps it. */
-const ORIGINS = new WeakMap<object, string>();
-/** This file's directory, as a stack frame names it. A bundle may give its modules no address, as one for Cloudflare Workers or in CommonJS does. */
-const HERE = ((): string[] => {
-  try {
-    const url = new URL(".", import.meta.url);
-    return url.protocol === "file:" ? [url.href, decodeURIComponent(url.pathname)] : [url.href];
-  } catch {
-    return [];
-  }
-})();
-const ours = (line: string) => HERE.some((here) => line.includes(here) && !line.slice(line.indexOf(here) + here.length).split(":")[0]!.includes("/"));
-
-/**
- * A query written as a template, its origin where the caller wrote it: postgres.js takes the first
- * frame past its own, which is kybersql's here, and appends it to the stack of the query's error.
- * `called` is the function the caller called, so that its caller is found without an address too.
- * Left alone with `debug`, whose origin is the whole stack.
- */
-function located<Q extends Query>(q: Q, called: (...args: never[]) => unknown): Q {
-  if (q.handler.debug) return q;
-  let origin = ORIGINS.get(q.strings);
-  if (origin === undefined) {
-    const limit = Error.stackTraceLimit;
-    Error.stackTraceLimit = 8;
-    try {
-      const at: { stack?: string } = {};
-      Error.captureStackTrace(at, called);
-      const lines = String(at.stack).split("\n");
-      const caller = lines.findIndex((x, i) => i > 0 && !ours(x));
-      origin = caller < 0 ? "" : `${lines[0]}\n${lines[caller]}`;
-    } catch {
-      origin = "";
-    } finally {
-      Error.stackTraceLimit = limit;
-    }
-    ORIGINS.set(q.strings, origin);
-  }
-  Object.defineProperty(q, "origin", { value: origin, writable: true, configurable: true });
-  return q;
+/** Whether `x` is a template's strings, and not a value shaped like them, which a caller's JSON can be. */
+function isTemplate(x: unknown): x is TemplateStringsArray {
+  return Array.isArray(x) && Array.isArray((x as { raw?: unknown }).raw);
 }
 
 /** A function calling `call`, with every member of `from` (getters as getters), then `members` over them. */
@@ -593,11 +552,11 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
     if (route) q.handler = route;
     return q;
   };
-  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, watching, live, q, rest);
+  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, inner, watch, watching, q, rest);
   const sql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = inner(strings, ...args);
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(r, sql)) : r;
+      return isTemplate(strings) ? mark(r) : r;
     },
     inner,
     {
@@ -613,7 +572,7 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
         : inner.batch,
       notify: as ? async (channel: string, payload: unknown) => await sql`select pg_notify(${channel}, ${`${payload}`})` : inner.notify,
       begin: as ? (mode: unknown, fn?: unknown) => beginAs(p, as, mode, fn) : (mode: unknown, fn?: unknown) => (fn === undefined ? inner.begin(inTransaction(p, mode as Fn)) : inner.begin(mode, inTransaction(p, fn as Fn))),
-      reserve: async () => (as ? reservedAs(p, as, identity!, watch) : reserved(p, await inner.reserve(), watch, watching)),
+      reserve: () => leased(inner.reserve(), as ? (r) => reservedAs(p, r, as, identity!, watch) : (r) => reserved(p, r, watch, watching)),
       as: (other: Identity) => client(p, end, other),
       openConnection: () => p.connections.open(),
       query: (q: unknown, input?: unknown, options?: { signal?: AbortSignal }) => standardRun(sql, inner, q, input, options),
@@ -629,7 +588,33 @@ function client(p: Parts, end: (o?: { timeout?: number }) => Promise<void>, iden
 }
 
 type Fn = (sql: PgSql) => unknown;
+
+/** What `next` makes of a connection postgres.js reserves, given up as postgres.js's own `reserve()` and `begin()` are while it waits for one. */
+function leased<T>(lease: Leasing<PgSql>, next: (r: PgSql) => T | Promise<T>): Leasing<T> {
+  const made = lease.then(next) as Leasing<T>;
+  made.cancel = () => lease.cancel();
+  made.signal = (signal) => (lease.signal(signal), made);
+  return made;
+}
+
 type WatchFn = (this: Query, options?: object) => Promise<LiveQuery<unknown>>;
+
+/** postgres.js's own `watch` on its Query, which kybersql's queries have their live one over: runs the query, and calls back once it settles. */
+type Settling = (this: Query, done: ((x: unknown) => unknown) | null, failed: (e: unknown) => unknown) => unknown;
+
+function onSettled(q: Query, ...callbacks: Parameters<Settling>): unknown {
+  return (Object.getPrototypeOf(q) as { watch: Settling }).watch.call(q, ...callbacks);
+}
+
+/**
+ * `live` as a query's `watch`. postgres.js's pool and transactions call the method of that name on
+ * a query they send, with two callbacks, which a live query's options never are.
+ */
+function asWatch(live: WatchFn): WatchFn {
+  return function watch(this: Query, ...a: unknown[]) {
+    return typeof a[1] === "function" ? (onSettled(this, ...(a as Parameters<Settling>)) as never) : live.call(this, a[0] as object | undefined);
+  };
+}
 
 /** A change stream uses the query's watch, including its routing and transaction checks. */
 function watchable<Q extends Query>(q: Q, watch: WatchFn): Q {
@@ -675,9 +660,7 @@ function isQuery(x: unknown): x is Query {
 }
 
 /** Refuses a live query inside a transaction, which could not see what the transaction has written and not committed. */
-function inTransactionWatch(): Promise<never> {
-  return Promise.reject(new TypeError("A live query cannot start inside a transaction, whose writes it could not see: start it on sql, outside sql.begin()"));
-}
+const inTransactionWatch = asWatch(() => Promise.reject(new TypeError("A live query cannot start inside a transaction, whose writes it could not see: start it on sql, outside sql.begin()")));
 
 /** A transaction's or savepoint's callback, given the transaction with Standard Queries and `watch` refused. */
 function inTransaction(p: Parts, fn: Fn): Fn {
@@ -691,7 +674,7 @@ function transaction(p: Parts, tx: PgSql): PgSql {
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const r = tx(strings, ...args);
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(r, sql)) : r;
+      return isTemplate(strings) ? mark(r) : r;
     },
     tx,
     {
@@ -727,11 +710,11 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, held?
     return q;
   };
   const mark = <Q extends Query>(q: Q): Q => gate(afresh(p, watchable(q, watch)));
-  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, live, q, rest);
+  const live = (q: unknown, ...rest: unknown[]) => dispatchWatch(p, r, watch, identity, q, rest);
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
       const x = r(strings, ...args);
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(x, sql)) : x;
+      return isTemplate(strings) ? mark(x) : x;
     },
     r,
     {
@@ -749,10 +732,8 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, held?
 }
 
 /** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, adapted queries and Standard Queries. */
-function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, called: (...args: never[]) => unknown, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
-  if (Array.isArray((q as { raw?: unknown })?.raw)) {
-    return watch.call(located(inner(q, ...rest), called), undefined);
-  }
+function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
+  if (isTemplate(q)) return watch.call(inner(q, ...rest), undefined);
   if (typeof q === "string") {
     const [first, second] = rest;
     const hasParams = Array.isArray(first);
@@ -782,8 +763,7 @@ function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identit
  * reserved, and the session put back before it goes back to the pool, so that nothing the identity
  * left on it reaches the pool's next statement there.
  */
-async function reservedAs(p: Parts, as: As, identity: Identity, watch: WatchFn): Promise<PgSql> {
-  const r: PgSql = await p.pg.reserve();
+async function reservedAs(p: Parts, r: PgSql, as: As, identity: Identity, watch: WatchFn): Promise<PgSql> {
   const params: string[] = [];
   const sets = as.names.map((name, i) => {
     params.push(name, as.values[i]!);
@@ -853,9 +833,9 @@ const identityKeys = new WeakMap<WatchFn, string>();
 
 /** `.watch()` for the queries of an `sql`: as its client's role, or as `identity`. */
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
-  const watch = function watch(this: Query, options?: object) {
+  const watch = asWatch(function (options) {
     return watchStatement(p, () => this, runAs(options, identity));
-  };
+  });
   identityKeys.set(watch, JSON.stringify(identity ? [identity.role ?? null, Object.entries(identity.settings ?? {})] : null));
   return watch;
 }
@@ -916,7 +896,7 @@ async function liveStatement(p: Parts, q: Query, adapted: AdaptedQuery.Props | u
   if (q.isRaw) throw new TypeError("A live query's rows are objects: a query with .values() or .raw() cannot be watched");
   if (p.types?.named) await p.types.learn(p.own.sql);
   const built = q.build();
-  const options = q.handler.options;
+  const options = q.untransformed ? withoutTransform(q.handler.options) : q.handler.options;
   // A text the server cannot prepare (two statements, a syntax error) is subscribed as it is, for kyber's verdict on it.
   let oids = built.oids;
   let check: Promise<boolean> | undefined;
@@ -967,10 +947,18 @@ async function liveStatement(p: Parts, q: Query, adapted: AdaptedQuery.Props | u
       rowwise: !result,
       cardinality: result ? "maybeOne" : "many",
     };
-  } else statement = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: (own as object | undefined) ?? options, rowwise: true };
+  } else statement = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: !own ? options : q.untransformed ? {} : own, rowwise: true };
   statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);
   if (check) statement.check = check;
   return statement;
+}
+
+/** An instance's options with no `transform`, by which a live query of `.transform(false)` reads its rows, and shares a subscription only with its like. */
+const WITHOUT_TRANSFORM = new WeakMap<Parsed, Parsed>();
+function withoutTransform(options: Parsed): Parsed {
+  let plain = WITHOUT_TRANSFORM.get(options);
+  if (!plain) WITHOUT_TRANSFORM.set(options, (plain = { ...options, transform: { undefined: options.transform.undefined, column: {}, value: {}, row: {} } }));
+  return plain;
 }
 
 /** The names of the built-in types, by oid, as typeNames gives them: they never change. */
@@ -1005,26 +993,10 @@ function asParameter(x: unknown): string | null {
   return `${x}`;
 }
 
-/** Whether the instance's `types` read a bytea themselves, which postgres.js then reads as text, never in binary. */
-function ownsBytea(options: Parsed): boolean {
-  return Object.values(options.types ?? {}).some((t) => t.to === 17 || t.from === 17 || (Array.isArray(t.from) && t.from.includes(17)));
-}
-
-const byteaOf = decoderFor(17) as (x: string) => Uint8Array;
-
-/**
- * postgres.js's own bytea parser, which reads the hex format, given the escape format as hex too:
- * postgres.js reads a bytea of its own type in binary once the statement is prepared, so as the
- * bytes it is whatever `bytea_output` says, and a live row's is text.
- */
-function eitherFormat(parse: ((x: string) => unknown) | undefined): Parsed["parsers"][number] | undefined {
-  return parse && ((x) => parse(x.startsWith("\\x") ? x : `\\x${Buffer.from(byteaOf(x)).toString("hex")}`));
-}
-
 /** A query's own parsers, as `.parsers()` gives them: a function of the column, or parsers by type oid. */
-type OwnParsers = ((column: object) => ((x: string) => unknown) | null | undefined) | Record<number, ((x: string) => unknown) | null | undefined>;
+type OwnParsers = ((column: object, index: number) => ((x: string) => unknown) | null | undefined) | Record<number, ((x: string) => unknown) | null | undefined>;
 
-type Column = { name: string; parser: ((x: string) => unknown) | null; table: number; number: number; type: number };
+type Column = { name: string; _name?: string; parser: ((x: string) => unknown) | null; table: number; number: number; type: number };
 
 /** What readRows made of a result's columns, by its fields: a live query's every delivery has the same. `unparsed` are the types it found no parser for. */
 const COLUMNS = new WeakMap<readonly Field[], { options: Parsed; own: unknown; raw: ReadonlySet<number> | undefined; unparsed: number[]; columns: Column[] }>();
@@ -1040,14 +1012,13 @@ function columnsOf(fields: Field[], options: Parsed, own: unknown, raw?: Readonl
   const kept = COLUMNS.get(fields);
   if (kept && kept.options === options && kept.own === own && kept.raw === raw && !learnedSince(kept.unparsed, options)) return kept.columns;
   const toName = options.transform.column.from;
-  const bytea = ownsBytea(options) ? options.parsers[17] : eitherFormat(options.parsers[17]);
   const columns: Column[] = fields.map((f) => {
-    const parser = raw?.has(f.type) ? undefined : f.type === 17 ? bytea : options.parsers[f.type];
-    return { name: toName ? toName(f.name) : f.name, parser: parser && !parser.identity ? parser : null, table: f.table, number: f.column, type: f.type };
+    const parser = raw?.has(f.type) ? undefined : options.parsers[f.type];
+    return { name: toName ? toName(f.name) : f.name, ...(toName && { _name: f.name }), parser: parser && !parser.identity ? parser : null, table: f.table, number: f.column, type: f.type };
   });
   if (own) {
     const parsers = own as OwnParsers;
-    for (const c of columns) c.parser = (typeof parsers === "function" ? parsers(c) || null : c.type in parsers ? parsers[c.type] || null : c.parser) as typeof c.parser;
+    columns.forEach((c, i) => (c.parser = (typeof parsers === "function" ? parsers(c, i) || null : c.type in parsers ? parsers[c.type] || null : c.parser) as typeof c.parser));
   }
   COLUMNS.set(fields, { options, own, raw, unparsed: fields.filter((f) => !raw?.has(f.type) && options.parsers[f.type] === undefined).map((f) => f.type), columns });
   return columns;
@@ -1142,9 +1113,8 @@ function standardRun(sql: PgSql, inner: PgSql, value: unknown, input: unknown, o
 function copyOn(on: PgSql, q: Query): Query {
   const c = (q.tagged ? on(q.strings, ...q.args) : on.unsafe(q.strings[0], q.args, q.options)) as Query;
   Object.assign(c.options, q.options);
-  // Its error points where the caller wrote the original, not where kybersql made the copy.
-  if (q.tagged) Object.defineProperty(c, "origin", { value: q.origin, writable: true, configurable: true });
   if (q.isRaw) c.isRaw = q.isRaw;
+  if (q.untransformed) c.untransformed = true;
   if (q.ownParsers !== undefined) c.ownParsers = q.ownParsers;
   // Its rows reach the caller through the original's callbacks, read as each batch arrives: a cursor's
   // iterator sets a new one for each, and goes on only while the original is active, as the copy is.
@@ -1262,7 +1232,11 @@ function parsedAs(p: Parts, as: As, q: Query): void {
   for (const x of q.parts ?? [q]) {
     if (!kept) x.options.prepare = false;
     // Built again by postgres.js, which reports why it cannot be.
-    else if (textOf(x) !== undefined) x.built = { ...x.build(), types: `${x.build().types}\0${as.parsing}` };
+    else if (textOf(x) !== undefined) {
+      const built = x.build();
+      const key = `${built.oids.join()}\0${as.parsing}`;
+      x.built = { ...built, dynamic: true, oids: Object.assign([...built.oids], { join: () => key }) };
+    }
   }
 }
 
@@ -1334,7 +1308,8 @@ function fileQuery(p: Parts, handler: Handler, path: unknown, args: unknown = []
     (q: Query) => {
       readFile(path as string, "utf8", (e, text) => {
         if (e) return q.reject(e);
-        (q as unknown as { strings: string[] }).strings = [text];
+        // A byte order mark at its start is the file's, not the statement's.
+        (q as unknown as { strings: string[] }).strings = [text.replace(/^\ufeff/, "")];
         q.handler = handler;
         handler(q);
       });
@@ -1649,9 +1624,12 @@ async function onReplica(p: Parts, replicas: Replicas, q: Query, as: As | undefi
  * own (index.js's `scope`): savepoints, nested `begin`, `rollback()`, `prepare()`, an array of queries
  * returned pipelined, and queries after its end refused.
  */
-async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<unknown> {
+function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Leasing<unknown> {
   if (fn === undefined) (fn = mode), (mode = "");
-  const h: PgSql = await p.pg.reserve();
+  return leased(p.pg.reserve(), (h) => transactionAs(p, h, as, mode, fn as Fn));
+}
+
+async function transactionAs(p: Parts, h: PgSql, as: As, mode: unknown, fn: Fn): Promise<unknown> {
   const send = handlerOf(h);
   let savepoints = 0;
   let prepare: string | null = null;
@@ -1664,7 +1642,7 @@ async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<un
     await began;
     open = true;
     await set;
-    return await scope(fn as Fn);
+    return await scope(fn);
   } finally {
     if (open) await control(h as never, "rollback").catch(() => {});
     await putBack(h as never, settled(control(h as never, SESSION_RESET)), 0);
@@ -1684,7 +1662,7 @@ async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<un
       (q: Query) => {
         if (stopped()) return q.reject(after || (after = rolledBack()));
         if (over()) return q.reject(generic("UNSAFE_TRANSACTION", "The transaction has ended"));
-        q.catch((e: unknown) => uncaught || (uncaught = e));
+        onSettled(q, null, (e) => uncaught || (uncaught = e));
         // A COMMIT or ROLLBACK of its own would end the transaction that sets the identity, and what followed would run without it.
         if ((q.parts ?? [q]).some((x) => statementsIn(textOf(x) ?? "").some(endsTransaction))) return fail(q, new TypeError(ENDS_TRANSACTION));
         parseAfresh(p, q);
@@ -1695,6 +1673,7 @@ async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<un
     );
     const scoped = sqlOf(p, handler);
     scoped.savepoint = savepoint;
+    scoped.cancel = h.cancel;
     scoped.begin = nested;
     scoped.rollback = () => rolled || (rolled = control(h as never, name ? `rollback to ${identifier(name)}` : "rollback").then(() => {}));
     scoped.prepare = (x: string) => {
@@ -1735,7 +1714,7 @@ async function beginAs(p: Parts, as: As, mode: unknown, fn: unknown): Promise<un
 
     function savepoint(name: unknown, fn?: unknown): Promise<unknown> {
       // A query written as a template, in a savepoint of its own, as postgres.js takes it.
-      if (name && Array.isArray((name as { raw?: unknown }).raw)) {
+      if (isTemplate(name)) {
         const a = [...arguments] as [unknown, ...unknown[]];
         return savepoint((s: PgSql) => s(...a));
       }
@@ -1777,7 +1756,7 @@ function sqlOf(p: Parts, handler: Handler): PgSql {
   const mark = <Q extends Query>(q: Q): Q => watchable(q, inTransactionWatch);
   const sql: PgSql = callable(
     function sql(strings: unknown, ...args: unknown[]) {
-      return Array.isArray((strings as { raw?: unknown })?.raw) ? mark(located(new p.Query(strings as string[], args, handler), sql)) : inner(strings, ...args);
+      return isTemplate(strings) ? mark(new p.Query(strings, args, handler)) : inner(strings, ...args);
     },
     inner,
     {
@@ -1789,10 +1768,13 @@ function sqlOf(p: Parts, handler: Handler): PgSql {
       file: (path: unknown, args?: unknown, options?: unknown) => fileQuery(p, handler, path, args, options),
       batch(queries: Query[]) {
         if (!Array.isArray(queries)) throw generic("BATCH_NOT_ARRAY", "sql.batch takes an array of queries");
+        const seen = new Set<Query>();
         queries.forEach((x, i) => {
           if (!(x instanceof p.Query)) throw generic("BATCH_NOT_QUERY", `Item ${i} of the batch is not a query`);
           if (x.executed) throw generic("BATCH_EXECUTED", `Item ${i} of the batch has already run`);
-          if (special(x)) throw generic("BATCH_UNSUPPORTED", `Item ${i} of the batch is a cursor, stream, forEach or describe`);
+          if (seen.has(x)) throw generic("BATCH_EXECUTED", `Item ${i} of the batch is listed twice`);
+          seen.add(x);
+          if (special(x) || !x.strings.length) throw generic("BATCH_UNSUPPORTED", `Item ${i} of the batch is a cursor, stream, forEach, describe, file or batch`);
         });
         const q = new p.Query([], [], handler, {});
         q.parts = queries;

@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       postgres:
-        specifier: 4.1.1
-        version: 4.1.1
+        specifier: 4.4.0
+        version: 4.4.0
     devDependencies:
       '@effect/sql-pg':
         specifier: 4.2.1
@@ -32,7 +32,7 @@ importers:
         version: 8.18.2
       drizzle-orm:
         specifier: 0.45.4
-        version: 0.45.4(kysely@0.29.9)(postgres@4.1.1)
+        version: 0.45.4(kysely@0.29.9)(postgres@4.4.0)
       effect:
         specifier: 4.2.1
         version: 4.2.1
@@ -44,7 +44,7 @@ importers:
         version: 0.29.9
       kysely-postgres-js:
         specifier: 5.1.0
-        version: 5.1.0(kysely@0.29.9)(postgres@4.1.1)
+        version: 5.1.0(kysely@0.29.9)(postgres@4.4.0)
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -274,8 +274,8 @@ packages:
     resolution: {integrity: sha512-K48ErswC3MlIcBqR0pYIIEl+n9rIgwxgzaM1FxKHMXn7egxr1NHj7bCeF98mXl9A3/QoL5I7mo5S/mLXgeDgGA==}
     engines: {node: '>=22.0.0'}
 
-  postgres@4.1.1:
-    resolution: {integrity: sha512-1kJDojqNZC+iTHHXh6eif0J98LUtyLAePe/qkW1GK35eh2JixlsAiIKq3FGI+xqI+SUGTNodzf7TScVeIIyUug==}
+  postgres@4.4.0:
+    resolution: {integrity: sha512-OR7jbRWqjJO0XIKDPkNF7la2bG0ANYGYsrdOsU/CuaPmU+ACp8KsUrlrRlXA6BghcImnLswCI3NZABcdguKs6w==}
     engines: {node: '>=18'}
 
   react-dom@19.3.1:
@@ -381,10 +381,10 @@ snapshots:
 
   csstype@3.2.4: {}
 
-  drizzle-orm@0.45.4(kysely@0.29.9)(postgres@4.1.1):
+  drizzle-orm@0.45.4(kysely@0.29.9)(postgres@4.4.0):
     optionalDependencies:
       kysely: 0.29.9
-      postgres: 4.1.1
+      postgres: 4.4.0
       react: 19.3.1
 
   effect@4.2.1: {}
@@ -404,15 +404,15 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  kysely-postgres-js@5.1.0(kysely@0.29.9)(postgres@4.1.1):
+  kysely-postgres-js@5.1.0(kysely@0.29.9)(postgres@4.4.0):
     dependencies:
       kysely: 0.29.9
     optionalDependencies:
-      postgres: 4.1.1
+      postgres: 4.4.0
 
   kysely@0.29.9: {}
 
-  postgres@4.1.1: {}
+  postgres@4.4.0: {}
 
   react-dom@19.3.1(react@19.3.1):
     dependencies:
