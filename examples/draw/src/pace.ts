@@ -133,8 +133,9 @@ export class Pace {
   wait(now: number, post: boolean, queue?: Sample[]): number {
     const interval = Math.max(post ? 50 : 0, this.interval, queue && this.#hover(queue) ? 200 : 0);
     // Decide when the packet first queues. A late timer doesn't turn this packet into a new arrival.
+    // A millisecond at least: a press sends its pointer before its line, and a packet that left between them would hold the line back a whole interval.
     this.#first ??= this.subscribers > 100 && now - this.sent > RECENT_INK_MS
-      ? now + Math.round(this.phase * Math.min(70, this.subscribers / 4)) : 0;
+      ? now + Math.max(1, Math.round(this.phase * Math.min(70, this.subscribers / 4))) : 0;
     // Don't move a one-frame deadline. For longer batches, use the shared feed
     // clock to wake pens in groups without waiting a whole extra interval.
     let due = this.sent + interval;
