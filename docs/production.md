@@ -378,6 +378,12 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
     "probe_wait_ms": 1.016,
     "replay_misses": 0,
     "request_bytes": 0,
+    "reruns_of_all": {
+        "roles": 0,
+        "missed": 0,
+        "schema": 0,
+        "settings": 0
+    },
     "subscriptions": 1,
     "coarse_queries": [
     ],
@@ -401,6 +407,7 @@ Key fields to monitor:
 | --- | --- |
 | `worker`, `waiting` | Worker PID (`0` when stopped) and what it waits on while creating its slot (such as open transactions). |
 | `queries`, `subscriptions` | Distinct live queries running in the worker and total subscriptions sharing them. |
+| `reruns_of_all` | Times every live query was rerun at once, by cause: `settings` (a reload, or `ALTER DATABASE … SET`), `roles` (any role or membership changed on the server), `schema` (DDL such as a type or an operator), and `missed` (Postgres dropped change notices the worker had yet to read). |
 | `memory`, `max_memory` | Current worker memory vs. `kyber.max_worker_memory`, in bytes. |
 | `coarse`, `coarse_queries` | Count and commonest statements of queries whose last run holds a whole-table dependency (such as no checkable condition, or an unfilled unbounded ordered `LIMIT` on logical decoding). |
 | `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
