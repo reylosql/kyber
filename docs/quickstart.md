@@ -185,7 +185,7 @@ If a live query cannot start, `.watch()` rejects with a `LiveError` explaining t
 | `Live queries need the kyber extension, which this database does not have: …` | Install the extension files and run `CREATE EXTENSION kyber` in that database |
 | `Live queries need wal_level = logical, and this server has wal_level = replica: set it, and restart.` | Set `wal_level = logical` and restart Postgres (before Postgres 19) |
 
-The first live query in a database also waits for any in-progress transactions to finish, because Postgres cannot create the worker's replication slot until they end. Pass `onWaiting` to observe the wait; otherwise the driver logs a process warning naming the blocking sessions:
+The first live query in a database also waits for every open transaction that has written, in any database on the server, because Postgres cannot create the worker's replication slot until they end. Pass `onWaiting` to observe the wait; otherwise the driver logs a process warning naming the blocking sessions:
 
 ```
 (node:316) KyberWarning: A live query has waited 5 s for its worker's slot, which waits for the transactions running now to end: session 133 (kybersql), its transaction open 5 s.

@@ -4,7 +4,7 @@ description: Use Kyber live queries from any language with a standard Postgres d
 ---
 
 
-Kyber's entire wire API is three SQL functions (`kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`) over an ordinary Postgres connection, with no broker or sidecar to run. The `kybersql` package is optional TypeScript convenience on top of the [SQL protocol](/docs/protocol), not a requirement.
+A Kyber client needs three SQL functions, over an ordinary Postgres connection: `kyber.subscribe()`, `kyber.next()`, and `kyber.unsubscribe()`. There's no broker or sidecar to run. The `kybersql` package for TypeScript is optional, and uses the same [SQL protocol](/docs/protocol).
 
 ## Language guides
 
@@ -20,7 +20,7 @@ Choose a driver guide for your language, or read the [Protocol](/docs/protocol) 
 
 ## What a client handles
 
-Every driver talks to the same `kyber` SQL schema; `kybersql` automates the client-side state machine that raw SQL drivers implement directly:
+Every driver talks to the same `kyber` SQL schema. With a standard driver, your code does the client's side of the work. The `kybersql` driver does it for you:
 
 | Capability | Standard Postgres driver | `kybersql` (TypeScript) |
 | --- | --- | --- |

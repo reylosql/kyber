@@ -10,36 +10,42 @@ The `kyber` extension keeps all tracking and rerun logic inside Postgres with no
 
 Each active database runs a single loop with three parts:
 
-1. **Observer.** During each run, the extension walks the executed plan (including views, SQL/PLpgSQL functions, and RLS policies). Index, bitmap heap, and sequential scans record their index key ranges, the rest of their `WHERE` (comparisons, `IN` lists, boolean columns, `IS NULL`, and the user a policy names), `ORDER BY … LIMIT` watermarks, and the replica-identity keys of the rows they returned. A scan of another kind, or one with no condition Kyber can check, falls back to whole-table tracking.
-2. **WAL worker.** One background worker per active database holds a temporary logical replication slot, decodes committed WAL records in-process, and matches each change against indexed read sets. Commits outside a query's read set trigger zero reruns.
-3. **Incremental updates and reruns.** Matched queries execute inside Postgres under each subscriber's role and settings. Eligible queries update incrementally on the delta path rather than rerunning whole, and only changed rows queue in shared memory for `kyber.next()` to stream over an ordinary connection.
+1. **Observer.** During each run, the extension walks the executed plan, including views, SQL/PLpgSQL functions, and RLS policies. Index, bitmap heap, and sequential scans record:
+   - Their index key ranges.
+   - The rest of their `WHERE`: comparisons, `IN` lists, boolean columns, `IS NULL`, and the user a policy names.
+   - `ORDER BY … LIMIT` watermarks.
+   - The replica-identity keys of the rows they returned.
+
+   Kyber tracks the whole table for any other kind of scan, and for one with no condition it can check. It does the same for a table with no replica identity, and past 20,000 rows read from one table.
+2. **WAL worker.** Each active database has one background worker, which holds a temporary logical replication slot. The worker decodes committed WAL records in-process and matches each change against indexed read sets. Commits outside a query's read set don't rerun it.
+3. **Incremental updates and reruns.** Matched queries run inside Postgres, under each subscriber's role and settings. Eligible queries update incrementally on the delta path instead of rerunning whole. Only changed rows queue in shared memory, and `kyber.next()` streams them over an ordinary connection.
 
 ## Incremental maintenance
 
-With `kyber.delta_path = on` (the default), the worker updates eligible queries incrementally in Postgres worker memory instead of rerunning them whole. Queries outside the delta path fall back to exact full runs under each subscriber's role, settings, and RLS:
+By default (`kyber.delta_path = on`), the worker updates eligible queries incrementally, in its own memory. Queries outside the delta path get exact full runs, under each subscriber's role, settings, and RLS:
 
 | Query shape | How Kyber updates it | Fallback |
 | --- | --- | --- |
-| Keyed rows & `LIMIT` windows | Probes changed primary keys (`WHERE pk = $key`) through Postgres's executor under the subscriber's role, settings, and RLS, merges returned rows into the previous state, and refills `LIMIT` shortfalls from a tracked reserve just past the window. | Full run when probing costs more CPU than rerunning, on DDL or `TRUNCATE`, or under continuous full-replacement writes. |
-| Aggregates over one table, or 2–5 under inner & left joins | Advances per-group states (`kyber.delta_aggregates = maintain`) via Postgres's `aggmtransfn`, `aggminvtransfn`, and final functions (`count`, integer/numeric `sum`/`avg`, `bool_and`/`bool_or`, `variance`/`stddev`, eligible `min`/`max`), however many of the joined tables change in a turn. For RLS policies, subqueries, and grouping expressions, Postgres runs the query over the changed rows. Under sustained multi-group writes, a whole fold warms all groups once so later writes stay pure state moves. | Re-reads a group via SQL when it is cold, an inverse declines (such as losing a `min`/`max` extremum or numeric scale), an update replaces a large value, or a left join reads several tables. Falls back to a full run on full joins, non-byte-exact grouping types, a change to a table only a subquery or policy reads, or an update or delete once the query has read more than `kyber.delta_members` rows of the table, unless it logs whole rows. |
+| Keyed rows & `LIMIT` windows | Probes changed primary keys (`WHERE pk = $key`) through Postgres's executor, under the subscriber's role, settings, and RLS. Merges the returned rows into the previous state. | Full run when a change leaves a `LIMIT` window short, when probing costs more CPU than rerunning, on DDL or `TRUNCATE`, or under continuous full-replacement writes. A short window can refill from rows kept just past it instead, if it has 128 rows or more, reads one table with no filter or RLS, and sorts by an integer score and key with an index on exactly those two. |
+| Aggregates over one table, or 2–5 under inner & left joins | Advances per-group states (`kyber.delta_aggregates = maintain`) through Postgres's `aggmtransfn`, `aggminvtransfn`, and final functions. Covers `count`, integer/numeric `sum`/`avg`, `bool_and`/`bool_or`, `variance`/`stddev`, and eligible `min`/`max`, however many of the joined tables change in a turn. For RLS policies, subqueries, and grouping expressions, Postgres runs the query over the changed rows. Under sustained multi-group writes, one whole fold warms all groups, so later writes stay pure state moves. | Re-reads a group via SQL when it is cold, an inverse declines (such as losing a `min`/`max` extremum or numeric scale), an update replaces a large value, or a left join reads several tables. Falls back to a full run on full joins, non-byte-exact grouping types, or a change to a table only a subquery or policy reads. An update or delete usually does too, in a table that doesn't log whole rows, once the query has read more than `kyber.delta_members` of its rows. |
 | Partitioned windows & `UNION` | Re-probes only affected window partitions (including top-N per partition via CTE or subquery) or affected `UNION` and `UNION ALL` branches. | Full run when probing costs more CPU than rerunning, or on DDL and `TRUNCATE`. |
-| Everything else | Reruns the query inside Postgres when a commit matches its read set and diffs rows in worker memory. | Always exact; statements under continuous full-replacement writes also rest on full runs automatically. |
+| Everything else | Reruns the query inside Postgres when a commit matches its read set, and diffs rows in worker memory. | Always exact. Statements under continuous full-replacement writes also rest on full runs automatically. |
 
-Kyber maintains live push subscriptions in Postgres worker memory, not persisted tables like `pg_ivm` or external multi-input dataflow clusters like Materialize and Feldera. Compare approaches in [Kyber vs. Materialize & Feldera](/docs/compare/ivm), see [Dashboards & aggregates](/docs/recipes/dashboards) for live aggregate patterns, tune delta knobs in [Production](/docs/deploy/production#settings), or read the [whitepaper](/whitepaper).
+Kyber tracks live queries in worker memory. It doesn't persist their results in tables, as `pg_ivm` does, or run an external dataflow cluster, as Materialize and Feldera do. Compare approaches in [Kyber vs. Materialize & Feldera](/docs/compare/ivm), see [Dashboards & aggregates](/docs/recipes/dashboards) for live aggregate patterns, tune delta settings in [Production](/docs/deploy/production#settings), or read the [whitepaper](/whitepaper).
 
 ## Continuous verification
 
-Because Postgres did not return a delta-built state whole, subscribers hold the worker's state until a full run checks it:
+Postgres didn't return a delta-built state whole, so full runs check it. Until that check, subscribers hold the state as the worker built it:
 
 - **Periodic checks.** Changed queries are verified against full runs every 60 s (`kyber.delta_check_seconds`).
 - **Idle scrubbing.** Queries taking under 50 ms are checked sooner during spare worker time (`kyber.delta_scrub_share`), within milliseconds on a quiet server.
-- **Automatic repair.** Any mismatch logs a `WARNING`, increments `delta_mismatches` and `off_path` in `kyber.server()`, repairs subscribers with a full run, and takes that statement off the delta path until restart.
+- **Automatic repair.** Any mismatch logs a `WARNING` and increments `delta_mismatches` and `off_path` in `kyber.server()`. A full run repairs subscribers, and that statement stays off the delta path until the server restarts.
 
 ## Refused constructs
 
-Live queries refuse anything a WAL commit cannot report, failing at `.watch()` time with the reason:
+Live queries refuse constructs whose changes a WAL commit can't report. They fail at `.watch()` time, with the reason:
 
 - **Clock and randomness:** `now()`, `CURRENT_TIMESTAMP`, `'now'` / `'today'` / `'tomorrow'` / `'yesterday'` casts, and `random()`, including inside views and SQL/PLpgSQL functions
 - **Unlogged or non-WAL sources:** sequences, system catalogs, unlogged tables that are not [tracked](/docs/ephemeral-state#tracked-unlogged-tables), temporary tables, and foreign tables
 
-Constructs Postgres cannot inspect statically — such as a clock call inside PL/Python or a text column cast to `timestamptz` containing `'now'` — are not caught and can go stale.
+Kyber doesn't catch every such construct, and a result that uses one it misses can go stale. Examples are a clock call inside PL/Python, a text column cast to `timestamptz` that contains `'now'`, and `format_type()`.
