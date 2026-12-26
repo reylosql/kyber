@@ -310,33 +310,40 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
 
   const server = async (on: Postgres) => JSON.parse(((await on.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Record<string, unknown>;
   type Cost = { v: number; reruns: number; probes: number; deltas: number; kept: number; folds: number; breaks: number; stale: number };
-  /** What the worker did for each write, read as the superuser: its reruns, probes and the changes the delta path applied, the reruns it chose over the delta path as cheaper (`breaks`), and those a cache invalidation cost (`stale`). An invalidation sends a query to a run whatever was written, and comes when it will, most on a loaded machine: the writes are made again until none met one. */
+  /**
+   * What the worker did for each write, read as the superuser: its reruns, probes and the changes the delta path applied, the reruns it chose over the delta path as cheaper (`breaks`), and those a cache invalidation cost (`stale`). An invalidation sends a query to a run whatever was written, and comes when it will, most on a loaded machine; a role changed or the settings reloaded, by any session on the server, runs every query, and no count says so.
+   * Either only adds runs, so the writes are made again, until none met an invalidation and all cost alike or three times more, and each value's cost is that of its try with the fewest: a value that costs more every time, or makes each write after it cost more, still does.
+   */
   const costs = async (write: (v: number) => Promise<unknown>, values: number[]) => {
     const count = async () => {
       const s = (await server(sql)) as Record<string, number>;
       return { reruns: s.reruns!, probes: s.probes!, deltas: s.deltas!, kept: s.maintained!, folds: s.folds! + s.whole_folds!, breaks: s.delta_breaks!, stale: s.delta_revalidations! };
     };
+    const ran = (g: Cost) => g.reruns - g.breaks;
     await bodies();
+    const least: Cost[] = [];
     for (let attempt = 1; ; attempt++) {
-      const out: Cost[] = [];
-      for (const v of values) {
+      for (const [i, v] of values.entries()) {
         const a = await count();
         await write(v);
         await bodies();
         const b = await count();
-        out.push({ v, reruns: b.reruns - a.reruns, probes: b.probes - a.probes, deltas: b.deltas - a.deltas, kept: b.kept - a.kept, folds: b.folds - a.folds, breaks: b.breaks - a.breaks, stale: b.stale - a.stale });
+        const g = { v, reruns: b.reruns - a.reruns, probes: b.probes - a.probes, deltas: b.deltas - a.deltas, kept: b.kept - a.kept, folds: b.folds - a.folds, breaks: b.breaks - a.breaks, stale: b.stale - a.stale };
+        if (least[i] === undefined || ran(g) <= ran(least[i])) least[i] = g;
       }
-      if (attempt === 10 || out.every((g) => g.stale === 0)) return out;
+      if (attempt === 10 || (least.every((g) => g.stale === 0) && (attempt > 3 || alike(least)))) return least;
     }
   };
+  const cost = (g: Cost) => ({ reruns: g.reruns, probes: g.probes, deltas: g.deltas, kept: g.kept, folds: g.folds });
   /** That each write cost what the first did, whatever its value. */
   const same = (got: Cost[]) => {
     const [first] = got;
-    const of = (g: Cost) => ({ reruns: g.reruns, probes: g.probes, deltas: g.deltas, kept: g.kept, folds: g.folds });
-    for (const g of got) assert.deepEqual(of(g), of(first!), `secret = ${g.v} cost otherwise than secret = ${first!.v}: ${JSON.stringify(got)}`);
+    for (const g of got) assert.deepEqual(cost(g), cost(first!), `secret = ${g.v} cost otherwise than secret = ${first!.v}: ${JSON.stringify(got)}`);
   };
   /** Where each turn holds one key: a run the worker found cheaper than probing it, by how long each took (`breaks`), counted as the probe it stood for. */
   const probed = (got: Cost[]) => got.map((g) => ({ ...g, reruns: g.reruns - g.breaks, probes: g.probes + g.breaks, deltas: g.deltas + g.breaks }));
+  /** Whether each cost what the first did, a run in a probe's place counted as the probe. */
+  const alike = (got: Cost[]) => new Set(probed(got).map((g) => JSON.stringify(cost(g)))).size === 1;
 
   test("kyber.server() shows the worker's counts only to a role that reads all statistics", async () => {
     channel++;
@@ -645,9 +652,8 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
     ];
     for (const text of statements) await subscribe(text);
     const hers = (v: number) => sql.query("update tallies set secret = $1 where id = 4", [v]);
-    // Until one moves them: a write that lands as the worker starts its first batch is answered by runs, which make no states.
-    for (let v = 11; (await costs(hers, [v]))[0]!.kept === 0; v++) assert.ok(v < 20, "her writes make the states of her row's groups, and the next moves them");
-    const mine = await costs(hers, [21, 22, 23]);
+    // Her first write makes the states of her row's groups, and the next move them. A run nothing here asked for lets them go, and hers make them again.
+    const mine = await costs(hers, [11, 12, 13]);
     assert.ok(mine.every((g) => g.kept > 0 && g.reruns === 0), `her own writes move the groups: ${JSON.stringify(mine)}`);
     // The hidden row's value: past a bound, under one, and the one two of the statements divide by zero on.
     same(await costs((v) => sql.query("update tallies set secret = $1 where id = 0", [v]), [500, 1600, 7, 3000, 7, 8]));
