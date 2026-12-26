@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
@@ -458,6 +459,15 @@ async function outsideReruns(url: string): Promise<{ queries: number; loaded: st
   }
 }
 
+/** The live queries each attempt of `startingOver` opens, on whichever client. */
+const opened = new AsyncLocalStorage<Promise<LiveQuery<unknown>>[]>();
+const { subscribe } = LiveManager.prototype;
+LiveManager.prototype.subscribe = function (...of) {
+  const live = subscribe.apply(this, of as Parameters<typeof subscribe>);
+  opened.getStore()?.push(live);
+  return live as never;
+};
+
 /**
  * A test's body that counts what a database's worker does, from its start again where the count was not of its own doing. A role changed or the settings reloaded, by any session on the server, runs every live query again and lets go of what the worker keeps for each, in the middle of whatever the body counts. The worker of the database at `url` counts those too, so a body that fails while that moved is run again, three times at most, after `clear`, and the test's log says what moved. One that fails while it stood still fails. Not for a body that changes a role or reloads the settings itself, which would move the count each time, and hide a failure that is its own.
  */
@@ -465,27 +475,19 @@ export function startingOver(url: string, fn: Body, clear: () => Promise<() => P
   return async (t) => {
     for (let attempt = 1; ; attempt++) {
       const [before, cleared] = [await outsideReruns(url), await clear()];
-      // Every live query it opens, on whichever client.
-      const opened: Promise<LiveQuery<unknown>>[] = [];
-      const { subscribe } = LiveManager.prototype;
-      LiveManager.prototype.subscribe = function (...of) {
-        const live = subscribe.apply(this, of as Parameters<typeof subscribe>);
-        opened.push(live);
-        return live as never;
-      };
+      const mine: Promise<LiveQuery<unknown>>[] = [];
       try {
-        return await fn(t);
+        return await opened.run(mine, async () => fn(t));
       } catch (e) {
         const now = await outsideReruns(url).catch(() => before);
         // Those it left open, which may read a table that stays: whatever counts next would count their runs too.
-        await Promise.all(opened.map((live) => live.then((l) => l.close()).catch(() => {})));
+        await Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {})));
         const moved = (Object.keys(now.all) as (keyof Outside)[]).filter((why) => now.all[why] > before.all[why] && (why !== "settings" || now.loaded !== before.loaded));
-        if (attempt === 4 || moved.length === 0) throw e;
+        // One past its timeout has ended: another attempt would run beside the next test.
+        if (attempt === 4 || moved.length === 0 || t.signal.aborted) throw e;
         t.diagnostic(`started over, since every live query ran again meanwhile (${moved.join(", ")}): ${e instanceof Error ? e.message : e}`);
         await cleared();
         for (let i = 0; i < 200 && (await outsideReruns(url)).queries > before.queries; i++) await sleep(10);
-      } finally {
-        LiveManager.prototype.subscribe = subscribe;
       }
     }
   };
