@@ -4,7 +4,7 @@ description: Compare Kyber with Postgres LISTEN/NOTIFY and polling, covering com
 ---
 
 
-Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them; this page covers the query-awareness, write-concurrency, routing, and replica limits where Kyber fits better:
+Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions installed. Most applications should start with them. This page covers the limits on query awareness, write concurrency, routing, and replicas where Kyber fits better:
 
 <Compare
   columns={[
@@ -26,13 +26,13 @@ Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions ins
   </CompareRow>
   <CompareRow label="Does it slow down concurrent writes?">
     <CompareCell lead="No write lock">
-      Reads run on a timer, scaling read load with `clients × poll_rate`.
+      Reads run on a timer. Read load grows with `clients × poll_rate`.
     </CompareCell>
     <CompareCell lead="Global commit-path lock">
-      `PreCommit_Notify()` holds an exclusive lock across WAL `fsync`, defeating group commit.
+      A commit that notifies holds an exclusive lock across WAL `fsync` (`PreCommit_Notify()`), which defeats group commit.
     </CompareCell>
     <CompareCell lead="No commit-path lock">
-      Decodes committed WAL asynchronously after commit, keeping group commit active.
+      Decodes committed WAL asynchronously, so group commit stays active.
     </CompareCell>
   </CompareRow>
   <CompareRow label="What arrives on each update?">
@@ -40,7 +40,7 @@ Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions ins
       Re-runs and transfers the entire result on every tick, even when nothing changed.
     </CompareCell>
     <CompareCell lead="8,000-byte signal">
-      Triggers emit IDs or tiny hints; your app handles routing and refetches the query.
+      Triggers emit IDs or small hints. Your app handles routing and refetches the query.
     </CompareCell>
     <CompareCell lead="Typed row diffs">
       Emits exact `added`, `changed`, and `removed` events only when a commit changes the result.
@@ -48,10 +48,10 @@ Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions ins
   </CompareRow>
   <CompareRow label="Can it run on read replicas and recover after disconnects?">
     <CompareCell lead="Yes, both">
-      Reads work on standbys, and the next poll self-heals missed updates.
+      Reads work on standbys, and the next poll picks up missed updates.
     </CompareCell>
     <CompareCell lead="No">
-      Postgres refuses `LISTEN` during standby recovery and drops signals while disconnected.
+      Postgres refuses `LISTEN` on a standby and drops signals while the listener is disconnected.
     </CompareCell>
     <CompareCell lead="Yes, both">
       Runs on Postgres 16+ physical standbys and automatically resyncs to current state on reconnect.
@@ -61,13 +61,13 @@ Polling and `LISTEN`/`NOTIFY` work on every Postgres host with no extensions ins
 
 ## Polling
 
-Refetching on a timer (such as TanStack Query's `refetchInterval`, paired with invalidation after your own writes) needs no extra infrastructure and works on any Postgres host. If two to ten seconds of staleness is acceptable for other users' changes, polling is usually the right call.
+Refetching on a timer needs no extra infrastructure and works on any Postgres host. An example is TanStack Query's `refetchInterval`, paired with invalidation after your own writes. If two to ten seconds of staleness is acceptable for other users' changes, polling is usually the right call.
 
-Every connected client reruns its query on each tick even when nothing changed. Database load scales with `clients × poll_rate`, and freshness stays bounded by the timer.
+Every connected client reruns its query on each tick, even when nothing changed. Database load grows with `clients × poll_rate`, and results are only as fresh as the timer.
 
 ## LISTEN/NOTIFY
 
-Built into Postgres, `LISTEN`/`NOTIFY` is a named string pub/sub pipe capped at 8,000 bytes per payload. One session listens on a channel name, another sends a string (usually from a table trigger), and connected listeners receive it on commit — with no awareness inside Postgres of any `SELECT` query behind that name:
+Postgres's built-in `LISTEN`/`NOTIFY` is a named string pub/sub pipe, capped at 8,000 bytes per payload. One session listens on a channel name. Another sends a string, usually from a table trigger, and connected listeners receive it on commit. Postgres doesn't know which `SELECT` queries depend on that name. For example:
 
 ```sql
 -- listener session
@@ -79,25 +79,25 @@ notify room_42, 'updated';
 
 That model works well when a signal maps straight to one job or key:
 
-- **Worker wakeups:** An `INSERT` trigger fires `NOTIFY jobs_ready` so an idle worker wakes up and polls a queue (`FOR UPDATE SKIP LOCKED`). Nobody needs to know which query changed, only to check for work.
-- **1-to-1 coarse key invalidation:** A trigger fires `NOTIFY room_42` on writes to room 42, and clients watching that room refetch. This holds whenever each subscription maps directly to one key.
+- **Worker wakeups:** An `INSERT` trigger fires `NOTIFY jobs_ready`, so an idle worker wakes up and polls a queue (`FOR UPDATE SKIP LOCKED`). The worker only has to check for work, not know which query changed.
+- **1-to-1 coarse key invalidation:** A trigger fires `NOTIFY room_42` on writes to room 42, and clients watching that room refetch. This holds while each subscription maps directly to one key.
 
-Real application queries — joins, `WHERE` ranges, `ORDER BY … LIMIT` windows, aggregates, and row-level security — break that 1-to-1 mapping:
+Joins, `WHERE` ranges, `ORDER BY … LIMIT` windows, aggregates, and row-level security break that 1-to-1 mapping:
 
-- **Triggers only see the modified table:** A row-level trigger (`FOR EACH ROW`) sees `OLD` and `NEW` for one modified row on one table; a statement-level trigger (`FOR EACH STATEMENT` with transition tables) sees only the batch of rows modified by that one statement on that table.
-- **Triggers have no view of open client queries:** Neither knows which `SELECT` queries 5,000 connected users currently hold open — whose top-10 room list changed, whether a room dropped off page 1, or whether deleting a `room_members` row hid a room under RLS.
-- **Apps end up over-broadcasting or rebuilding invalidation:** Without query awareness, you either broadcast table-wide and refetch every subscriber on every write (thundering herd), or hand-build a custom query-invalidation and routing engine in application code.
+- **Triggers only see the modified table:** A row-level trigger (`FOR EACH ROW`) sees `OLD` and `NEW` for one modified row. A statement-level trigger (`FOR EACH STATEMENT` with transition tables) sees the rows that one statement modified in that table.
+- **Triggers have no view of open client queries:** Neither kind knows which `SELECT` queries 5,000 connected users have open. They can't tell whose top-10 room list changed, whether a room dropped off page 1, or whether deleting a `room_members` row hid a room under RLS.
+- **Apps end up over-broadcasting or rebuilding invalidation:** You can broadcast table-wide and refetch every subscriber on every write (a thundering herd). Or you can hand-build query invalidation and routing in application code.
 
 ### Why statement-level triggers don't bridge the gap
 
-Statement-level triggers (`FOR EACH STATEMENT` with transition tables) eliminate per-row trigger overhead on bulk updates and are how `pg_ivm` maintains static materialized views. They still fall short for live application queries:
+Statement-level triggers remove per-row trigger overhead on bulk updates, and `pg_ivm` uses them to maintain static materialized views. They still fall short for live application queries:
 
 | Area | Statement-level triggers | Kyber |
 | --- | --- | --- |
-| Static DDL vs. dynamic queries | Pre-declared per table ahead of time, with no visibility into arbitrary parameterized `SELECT` queries open across clients. | Tracks arbitrary live `SELECT` queries as clients subscribe, including joins, filters, and parameters. |
+| Static DDL vs. dynamic queries | Declared per table ahead of time. They can't see the parameterized `SELECT` queries clients have open. | Tracks arbitrary live `SELECT` queries as clients subscribe, including joins, filters, and parameters. |
 | Per-user RLS | Execute under the writer's role (or `SECURITY DEFINER`), not each subscriber's role and JWT claims. | Evaluates each subscription under its own role, session settings, and RLS policies. |
-| Push transport for diffs | Calling `pg_notify()` hits the 8,000-byte cap (a 5,000-row bulk `UPDATE` cannot fit its changed IDs), `PreCommit_Notify()` serialization, and dropped signals on disconnect; writing an outbox table puts the app back on polling and vacuum management. | Queues commit-ordered row diffs in shared memory and streams them over an existing connection, resyncing after disconnects. |
-| Write-path latency | Run synchronously inside the writing transaction before `COMMIT`, adding write latency and lock contention. | Decodes committed WAL asynchronously after `COMMIT` with no triggers on the write path. |
+| Push transport for diffs | With `pg_notify()`, they hit the 8,000-byte cap (a 5,000-row bulk `UPDATE` can't fit its changed IDs), `PreCommit_Notify()` serialization, and dropped signals on disconnect. An outbox table puts the app back on polling and vacuum management. | Queues commit-ordered row diffs in shared memory and streams them over an existing connection. Resyncs after disconnects. |
+| Write-path latency | Run inside the writing transaction before `COMMIT`, which adds write latency and lock contention. | Decodes committed WAL asynchronously, with no triggers on the write path. |
 | Read replicas | Never fire on physical standbys because standbys replay WAL read-only. | Decodes WAL and serves live queries on Postgres 16+ [physical standbys](/docs/replicas). |
 | SQL coverage | Algebraic trigger maintenance (such as `pg_ivm`) disallows `ORDER BY … LIMIT`, window functions, and aggregates over outer joins. | Uses Postgres's own planner and executor, supporting any deterministic `SELECT`. |
 
@@ -105,11 +105,11 @@ Statement-level triggers (`FOR EACH STATEMENT` with transition tables) eliminate
 
 During commit, `PreCommit_Notify()` acquires a cluster-wide exclusive lock so notifications arrive in commit order. Holding that lock across WAL `fsync` defeats group commit. [Recall.ai](https://recall.ai/blog/postgres-listen-notify-does-not-scale) hit this write ceiling in production, and [DBOS](https://dbos.dev/blog/postgres-listen-notify-scalability) works around it by batching notifications outside individual transactions.
 
-In `notify-compare.mjs` on a `c3-standard-4` VM (`fsync` and `synchronous_commit` enabled), concurrent writers update disjoint rows with no application refetches:
+The `notify-compare.mjs` benchmark has concurrent writers update disjoint rows, with no application refetches. It ran on a `c3-standard-4` VM with `fsync` and `synchronous_commit` on, in three configurations:
 
-- **Plain Postgres (`wal_level = replica`):** Stock Postgres with no triggers or extension, matching primary write capacity when Kyber runs on a standby.
-- **Kyber (1,000 live queries):** Preloaded on the primary watching 1,000 live queries on the updated table, with no triggers.
-- **Bare `NOTIFY` trigger (no refetch):** Stock Postgres with a minimal `AFTER UPDATE` trigger calling `pg_notify` with `NEW.id::text`, drained by one listener.
+- **Plain Postgres (`wal_level = replica`):** Stock Postgres with no triggers or extension.
+- **Kyber (1,000 live queries):** Preloaded on the primary, with 1,000 live queries on the updated table and no triggers.
+- **Bare `NOTIFY` trigger (no refetch):** Stock Postgres with a minimal `AFTER UPDATE` trigger that calls `pg_notify` with `NEW.id::text`. One listener drains every notification.
 
 Median committed writes per second across three four-second rounds:
 
@@ -127,19 +127,21 @@ Median commit latency (ms) on the same runs:
 | Kyber (1,000 live queries) | 0.62 | 1.08 | 1.53 | 2.66 |
 | Bare `NOTIFY` trigger (no refetch) | 0.56 | 4.28 | 19.08 | 35.78 |
 
-Because Kyber decodes committed WAL asynchronously off the commit path, Postgres keeps group commit active while 1,000 live queries deliver updates. For charts, see [Kyber vs. LISTEN/NOTIFY benchmarks](/benchmarks/listen-notify). Raw results and scripts are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
+Kyber decodes committed WAL asynchronously, off the commit path, so group commit stays active while 1,000 live queries deliver updates. For charts, see [Kyber vs. LISTEN/NOTIFY benchmarks](/benchmarks/listen-notify). Raw results and scripts are in the [benchmarks repository](https://github.com/reylosql/kyber/tree/main/benchmarks).
 
 ### Routing, payload limits, and replicas
 
 Beyond commit serialization, `LISTEN`/`NOTIFY` ties delivery to individual connections and leaves routing in application code:
 
-- **8,000-byte payload cap and routing:** Postgres caps `pg_notify()` payloads at 8,000 bytes, so apps emit row IDs from triggers and maintain custom invalidation routing — which gets brittle on multi-table joins, top-K demotions, and per-user RLS.
-- **Single-connection lifetime:** A `LISTEN` registration is bound to one connection, and signals sent while the listener is disconnected are dropped unless you layer replay logic on top. Kyber automatically resyncs subscribers to current state on reconnect.
-- **Transaction-boundary delivery and queue pinning:** Postgres delivers notifications only **between transactions** on the listening session. A listener sitting inside a long open transaction pins Postgres's shared notification queue (~8 GB default) until `NOTIFY` commits begin failing.
+- **8,000-byte payload cap and routing:** Postgres caps `pg_notify()` payloads at 8,000 bytes, so apps emit row IDs from triggers and maintain custom invalidation routing. That routing gets brittle on multi-table joins, top-K demotions, and per-user RLS.
+- **Single-connection lifetime:** A `LISTEN` registration is bound to one connection. Signals sent while the listener is disconnected are dropped, unless you add replay logic. Kyber automatically resyncs subscribers to current state on reconnect.
+- **Transaction-boundary delivery and queue pinning:** Postgres delivers notifications only **between transactions** on the listening session. A listener inside a long open transaction pins Postgres's shared notification queue (~8 GB default). Once the queue fills, `NOTIFY` commits fail.
 - **Primary-only execution:** Postgres refuses `LISTEN` on a streaming standby during recovery. Kyber runs on Postgres 16+ [physical standbys](/docs/replicas) and keeps live reads off the primary.
 
-An unbounded append-only event stream is one case where `LISTEN`/`NOTIFY` or direct logical decoding fits better. Live queries hold a bounded result set (100,000 rows by default), so an event log needs a sliding window query instead.
+For an unbounded append-only event stream, `LISTEN`/`NOTIFY` or direct logical decoding fits better. A live query's result is bounded (100,000 rows by default), so an event log needs a sliding window query instead.
 
 ## Choosing
 
-Keep polling when a few seconds of lag are fine, and keep `LISTEN`/`NOTIFY` on managed hosts that restrict C extensions or for low-concurrency invalidation and job wakeups. Adopt Kyber when concurrent writers hit `PreCommit_Notify()` serialization, when views need live joins, top-K lists, or per-user [RLS identities](/docs/identities), or when live reads belong on a [physical standby](/docs/replicas).
+Keep polling if a few seconds of lag are fine. Keep `LISTEN`/`NOTIFY` on managed hosts that restrict C extensions, or for low-concurrency invalidation and job wakeups.
+
+Adopt Kyber when concurrent writers hit `PreCommit_Notify()` serialization, when views need live joins, top-K lists, or per-user [RLS identities](/docs/identities), or when live reads belong on a [physical standby](/docs/replicas).

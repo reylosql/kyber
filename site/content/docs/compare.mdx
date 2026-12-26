@@ -8,16 +8,16 @@ Most applications do not need live queries. Start with a simpler option when it 
 
 ## Choosing another tool
 
-Pick another approach over Kyber when your constraints match one of these cases:
+Another approach may fit better in these cases:
 
 | Situation | Consider |
 | --- | --- |
-| Your managed Postgres provider restricts C extensions (RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) | A hosted feature or external service. Managed providers gate extensions behind allowlists; Kyber runs on any vanilla Postgres 14–19 you control or via Docker (`ghcr.io/reylosql/kyber:18`). You can upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) and [PlanetScale](https://ps-extensions.io). |
+| Your managed Postgres provider restricts C extensions (RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, Heroku) | A hosted feature or external service. Managed providers gate extensions behind allowlists. Kyber runs on any vanilla Postgres 14–19 you control, or in Docker (`ghcr.io/reylosql/kyber:18`). Upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) and [PlanetScale](https://ps-extensions.io). |
 | A few seconds of staleness is acceptable | Polling on a timer, or refetching after your own writes. |
 | You want data synced into a browser store that stays readable offline | A sync engine such as [Electric](/docs/compare/electric) or [Zero](/docs/compare/zero). |
-| You want reactivity, auth, and storage bundled in one platform and are not tied to Postgres | [Convex](/docs/compare/convex). |
+| You want reactivity, auth, and storage in one platform, and aren't tied to Postgres | [Convex](/docs/compare/convex). |
 | You maintain heavy analytics over full joins, recursive views, or subqueries whose own tables change often | A dedicated streaming IVM engine such as [Materialize or Feldera](/docs/compare/ivm). |
-| You need an unbounded append-only event stream | Logical decoding or `LISTEN`/`NOTIFY`. A live query holds a bounded result set (100,000 rows by default) and tracks sliding windows instead. |
+| You need an unbounded append-only event stream | Logical decoding or `LISTEN`/`NOTIFY`. A live query's result is bounded (100,000 rows by default), so it would follow a sliding window of the stream. |
 | No third-party C code may run on your primary | Run Kyber on a Postgres 16+ physical standby ([Read replicas](/docs/replicas)), or run an external service. |
 
 ## Side-by-side overview
@@ -28,7 +28,7 @@ Where each tool runs, what it delivers, and how access control works:
   <CompareEntry
     name="Kyber"
     where="Postgres extension"
-    meta="WAL push · Row events · Any SELECT · Postgres roles & RLS"
+    meta="WAL push · Row events · Any deterministic SELECT · Postgres roles & RLS"
     accent
   >
     Runs arbitrary Postgres `SELECT` queries inside Postgres 14–19 and streams typed row diffs to your server driver.
@@ -39,7 +39,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Your app"
     meta="Timer · Full result · Any SQL · Postgres / app"
   >
-    Refetches on a timer with no extensions or extra infrastructure; best when a few seconds of lag are fine.
+    Refetches on a timer, with no extensions or extra infrastructure. Best when a few seconds of lag are fine.
   </CompareEntry>
   <CompareEntry
     name="LISTEN / NOTIFY"
@@ -47,7 +47,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Built into Postgres"
     meta="Trigger push · 8 KB signal · App reruns SQL · Any host"
   >
-    Works on every Postgres host, but triggers serialize on commit locks and cannot run on streaming standbys.
+    Works on every Postgres host. Commits that notify serialize on one lock, and a streaming standby refuses `LISTEN`.
   </CompareEntry>
   <CompareEntry
     name="Supabase Realtime"
@@ -63,7 +63,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Managed Neon service"
     meta="Push · Query results · Read-only SQL · Capability tokens · Browser WS"
   >
-    Managed live SQL built into Neon with backend-sealed short-lived capability tokens and `@neon/realtime`.
+    Managed live SQL built into Neon. Browsers connect through `@neon/realtime` with short-lived tokens your backend seals.
   </CompareEntry>
   <CompareEntry
     name="Firebase SQL Connect"
@@ -79,7 +79,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Elixir sync service"
     meta="HTTP long-poll / CDN · Table shapes · Auth proxy · Browser store"
   >
-    Streams filtered single-table shapes into browser caches such as TanStack DB with CDN-collapsed fan-out.
+    Streams filtered single-table shapes into browser caches such as TanStack DB. A CDN can collapse the fan-out.
   </CompareEntry>
   <CompareEntry
     name="Drizzle Pulse"
@@ -87,7 +87,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Node.js library"
     meta="WAL push · Table row changes · Single-table filters · App auth"
   >
-    Consumes Postgres logical replication directly inside your Node server with no Postgres extension required.
+    Reads Postgres logical replication inside your Node server. Needs no Postgres extension.
   </CompareEntry>
   <CompareEntry
     name="Zero"
@@ -103,7 +103,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Rust sync service"
     meta="WAL push · Full-row views · Zero protocol · Backend endpoints · Browser WS"
   >
-    Maintains in-memory joined views from Postgres logical replication for unmodified `@rocicorp/zero` browser clients over WebSocket.
+    Keeps joined views in memory from Postgres logical replication. Serves unmodified `@rocicorp/zero` browser clients over WebSocket.
   </CompareEntry>
   <CompareEntry
     name="Convex"
@@ -119,7 +119,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="External GraphQL service"
     meta="1 s poll default · Query results · GraphQL · Hasura permissions · Browser WS"
   >
-    Polls Postgres on a batched cadence and pushes GraphQL live-query updates to browser subscribers.
+    Polls Postgres in batches and pushes GraphQL live-query updates to browsers.
   </CompareEntry>
   <CompareEntry
     name="Materialize / Feldera"
@@ -127,7 +127,7 @@ Where each tool runs, what it delivers, and how access control works:
     where="Stateful IVM cluster"
     meta="Streaming push · Incremental views · Streaming SQL · Engine / app auth"
   >
-    Dedicated Differential Dataflow and DBSP clusters built for continuous multi-input analytical views and disk spill.
+    Dedicated Differential Dataflow and DBSP clusters for continuous analytical views over many inputs, with disk spill.
   </CompareEntry>
 </CompareList>
 
@@ -194,9 +194,9 @@ Guides for individual tools:
 
 ## Requirements
 
-Adopting Kyber replaces external sync infrastructure with a few concrete Postgres requirements:
+Kyber replaces external sync infrastructure with a few Postgres requirements:
 
 - Install the C extension for your Postgres version (14 through 19) and run `CREATE EXTENSION kyber` in each database.
-- Set `wal_level = logical` on Postgres 14 through 18 (requires one restart). Postgres 19 activates logical WAL automatically on the first live query.
-- Account for one background worker and one logical replication slot per database that holds active live queries.
-- Decide whether the worker runs on the primary or on a Postgres 16+ physical standby to isolate extension crashes from write traffic. See [Production](/docs/deploy/production) and [Deploying](/docs/deploy).
+- On Postgres 14 through 18, set `wal_level = logical` and restart once. Postgres 19 turns on logical WAL at the first live query.
+- Allow one background worker and one logical replication slot for each database with active live queries.
+- Choose where the worker runs: on the primary, or on a Postgres 16+ physical standby, which isolates extension crashes from write traffic. See [Production](/docs/deploy/production) and [Deploying](/docs/deploy).

@@ -4,11 +4,11 @@ description: Compare Convex's reactive TypeScript backend-as-a-service with Kybe
 ---
 
 
-[Convex](https://docs.convex.dev/understanding/) and Kyber use the same runtime read-set invalidation model inside different architectures. Convex is an integrated reactive backend with its own database; Kyber adds live queries to Postgres without leaving Postgres, SQL, or your existing server.
+[Convex](https://docs.convex.dev/understanding/) and Kyber use the same runtime read-set invalidation model in different architectures. Convex is an integrated reactive backend with its own database. Kyber adds live queries to the Postgres, SQL, and server you already have.
 
 ## Architecture
 
-Convex bundles the database, runtime, and client SDK; Kyber stays inside Postgres:
+Convex bundles the database, runtime, and client SDK. Kyber stays inside Postgres:
 
 <Compare
   columns={[
@@ -44,8 +44,8 @@ Convex bundles the database, runtime, and client SDK; Kyber stays inside Postgre
     <CompareCell lead="Full-stack SDK and platform">
       Built-in React/browser hooks, auth, scheduled jobs, file storage, and actions over WebSockets.
     </CompareCell>
-    <CompareCell lead="Server-side Postgres driver">
-      Streams typed row diffs (`added`, `changed`, `removed`) over Postgres TCP/TLS; your app owns browser transport.
+    <CompareCell lead="Postgres driver with browser clients">
+      Streams typed row diffs (`added`, `changed`, `removed`) to your server. From there, `sse()` or `websocket()` sends them to browsers, and `useLive()` reads them in React.
     </CompareCell>
   </CompareRow>
   <CompareRow label="What travels over the wire on each update?">
@@ -68,7 +68,7 @@ Convex bundles the database, runtime, and client SDK; Kyber stays inside Postgre
 
 ## Query model
 
-In Convex, queries are TypeScript functions running directly against Convex's storage engine, paired with browser hooks, auth integrations, scheduled functions, file storage, and multi-AZ managed cloud:
+Convex queries are TypeScript functions that run directly against Convex's storage engine:
 
 ```ts
 export const top = query({
@@ -82,7 +82,7 @@ export const top = query({
 });
 ```
 
-Kyber tracks runtime read sets inside unmodified Postgres on standard SQL queries:
+Kyber queries are standard SQL. Kyber tracks what each one reads, inside unmodified Postgres:
 
 ```ts
 await using live = await sql.watch`
@@ -93,17 +93,17 @@ await using live = await sql.watch`
 `;
 ```
 
-You keep your Postgres schema, constraints, triggers, extensions, and SQL tooling. Kyber's delta path probes changed keys through Postgres's executor and streams row diffs to your backend.
+You keep your Postgres schema, constraints, triggers, extensions, and SQL tooling. On its delta path, Kyber probes changed keys through Postgres's executor and streams row diffs to your backend.
 
 ## Measured performance
 
-For charts, see [Kyber vs. Convex benchmarks](/benchmarks/convex). Results below are from [`benchmarks/README.md`](https://github.com/reylosql/kyber/blob/main/benchmarks/README.md). Self-hosted and hosted results stay in separate tables because they differ in hardware, cross-cloud RTT, and durability.
+Results are from [`benchmarks/README.md`](https://github.com/reylosql/kyber/blob/main/benchmarks/README.md), with charts in [Kyber vs. Convex benchmarks](/benchmarks/convex). Self-hosted and hosted tables stay separate because their hardware, cross-cloud RTT, and durability differ.
 
 Kyber's times and bytes are measured at your backend, which forwards updates to browsers. Convex's are measured at its JavaScript client.
 
 ### Self-hosted leaderboard and multi-writer scaling
 
-Self-hosted trials ran across two GCP `c3-standard-4` VMs over private VPC (0.79 ms median TCP RTT). Kyber ran on Postgres 18.7 (`fsync = on`, `synchronous_commit = on`). Convex ran its self-hosted SQLite backend (`convex` JS 1.51.2), restored from a fresh storage snapshot before each trial.
+Self-hosted trials ran on two GCP `c3-standard-4` VMs over private VPC (0.79 ms median TCP RTT). Kyber ran on Postgres 18.7 (`fsync = on`, `synchronous_commit = on`). Convex ran its self-hosted SQLite backend (`convex` JS 1.51.2), restored from a fresh storage snapshot before each trial.
 
 Isolated writes on a 1,000-player top-10 leaderboard (500 writes across five rotated rounds, 20 ms pause after each verified board):
 
@@ -112,14 +112,14 @@ Isolated writes on a 1,000-player top-10 leaderboard (500 writes across five rot
 | Kyber | **1.78** | **2.77** | **1.51** | **0.23** |
 | Convex | 12.29 | 15.26 | 9.61 | 2.59 |
 
-Scheduled single-writer throughput (percentage of offered writes delivered as distinct verified boards across five rotated rounds):
+Share of scheduled writes delivered as distinct verified boards, with one writer, across five rotated rounds:
 
 | System | 60/s | 120/s | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Kyber | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **99.9%** | **91.5%** |
 | Convex | **100.0%** | **100.0%** | 52.7% | 26.6% | 13.3% | 6.7% |
 
-One `ConvexClient` executes mutations in FIFO order and fills its 64-in-flight cap from 240 writes/s onward. Eight concurrent writers (eight Postgres connections vs. eight independent `ConvexClient` WebSockets, three rotated rounds) remove single-client queueing:
+One `ConvexClient` runs mutations in FIFO order, and reaches the benchmark's cap of 64 writes in flight from 240 writes/s onward. Eight concurrent writers, each on its own Postgres connection or `ConvexClient` WebSocket, avoid queueing behind a single client (three rotated rounds):
 
 | System (self-hosted, 8 writers) | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -137,7 +137,7 @@ Self-hosted 1,000-room join (500 warm author renames across five rotated rounds,
 
 Hosted trials ran over TLS from a GCP `us-east4-a` client VM. Kyber ran on a Postgres 18.7 VM in GCP `us-east4-b` (0.79 ms TCP RTT, single-AZ `fsync`). Convex Cloud ran on Production S16 in AWS `us-east-1` (2.37 ms WSS RTT, multi-AZ quorum commits).
 
-Cross-cloud peering adds 1.5–4 ms and multi-AZ quorums add write commit time. Compare `Reply to board` and `Reply to last room` to isolate post-commit reactive delivery from write durability:
+Cross-cloud peering adds 1.5–4 ms, and multi-AZ quorums add commit time. To see delivery after the commit alone, compare the systems on `Reply to board` and `Reply to last room`:
 
 | System (hosted isolated leaderboard) | TCP RTT (ms) | Median (ms) | p95 (ms) | Write reply (ms) | Reply to board (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -151,7 +151,7 @@ Hosted 1,000-room join (500 warm author renames across five rotated rounds):
 | Kyber (cloud VM, TLS) | Server SQL join (1,000 subs) | **2.17** | **3.24** | **3.65** | **1.49** | **0.61** |
 | Convex Cloud (Production S16) | Server reactive query (1,000 subs) | 87.08 | 112.43 | 135.52 | 25.62 | 60.09 |
 
-Hosted eight-writer leaderboard delivery (percentage of offered writes delivered as distinct verified boards across three rotated rounds):
+Share of scheduled writes delivered as distinct verified boards on the hosted leaderboard, with eight writers, across three rotated rounds:
 
 | System (hosted, 8 writers) | 240/s | 480/s | 960/s | 1,920/s |
 | --- | ---: | ---: | ---: | ---: |
@@ -160,7 +160,7 @@ Hosted eight-writer leaderboard delivery (percentage of offered writes delivered
 
 ### Wire bandwidth
 
-Network bytes per change are independent of RTT and write durability. On a 5,000-player table where the leader is demoted to zero or renamed in place, inbound socket bytes scale differently across board sizes.
+Bytes received per change don't depend on RTT or write durability. Here the leader of a 5,000-player table is demoted to zero or renamed in place, and the board holds 20, 100, or 1,000 rows.
 
 Self-hosted (plain TCP/WS):
 
@@ -176,8 +176,10 @@ Hosted (TLS):
 | Kyber (cloud VM, TLS) | 211.6 | 216.9 | **221.5** | **214.8** | **2.95** |
 | Convex Cloud (Production S16) | **56.8** | **101.6** | 8,128.8 | 8,107.5 | 106.37 |
 
-Convex wins on 20- and 100-row boards because WebSocket `permessage-deflate` compresses repeated JSON snapshots inside zlib's 32 KB sliding window. At 1,000 rows (~45 KB uncompressed), Convex jumps to ~8.1 KB per change, while Kyber stays near ~196 B (plain TCP) and ~222 B (TLS).
+Convex wins on 20- and 100-row boards, because WebSocket `permessage-deflate` compresses repeated JSON snapshots inside zlib's 32 KB window. A 1,000-row board is ~45 KB uncompressed, and Convex jumps to ~8.1 KB per change. Kyber stays near ~196 B over plain TCP and ~222 B over TLS.
 
 ## Choosing
 
-Pick Convex when you want database, live queries, React hooks, auth, scheduled jobs, and multi-AZ hosting in one managed TypeScript platform and do not need Postgres. Pick Kyber when your data lives in Postgres and you rely on SQL joins, aggregates, RLS, extensions, high write throughput, or O(1) wire diffs on large results.
+Pick Convex if you want the database, live queries, React hooks, auth, scheduled jobs, and multi-AZ hosting in one managed TypeScript platform, and don't need Postgres.
+
+Pick Kyber if your data lives in Postgres and you rely on SQL joins, aggregates, RLS, extensions, high write throughput, or O(1) wire diffs on large results.
