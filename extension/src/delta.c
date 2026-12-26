@@ -3921,10 +3921,10 @@ replace_ref(Node *node, int rt, Node *with)
 }
 
 /*
- * A grouped statement over plain subqueries, views or WITH queries of tables is that grouping over the tables themselves: `with x as (select g, v from t where v > 3) select g, count(*) from x group by g` groups t's rows where v > 3. Written so, a table drives it directly, with its groups kept and its rows' groups remembered as any grouping's are. This is the planner's own flattening (pull_up_simple_subquery), for the shape that needs no placeholder: a subquery no outer join fills with nulls, reading plain tables with a WHERE. Its tables' entries go after the statement's own, with their policies and the permissions they are checked for. The subquery's own entry stays, read by nothing and holding an empty query: a view's is what its own permission is checked by. The planner leaves none in such an entry of its own, but Postgres 14 copies a query's entries (range_table_mutator) with no look at whether one is there. A view that is a security barrier stays as it is, since its condition comes before any the statement's own.
+ * A grouped statement over plain subqueries, views or WITH queries of tables is that grouping over the tables themselves: `with x as (select g, v from t where v > 3) select g, count(*) from x group by g` groups t's rows where v > 3. Written so, a table drives it directly, with its groups kept and its rows' groups remembered as any grouping's are. An arm of a UNION or a UNION ALL is the same: `select id from (select id from t where v > 3) x` is an arm over t, whose key it can show. This is the planner's own flattening (pull_up_simple_subquery), for the shape that needs no placeholder: a subquery no outer join fills with nulls, reading plain tables with a WHERE. Its tables' entries go after the statement's own, with their policies and the permissions they are checked for. The subquery's own entry stays, read by nothing and holding an empty query: a view's is what its own permission is checked by. The planner leaves none in such an entry of its own, but Postgres 14 copies a query's entries (range_table_mutator) with no look at whether one is there. A view that is a security barrier stays as it is, since its condition comes before any the statement's own.
  */
 static void
-flatten_grouped(Query *q)
+flatten_from(Query *q)
 {
 	List	   *refs = NIL;
 	List	   *from = NIL;
@@ -3947,7 +3947,7 @@ flatten_grouped(Query *q)
 		if (rte->rtekind != RTE_SUBQUERY || rte->lateral || rte->security_barrier)
 			continue;
 		sq = copyObject(rte->subquery);
-		flatten_grouped(sq);
+		flatten_from(sq);
 		if (!flat_subquery(sq))
 			continue;
 		offset = list_length(q->rtable);
@@ -3992,10 +3992,14 @@ flatten_grouped(Query *q)
 	q->jointree->quals = quals;
 }
 
-/* The form of an analysis that is classified and probed: its calls inlined, a DISTINCT written as its grouping, and a grouping over plain subqueries as one over their tables. A run is the statement as it was written. */
+/* The form of an analysis that is classified and probed: its calls inlined, a DISTINCT written as its grouping, and a grouping, or an arm of a UNION, over plain subqueries as one over their tables. A run is the statement as it was written. */
 static void
 classified_form(Query *q)
 {
+	List	   *arms = NIL;
+	ListCell   *lc;
+	int			all = -1;
+
 	(void) inline_calls(q);
 	if (distinct_is_grouping(q))
 	{
@@ -4003,7 +4007,18 @@ classified_form(Query *q)
 		q->distinctClause = NIL;
 	}
 	if (grouped_shape(q))
-		flatten_grouped(q);
+		flatten_from(q);
+	else if (q->setOperations != NULL && union_arms(q->setOperations, &arms, &all))
+	{
+		foreach(lc, arms)
+		{
+			RangeTblEntry *arm = rt_fetch(lfirst_int(lc), q->rtable);
+
+			if (arm->rtekind == RTE_SUBQUERY && arm->subquery != NULL)
+				flatten_from(arm->subquery);
+		}
+	}
+	list_free(arms);
 }
 
 /* Whether the plan cache's analysis, inlined as it would be now, is what this classification classified: a function's body can change, and with it what the statement reads, while the analysis that calls it stays as it was. */
