@@ -4,11 +4,11 @@ description: Build live feeds, chat rooms, and activity logs in Postgres with co
 ---
 
 
-Kyber needs no dedicated pagination API because a standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber stops at the last row and indexes that bounded range in a priority search tree, so writes past older pages wake zero older watches.
+Kyber needs no dedicated pagination API. A standard `ORDER BY ... LIMIT` query already runs incrementally. When Postgres scans a page in index order, Kyber tracks only the range down to the page's last row, so a write past it wakes none of the page's watches.
 
 ## Schema and live query
 
-Create a composite index matching the filter and sort direction, and end `ORDER BY` with a unique column so row indices stay deterministic:
+Create a composite index that matches the filter and sort direction. End `ORDER BY` with a unique column so row indices stay deterministic:
 
 ```sql
 CREATE TABLE messages (
@@ -233,15 +233,16 @@ async fn watch_room(db: &Client, room: &str) -> Result<(), Error> {
 </Tab>
 </Tabs>
 
-Keep microsecond precision on `sent_at` when using it as a paging cursor:
+Each insert into the top 50 probes only the changed key. If a delete or update leaves the window short, Kyber refills it from rows its last run read past the window, or with a full rerun.
 
-- **SQL and raw drivers:** Over the [client protocol](/docs/protocol), `kyber.next()` returns Postgres text output, preserving full microsecond timestamps and JSON-safe `bigint` strings.
-- **TypeScript (`kybersql`):** Configure `types: { timestamptz: exact.timestamptz }` and pass `key` so edits emit `changed` (see [TypeScript client](/docs/clients/typescript)). Default `Date` decoding truncates microseconds and can skip same-millisecond rows during keyset paging, while full `types: exact` decodes `bigint` as `BigInt`.
-- **Incremental delta path:** Each insert into the top 50 probes only the changed key; a full rerun happens only when a delete or update shrinks the window.
+To page by `sent_at`, keep its microsecond precision:
+
+- **SQL and raw drivers:** Over the [client protocol](/docs/protocol), `kyber.next()` returns Postgres text output, with full microsecond timestamps and JSON-safe `bigint` strings.
+- **TypeScript (`kybersql`):** Set `types: { timestamptz: exact.timestamptz }`. Default `Date` decoding truncates microseconds, so keyset paging can skip same-millisecond rows. Full `types: exact` also decodes `bigint` as `BigInt`. Pass `key` so edits emit `changed` (see [TypeScript client](/docs/clients/typescript)).
 
 ## Paging and expanding the window
 
-To expand a live feed without a gap or flicker, open the wider watch first and close the narrower one once the new initial snapshot resolves:
+To expand a live feed without a gap or flicker, open the wider watch first. Close the narrower one once the new initial snapshot resolves:
 
 ```ts twoslash
 import { postgres, exact } from "kybersql";
@@ -283,7 +284,7 @@ Keep two query limits in mind when paging:
 
 ## Room fan-out
 
-For shared rooms and feeds, one live subscription fanned out in app code delivers to 10,000 sockets in 0.6 ms at the median ([measured in Scaling & fan-out](/docs/scaling)). Read `live.batches()` so each commit goes out as one atomic frame and browsers replace state whole when `batch.resynced` is true:
+For shared rooms and feeds, one live subscription fanned out in app code delivers to 10,000 sockets in 0.5 ms at the median ([measured in Scaling & fan-out](/docs/scaling)). Send each batch from `live.batches()` as one atomic frame, with the whole result when `batch.resynced` is true:
 
 ```ts twoslash
 import { postgres } from "kybersql";
@@ -330,7 +331,7 @@ try {
 }
 ```
 
-On the browser, apply each batch's `RowEvent` indices sequentially in the exact order received:
+In the browser, apply each batch's `RowEvent` indices one by one, in the order received:
 
 ```ts
 type WireMsg<R> =
@@ -353,4 +354,6 @@ function applyBatch<R>(rows: R[], msg: WireMsg<R>): R[] {
 }
 ```
 
-Route a room's sockets to one app instance at the load balancer so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`, and in large rooms check membership at join instead of running per-viewer RLS (see [Identities & RLS](/docs/identities) and [`examples/rls-chat`](https://github.com/reylosql/kyber/tree/main/examples/rls-chat) for per-user views).
+Route a room's sockets to one app instance at the load balancer, so each room holds one subscription across the fleet. Close the watch when `sockets.size === 0`.
+
+In large rooms, check membership at join instead of running per-viewer RLS. For per-user views, see [Identities & RLS](/docs/identities) and [`examples/rls-chat`](https://github.com/reylosql/kyber/tree/main/examples/rls-chat).

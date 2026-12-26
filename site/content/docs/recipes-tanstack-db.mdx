@@ -43,7 +43,7 @@ export function Todos() {
 }
 ```
 
-Requires `@tanstack/db` 1.0.0-rc.1.8 or later. It reads the same route as `useLive()`, sharing one connection when a page uses both, and works with a `wss://` URL from [`websocket()`](/docs/websockets) too.
+Requires `@tanstack/db` 1.0.0-rc.1.8 or later. The collection reads the same route as `useLive()`, and a page that uses both shares one connection. It works with a `wss://` URL from [`websocket()`](/docs/websockets) too.
 
 ## Optimistic writes
 
@@ -92,11 +92,11 @@ export async function addTodo({ id, title }: Todo) {
 }
 ```
 
-The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write asks the server for the list again, so return one for long lists.
+The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write then asks the server for the list again. Return a `txid` for long lists.
 
 ## Waiting for other writes
 
-Pass a transaction ID to wait for a write made outside the collection's handlers, using the 5-second default timeout or a custom one:
+To wait for a write made outside the collection's handlers, pass its transaction ID. The timeout is 5 seconds unless you pass another, in milliseconds:
 
 ```ts
 await todos.utils.awaitTxId(txid);

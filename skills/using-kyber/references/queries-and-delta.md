@@ -54,7 +54,7 @@ const watchNewest = (room: string, limit: number) =>
 let head = await watchNewest("general", 50);
 ```
 
-Each insert into the top 50 probes only the changed key and pushes the 51st row out without rerunning the query. A full rerun happens only when a delete or update shrinks the full 50-row window and needs the next row back in.
+Each insert into the top 50 probes only the changed key and pushes the 51st row out without rerunning the query. When a delete or update leaves the full 50-row window short, Kyber takes the next row from those its last run read past the window, or reruns the query in full.
 
 ### Loading more and keyset windows
 
