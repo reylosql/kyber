@@ -4,7 +4,7 @@ description: Live queries for Postgres 14 to 19. Install the extension, subscrib
 ---
 
 
-Kyber turns any Postgres `SELECT` into a live subscription over your existing database connection in any language. Subscribe with plain SQL functions (`kyber.subscribe`, `kyber.next`) from any Postgres driver, or use Kyber's optional TypeScript driver (`kybersql`):
+Kyber turns any Postgres `SELECT` into a live subscription, over your existing database connection and from any language. Subscribe with plain SQL functions (`kyber.subscribe`, `kyber.next`) from any Postgres driver, or use Kyber's optional TypeScript driver (`kybersql`):
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -158,11 +158,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 </Tab>
 </Tabs>
 
-Live queries run inside Postgres, streaming row diffs over your existing connection and updating eligible queries incrementally through row probes and maintained aggregates (including inner and left joins). See [How it works](/docs/how-it-works#incremental-maintenance) for how the delta path works, [Clients](/docs/clients) for language guides, and [Recipes](/docs/recipes) for schemas and fan-out patterns.
+Live queries run inside Postgres and stream row diffs over your existing connection. Eligible queries update incrementally, through row probes and maintained aggregates (including inner and left joins). See [How it works](/docs/how-it-works#incremental-maintenance) for the delta path, [Clients](/docs/clients) for language guides, and [Recipes](/docs/recipes) for schemas and fan-out patterns.
 
 <Callout title="Preview" type="warn">
 
-Kyber is in preview on Postgres 14 to 19 as a C extension. It runs on any vanilla Postgres you control or in Docker (`ghcr.io/reylosql/kyber:18`). Managed hosts that lock down third-party C extensions behind allowlists cannot load it until they add support.
+Kyber is a C extension, in preview on Postgres 14 to 19. It runs on any vanilla Postgres you control, or in Docker (`ghcr.io/reylosql/kyber:18`). Managed hosts that only load C extensions on an allowlist can't run it until they add support.
 
 </Callout>
 
@@ -190,12 +190,17 @@ Set up Kyber in this project. Kyber adds live queries to Postgres 14 to 19 throu
 
 ### Install the extension
 
-Pick Docker for a local cluster, or install into an existing Postgres 14 to 19 server via PGXN, a `.deb` package, or from source.
+Pick Docker for a local cluster. For an existing Postgres 14 to 19 server, install from PGXN, a `.deb` package, or source:
 
 <Tabs items={["Docker", "PGXN / .deb", "From source"]}>
 <Tab value="Docker" id="install-docker">
 
-Multi-arch images (`amd64` and `arm64`, tags `14` through `19` and `<major>-0.3.0`; CloudNativePG ImageVolume images at `ghcr.io/reylosql/kyber-cnpg:18-0.3.0` and `:19-0.3.0`) ship for Postgres 14 through 19. They extend the official `postgres` image with `kyber` preinstalled, `CREATE EXTENSION kyber` on first boot, and logical WAL configured for Postgres 14 to 18:
+The official `postgres` image with `kyber` installed, for `amd64` and `arm64`:
+
+- **Tags:** `14` through `19`, and `<major>-0.3.0`.
+- **Set up for you:** `CREATE EXTENSION kyber` on first boot, and logical WAL on Postgres 14 to 18.
+
+To start one on Postgres 18:
 
 ```sh
 docker run -d --name kyber -p 5432:5432 \
@@ -203,7 +208,7 @@ docker run -d --name kyber -p 5432:5432 \
   ghcr.io/reylosql/kyber:18
 ```
 
-Connect at `postgres://postgres:postgres@localhost:5432/postgres`.
+Connect at `postgres://postgres:postgres@localhost:5432/postgres`. For CloudNativePG, use the extension-only ImageVolume images at `ghcr.io/reylosql/kyber-cnpg:18-0.3.0` and `:19-0.3.0`.
 
 </Tab>
 <Tab value="PGXN / .deb" id="install-pgxn-deb">
@@ -218,7 +223,7 @@ pgxn install --testing kyber
 sudo apt install ./postgresql-18-kyber_0.3.0-1_amd64.deb
 ```
 
-On Postgres 14 to 18, set `wal_level = logical` and restart Postgres (Postgres 19 enables logical WAL automatically). Then create the extension as a superuser in each database:
+On Postgres 14 to 18, set `wal_level = logical` and restart Postgres. Postgres 19 enables logical WAL automatically. Then create the extension as a superuser in each database:
 
 ```sh
 sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical"
@@ -226,15 +231,15 @@ sudo -u postgres psql -c "ALTER SYSTEM SET wal_level = logical"
 sudo -u postgres psql -c "CREATE EXTENSION kyber"
 ```
 
-No `shared_preload_libraries` entry is required. To upgrade an existing installation, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database:
+No `shared_preload_libraries` entry is required. To upgrade, install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database. Before upgrading to v0.3.0:
 
-- **From v0.2.x:** Grant `pg_read_all_stats` to dashboards reading `kyber.server()` counts, check any foreign keys on `kyber.connections` or `kyber.proxies` (`REFERENCES (id)` moved to `pg_database_owner` and referencing columns must be `uuid` or a domain over `uuid`), and see the [v0.3.0 release notes](https://github.com/reylosql/kyber/releases/tag/v0.3.0) for the full list.
-- **From v0.1.x:** Also remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards first.
+- **From v0.2.x:** Review the [v0.3.0 release notes](https://github.com/reylosql/kyber/releases/tag/v0.3.0). Grant `pg_read_all_stats` to dashboards that read `kyber.server()` counts. Check any foreign keys on `kyber.connections` or `kyber.proxies`: `REFERENCES (id)` moved to `pg_database_owner`, and referencing columns must be `uuid` or a domain over `uuid`.
+- **From v0.1.x:** Follow the v0.2.x steps, and remove `kyber.delta_probation` from Postgres config and `probation_passes` / `probation_failures` from dashboards.
 
 </Tab>
 <Tab value="From source" id="install-from-source">
 
-Install Postgres server headers for your major version, then build and install from the repository root (pass `PG_CONFIG=/path/to/pg_config` for Homebrew or custom installs):
+Install the Postgres server headers for your major version. Then build and install from the repository root. For Homebrew or custom installs, pass `PG_CONFIG=/path/to/pg_config`:
 
 ```sh
 sudo apt-get install -y build-essential postgresql-server-dev-18
@@ -337,18 +342,18 @@ With `kybersql`, the driver applies the edit and emits a decoded `RowEvent`:
 
 </div>
 
-If a live query refuses to start or waits on its first run, check the startup errors below.
+If a live query won't start, or waits on its first run:
 
 <Details summary="Startup errors and slot waits">
 
-A live query that cannot start returns an error from `kyber.subscribe()` (or rejects with a `LiveError` in `kybersql`) naming the cause.
+If a live query can't start, `kyber.subscribe()` raises an error that names the cause, or `kyber.next()` returns one. In `kybersql`, `sql.watch()` rejects with a `LiveError`:
 
 | Message | Fix |
 | --- | --- |
 | `Live queries need the kyber extension, which this database does not have: …` | Install the extension files and run `CREATE EXTENSION kyber` in that database |
 | `Live queries need wal_level = logical, and this server has wal_level = replica: set it, and restart.` | Set `wal_level = logical` and restart Postgres (14 to 18) |
 
-The first live query in a database waits for any open transactions to finish before creating its replication slot. While waiting, `kyber.next()` emits a `{"waiting":...}` notice on sub `0`; in `kybersql`, pass `onWaiting` to observe it or let it emit a `KyberWarning` naming the blocking sessions:
+The first live query in a database waits for every open transaction that has written, in any database on the server, before it creates its replication slot. Meanwhile, `kyber.next()` returns a `{"waiting":...}` notice on sub `0`. In `kybersql`, `onWaiting` reports the wait. Without it, a `KyberWarning` names the blocking sessions:
 
 ```text
 (node:316) KyberWarning: A live query has waited 5 s for its worker's slot, which waits for the transactions running now to end: session 133 (kybersql), its transaction open 5 s.
