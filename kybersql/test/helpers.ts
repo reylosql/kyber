@@ -481,12 +481,13 @@ export function startingOver(url: string, fn: Body, clear: () => Promise<() => P
       } catch (e) {
         const now = await outsideReruns(url).catch(() => before);
         // Those it left open, which may read a table that stays: whatever counts next would count their runs too.
-        await Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {})));
+        await Promise.race([Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {}))), sleep(5000)]);
         const moved = (Object.keys(now.all) as (keyof Outside)[]).filter((why) => now.all[why] > before.all[why] && (why !== "settings" || now.loaded !== before.loaded));
         // One past its timeout has ended: another attempt would run beside the next test.
         if (attempt === 4 || moved.length === 0 || t.signal.aborted) throw e;
         t.diagnostic(`started over, since every live query ran again meanwhile (${moved.join(", ")}): ${e instanceof Error ? e.message : e}`);
-        await cleared();
+        // It may have failed with a transaction open, which holds what it had made: then its own failure stands.
+        if (!(await cleared().then(() => true, () => false))) throw e;
         for (let i = 0; i < 200 && (await outsideReruns(url)).queries > before.queries; i++) await sleep(10);
       }
     }
@@ -496,7 +497,7 @@ export function startingOver(url: string, fn: Body, clear: () => Promise<() => P
 /** `test` and `faultsTest` for tests that count what the worker of the database at `url` does: each starts over as `startingOver` says, without the tables, views, types, functions and schemas it had made. `worker` is where that worker runs, when it is not there. */
 export function steadyTests(url: string, worker = url) {
   const run = async <R>(text: string) => {
-    const sql = new Postgres(url, { max: 1, onnotice: () => {} });
+    const sql = new Postgres(url, { max: 1, onnotice: () => {}, connection: { lock_timeout: "10s" } });
     try {
       return await sql.query<R>(text);
     } finally {
