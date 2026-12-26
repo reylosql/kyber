@@ -4,9 +4,9 @@ description: Build 60 Hz multiplayer cursors and presence on Postgres using trac
 ---
 
 
-This recipe shows the earlier rolling one-row-per-visitor approach for live cursors and presence in Postgres, with no separate pub/sub store:
+This recipe shows the earlier approach to live cursors and presence in Postgres: one rolling row per visitor, with no separate pub/sub store.
 
-- **Draw:** [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) started with this pattern. The current [Draw server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts) updates one `draw_frames` row per server instead and waits for its live query to return each frame before replacing it.
+- **Draw:** [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) started with this pattern. The current [Draw server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts) updates one `draw_frames` row per server instead. It waits for its live query to return each frame before replacing it.
 - **Minimal presence:** [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence) is a socket-bound starter using `kyber.track()` and `kyber.connections`.
 
 ## Unlogged cursor table
@@ -42,7 +42,7 @@ See [Ephemeral state](/docs/ephemeral-state) for `kyber.track()`, `kyber.loss_wi
 
 ## Batched server writes
 
-Buffer dirty visitors in a map keyed by `client` (at most one row per visitor so `ON CONFLICT (client) DO UPDATE` never sees duplicate keys) and flush in one statement on a 30–50 ms timer:
+Buffer dirty visitors in a map keyed by `client`, then flush them in one statement on a 30–50 ms timer. The map holds at most one row per visitor, so `ON CONFLICT (client) DO UPDATE` never sees duplicate keys:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -198,12 +198,12 @@ async fn flush_cursors(db: &Client, payload_json: &str) -> Result<(), Error> {
 
 Batching writes and keeping one upstream socket avoids request-per-frame jitter:
 
-- **Single-wait 30–50 ms flush:** Batching every dirty visitor caps commits at 20–33/s regardless of room size, and relaying each commit as it lands avoids a second relay wait. On production, 16 ms measured no visible gain over 30 ms because network jitter dominates below 30 ms, while 50 ms cut commits and viewer bandwidth by 40% for ~16 ms more lag.
-- **One upstream WebSocket:** Send pointer batches over one persistent WebSocket (~once per frame, 16 ms) with HTTP POST (`50 ms`) only while disconnected, plus a trailing timer for final stops. Separate POST requests through Cloudflare's tunnel took 60–230 ms unevenly, capping a page posting one at a time at one batch every ~140 ms.
+- **Single-wait 30–50 ms flush:** Batching every dirty visitor caps commits at 20–33/s, whatever the room size. Relaying each commit as it lands avoids a second relay wait. In production, 16 ms measured no visible gain over 30 ms because network jitter dominates below 30 ms. Going from 30 ms to 50 ms cut commits and viewer bandwidth by 40% for ~16 ms more lag.
+- **One upstream WebSocket:** Send pointer batches over one persistent WebSocket, about once per frame (16 ms). Use HTTP POST (`50 ms`) only while disconnected. On either one, add a trailing timer for final stops. Separate POST requests through Cloudflare's tunnel took an uneven 60–230 ms. That capped a page posting one at a time at one batch every ~140 ms.
 
 ## Sub-millisecond sampling and trails
 
-Stamp every coalesced browser sample on a sub-millisecond clock and carry `t` end to end:
+Stamp every coalesced browser sample on a sub-millisecond clock, and carry `t` end to end:
 
 ```ts
 function sampled(timeStamp: number): number {
@@ -220,18 +220,19 @@ canvas.addEventListener("pointermove", (e) => {
 To keep recent positions when a live query delivers several commits together:
 
 - **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail`. A pause longer than the trail can still drop earlier positions.
-- **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`) as relative `dt` offsets from the frame's `t`, and broadcast removed cursors.
-- **Browser reconnects:** Skip local echoes (`client === myClientId`) and serve a cached `/replay` with `?since=<lastId>` catch-up on reconnect.
+- **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`), as relative `dt` offsets from the frame's `t`. Broadcast removed cursors too.
+- **Browser reconnects:** Skip local echoes (`client === myClientId`). On load, serve a cached `/replay`, then stream from `/stream?since=<lastId>`, so reconnecting tabs catch up.
 
 ## Smooth playback and measured results
 
-Each viewer plays peer cursors on the sender's sampled clock slightly behind real time so network bursts come out as smooth motion:
+Each viewer plays peer cursors on the sender's sampled clock, slightly behind real time. Network bursts then come out as smooth motion:
 
-- **Adaptive delay:** Estimate clock offset from the fastest arrival over the last 5 seconds, then set playback delay to twice the worst recent arrival lateness plus a 10 ms margin (starting at 120 ms). Skip synthetic rest points inserted after pauses so idle cursors never inflate delay. Covering twice recent lateness cut stopped frames by 18% under 300 ms–1 s uplink stalls on production.
-- **Bounded pace and curve:** Advance playback smoothly behind the sender's clock (snapping on the first frame or after a hidden tab, and skipping idle rest gaps) at most 12% faster or slower than real time, easing near the newest point instead of stopping. Evaluate positions along a cubic Hermite curve.
-- **Synced ink:** Render each peer's active stroke only up to the playback cursor's time, placing the cursor position as the stroke tip so drawn ink ends under the cursor. Sweep peers unseen for a few seconds so restarts or crashes never leave ghost cursors behind.
+- **Adaptive delay:** Estimate clock offset from the fastest arrival over the last 5 seconds. Then set playback delay to twice the worst recent arrival lateness plus a 10 ms margin, starting at 120 ms. Skip synthetic rest points inserted after pauses, so idle cursors never inflate the delay. In production, covering twice recent lateness cut stopped frames by 18% under 300 ms–1 s uplink stalls.
+- **Bounded pace and curve:** Advance playback smoothly behind the sender's clock, at most 12% faster or slower than real time. Snap on the first frame or after a hidden tab, and skip idle rest gaps. Near the newest point, ease instead of stopping. Evaluate positions along a cubic Hermite curve.
+- **Synced ink:** Render each peer's active stroke only up to the playback cursor's time. Use the cursor position as the stroke tip, so drawn ink ends under the cursor.
+- **Ghost cursors:** Sweep peers unseen for a few seconds, so restarts or crashes leave no ghosts behind.
 
-The earlier version of [Draw](https://draw.kybersql.com) with one row per visitor, before and after switching from HTTP POSTs and simple interpolation to a WebSocket, rolling trails and adaptive cubic playback:
+Measured on the earlier version of [Draw](https://draw.kybersql.com), with one row per visitor. It went from HTTP POSTs and simple interpolation to a WebSocket, rolling trails, and adaptive cubic playback:
 
 | Metric | Before | After |
 | --- | --- | --- |
@@ -239,4 +240,4 @@ The earlier version of [Draw](https://draw.kybersql.com) with one row per visito
 | Average distance off true path | 6.3 px | **0.2 px** |
 | Frozen frames per 6 s | 7–15 | **0** |
 
-Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Scaling & fan-out](/docs/scaling)). Past that ceiling, keep per-frame coordinates in the room process's memory and write periodic checkpoints to Postgres for scoreboards and lobbies.
+Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Scaling & fan-out](/docs/scaling)). Past that ceiling, keep per-frame coordinates in the room process's memory. For scoreboards and lobbies, write periodic checkpoints to Postgres.

@@ -103,15 +103,15 @@ list: t.procedure
   }),
 ```
 
-Options are `signal`, `throttle`, and `expiresAt`, and a failed query throws like any other procedure error. Passing [several queries](/docs/server-sent-events#multiple-queries) or [an ORM's query](/docs/server-sent-events#drizzle-kysely-and-sql-files) works the same way as with `sse()`.
+Options are `signal`, `throttle`, and `expiresAt`. A failed query throws like any other procedure error. Passing [several queries](/docs/server-sent-events#multiple-queries) or [an ORM's query](/docs/server-sent-events#drizzle-kysely-and-sql-files) works the same way as with `sse()`.
 
 ## Whole results
 
-Both tRPC and oRPC send the whole result on every change, and a slow client gets the latest result rather than every missed one. For long lists or many viewers, prefer [`sse()`](/docs/server-sent-events) or [`websocket()`](/docs/websockets), which send only the rows that changed.
+Both tRPC and oRPC send the whole result on every change. A slow client gets the latest result, not every missed one. For long lists or many viewers, prefer [`sse()`](/docs/server-sent-events) or [`websocket()`](/docs/websockets), which send only the rows that changed.
 
 ## Scripts and background jobs
 
-Because `generator()` returns a standard async generator, a script or background worker can iterate it directly and leaving the loop ends the live query:
+A script or background worker can iterate `generator()` directly, since it returns a standard async generator. Leaving the loop ends the live query:
 
 ```ts twoslash
 import { postgres } from "kybersql";
