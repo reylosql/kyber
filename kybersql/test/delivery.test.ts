@@ -17,7 +17,7 @@ describe("delivery in shared memory", { skip }, () => {
   const sql = new Postgres(db, { max: 8 });
   type State = { queries: number; subscriptions: number; reruns: number; epoch: number; undelivered_bytes: number; evictions: number };
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
-  const { test: steadyTest } = steadyTests(() => sql);
+  const { test: steadyTest } = steadyTests(db);
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delivery' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delivery'")).length > 0; i++) await sleep(50);

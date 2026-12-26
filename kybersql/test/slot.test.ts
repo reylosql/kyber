@@ -27,7 +27,7 @@ describe("the worker's slot", { skip: skipped }, () => {
   describe("a transaction past logical_decoding_work_mem", () => {
     const name = "kyber_test_streamed";
     let sql: Postgres;
-    const { test } = steadyTests(() => sql);
+    const { test } = steadyTests(url ? at(name) : "");
     /** Every stream the worker's slot has started. */
     const streams = async (): Promise<number> => {
       await admin.query("select pg_stat_clear_snapshot()");

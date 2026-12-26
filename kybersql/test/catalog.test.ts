@@ -151,7 +151,7 @@ describe("catalog changes under a live query", { skip }, () => {
   const roles = ["r", "g1", "g2", "g2m", "g3", "g4", "v7", "app", "gone"].map(role);
   let version = 0;
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; reruns_of_all: Record<string, number> };
-  const { test: steadyTest } = steadyTests(() => sql);
+  const { test: steadyTest } = steadyTests(db);
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);

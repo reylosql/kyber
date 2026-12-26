@@ -35,6 +35,8 @@ function database(name: string, settings: Record<string, string | number>) {
     await drop();
     await admin.query(`create database ${name} template template0`);
     await sql.query("create extension kyber");
+    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_agg_reader') then create role kyber_agg_reader; end if; end $$");
+    await sql.query("grant usage on schema public to kyber_agg_reader");
     // A patched Postgres hands the worker each commit's rows from its commit ring, old rows whole whatever the replica identity: the worker remembers no row's group there, and matches no read set by key.
     const [{ core, mode }] = (await sql.query<{ core: string; mode: string | null }>("select kyber.core_info() as core, current_setting('kyber.core_mode', true) as mode")) as [{ core: string; mode: string | null }];
     here.ring = JSON.parse(core).core_hooks === true && mode !== "logical";
@@ -118,7 +120,7 @@ function database(name: string, settings: Record<string, string | number>) {
     }
     return -1;
   };
-  return { admin, sql, server, create, end, table, closed, cost, steady, foldWhole, here, ...steadyTests(() => sql, () => replica?.worker ?? sql) };
+  return { admin, sql, server, create, end, table, closed, cost, steady, foldWhole, here, ...steadyTests(at, replica?.url) };
 }
 
 /** The statements a table's fuzz watches together: scalar and grouped, one and several aggregates, HAVING, a LIMIT, a parameter, and ones that stay on runs. */
@@ -414,8 +416,6 @@ async function shared(db: ReturnType<typeof database>, identity: "full" | "defau
   const { sql } = db;
   const s = `sh_${++shares}`;
   const [f, d, g, w] = [`${s}_f`, `${s}_d`, `${s}_g`, `${s}_w`];
-  await sql.query(`do $$ begin if not exists (select from pg_roles where rolname = 'kyber_agg_reader') then create role kyber_agg_reader; end if; end $$`);
-  await sql.query("grant usage on schema public to kyber_agg_reader");
   await sql.query(`create table ${f} (id int primary key, title text not null, open bool not null default true) with (autovacuum_enabled = false)`);
   await sql.query(`create table ${d} (id int primary key, folder int references ${f} (id) on delete cascade, owner int not null, n int, at timestamptz not null default '2026-01-01', body text) with (autovacuum_enabled = false)`);
   await sql.query(`create table ${g} (id int primary key, doc int not null references ${d} (id) on delete cascade, tag text not null) with (autovacuum_enabled = false)`);
@@ -1508,8 +1508,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
 
   test("row-level security: each role's groups are read as that role", async () => {
     const t = await table("full");
-    await sql.query(`do $$ begin if not exists (select from pg_roles where rolname = 'kyber_agg_reader') then create role kyber_agg_reader; end if; end $$`);
-    await sql.query(`grant usage on schema public to kyber_agg_reader`);
     await sql.query(`grant select on ${t} to kyber_agg_reader`);
     await sql.query(`alter table ${t} enable row level security`);
     await sql.query(`create policy visible on ${t} for select to kyber_agg_reader using (ok)`);

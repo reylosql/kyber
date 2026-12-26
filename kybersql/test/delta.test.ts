@@ -19,7 +19,7 @@ describe("the delta path", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
-  const { test, faultsTest } = steadyTests(() => sql);
+  const { test, faultsTest } = steadyTests(db);
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delta'")).length > 0; i++) await sleep(50);
@@ -3815,7 +3815,7 @@ describe("the delta path", { skip }, () => {
     }
   });
 
-  test("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, from the first run on and after each event that classifies the statement again", async () => {
+  testOnce("a table the path probes by its key that a function in the statement also reads by another column: a change to it runs, from the first run on and after each event that classifies the statement again", async () => {
     await sql.query("create table delta_uf_a (id int primary key, g int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_uf_b (id int primary key, a_id int, w int) with (autovacuum_enabled = false)");
     await sql.query("create index on delta_uf_b (a_id)");

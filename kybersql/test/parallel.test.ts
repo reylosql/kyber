@@ -16,7 +16,7 @@ describe("runs in parallel", { skip: server }, () => {
   const sql = new Postgres(db, { max: 4, onnotice: () => {} });
   type Counts = { reruns: number; parallel_runs: number };
   const counts = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Counts;
-  const { test: steadyTest } = steadyTests(() => sql);
+  const { test: steadyTest } = steadyTests(db);
   const until = async (what: string, ok: () => Promise<boolean>, ms = 20_000) => {
     const deadline = Date.now() + ms;
     while (!(await ok())) {
