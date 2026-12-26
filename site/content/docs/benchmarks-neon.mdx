@@ -73,7 +73,7 @@ One client watches the top rows of a 5,000-player table. These are the bytes it 
 | Kyber (cloud VM, TLS) | **211.6** | **216.9** | **221.5** | **214.8** |
 | Neon Realtime (4 CU, PG 18) | 2,896.1 | 12,053.2 | 116,820.2 | 116,731.5 |
 
-Neon re-sent the whole result on every query we tried with `ORDER BY`. Without one, it sends a diff.
+Neon re-sent the whole result on every query we tried with `ORDER BY`. Without one, it sends a diff. We haven't measured its newer [on-demand sync](https://neon.com/docs/realtime/guides/on-demand), which pages through a sorted list and sends diffs.
 
 ## How it ran
 
