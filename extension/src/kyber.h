@@ -300,6 +300,20 @@ extern void kyber_invalidations_seen(void);
 extern void kyber_types_changed(TransactionId xid);
 
 /*
+ * What sends every live query to a run, whatever a commit wrote: kyber.server() counts each (reruns_of_all), since nothing else says why a server's queries all ran at once.
+ */
+typedef enum RerunCause
+{
+	RERUN_SETTINGS,				/* the configuration was reloaded, or ALTER DATABASE or ALTER ROLE ALL set or reset one */
+	RERUN_ROLES,				/* a role made, changed or dropped, a membership, or the database's owner */
+	RERUN_SCHEMA,				/* DDL no read set says who reads: a type, an operator, a cast, a schema, a text search configuration */
+	RERUN_MISSED,				/* messages or changes were lost before the worker read them, so any may have been anything */
+	RERUN_CAUSES
+} RerunCause;
+
+extern void kyber_reached_all(uint32 causes);
+
+/*
  * A catalog row a frame of the commit ring carries (decoder.c, kyber_ring_changes_only_storage): a version of a row its
  * transaction wrote, in the order it wrote them, an insert's new version, an update's old and then its new, a
  * deletion's old. A catalog the frame names with no row has `row.t_data` NULL.

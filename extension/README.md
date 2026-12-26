@@ -253,7 +253,7 @@ Because the worker's logical slot is temporary, nothing outlives a stopped serve
 | Group | Fields |
 | --- | --- |
 | **Worker & mode** | `preloaded`, `worker` (PID), `waiting` (slot-creation blockers), `epoch`, `standby`, `enabled`, `processed` (LSN) |
-| **Queries & runs** | `queries`, `subscriptions`, `reruns`, `parallel_runs`, `batches`, `turns`, `pass_gap_ms`, `gap_waits`, `families`, `family_queries`, `plans`, `checks` |
+| **Queries & runs** | `queries`, `subscriptions`, `reruns`, `reruns_of_all` (times every live query was rerun at once, by cause: `settings`, `roles`, `schema`, `missed`), `parallel_runs`, `batches`, `turns`, `pass_gap_ms`, `gap_waits`, `families`, `family_queries`, `plans`, `checks` |
 | **Memory & delivery** | `memory`, `max_memory`, `decoding`, `undelivered_bytes`, `request_bytes`, `evictions`, `recycles`, `last_recycle` |
 | **Standby & coarse scans** | `conflicts`, `replay_waits`, `replay_misses`, `coarse`, `coarse_queries` (statement + tables, redacted per `pg_stat_activity` rules) |
 | **Delta path** | `deltas`, `probes`, `probe_ms`, `run_ms`, `probe_wait_ms`, `run_wait_ms`, `delta_queries`, `delta_breaks`, `delta_rests`, `delta_rest_holds`, `delta_returns`, `delta_revalidations`, `classifications`, `delta_checks`, `delta_mismatches`, `scrubs`, `off_path`, `off_path_statements` (latest 8 with `why`) |
