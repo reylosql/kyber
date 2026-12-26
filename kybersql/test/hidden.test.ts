@@ -645,10 +645,12 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
     ];
     for (const text of statements) await subscribe(text);
     const hers = (v: number) => sql.query("update tallies set secret = $1 where id = 4", [v]);
-    // Until one moves them: a write that lands as the worker starts its first batch is answered by runs, which make no states.
-    for (let v = 11; (await costs(hers, [v]))[0]!.kept === 0; v++) assert.ok(v < 20, "her writes make the states of her row's groups, and the next moves them");
-    const mine = await costs(hers, [21, 22, 23]);
-    assert.ok(mine.every((g) => g.kept > 0 && g.reruns === 0), `her own writes move the groups: ${JSON.stringify(mine)}`);
+    // Her first writes make the states of her row's groups, and the next move them. A run nothing here asked for (a role changed, the settings reloaded, another session's DDL) lets them go, in no write's count where it comes between two, and hers make them again.
+    for (let v = 11; ; v += 3) {
+      const mine = await costs(hers, [v, v + 1, v + 2]);
+      if (mine.every((g) => g.kept > 0 && g.reruns === 0)) break;
+      assert.ok(v < 23, `her own writes move the groups: ${JSON.stringify(mine)}`);
+    }
     // The hidden row's value: past a bound, under one, and the one two of the statements divide by zero on.
     same(await costs((v) => sql.query("update tallies set secret = $1 where id = 0", [v]), [500, 1600, 7, 3000, 7, 8]));
     // Its bucket: one whose group is held, one whose group is not, and none of alice's.
