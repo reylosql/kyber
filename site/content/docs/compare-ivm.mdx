@@ -4,12 +4,12 @@ description: Compare Kyber with Materialize, Feldera, and pg_ivm for incremental
 ---
 
 
-Kyber performs incremental view maintenance inside Postgres, including signed-bag deltas through inner and left joins. Dedicated streaming engines push incremental execution further at the cost of a separate stateful cluster outside Postgres:
+Kyber performs incremental view maintenance inside Postgres, including signed-bag deltas through inner and left joins. Dedicated streaming engines keep more queries incremental, at the cost of a separate stateful cluster outside Postgres. The tools compared here:
 
 - **Kyber:** A Postgres C extension that maintains live query results in place using Postgres's own tables, indexes, planner, and RLS.
-- **[Materialize](https://materialize.com/docs/fundamentals/concepts/arrangements/):** An external streaming SQL engine built on Timely and Differential Dataflow that shares indexed update histories (arrangements) across derived views.
-- **[Feldera](https://www.feldera.com/):** An external incremental compute engine built on DBSP, an algebraic calculus over weighted streams that compiles SQL pipelines into standalone stateful dataflows.
-- **[`pg_ivm`](https://github.com/sraoss/pg_ivm):** An in-Postgres extension that maintains static materialized views synchronously inside writing transactions via triggers.
+- **[Materialize](https://materialize.com/docs/fundamentals/concepts/arrangements/):** An external streaming SQL engine built on Timely and Differential Dataflow. Derived views share its indexed update histories, called arrangements.
+- **[Feldera](https://www.feldera.com/):** An external incremental compute engine built on DBSP, an algebraic calculus over weighted streams. It compiles SQL pipelines into standalone stateful dataflows.
+- **[`pg_ivm`](https://github.com/sraoss/pg_ivm):** A Postgres extension that maintains static materialized views with triggers, synchronously inside the writing transaction.
 
 ## Incremental maintenance in Kyber
 
@@ -18,13 +18,13 @@ On its delta path, Kyber uses Postgres's own tables and indexes as lookup state 
 | Query shape | Delta mechanism | Fallback & safety |
 | --- | --- | --- |
 | Keyed rows & window partitions | Injects changed primary keys (`WHERE pk = $key`) ahead of RLS and merges the executor's result | Full rerun when changes exceed the budget |
-| Aggregates over one table, or 2–5 under inner & left joins | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`), however many of the joined tables change in a turn, including under RLS and through views | Per-group probe or full rerun on cold groups, declined inverses, updates or deletes past `kyber.delta_members` rows read, more join rows than the change budget, or a change to a table only a subquery or policy reads |
+| Aggregates over one table, or 2–5 under inner & left joins | Advances native Postgres transition/inverse states (`COUNT`, integer/numeric `SUM`/`AVG`, `BOOL_AND`/`BOOL_OR`, `VARIANCE`/`STDDEV`, eligible `MIN`/`MAX`). Works however many of the joined tables change in a turn, under RLS, and through views | Per-group probe or full rerun in cases such as a cold group, a declined inverse, updates or deletes past `kyber.delta_members` rows read, more join rows than the change budget, or a change to a table only a subquery or policy reads |
 
-Periodic full-run checks and idle scrubbing catch any mismatch, repair subscribers immediately, and take that statement off the delta path until restart. See the [whitepaper](/whitepaper#single-row-updates) and [Production sizing](/docs/deploy/production#sizing-and-monitoring) for eligibility rules and memory bounds.
+Full runs check delta-path results at each check period and while the worker is idle. On a mismatch, Kyber repairs subscribers immediately and takes that statement off the delta path until the server restarts. For eligibility rules and memory bounds, see the [whitepaper](/whitepaper#single-row-updates) and [Production sizing](/docs/deploy/production#sizing-and-monitoring).
 
 ## Dedicated streaming engines
 
-Materialize (Timely and Differential Dataflow) and Feldera (DBSP) use different formalisms and are distinct engines. Both maintain a continuous dataflow graph outside Postgres, covering shapes Kyber leaves on probes or full runs alongside shared intermediate arrangements, disk spill, and independent compute scaling.
+Materialize and Feldera are distinct engines with different formalisms. Each maintains a continuous dataflow graph outside Postgres that covers shapes Kyber leaves on probes or full runs, with shared intermediate arrangements, disk spill, and independent compute scaling.
 
 When two joined tables `R` and `S` both change in one worker turn, Kyber evaluates the cross term `ΔR ⋈ ΔS` alongside each table's delta against the post-commit snapshot:
 
@@ -32,21 +32,21 @@ When two joined tables `R` and `S` both change in one worker turn, Kyber evaluat
 ΔJ = ΔR ⋈ S₁ + R₁ ⋈ ΔS − ΔR ⋈ ΔS
 ```
 
-Materialize and Feldera maintain these joins too, from indexed state of their own. Kyber looks up unchanged rows in Postgres's tables instead, which takes more joins per turn: one for every combination of changed tables, so 3 for two tables, 7 for three, and 31 for five.
+Materialize and Feldera maintain these joins too, from indexed state of their own. Kyber looks up unchanged rows in Postgres's tables instead, which takes more joins per turn. Under inner joins, every combination of changed tables needs one: 3 for two tables, 7 for three, and 31 for five.
 
 For updates and deletes, Kyber also remembers the columns a query reads, for up to 100,000 rows of each table by default. Past that, those changes usually rerun the query, unless the table [logs whole rows](/docs/recipes/dashboards#replica-identity).
 
 Materialize and Feldera also provide:
 
 - Recursive views (`WITH MUTUALLY RECURSIVE` in Materialize, recursive views in Feldera).
-- Full joins, which Kyber reruns, and left joins onto several tables, whose changed groups it re-reads.
+- Full joins, which Kyber reruns, and left joins onto several tables, whose changed groups Kyber re-reads.
 - Decorrelated subqueries, which stay incremental when the subquery's own table changes. Kyber reruns an aggregate on such a change.
 - Derived view DAGs that share indexed intermediate arrangements across downstream queries.
-- Independent compute scaling and disk spill outside Postgres, whereas Kyber runs one serial worker per database within `kyber.max_worker_memory` (or on a PG 16+ [physical standby](/docs/replicas)).
+- Independent compute scaling and disk spill outside Postgres. Kyber runs one serial worker per database within `kyber.max_worker_memory`, on the primary or a Postgres 16+ [physical standby](/docs/replicas).
 
 ## Workload comparison
 
-Table size rarely decides between them. An aggregate over indexed inner and left joins fits Kyber, while a recursive view, a subquery over a fast-changing table, or many views sharing intermediate results favors a streaming engine:
+Table size rarely decides between them. An aggregate over indexed inner and left joins fits Kyber. A recursive view, a subquery over a fast-changing table, or many views that share intermediate results favor a streaming engine:
 
 <Compare
   columns={[
@@ -66,13 +66,13 @@ Table size rarely decides between them. An aggregate over indexed inner and left
     <CompareCell lead="Maintained incrementally">
       Handles recursive views, full joins, decorrelated subqueries, and shared intermediate DAGs continuously.
     </CompareCell>
-    <CompareCell lead="Live via probes or full reruns">
-      Still stays live and exact, but uses executor probes or full reruns rather than incremental dataflow state.
+    <CompareCell lead="Live via full reruns">
+      Stays live and exact, through full reruns instead of incremental dataflow state.
     </CompareCell>
   </CompareRow>
   <CompareRow label="How is access controlled?">
     <CompareCell lead="Engine roles or application layer">
-      Enforced outside Postgres; Postgres RLS policies do not travel automatically into the streaming cluster.
+      Enforced outside Postgres. Postgres RLS policies don't travel automatically into the streaming cluster.
     </CompareCell>
     <CompareCell lead="Postgres roles and native RLS">
       Runs directly under each subscriber's Postgres role and settings via `sql.as()`, maintained aggregates included.
@@ -83,17 +83,19 @@ Table size rarely decides between them. An aggregate over indexed inner and left
       Dedicated compute workers, source CDC connectors, disk spill, and a second SQL engine alongside Postgres.
     </CompareCell>
     <CompareCell lead="One Postgres extension">
-      One serial worker per database (or on a PG 16+ physical standby) within `kyber.max_worker_memory`, with no CDC pipeline or second store.
+      One serial worker per database, on the primary or a Postgres 16+ physical standby, within `kyber.max_worker_memory`. No CDC pipeline or second store.
     </CompareCell>
   </CompareRow>
 </Compare>
 
 ## Trigger-based maintenance with `pg_ivm`
 
-In Postgres, `pg_ivm` maintains materialized views synchronously via `AFTER` triggers inside the writing transaction. That keeps the view consistent at commit time while adding maintenance latency to OLTP writes and providing no push stream to subscribers.
+In Postgres, `pg_ivm` maintains materialized views synchronously, with `AFTER` triggers inside the writing transaction. The view is consistent at commit time, but OLTP writes pay the maintenance latency, and subscribers get no push stream.
 
-Its supported SQL subset is narrower than Kyber's and disallows aggregates over outer joins, so a count over a `LEFT JOIN` needs Kyber or a streaming engine. Use `pg_ivm` when you want a queryable materialized table inside Postgres rather than push delivery.
+Its SQL subset is narrower than Kyber's and disallows aggregates over outer joins, so a count over a `LEFT JOIN` needs Kyber or a streaming engine. Use `pg_ivm` if you want a queryable materialized table inside Postgres, not push delivery.
 
 ## Choosing
 
-Pick Materialize or Feldera when pipelines rely on recursive views, full joins, or shared intermediate DAGs, or when analytical compute needs independent scaling and disk spill. Pick Kyber when live views belong to an OLTP Postgres app that needs arbitrary Postgres SQL and native per-user RLS without running a second database or CDC pipeline.
+Pick Materialize or Feldera if your pipelines rely on recursive views, full joins, or shared intermediate DAGs, or if analytical compute needs independent scaling and disk spill.
+
+Pick Kyber if live views belong to an OLTP Postgres app that needs arbitrary Postgres SQL and native per-user RLS, with no second database or CDC pipeline.
