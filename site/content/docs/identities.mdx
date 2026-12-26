@@ -296,7 +296,7 @@ Measured with 1,000 users each watching a channel's latest 20 messages at 10 wri
 
 Channel lease expiry, worker restarts, and WAL-slot invalidation are connection and server failures, not authentication expiry. After any of them, `kybersql` sets `live.status` to `"connecting"` and resubscribes with the original role and settings. It then delivers a full snapshot with `batch.resynced = true`:
 
-- **Channel lease expiry.** A channel expires if its client stops calling `kyber.next()` for 60 seconds, or reads that long without acknowledging. It is also evicted under `kyber.delivery_memory` pressure. The server emits `{"expired":true}` on sub `0` and drops the channel's subscriptions.
+- **Channel lease expiry.** A channel expires if its client stops calling `kyber.next()` for 60 seconds, or acknowledges nothing that long while deliveries are queued. It is also evicted under `kyber.delivery_memory` pressure. The server emits `{"expired":true}` on sub `0` and drops the channel's subscriptions.
 - **Worker restart or slot loss.** The worker's `epoch` advances and clients resubscribe to a fresh slot. Postgres can invalidate the temporary slot, for example past `max_slot_wal_keep_size`.
 - **No replay of missed commits.** Recovery delivers the state after the outage as one resync batch (`batch.resynced === true` on `live.batches()`), not every commit in between.
 - **Re-check session validity after outages.** Recovery replays the original `settings` without reauthenticating. On a `resynced` batch, verify that the session has not been revoked.

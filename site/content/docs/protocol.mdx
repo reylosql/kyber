@@ -169,7 +169,7 @@ Send `TimeZone`, `DateStyle`, startup parameters, and per-identity GUCs in `sett
 
 Every client process picks one random 64-bit channel ID (`1` to `2⁶³ − 1`), scoped to its database and calling role. Any pooled connection may issue calls for that channel.
 
-- **Leases:** Kyber starts a new lease if the client stops calling `kyber.next()` for 60 seconds, reads that long without acknowledging, or falls past memory limits. It delivers `{"expired":true,"told":<lease>,"epoch":<epoch>}` on sub `0`. The client unsubscribes and resubscribes its active queries.
+- **Leases:** Kyber starts a new lease if the client stops calling `kyber.next()` for 60 seconds, acknowledges nothing that long while deliveries are queued, or falls past memory limits. It delivers `{"expired":true,"told":<lease>,"epoch":<epoch>}` on sub `0`. The client unsubscribes and resubscribes its active queries.
 - **Epochs:** Subscriptions live in the database worker's memory and carry the worker's `epoch`. When the worker restarts, `kyber.next()` reports `{"epoch":<epoch>}` on sub `0`. The client resets `after` and `told` to `0` and resubscribes.
 - **Publications:** Bodies from one rerun batch share a publication, with `"continues":true` on all but the last. They apply atomically once the final body arrives.
 - **Aliases:** Identical bodies across subscriptions on the same channel are sent once. An alias on sub `-2` names that body and who else gets it: `{"same":"<seq> <sub>:<n> <sub>:<n>;<seq> <sub>:<n>"}`.
