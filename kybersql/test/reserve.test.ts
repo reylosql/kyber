@@ -327,13 +327,16 @@ describe("the reserve past an ordered LIMIT's window", { skip }, () => {
       await held;
     });
     await open;
-    for (let id = 2; id <= 12; id++) {
-      await sql.query(`update ${t} set k = k + 1000000 where id = ${id}`);
-      await live.sync();
-      await sameAsRun(live.data, sql, text, `row ${id} left with the transaction open`);
+    try {
+      for (let id = 2; id <= 12; id++) {
+        await sql.query(`update ${t} set k = k + 1000000 where id = ${id}`);
+        await live.sync();
+        await sameAsRun(live.data, sql, text, `row ${id} left with the transaction open`);
+      }
+    } finally {
+      release();
+      await pending;
     }
-    release();
-    await pending;
     await live.sync();
     await sameAsRun(live.data, sql, text, "the transaction committed");
     // Four writers, each moving its own rows out of the window, past it, and back into it.
