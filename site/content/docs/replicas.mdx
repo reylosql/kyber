@@ -4,7 +4,7 @@ description: Route ordinary reads to streaming standbys without stale data, and 
 ---
 
 
-Pass `replicas` to route ordinary read queries to streaming standbys without stale reads, or `watchUrl` to offload live query workers onto a physical standby:
+To send ordinary reads to streaming standbys without stale results, pass `replicas`. To move live query workers onto a physical standby, pass `watchUrl`:
 
 ```ts
 const sql = postgres(primaryUrl, {
@@ -19,29 +19,38 @@ await sql.begin(async (tx) => {}); // always primary
 
 ## Replica reads
 
-Before each replica read, `kybersql` fetches the primary's WAL insert position (coalescing concurrent asks). On Postgres 19, the replica waits up to 50 ms using `WAIT FOR LSN` in the same round trip; on Postgres 14 to 18, it polls its replay position every 1 ms for up to 50 ms, falling back to the primary if it misses the window.
+Before each replica read, `kybersql` fetches the primary's WAL insert position, once for concurrent reads. In the same round trip as the read, the replica gets up to 50 ms to reach that position:
 
-Any physical streaming standby whose role can call Postgres's WAL and control functions works (`pg_current_wal_insert_lsn()`, `pg_walfile_name()`, `pg_control_system()`, `pg_control_checkpoint()`, and before Postgres 19 `pg_last_wal_replay_lsn()` and `pg_is_in_recovery()`):
+- **Postgres 19:** Waits with `WAIT FOR LSN`.
+- **Postgres 14 to 18:** Polls its replay position every 1 ms.
 
+If the replica misses the window, the read goes to the primary.
+
+Any physical streaming standby works if your roles can call Postgres's WAL and control functions:
+
+- **On the primary.** `pg_current_wal_insert_lsn()`, `pg_walfile_name()`, and `pg_control_system()`.
+- **On each replica.** `pg_control_system()` and `pg_control_checkpoint()`. Before Postgres 19, also `pg_last_wal_replay_lsn()` and `pg_is_in_recovery()`.
 - **Default grants.** Postgres grants those functions to `PUBLIC`, so most streaming standbys work out of the box.
-- **Blocked functions.** Where a host or role blocks any check (such as Aurora), reads stay on the primary and `kybersql` logs a warning naming the function.
-- **One standby per URL.** Each replica URL must reach one server for each connection. A pooler in front of a single standby is fine, since replay position belongs to the whole server, but a transaction pooler or load balancer spreading one connection across several standbys can run the check on one and the statement on another, returning a stale read.
+- **Blocked functions.** Where a host or role blocks any check (such as Aurora), reads stay on the primary. `kybersql` logs a warning naming the function.
+- **One standby per URL.** Each replica URL must reach one server for each connection. A pooler in front of a single standby is fine. A transaction pooler or load balancer over several standbys can check one and read from another, returning a stale read.
 
-Routing and primary fallback follow the rules below.
+Not every read goes to a replica.
 
 <Details summary="Routing rules and fallback conditions">
 
-- **Routing.** Outside transactions, statements beginning with `SELECT`, `WITH`, `VALUES`, or `TABLE` route round-robin to replicas unless they reference `pg_*` functions/views, lock rows (`FOR UPDATE`), touch sequences, call `set_config`/`setseed`/dblink, use `SELECT INTO`, or read standby-dependent settings (`in_hot_standby`, `transaction_read_only`, `default_transaction_read_only`).
-- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window (including commits with `synchronous_commit = off` or tables with a [loss window](/docs/ephemeral-state#loss-windows) not yet flushed), has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Replicas on a different timeline, out of recovery, unreachable, or missing permissions are skipped for 5 s; a standby whose system identifier does not match the primary is never used.
+- **Routing.** Outside transactions, statements that begin with `SELECT`, `WITH`, `VALUES`, or `TABLE` go to replicas round-robin.
+- **Kept on the primary.** Statements that reference `pg_*` functions or views, lock rows (`FOR UPDATE`), touch sequences, call `set_config`, `setseed`, or dblink, use `SELECT INTO`, or read a standby-dependent setting (`in_hot_standby`, `transaction_read_only`, `default_transaction_read_only`).
+- **Fallbacks.** A read retries on the primary if the replica misses the 50 ms replay window, has all `max` connections busy for 1 s, rejects a write as read-only, hits a recovery conflict, or drops the connection. Besides ordinary lag, a replica misses the window on commits not yet flushed: those with `synchronous_commit = off`, or to tables with a [loss window](/docs/ephemeral-state#loss-windows).
+- **Skipped replicas.** A replica is skipped for 5 s if it is unreachable, out of recovery, on a different timeline, or missing permissions. A standby whose system identifier cannot be read, or does not match the primary's, is never used.
 
 </Details>
 
 ## Live queries on a standby
 
-From Postgres 16, point `watchUrl` at a physical standby with `kyber` installed to keep worker CPU, memory, and crash blast radius off the primary:
+From Postgres 16, point `watchUrl` at a physical standby with `kyber` installed. The worker's CPU, memory, and crash risk then stay off the primary:
 
 1. Install the `kyber` files on both servers and run `CREATE EXTENSION kyber` on the primary.
 2. On the primary, set `wal_level = logical` and `kyber.worker = off`.
 3. On the standby, set `wal_level = logical`, `hot_standby_feedback = on`, and stream from a physical slot on the primary.
 
-The driver's `sync()` and `awaitTxId()` read the primary's WAL position and wait for the standby worker to pass it. A standby restart, promotion, or lost slot triggers an automatic resubscribe and resync.
+The driver's `sync()` and `awaitTxId()` read the primary's WAL position and wait for the standby worker to pass it. After a standby restart, promotion, or lost slot, live queries resubscribe and resync on their own.

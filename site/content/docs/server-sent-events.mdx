@@ -51,7 +51,7 @@ export function Todos() {
 
 The row type comes from the route, and `todos` updates after every commit that changes the result. The browser gets the whole result once, then only the rows that changed.
 
-Everyone viewing the same query shares one live query in Postgres, which ends when the last of them closes the page. Loading states, errors, and plain JavaScript are covered in [Browsers](/docs/browsers).
+Everyone viewing the same query shares one live query in Postgres. It ends when the last of them closes the page. For loading states, errors, and plain JavaScript, see [Browsers](/docs/browsers).
 
 ## Frameworks
 
@@ -131,7 +131,7 @@ const { data: todos } = useLive<typeof GET>("/api/todos", {
 });
 ```
 
-The route reads that token, verifies it, and runs the query as the user with [`sql.as()`](/docs/identities), so row-level security applies:
+The route verifies that token and runs the query as the user with [`sql.as()`](/docs/identities), so row-level security applies:
 
 ```ts twoslash title="app/api/todos/route.ts"
 // @filename: sql.ts
@@ -265,11 +265,11 @@ export async function GET(req: Request) {
 }
 ```
 
-A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or emits a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler and `sse(res, ...)` responds with 500.
+A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler, and `sse(res, ...)` responds with 500.
 
 ## Connection limits
 
-Over HTTP/1.1, a browser opens about six connections to one site, and each live URL holds one. HTTP/2 has no such limit in practice. Without it, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
+Over HTTP/1.1, a browser opens about six connections to one site, and each live URL holds one. HTTP/2 has no such limit in practice. Without HTTP/2, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
 
 ## Event format
 
