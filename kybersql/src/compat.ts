@@ -129,8 +129,8 @@ export type Options<T extends Record<string, pg.PostgresType> = {}> = pg.Options
   prepareWrites?: boolean;
   /**
    * Whether a statement with a signal runs on a connection of its own, which is closed if the signal
-   * aborts it: false by default. A cancel request names a connection, not a statement, and can arrive
-   * after the statement has ended, stopping the next one there instead. It applies outside a
+   * aborts it: false by default. On the pool's, an aborted statement keeps its connection from the
+   * next one until the server has answered and taken the cancel request. It applies outside a
    * transaction and a reserved connection. As an identity, a statement with a signal always runs so.
    */
   isolateCancels?: boolean;

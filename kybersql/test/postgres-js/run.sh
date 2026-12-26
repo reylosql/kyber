@@ -3,10 +3,10 @@
 #
 #   kybersql/test/postgres-js/run.sh [--stock] [--out <dir>] <port>
 #
-# The servers take <port> and <port>+1. --stock runs postgres.js itself. tests/unit imports postgres.js's files and always runs them; so do 29 of startup.js's 31 tests (`open` from src/startup.js).
+# The servers take <port> and <port>+1. --stock runs postgres.js itself. tests/unit imports postgres.js's files and always runs them; so do 37 of startup.js's 39 tests (`open` from src/startup.js).
 # Knobs: PG_BIN (default `pg_config --bindir`), PHASES (default "unit integration simulate"), SIM_RUNS (default 2000), FILTER (a test name substring), TIMEOUT_UNIT, TIMEOUT_INTEGRATION, TIMEOUT_SIMULATE (seconds: 300, 1500, 2400).
 # Needs git, coreutils `timeout`, openssl, node, and `nub install` in kybersql/. The source is a shallow clone in ${XDG_CACHE_HOME:-$HOME/.cache}/kyber/postgres-js-<version>, with suite.patch applied: the ports from PGPORT and PGPORT2, the two tests that start a child process loading POSTGRES_JS, and a JSON line per test from tests/test.js.
-# Noise with the stock client too, all three timing: at a load average near 500 on 10 cores, copy.js:172 timed out in 4 of 4 runs (draining its 1 GB COPY took 16-17 s, psql's own included; it passed at a load of 15), connection.js:874 failed 1 of 4 and connection.js:1502 2 of 4. Rerun any of them with FILTER before calling it a failure.
+# Noise with the stock client too, all three timing: at a load average near 500 on 10 cores, "Destroying a copy read stream frees the connection" timed out in 4 of 4 runs (draining its 1 GB COPY took 16-17 s, psql's own included; it passed at a load of 15), "A query cancelled while its connection starts up leaves the connection in the pool" failed 1 of 4 and "A query that times out while pipelined does not cancel the query after it" 2 of 4. Rerun any of them with FILTER before calling it a failure.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 stock=""

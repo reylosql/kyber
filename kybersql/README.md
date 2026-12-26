@@ -57,7 +57,7 @@ TLS parameters accepted in connection URLs:
 
 - **Protocol bounds:** The `ssl_min_protocol_version` and `ssl_max_protocol_version` parameters map to Node's `ssl` options, require TLS, and default to `verify-full` if no `sslmode` is given. They cannot be combined with `prefer`, `allow`, `disable`, a custom socket, or a prebuilt TLS context.
 - **Legacy options:** Passing `requiressl=1` encrypts without verifying identity, and `gssencmode=disable` is accepted as a no-op.
-- **Channel binding:** Setting `channel_binding=require` keeps live queries on the Postgres wire protocol and skips the HTTPS path (which sends the password in a header).
+- **Login methods:** Setting `channel_binding=require`, or a `require_auth` that rules out `password` (such as `scram-sha-256`), keeps live queries on the Postgres wire protocol and skips the HTTPS path (which sends the password in a header).
 
 ### Exact values
 
@@ -183,7 +183,7 @@ await sql.query(listTodos, { owner: "ada" }, { signal });
 await sql.query(listAll, undefined, { signal });
 ```
 
-Because Postgres cancels by backend PID rather than statement ID, a late cancel can accidentally abort the next query on a pooled connection. Isolate signalled queries onto dedicated connections that close on abort:
+An aborted query holds its pooled connection until Postgres has answered and taken the cancel request. Isolate signalled queries onto dedicated connections that close on abort:
 
 ```ts
 const sql = postgres(url, { isolateCancels: true });                 // a statement with a signal on a connection of its own

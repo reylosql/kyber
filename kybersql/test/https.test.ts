@@ -88,6 +88,22 @@ test("a client that requires channel binding sends its password over no HTTPS re
   assert.equal(endpoint({ ...o, channel_binding: "require" }), undefined);
 });
 
+test("a client whose require_auth rules out a password sends none over an HTTPS request", () => {
+  const to = (require_auth: string) => typeof endpoint(postgres(`postgres://app:test@db.example.com/db?sslmode=verify-full&require_auth=${encodeURIComponent(require_auth)}`).options as never);
+  for (const list of ["scram-sha-256", "scram-sha-256, md5", "none", "!password", "!md5, !password"]) assert.equal(to(list), "undefined", list);
+  for (const list of ["password", "scram-sha-256, password", "!md5", "!none,!md5"]) assert.equal(to(list), "function", list);
+});
+
+// An option postgres.js adds fails this until it is put in one of these: one that limits how a client logs in belongs in the second.
+test("each of postgres.js's options is one the HTTPS request follows, one that keeps it from being sent, or one with no bearing on it", () => {
+  const followed = ["host", "port", "database", "user", "pass", "ssl", "connection", "connect_timeout"];
+  const refused = ["path", "socket", "open", "target_session_attrs", "channel_binding", "require_auth"];
+  const pool = ["max", "min", "idle_timeout", "queue_timeout", "query_timeout", "cancel_timeout", "max_lifetime", "max_pipeline", "scheduler", "backoff", "keep_alive", "unref_sockets", "shared", "timers", "onread", "sslnegotiation", "passfile"];
+  const statements = ["prepare", "debug", "fetch_types", "eager_types", "shared_types", "infer", "types", "transform", "parsers", "serializers", "resolve", "parameters"];
+  const messages = ["publications", "slot", "no_subscribe", "onnotice", "onnotify", "onclose", "onparameter"];
+  assert.deepEqual(Object.keys(postgres("postgres://app:test@db.example.com/db").options).sort(), [...followed, ...refused, ...pool, ...statements, ...messages].sort());
+});
+
 test("a host without the endpoint falls back to the routed Postgres listener", { timeout: 10000 }, async (t) => {
   const certs = certificates();
   t.after(certs.cleanup);
