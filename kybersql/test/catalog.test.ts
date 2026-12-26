@@ -1,9 +1,10 @@
 // Catalog changes under a live query inside the server, with no row written: each must leave the result equal to a fresh run of its statement once sync() says it caught up, and DDL nothing depends on must rerun nothing. Needs kyber preloaded.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, onRing, Reader, sameAsRun, sameRows, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, onRing, Reader, sameAsRun, sameRows, sleep, steadyTests } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -147,9 +148,10 @@ describe("catalog changes under a live query", { skip }, () => {
   const sql = new Postgres(db, { max: 6 });
   // A fresh run is parsed afresh: a statement the client prepared keeps what its first parse chose (an overload, a cast, a table on the search path), and fails once its columns change.
   const plain = new Postgres(db, { max: 2, prepare: false });
-  const roles = ["r", "g1", "g2", "g2m", "g3", "v7", "app", "gone"].map(role);
+  const roles = ["r", "g1", "g2", "g2m", "g3", "g4", "v7", "app", "gone"].map(role);
   let version = 0;
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; reruns_of_all: Record<string, number> };
+  const { test: steadyTest } = steadyTests(db);
   // The database's worker holds a logical slot, which keeps DROP DATABASE out even WITH (FORCE).
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
@@ -266,7 +268,7 @@ describe("catalog changes under a live query", { skip }, () => {
     assert.deepEqual((await live.next(2000)).value, []);
   });
 
-  test("DDL no query depends on reruns nothing", async () => {
+  steadyTest("DDL no query depends on reruns nothing", async () => {
     await run(sql, `${table("q1")}; create index on q1 (owner)`);
     const live = await sql.watch<{ id: number }>(list("q1", "where owner = 1"), []);
     await live.sync();
@@ -299,7 +301,7 @@ describe("catalog changes under a live query", { skip }, () => {
     await live.close();
   });
 
-  test("an overflowed DDL transaction in another database reruns none of this one's queries", async (t) => {
+  steadyTest("an overflowed DDL transaction in another database reruns none of this one's queries", async (t) => {
     // The commit ring carries a frame marked DDL across databases, for commit order; one marked overflow says nothing
     // of its changes, and this worker had taken that for a catalog change of its own and reran every query. Another
     // database's local DDL reaches none of ours, and a shared-catalog change reaches us as its own invalidation.
@@ -344,7 +346,7 @@ describe("catalog changes under a live query", { skip }, () => {
     }
   });
 
-  test("DDL that changes only how a table is stored or planned reruns none of its queries, and DDL on a unique index or on how its rows are logged does", async () => {
+  steadyTest("DDL that changes only how a table is stored or planned reruns none of its queries, and DDL on a unique index or on how its rows are logged does", async () => {
     await run(sql, `${table("q3")}; insert into q3 (id, owner) select g, g % 50 from generate_series(4, 5000) g; create index q3_owner on q3 (owner); analyze q3`);
     const text = list("q3", "where owner = 1");
     const live = await sql.watch<{ id: number }>(text, []);
@@ -409,7 +411,7 @@ describe("catalog changes under a live query", { skip }, () => {
     await live.close();
   });
 
-  test("a function's message reruns the queries that can call it, and none whose statement calls only Postgres's own other functions", async () => {
+  steadyTest("a function's message reruns the queries that can call it, and none whose statement calls only Postgres's own other functions", async () => {
     await run(sql, `${table("q4")}; alter table q4 add column c varchar not null default 'x'; ${fn("q4v", "true")}`);
     const as = sql.as({ role: R });
     const own = await as.watch<{ id: number }>(list("q4", "where owner = 1"), []);
@@ -448,6 +450,67 @@ describe("catalog changes under a live query", { skip }, () => {
     }
   });
 
+  test("a role changed while the worker reads which queries a function's change reaches is not missed", async () => {
+    await run(sql, `${table("q5")}; alter table q5 enable row level security; create policy p on q5 to ${R} using (pg_has_role(current_user, '${role("g4")}', 'member'))`);
+    const live = await sql.as({ role: R }).watch<{ id: number }>(list("q5"), []);
+    const migration = new Postgres(db, { max: 1 });
+    try {
+      // Each statement its own commit, the second as soon as the first is answered: its message comes in while the worker is on the first one's, or just after.
+      for (let i = 0; i < 60; i++) {
+        await live.sync();
+        await migration.query(`create or replace function q5f() returns int language sql as 'select ${i}'`);
+        await migration.query(i % 2 ? `revoke ${role("g4")} from ${R}` : `grant ${role("g4")} to ${R}`);
+        await live.sync();
+        assert.deepEqual(live.data.map((r) => r.id), i % 2 ? [] : [1, 2, 3], `change ${i}`);
+      }
+    } finally {
+      await migration.end();
+      await sql.query(`revoke ${role("g4")} from ${R}`);
+      await live.close();
+    }
+  });
+
+  test("kyber.server() counts the times every query ran again for what no commit's rows say, by why", async () => {
+    await run(sql, `${table("q6")}; create type q6a as (a int); create function q6slow() returns int language plpgsql stable as $$ begin perform sum(i) from generate_series(1, 6000000) i; return 1; end $$`);
+    const live = await sql.watch<{ id: number }>(list("q6"), []);
+    /** What a change moves, once the live query has run for it. Another session on the server can move the count too, so a change that moved something else is made again, by its next number. */
+    const moves = async (expected: Record<string, number>, change: (n: number) => PromiseLike<unknown>, what: string) => {
+      for (let n = 1; ; n++) {
+        await live.sync();
+        const a = (await server()).reruns_of_all;
+        const since = async () => Object.fromEntries(Object.entries((await server()).reruns_of_all).map(([why, m]) => [why, m - a[why]!]).filter(([, m]) => m));
+        await change(n);
+        await live.sync();
+        // A reload is no commit, so sync() waits for nothing of it.
+        for (let i = 0; expected.settings && i < 200 && !(await since()).settings; i++) await sleep(10);
+        const moved = await since();
+        if (n === 4 || isDeepStrictEqual(moved, expected)) return assert.deepEqual(moved, expected, what);
+      }
+    };
+    try {
+      await moves({}, () => sql.query("update q6 set n = n + 1"), "rows");
+      await moves({}, (n) => sql.query(`create function q6f${n}() returns int language sql as 'select 1'`), "a function, which reaches the queries that can call it");
+      await moves({ roles: 1 }, () => sql.query(`alter role ${role("g4")} createdb`), "a role");
+      await moves({ schema: 1 }, (n) => sql.query(`alter type q6a add attribute b${n} int`), "a type");
+      await moves({ schema: 1 }, (n) => sql.query(`create operator #@${"#".repeat(n)} (leftarg = int, rightarg = int, function = int4pl)`), "an operator");
+      await moves({ settings: 1 }, () => sql.query(`alter database ${name} set enable_material = off`), "the database's settings");
+      await moves({ settings: 1 }, () => admin.query("select pg_reload_conf()"), "a reload");
+      // More messages than the server's queue holds, while a run keeps the worker from reading any.
+      const slow = await sql.watch<{ id: number }>("select id from q6 where q6slow() = 1 order by id", []);
+      const overflow = async (n: number) => {
+        await sql.query("update q6 set n = n + 1");
+        await sleep(100);
+        await sql.query(`do $$ begin for i in 1..3000 loop execute format('create function q6_${n}_%s() returns int language sql as $q$select 1$q$', i); end loop; end $$`);
+      };
+      await moves({ missed: 1 }, overflow, "a queue that overflowed");
+      await slow.close();
+    } finally {
+      await sql.query(`alter database ${name} reset enable_material`);
+      await sql.query(`alter role ${role("g4")} nocreatedb`);
+      await live.close();
+    }
+  });
+
   test("a composite type's change reruns every query, whichever holds the type", async () => {
     await run(sql, `create type w1a as (a int, b int); create type w1b as (a int, b int); ${table("w1")}; alter table w1 add column va w1a not null default row(1, 2), add column vb w1b not null default row(3, 4)`);
     const a = await sql.watch<{ id: number; va: string }>("select id, va from w1 order by id", []);
@@ -469,7 +532,7 @@ describe("catalog changes under a live query", { skip }, () => {
     }
   });
 
-  test("a table's row type changing reruns the queries that call a function with a body of its own, and no other", async () => {
+  steadyTest("a table's row type changing reruns the queries that call a function with a body of its own, and no other", async () => {
     await run(sql, `${table("w2")}; create table w2t (a int, b int); ${held("w2f", "", "return i::text")}`);
     // Its function holds no table's row type, which only its body could say.
     const calls = await sql.watch<{ id: number; v: string }>("select id, w2f(id) as v from w2 order by id", []);

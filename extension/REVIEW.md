@@ -218,6 +218,15 @@ A relcache or syscache callback fires for every message the process takes in, ot
   - On the ring, a frame of DDL reaches queries by the relations its own messages named (`KyberRingTxnHeader.ninval`).
   - On the ring, an overflowed frame reruns this database's queries only when it is this database's own, or a backend's with no database (`hdr.dboid == MyDatabaseId || !OidIsValid(hdr.dboid)`); a change to a shared catalog reaches the queries that read it through that catalog's invalidation message, which every worker takes in.
 
+### Flags a callback sets
+
+A flag a callback sets for the next pass is taken, read and cleared together, before anything is done for it. `StartTransactionCommand`, a lock and a catalog read all take in messages, so a callback can set the flag again while the pass acts on what it read.
+
+- **Taught by:** the sweep of catalog changes chose between every query and those that call a changed function, looked the functions up in a transaction, and cleared its flags at the end. A role, a cast or a setting changed right after a function, as by the next statement of a migration, was taken in by that transaction and cleared unread. A live query under a policy that asks about a membership kept the rows from before a `GRANT` or a `REVOKE` until something else ran it.
+- **Check:**
+  - Between the last read of a flag and its clearing, nothing opens a transaction, takes a lock or reads the catalog.
+  - A choice that needs a transaction to make is made again if the flags moved while it was (`sweep_catalog_changes`).
+
 ### Invalidation counts and the snapshot they guard
 
 A guard that compares invalidation counts must record its count when the snapshot it protects is taken. It compares after the last `AcceptInvalidationMessages` before the read. It gives way only to a message that can change what it guards: one naming a relation the read reaches, a function its statement calls, a type or a name a run watched, or one it cannot tie to anything. A bare count also gives way to every other session's `ANALYZE` and to autovacuum, and a guard that gives way to every function's message stalls behind any session that replaces functions.

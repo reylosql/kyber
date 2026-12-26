@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, liveSkip, Reader } from "./helpers.ts";
+import { dropWithWorker, liveSkip, Reader, steadyTests } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -17,6 +17,7 @@ describe("delivery in shared memory", { skip }, () => {
   const sql = new Postgres(db, { max: 8 });
   type State = { queries: number; subscriptions: number; reruns: number; epoch: number; undelivered_bytes: number; evictions: number };
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as State;
+  const { test: steadyTest } = steadyTests(db);
   const drop = async () => {
     await admin.query("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'kyber_test_delivery' and backend_type = 'kyber worker'");
     for (let i = 0; i < 100 && (await admin.query("select 1 from pg_replication_slots where database = 'kyber_test_delivery'")).length > 0; i++) await sleep(50);
@@ -281,10 +282,13 @@ describe("delivery in shared memory", { skip }, () => {
     }
   });
 
-  test("a first result going to many new subscribers of one query is stored once", { timeout: 120_000 }, async () => {
+  let fanouts = 0;
+  steadyTest("a first result going to many new subscribers of one query is stored once", { timeout: 120_000 }, async () => {
+    // Channels and a statement of its own for each attempt: one that failed leaves its subscriptions, and what they had yet to read.
+    const attempt = fanouts++;
     // Five times shared memory's size, were each given its own copy.
-    const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + i));
-    const query = `select repeat('y', ${8 * 1024 * 1024}) as body, id from things where id = 9`;
+    const channels = Array.from({ length: 40 }, (_, i) => String(7700001000 + 100 * attempt + i));
+    const query = `select repeat('y', ${8 * 1024 * 1024}) as body, id from things where id = 9 and ${attempt} = ${attempt}`;
     // Each channel has its place in the table before the count is taken. A server that has named 4,096 channels since it started has no free place, so a new channel takes another's, which counts as an eviction as one for memory does.
     const { epoch } = await server();
     for (const c of channels) await next(c, "0", 0, epoch);
@@ -299,14 +303,11 @@ describe("delivery in shared memory", { skip }, () => {
       return rows;
     });
     const deadline = Date.now() + 20_000;
-    let state = await server();
-    while (state.undelivered_bytes < 8 * 1024 * 1024 && Date.now() < deadline) {
-      await sleep(25);
-      state = await server();
-    }
+    const undelivered = async () => (await server()).undelivered_bytes - before.undelivered_bytes;
+    while ((await undelivered()) < 8 * 1024 * 1024 && Date.now() < deadline) await sleep(25);
     await sleep(200);
-    state = await server();
-    assert.ok(state.undelivered_bytes < 9 * 1024 * 1024, `one copy: ${state.undelivered_bytes} bytes`);
+    assert.ok((await undelivered()) < 9 * 1024 * 1024, `one copy: ${await undelivered()} bytes`);
+    const state = await server();
     assert.equal(state.reruns - before.reruns, 1, "and one run");
     assert.equal(state.evictions, before.evictions);
     for (const [i, c] of channels.entries()) {
@@ -316,7 +317,7 @@ describe("delivery in shared memory", { skip }, () => {
       await sql.query("select kyber.unsubscribe($1)", [made[i]!.id]);
     }
     await sleep(100);
-    assert.ok((await server()).undelivered_bytes < 1024 * 1024, "the last to read it frees it");
+    assert.ok((await undelivered()) < 1024 * 1024, "the last to read it frees it");
   });
 
   test("a change going to subscribers that joined at different times is stored once, each with its own delivery number", { timeout: 120_000 }, async () => {

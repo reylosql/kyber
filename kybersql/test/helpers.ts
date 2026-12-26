@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import net from "node:net";
@@ -6,7 +7,7 @@ import { test, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
-import { faults, type SyncOptions } from "../src/live.ts";
+import { faults, LiveManager, type SyncOptions } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
 
 /** Why the live tests skip on the test database: unless kyber is created in it. */
@@ -107,6 +108,7 @@ export async function dropWithWorker(admin: Postgres, name: string): Promise<voi
  * starting once it names its database, and this returns when none is left, its slot held by none, three looks in a row.
  */
 export async function restartWorker(admin: Postgres, db: string): Promise<void> {
+  if (process.env.KYBER_TEST_PG) await outsideReruns(Object.assign(new URL(process.env.KYBER_TEST_PG), { pathname: `/${db}` }).href).then(({ all }) => counted.set(db, all), () => {});
   const [{ since }] = (await admin.query<{ since: string }>("select clock_timestamp()::text as since")) as [{ since: string }];
   for (let i = 0, clear = 0; clear < 3; i++) {
     if (i === 400) throw new Error(`${db}'s workers from before ${since} did not end`);
@@ -433,6 +435,89 @@ export function faultsTest(name: string, options: TestOptions, fn: (t: TestConte
     if (!(await plantsFaults())) return t.skip("kyber was built without -DKYBER_FAULTS, which plants what this tests");
     await fn(t);
   });
+}
+
+type Body = (t: TestContext) => void | Promise<void>;
+
+type Outside = Record<"settings" | "roles" | "missed", number>;
+
+/** What the workers restartWorker() ended had counted, by database: a test that ends one in its last step would leave no trace of what failed it. */
+const counted = new Map<string, Outside>();
+
+/**
+ * What the workers of the database at `url` have counted: its queries now, and how many times something no commit's rows say sent every one of them to a run, by what did, of what another session on the server can cause. A change of the schema is the test's own. So is one of its database's settings, which counts as a reload does: `loaded`, when the server last read its configuration, tells the two apart. A new session has that from the postmaster, where one already open has when it came to it itself.
+ */
+async function outsideReruns(url: string): Promise<{ queries: number; loaded: string; all: Outside }> {
+  const sql = new Postgres(url, { max: 1 });
+  try {
+    const [{ db, loaded, s }] = (await sql.query<{ db: string; loaded: string; s: string }>("select current_database() as db, pg_conf_load_time()::text as loaded, kyber.server() as s")) as [{ db: string; loaded: string; s: string }];
+    const { queries, reruns_of_all: now } = JSON.parse(s) as { queries: number; reruns_of_all: Outside };
+    const was = counted.get(db) ?? { settings: 0, roles: 0, missed: 0 };
+    return { queries, loaded, all: { settings: was.settings + now.settings, roles: was.roles + now.roles, missed: was.missed + now.missed } };
+  } finally {
+    await sql.end();
+  }
+}
+
+/** The live queries each attempt of `startingOver` opens, on whichever client. */
+const opened = new AsyncLocalStorage<Promise<LiveQuery<unknown>>[]>();
+const { subscribe } = LiveManager.prototype;
+LiveManager.prototype.subscribe = function (...of) {
+  const live = subscribe.apply(this, of as Parameters<typeof subscribe>);
+  opened.getStore()?.push(live);
+  return live as never;
+};
+
+/**
+ * A test's body that counts what a database's worker does, from its start again where the count was not of its own doing. A role changed or the settings reloaded, by any session on the server, runs every live query again and lets go of what the worker keeps for each, in the middle of whatever the body counts. The worker of the database at `url` counts those too, so a body that fails while that moved is run again, three times at most, after `clear`, and the test's log says what moved. One that fails while it stood still fails. Not for a body that changes a role or reloads the settings itself, which would move the count each time, and hide a failure that is its own.
+ */
+export function startingOver(url: string, fn: Body, clear: () => Promise<() => Promise<unknown>>): (t: TestContext) => Promise<void> {
+  return async (t) => {
+    for (let attempt = 1; ; attempt++) {
+      const [before, cleared] = [await outsideReruns(url), await clear()];
+      const mine: Promise<LiveQuery<unknown>>[] = [];
+      try {
+        return await opened.run(mine, async () => fn(t));
+      } catch (e) {
+        const now = await outsideReruns(url).catch(() => before);
+        // Those it left open, which may read a table that stays: whatever counts next would count their runs too.
+        await Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {})));
+        const moved = (Object.keys(now.all) as (keyof Outside)[]).filter((why) => now.all[why] > before.all[why] && (why !== "settings" || now.loaded !== before.loaded));
+        // One past its timeout has ended: another attempt would run beside the next test.
+        if (attempt === 4 || moved.length === 0 || t.signal.aborted) throw e;
+        t.diagnostic(`started over, since every live query ran again meanwhile (${moved.join(", ")}): ${e instanceof Error ? e.message : e}`);
+        await cleared();
+        for (let i = 0; i < 200 && (await outsideReruns(url)).queries > before.queries; i++) await sleep(10);
+      }
+    }
+  };
+}
+
+/** `test` and `faultsTest` for tests that count what the worker of the database at `url` does: each starts over as `startingOver` says, without the tables, views, types, functions and schemas it had made. `worker` is where that worker runs, when it is not there. */
+export function steadyTests(url: string, worker = url) {
+  const run = async <R>(text: string) => {
+    const sql = new Postgres(url, { max: 1, onnotice: () => {} });
+    try {
+      return await sql.query<R>(text);
+    } finally {
+      await sql.end();
+    }
+  };
+  const over = (fn: Body) =>
+    startingOver(worker, fn, async () => {
+      const [{ oid }] = (await run<{ oid: string }>("select greatest((select max(oid) from pg_class), (select max(oid) from pg_type), (select max(oid) from pg_proc), (select max(oid) from pg_namespace))::text as oid")) as [{ oid: string }];
+      return () =>
+        run(`do $do$ declare q text; begin foreach q in array array(
+          select format('drop schema if exists %I cascade', nspname) from pg_namespace where oid > ${oid} and nspname !~ '^pg_'
+          union all select format('drop %s if exists %s cascade', case relkind when 'v' then 'view' when 'm' then 'materialized view' when 'S' then 'sequence' when 'c' then 'type' else 'table' end, oid::regclass) from pg_class where oid > ${oid} and relkind in ('r', 'p', 'v', 'm', 'S', 'c') and relnamespace::regnamespace::text !~ '^pg_'
+          union all select format('drop type if exists %s cascade', oid::regtype) from pg_type where oid > ${oid} and typtype in ('d', 'e', 'r') and typnamespace::regnamespace::text !~ '^pg_'
+          union all select format('drop routine if exists %s cascade', oid::regprocedure) from pg_proc where oid > ${oid} and pronamespace::regnamespace::text !~ '^pg_'
+        ) loop execute q; end loop; end $do$`);
+    });
+  return {
+    test: (name: string, ...rest: [Body] | [TestOptions, Body]) => void test(name, rest.length === 2 ? rest[0] : {}, over(rest[rest.length - 1] as Body)),
+    faultsTest: (name: string, options: TestOptions, fn: Body) => faultsTest(name, options, over(fn)),
+  };
 }
 
 /** A repeatable random source, mulberry32: every bit of its output varies. A multiplication past 2^53 in a double would not, its low bits all zero. */
