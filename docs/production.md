@@ -32,7 +32,7 @@ ALTER SYSTEM
 A few notes on applying settings:
 
 - **Loading parameters in a session:** `SHOW kyber.rerun_timeout` returns `unrecognized configuration parameter` until the session loads the library (for example, by calling `SELECT kyber.version()`). Before Postgres 17, run `LOAD 'kyber'` before `ALTER SYSTEM SET kyber.…`.
-- **Per-database overrides:** Use `ALTER DATABASE … SET`. Changes take effect when that database's worker next starts.
+- **Per-database overrides:** Use `ALTER DATABASE … SET`. Changes take effect when that database's worker next starts, and `kyber.max_result_rows` and `kyber.max_result_bytes` in new sessions.
 
 Postgres's own settings matter too:
 
