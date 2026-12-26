@@ -291,7 +291,7 @@ Live queries work without `shared_preload_libraries = 'kyber'`, but preloading (
 
 ## Monitoring with `kyber.server()`
 
-Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)` (counters require `pg_read_all_stats` privileges; other roles get JSON without counts and no error):
+Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)` (counters require `pg_read_all_stats` privileges; other roles get JSON without most counts and no error):
 
 | Field | Healthy state | Action when elevated |
 | --- | --- | --- |

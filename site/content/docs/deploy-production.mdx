@@ -158,8 +158,8 @@ Live queries work without preloading. To use [ephemeral state](/docs/ephemeral-s
 Kyber's logical replication slot is temporary, so a stopped server holds no slot.
 
 - **Upgrading Kyber:** Install the new files, restart Postgres (even without preloading), and run `ALTER EXTENSION kyber UPDATE` in each database.
-  - **From v0.2.x:** The update refuses while any foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` or a domain over `uuid`. A `WARNING` names each key, table, column, and type. Drop the key or change its column to `uuid`, then update again. The update warns, without refusing, about any foreign key whose table owner lacks `REFERENCES (id)`. Those keys keep working. Drop them, or keep them by granting the owner `REFERENCES (id)`.
-  - **From v0.1.x:** The v0.2.x rules apply too. Also remove `kyber.delta_probation` from Postgres config, and `probation_passes` / `probation_failures` from dashboards.
+  - **From v0.2.x:** The update refuses while any foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` or a domain over `uuid`. A `WARNING` names each key, table, column, and type. Drop the key or change its column to `uuid`, then update again. The update warns, without refusing, about any foreign key whose table owner lacks `REFERENCES (id)`. Those keys keep working. Drop them, or keep them by granting the owner `REFERENCES (id)` if you trust that role.
+  - **From v0.1.x:** The v0.2.x rules apply too. First remove `kyber.delta_probation` from Postgres config, and `probation_passes` / `probation_failures` from dashboards.
 - **Major Postgres upgrades:** Install Kyber for the target Postgres version and run `pg_upgrade` as usual.
 
 Without preloading, `DROP DATABASE` fails while a worker is running. Adding `WITH (FORCE)` ends the worker unless it is decoding at that moment. On Postgres 16, the worker holds its slot continuously, so a forced drop is always refused. To stop the worker reliably, disallow connections first, then drop:

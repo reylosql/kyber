@@ -323,7 +323,7 @@ How memory adds up in practice:
 
 ## `kyber.server()`
 
-The `kyber.server()` function returns the current database worker's state as JSON for any role with `EXECUTE` (everyone until [locked down](#live-queries-for-some-roles-only)). Counts require `pg_read_all_stats` privileges; other roles receive JSON without counts (showing only worker status, slot wait, and `pg_stat_activity`-redacted statement lists), so dashboards show blank metrics without an error. Sample output from the quickstart database after one live query and one update:
+The `kyber.server()` function returns the current database worker's state as JSON for any role with `EXECUTE` (everyone until [locked down](#live-queries-for-some-roles-only)). Most counts require `pg_read_all_stats` privileges; other roles receive JSON without them (showing only worker status, slot wait, `coarse`, `off_path`, and `pg_stat_activity`-redacted statement lists), so dashboards show blank metrics without an error. Sample output from the quickstart database after one live query and one update:
 
 ```sh
 sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
@@ -420,7 +420,7 @@ See [the extension's README](../extension/README.md) for every field. You can in
 
 The worker's logical replication slot is temporary, so a stopped server holds none.
 
-- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
+- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working: drop them, or grant the owner `REFERENCES (id)` if you trust that role).
 - **Major Postgres upgrades (`pg_upgrade`):** install Kyber for the new Postgres version and run `pg_upgrade` as usual — no slot gets in the way.
 - **Uninstalling:** run `DROP EXTENSION kyber` in each database, remove `kyber` from `shared_preload_libraries` if present, and lower `wal_level` if nothing else needs it.
 

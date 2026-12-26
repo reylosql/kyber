@@ -213,7 +213,7 @@ Commits fall back to waking every live query on the affected unlogged tables whe
 
 Because the worker's logical slot is temporary, nothing outlives a stopped server or survives past recovery after a crash.
 
-- **Update Kyber:** install the new extension files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
+- **Update Kyber:** install the new extension files, restart Postgres, and run `ALTER EXTENSION kyber UPDATE` in each database. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working: drop them, or grant the owner `REFERENCES (id)` if you trust that role).
 - **Upgrade Postgres (`pg_upgrade`):** install Kyber for the target Postgres major version, preserve `shared_preload_libraries = 'kyber'` if used, and run `pg_upgrade` normally.
 - **Uninstall:** run `DROP EXTENSION kyber` in every database, remove `kyber` from `shared_preload_libraries`, restart, and lower `wal_level` if unused.
 
