@@ -54,7 +54,7 @@ const watchNewest = (room: string, limit: number) =>
 let head = await watchNewest("general", 50);
 ```
 
-Each insert into the top 50 probes only the changed key and pushes the 51st row out without rerunning the query. When a delete or update leaves the full 50-row window short, Kyber takes the next row from those its last run read past the window, or reruns the query in full.
+Each insert into the top 50 probes only the changed key and pushes the 51st row out without rerunning the query. A full rerun happens only when a delete or update shrinks the full 50-row window and needs the next row back in.
 
 ### Loading more and keyset windows
 
@@ -140,7 +140,7 @@ For single-row ungrouped KPI queries (such as `select count(*)::int as n, coales
 | `string_agg`, `array_agg`, `json_agg`, or float `sum` with `ORDER BY <unique not-null cols>` on a single table | **Probed by group** | Requires a single table and a validated `NOT NULL`, non-deferrable unique index on the ordering columns |
 | Unordered float `sum`, unordered `string_agg`/`array_agg`/`json_agg`, `DISTINCT` on non-byte-equal types (except `count`), unscaled `numeric` in `GROUP BY`/`min`/`max`, `security_barrier` views, `FULL JOIN`, or `GROUPING SETS` | **Full rerun** | Declare scale (`numeric(12,2)`), cast (`extract(hour from at)::int`), or add a unique `ORDER BY` to keep it incremental |
 
-Grouping keys can be columns, expressions such as `date_trunc('day', at)`, or columns of several joined tables, as long as equal values are the same bytes. An expression or several tables' columns rerun the query whole when combined with a left join onto several tables, `count(DISTINCT ...)`, or an ordered `string_agg`. Subqueries in `WHERE`, join conditions, or policies stay maintained too, but a change to a table that only a subquery or policy reads reruns the query.
+Grouping keys can be columns, expressions such as `date_trunc('day', at)`, or columns of several joined tables, as long as equal values are the same bytes. An expression or several tables' columns rerun the query whole when combined with any shape marked **Probed by group**, such as a left join onto several tables, `count(DISTINCT ...)`, or an ordered `string_agg`. Subqueries in `WHERE`, join conditions, or policies stay maintained too, but a change to a table that only a subquery or policy reads reruns the query.
 
 ### Replica identity and `kyber.delta_members`
 

@@ -233,7 +233,7 @@ async fn watch_room(db: &Client, room: &str) -> Result<(), Error> {
 </Tab>
 </Tabs>
 
-Each insert into the top 50 probes only the changed key. If a delete or update leaves the window short, Kyber refills it from rows its last run read past the window, or with a full rerun.
+Each insert into the top 50 probes only the changed key. A delete or update that leaves the window short reruns the query in full.
 
 To page by `sent_at`, keep its microsecond precision:
 
