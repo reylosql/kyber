@@ -188,7 +188,8 @@
   align-items: center;
   gap: 0.625rem;
   min-width: 0;
-  padding-right: 4.5rem;
+  /* Room for the longest value beside a full bar. */
+  padding-right: 5.5rem;
 }
 
 .kh-bench-bar {
@@ -323,9 +324,5 @@
     width: max-content;
     max-width: 100%;
     white-space: normal;
-  }
-
-  .kh-bench-track {
-    padding-right: 5.5rem;
   }
 }
