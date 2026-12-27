@@ -476,3 +476,43 @@ jobs:
           path: |
             ${{ runner.temp }}/*.txt
             /tmp/kyber-cluster-*.log
+
+  workers:
+    name: kybersql on Cloudflare Workers
+    needs: [kybersql, debs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.10.0"
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: debs-amd64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kybersql
+          path: pkg
+      - name: Postgres 18 from PGDG, with the .deb, in a test cluster
+        run: |
+          sudo packaging/pgdg.sh server 18
+          sudo apt-get install -y -qq ./dist/postgresql-18-kyber_*_amd64.deb > /dev/null
+          scripts/cluster.sh start /usr/lib/postgresql/18/bin 54318
+          /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 54318 -U postgres -qXc "CREATE EXTENSION kyber"
+      - name: The packed package in Cloudflare's runtime, and in a CommonJS bundle
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:54318/postgres
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/workers" && cd "$RUNNER_TEMP/workers"
+          cp "$GITHUB_WORKSPACE"/packaging/test/workers.ts "$GITHUB_WORKSPACE"/packaging/test/workers.mjs .
+          echo '{ "name": "consumer", "private": true, "type": "module" }' > package.json
+          npm install --no-audit --no-fund --loglevel=error "$GITHUB_WORKSPACE"/pkg/kybersql-*.tgz wrangler@4.151.3
+          node workers.mjs | tee workers.txt
+          sed -n 's/^ok: /- /p' workers.txt >> "$GITHUB_STEP_SUMMARY"

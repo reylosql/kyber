@@ -332,6 +332,9 @@ typedef struct Progress
 	uint64		floors;			/* published with exactly this set of exceptions */
 } Progress;
 
+/* By RerunCause. */
+static const char *const rerun_cause_names[RERUN_CAUSES] = {"settings", "roles", "schema", "missed"};
+
 typedef struct KyberDb
 {
 	Oid			dboid;
@@ -365,6 +368,7 @@ typedef struct KyberDb
 	int32		nqueries;
 	int32		nsubs;
 	uint64		reruns;
+	uint64		reruns_of_all[RERUN_CAUSES];	/* times every live query was sent to a run whatever a commit wrote, by what sent them */
 	uint64		parallel_runs;	/* those that launched a parallel worker */
 	uint64		conflicts;		/* reruns a recovery conflict cancelled, and that ran again */
 	uint64		replay_waits;	/* standby turns that waited for replay to finish the record their snapshot may show */
@@ -438,7 +442,7 @@ typedef struct KyberDb
  * each new session, beside a worker still running the old one, so a session checks this before it trusts the
  * segment. Preloaded, every process has the library the server started with.
  */
-#define KYBER_SHARED_VERSION 14
+#define KYBER_SHARED_VERSION 15
 
 typedef struct KyberShared
 {
@@ -783,6 +787,7 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
+	memset(db->reruns_of_all, 0, sizeof(db->reruns_of_all));
 	db->parallel_runs = 0;
 	db->conflicts = 0;
 	db->replay_waits = 0;
@@ -2690,6 +2695,10 @@ kyber_server(PG_FUNCTION_ARGS)
 					 copy.checks, copy.ncoarse,
 					 copy.memory, copy.max_memory, copy.decoding,
 					 LSN_FORMAT_ARGS(copy.processed), bytes, request_bytes, evictions, copy.conflicts, copy.replay_waits, copy.replay_misses);
+	appendStringInfoString(&s, ",\"reruns_of_all\":{");
+	for (int i = 0; i < RERUN_CAUSES; i++)
+		appendStringInfo(&s, "%s\"%s\":" UINT64_FORMAT, i ? "," : "", rerun_cause_names[i], copy.reruns_of_all[i]);
+	appendStringInfoChar(&s, '}');
 #ifdef KYBER_PROBATION
 	appendStringInfo(&s, ",\"probation_passes\":" UINT64_FORMAT ",\"probation_failures\":" UINT64_FORMAT,
 					 copy.probation_passes, copy.probation_failures);
@@ -4670,17 +4679,35 @@ static bool languages_changed = false;
 static const int watched_caches[] = {TYPEOID, RELNAMENSP};
 static const int plan_caches[] = {FOREIGNSERVEROID, FOREIGNDATAWRAPPEROID};
 
-/* Which of these this process has heard of, for the next pass. */
-static bool catalog_changed = false;
-static bool roles_changed = false;
+/* What this process has heard of that sends every query to a run, for the next pass: a bit for each cause (rerun_all). */
+static uint32 all_due = 0;
+/* What has sent every query to a run already, by the commit that decoding or the ring reached them with: counted, with no sweep of its own. */
+static uint32 all_reached = 0;
+static uint64 reruns_of_all[RERUN_CAUSES];
 static bool database_changed = false;
+
+/* Every query runs again on the next pass, for this. */
+static inline void
+rerun_all(RerunCause cause)
+{
+	all_due |= 1u << cause;
+}
+
+/* A commit reached every query as decoding, or the ring, read it, for each of these: a bit for each RerunCause. */
+void
+kyber_reached_all(uint32 causes)
+{
+	/* A session decoding by hand runs nothing. */
+	if (my_db != NULL)
+		all_reached |= causes;
+}
 
 #if HAVE_KYBER_CORE
 /* Whether a sweep is owed for anything a plan can depend on: a function's message counts, though it reaches only the plans that can call one. */
 static inline bool
 catalog_pending(void)
 {
-	return catalog_changed || nfunction_changes > 0 || languages_changed;
+	return (all_due & ~(1u << RERUN_ROLES)) != 0 || nfunction_changes > 0 || languages_changed;
 }
 #endif
 
@@ -4820,7 +4847,7 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 	/* Hash value 0: the queue overflowed, and every cache was reset. */
 	if (hashvalue == 0)
 	{
-		catalog_changed = roles_changed = true;
+		rerun_all(RERUN_MISSED);
 		return;
 	}
 	if (cacheid == DATABASEOID)
@@ -4831,10 +4858,10 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 	}
 	for (i = 0; i < lengthof(role_caches); i++)
 		if (cacheid == role_caches[i])
-			roles_changed = true;
+			rerun_all(RERUN_ROLES);
 	for (i = 0; i < lengthof(catalog_caches); i++)
 		if (cacheid == catalog_caches[i])
-			catalog_changed = true;
+			rerun_all(RERUN_SCHEMA);
 	for (i = 0; i < lengthof(function_caches); i++)
 		if (cacheid == function_caches[i])
 		{
@@ -4843,7 +4870,7 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 			else if (nfunction_changes < FUNCTION_CHANGES)
 				function_changes[nfunction_changes++] = (FunctionChange) {cacheid, hashvalue};
 			else
-				catalog_changed = true;
+				rerun_all(RERUN_SCHEMA);
 		}
 	for (i = 0; i < lengthof(watched_caches); i++)
 		if (cacheid == watched_caches[i])
@@ -4851,7 +4878,7 @@ catalog_invalidation(Datum arg, int cacheid, uint32 hashvalue)
 			uint64		key = watch_key(cacheid, hashvalue);
 
 			if (hash_search(catalog_watches, &key, HASH_FIND, NULL) != NULL)
-				catalog_changed = true;
+				rerun_all(RERUN_SCHEMA);
 		}
 }
 
@@ -7535,7 +7562,7 @@ ring_ddl_frame(const KyberRingTxnHeader *hdr, XLogRecPtr lsn, const char *catalo
 	int			nrels = 0;
 	MemoryContext old;
 
-	/* Its changes were too many to carry: it reaches every query already (catalog_changed), and could have changed a type. */
+	/* Its changes were too many to carry: it reaches every query already (rerun_all), and could have changed a type. */
 	if (hdr->flags & KYBER_TXN_FLAG_OVERFLOW)
 	{
 		kyber_types_changed(hdr->xid);
@@ -7606,7 +7633,7 @@ ring_ddl_frame(const KyberRingTxnHeader *hdr, XLogRecPtr lsn, const char *catalo
 	/* More such frames than a pass keeps apart: this one reaches every query, as one the ring dropped changes of does. */
 	if (ring_nddls == lengthof(ring_ddls))
 	{
-		catalog_changed = true;
+		rerun_all(RERUN_SCHEMA);
 		return;
 	}
 	if (nrels > (int) lengthof(ring_ddl_rels) - ring_nddl_rels)
@@ -7726,7 +7753,7 @@ decode_available(void)
 			}
 			if (overrun)
 			{
-				catalog_changed = true;
+				rerun_all(RERUN_MISSED);
 				ring_commits++;
 			}
 			else if (got > 0)
@@ -7781,7 +7808,7 @@ decode_available(void)
 						 * whatever this frame carries; a backend with no database (InvalidOid) is taken as ours.
 						 */
 						if ((hdr.flags & KYBER_TXN_FLAG_OVERFLOW) && (hdr.dboid == MyDatabaseId || !OidIsValid(hdr.dboid)))
-							catalog_changed = true;
+							rerun_all(RERUN_MISSED);
 						if (changes_ptr > txn_end)
 							changes_ptr = txn_end;
 						/* Its invalidations came before it, and this pass takes them in: what it changed reaches the queries it touches (ring_ddl_reach). */
@@ -21527,6 +21554,9 @@ ring_ddl_reach(void)
 	HASH_SEQ_STATUS seq;
 	QueryEntry *qe;
 
+	for (int i = 0; i < ring_nddls; i++)
+		if (ring_ddls[i].every || ring_ddls[i].types == KYBER_TYPE_CHANGE)
+			kyber_reached_all(1u << RERUN_SCHEMA);
 	StartTransactionCommand();
 	hash_seq_init(&seq, queries);
 	while ((qe = hash_seq_search(&seq)) != NULL)
@@ -21562,8 +21592,10 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	HASH_SEQ_STATUS seq;
 	QueryEntry *qe;
 	PlanBucket *b;
+	uint32		due;
 	bool		every;
 	bool		by_functions;
+	bool		more;
 	List	   *by_settings = NIL;
 	int			reached = 0;
 
@@ -21581,7 +21613,7 @@ sweep_catalog_changes(XLogRecPtr decoded)
 		(void) read_role_settings(&by_settings);
 		if (list_member_oid(by_settings, InvalidOid))
 		{
-			catalog_changed = true;
+			rerun_all(RERUN_SETTINGS);
 			count_invalidation(NAMES_ANYTHING, false);
 		}
 	}
@@ -21589,22 +21621,37 @@ sweep_catalog_changes(XLogRecPtr decoded)
 	{
 		database_changed = false;
 		if (read_database_owner())
-			roles_changed = true;
+			rerun_all(RERUN_ROLES);
 	}
 	if (ring_nddls > 0)
 		ring_ddl_reach();
-	if (!catalog_changed && !roles_changed && nfunction_changes == 0 && !languages_changed && by_settings == NIL)
-		return;
-	/* Messages on functions alone reach the kept plans whose statements can call what changed. */
-	every = catalog_changed || roles_changed;
-	by_functions = !every && (nfunction_changes > 0 || languages_changed);
-	if (by_functions && !functions_reach())
+	/*
+	 * Messages on functions alone reach the kept plans whose statements can call what changed. Reading which takes in more of the queue, on anything: a role changed by the next statement of a migration that made a function. So it looks until nothing new came.
+	 */
+	do
 	{
-		every = true;
-		by_functions = false;
-	}
+		int			functions = nfunction_changes;
+		bool		languages = languages_changed;
+
+		by_functions = all_due == 0 && (functions > 0 || languages);
+		if (by_functions && !functions_reach())
+			rerun_all(RERUN_SCHEMA);
+		more = by_functions && all_due == 0 && (nfunction_changes > functions || languages_changed != languages);
+	} while (more);
+	/* Taken before anything is done for it, so that whatever comes from here on is the next pass's. */
+	due = all_due;
+	every = due != 0;
+	by_functions = by_functions && !every;
+	all_due = 0;
 	nfunction_changes = 0;
 	languages_changed = false;
+	/* A pass counts each cause once, however many messages of it came. */
+	for (int i = 0; i < RERUN_CAUSES; i++)
+		if (((due | all_reached) & (1u << i)) && hash_get_num_entries(queries) > 0)
+			reruns_of_all[i]++;
+	all_reached = 0;
+	if (!every && !by_functions && by_settings == NIL)
+		return;
 	hash_seq_init(&seq, kept_plans);
 	while ((b = hash_seq_search(&seq)) != NULL)
 	{
@@ -21659,7 +21706,6 @@ sweep_catalog_changes(XLogRecPtr decoded)
 			q->pending = decoded;
 		mark_dirty(q);
 	}
-	catalog_changed = roles_changed = false;
 	list_free(by_settings);
 	/* One that reached no query owes no client a run. */
 	if (reached == 0)
@@ -21920,6 +21966,7 @@ publish_progress(XLogRecPtr decoded)
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
 	my_db->reruns = reruns;
+	memcpy(my_db->reruns_of_all, reruns_of_all, sizeof(my_db->reruns_of_all));
 	my_db->parallel_runs = parallel_runs;
 	my_db->conflicts = conflicts;
 	my_db->replay_waits = replay_waits;
@@ -22737,7 +22784,7 @@ kyber_worker_main(Datum arg)
 			sec_probe_faults_left = kyber_sec_probe_faults;
 #endif
 			/* A reload can change a setting a result reads (search_path, a default the subscriber did not set): every query runs again, as after a catalog change. A setting the parser folds is in the delta path's classification too, so it is made again. */
-			catalog_changed = true;
+			rerun_all(RERUN_SETTINGS);
 			count_invalidation(NAMES_ANYTHING, false);
 		}
 		/* Turned off, it ends; its clients learn of it by the epoch, and from kyber.subscribe's refusal when they subscribe again. */

@@ -32,7 +32,7 @@ ALTER SYSTEM
 A few notes on applying settings:
 
 - **Loading parameters in a session:** `SHOW kyber.rerun_timeout` returns `unrecognized configuration parameter` until the session loads the library (for example, by calling `SELECT kyber.version()`). Before Postgres 17, run `LOAD 'kyber'` before `ALTER SYSTEM SET kyber.…`.
-- **Per-database overrides:** Use `ALTER DATABASE … SET`. Changes take effect when that database's worker next starts.
+- **Per-database overrides:** Use `ALTER DATABASE … SET`. Changes take effect when that database's worker next starts, and `kyber.max_result_rows` and `kyber.max_result_bytes` in new sessions.
 
 Postgres's own settings matter too:
 
@@ -245,7 +245,7 @@ SELECT kyber.loss_window('cursors', '50 ms', coalesced => true);
 - **Crash loss:** buffered writes (at most one window while the sweeper keeps up). Clean shutdown flushes pending writes for up to 20 seconds while making progress; writes whose rows stay locked or whose triggers still fail are lost.
 - **Requirements:** Kyber preloaded, one `max_worker_processes` slot for the database's sweeper, and shared memory up to `kyber.coalesce_memory` (64 MB server-wide across up to 8,192 pending transactions; one role in one database may hold up to three quarters of either limit, or half while another role waits, and a single transaction is capped at the same memory).
 - **Writers:** A write replaces an earlier buffered write to the same key only when sent by the same role under the same settings. Writes under different roles or settings do not coalesce, though they still land in order.
-- **Writer visibility:** writes immediately return `INSERT 0 1` and become readable once the sweeper commits them. Writes blocked by locks, slow triggers (over 1 second), serialization failures, or deadlocks retry on their own from 0.1 s up to 1 minute without blocking other keys; writes refused by a policy, constraint, or trigger error are dropped, counted, and logged (foreign-key refusals retry four times over ~1.5 s first).
+- **Writer visibility:** writes immediately return `INSERT 0 1` and become readable once the sweeper commits them. Writes blocked by locks retry about every 0.1 s, and slow triggers (over 1 second), serialization failures, or deadlocks retry from 0.1 s up to 1 minute, without blocking other keys; writes refused by a policy, constraint, or trigger error are dropped, counted, and logged (foreign-key refusals retry four times over ~1.5 s first).
 
 ## Expiry and connections
 
@@ -323,7 +323,7 @@ How memory adds up in practice:
 
 ## `kyber.server()`
 
-The `kyber.server()` function returns the current database worker's state as JSON for any role with `EXECUTE` (everyone until [locked down](#live-queries-for-some-roles-only)). Counts require `pg_read_all_stats` privileges; other roles receive JSON without counts (showing only worker status, slot wait, and `pg_stat_activity`-redacted statement lists), so dashboards show blank metrics without an error. Sample output from the quickstart database after one live query and one update:
+The `kyber.server()` function returns the current database worker's state as JSON for any role with `EXECUTE` (everyone until [locked down](#live-queries-for-some-roles-only)). Most counts require `pg_read_all_stats` privileges; other roles receive JSON without them (showing only worker status, slot wait, `coarse`, `off_path`, and `pg_stat_activity`-redacted statement lists), so dashboards show blank metrics without an error. Sample output from the quickstart database after one live query and one update:
 
 ```sh
 sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
@@ -378,6 +378,12 @@ sudo -u postgres psql -Atc "SELECT jsonb_pretty(kyber.server()::jsonb)"
     "probe_wait_ms": 1.016,
     "replay_misses": 0,
     "request_bytes": 0,
+    "reruns_of_all": {
+        "roles": 0,
+        "missed": 0,
+        "schema": 0,
+        "settings": 0
+    },
     "subscriptions": 1,
     "coarse_queries": [
     ],
@@ -401,6 +407,7 @@ Key fields to monitor:
 | --- | --- |
 | `worker`, `waiting` | Worker PID (`0` when stopped) and what it waits on while creating its slot (such as open transactions). |
 | `queries`, `subscriptions` | Distinct live queries running in the worker and total subscriptions sharing them. |
+| `reruns_of_all` | Times every live query was rerun at once, by cause: `settings` (a reload, or `ALTER DATABASE … SET`), `roles` (any role or membership changed on the server), `schema` (DDL such as a type or an operator), and `missed` (Postgres dropped change notices the worker had yet to read). |
 | `memory`, `max_memory` | Current worker memory vs. `kyber.max_worker_memory`, in bytes. |
 | `coarse`, `coarse_queries` | Count and commonest statements of queries whose last run holds a whole-table dependency (such as no checkable condition, or an unfilled unbounded ordered `LIMIT` on logical decoding). |
 | `undelivered_bytes`, `evictions` | Shared-memory backlog awaiting reads, and clients evicted for falling behind. |
@@ -420,7 +427,7 @@ See [the extension's README](../extension/README.md) for every field. You can in
 
 The worker's logical replication slot is temporary, so a stopped server holds none.
 
-- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working until dropped or granted).
+- **Upgrading Kyber:** install the new files, restart Postgres so the worker and every session load the same build, and run `ALTER EXTENSION kyber UPDATE`. Updating from v0.2.x refuses while any existing foreign key on `kyber.connections` or `kyber.proxies` uses a column that is not `uuid` (or a domain over `uuid`), naming each key, table, column, and type in a `WARNING` — drop the key or change its column to `uuid`, then update again. It still warns (without refusing) for any existing foreign key whose table owner lacks `REFERENCES (id)` (those keys keep working: drop them, or grant the owner `REFERENCES (id)` if you trust that role).
 - **Major Postgres upgrades (`pg_upgrade`):** install Kyber for the new Postgres version and run `pg_upgrade` as usual — no slot gets in the way.
 - **Uninstalling:** run `DROP EXTENSION kyber` in each database, remove `kyber` from `shared_preload_libraries` if present, and lower `wal_level` if nothing else needs it.
 

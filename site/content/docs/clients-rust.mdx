@@ -4,11 +4,11 @@ description: Watch Kyber live queries from Rust with sqlx or tokio-postgres and 
 ---
 
 
-Use `sqlx` or `tokio-postgres` with `serde_json` to run live queries over a standard async Postgres connection. Call `kyber.subscribe()` and `kyber.next()` directly over SQL and apply each delivery to a local `Vec`.
+Use `sqlx` or `tokio-postgres` with `serde_json` to run live queries over a standard async Postgres connection. Call `kyber.subscribe()` and `kyber.next()` in SQL, and apply each delivery to a local `Vec`.
 
 ## Setup
 
-Create a Rust project, add dependencies, and export `DATABASE_URL` (for the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`):
+Create a Rust project, add dependencies, and export `DATABASE_URL`. For the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`:
 
 <Tabs groupId="rust-driver" persist items={["sqlx", "tokio-postgres"]}>
 <Tab value="sqlx">
@@ -48,7 +48,7 @@ insert into kyber_todos values (1, 'ada', 'Draft');
 
 ## Applying deliveries to a Vec
 
-Represent each row as `Vec<Option<String>>` so SQL `NULL` values deserialize as `None`. Each delivery either replaces the vector with `rows` or applies `a`, `r`, and `m` operations from `edits` sequentially:
+Represent each row as `Vec<Option<String>>`, so SQL `NULL` values deserialize as `None`. Each delivery either replaces the vector with `rows` or applies the `a`, `r`, and `m` operations in `edits`, in order:
 
 ```rust title="apply.rs"
 use serde::Deserialize;
@@ -101,12 +101,12 @@ fn apply_delivery(state: &mut Vec<Row>, body: &str) -> Result<(), Box<dyn std::e
 
 ## Watching a query with reconnects
 
-Replace `src/main.rs` with the watcher for your driver. Both examples apply deliveries in memory, handle `sub = 0` worker restarts (`epoch`) and lease loss (`expired`), and unsubscribe before exiting:
+Replace `src/main.rs` with the watcher for your driver. Both examples apply deliveries in memory, and unsubscribe if the loop fails. They resubscribe when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`):
 
 <Tabs groupId="rust-driver" persist items={["sqlx", "tokio-postgres"]}>
 <Tab value="sqlx">
 
-When sharing a `PgPool` with application queries, give the pool at least two connections (each active `kyber.next()` loop holds one connection while waiting):
+If a `PgPool` is shared with application queries, give the pool at least two connections. Each active `kyber.next()` loop holds one connection while waiting:
 
 ```rust title="src/main.rs"
 use serde::Deserialize;
@@ -406,7 +406,7 @@ cargo run
 
 ## Row-level security with settings and roles
 
-Pass session settings as a flat `&[&str]` slice of alternating key and value pairs (`text[]`, not `jsonb`), and pass `as_role` through `quote_ident($3)::regrole`:
+Pass session settings as a flat `&[&str]` slice of alternating keys and values (`text[]`, not `jsonb`). Pass `as_role` through `quote_ident($3)::regrole`:
 
 <Tabs groupId="rust-driver" persist items={["sqlx", "tokio-postgres"]}>
 <Tab value="sqlx">
@@ -463,4 +463,4 @@ let sub = db
 </Tab>
 </Tabs>
 
-For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or multiplex subscriptions on one channel, see the [SQL protocol](/docs/protocol).
+Production clients should also verify FNV-1a row digests. They can run `sync()` with `kyber.position()` and share one channel across several subscriptions. See the [SQL protocol](/docs/protocol).

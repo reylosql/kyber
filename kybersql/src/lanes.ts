@@ -6,6 +6,7 @@
 import { randomBytes } from "node:crypto";
 import { type As, control, laneCheck, laneReset, laneStart, notReset, type PgClient, type PgHandle } from "./client.ts";
 import { translate } from "./errors.ts";
+import { unref } from "./timers.ts";
 
 type Reserved = PgHandle & { release(): void };
 
@@ -139,11 +140,10 @@ export class Lanes {
   #done(lane: Lane): void {
     if (--lane.busy > 0) return;
     if (lane.leaving || this.#ending || this.#crowded()) return this.#leave(lane);
-    lane.idle = setTimeout(() => {
+    lane.idle = unref(setTimeout(() => {
       lane.idle = undefined;
       if (lane.busy === 0) this.#leave(lane);
-    }, IDLE_MS);
-    lane.idle.unref?.();
+    }, IDLE_MS));
   }
 
   #break(lane: Lane): void {

@@ -1,7 +1,7 @@
 // What a page reads of `sse()`'s or `websocket()`'s, by its URL: one connection each, made again by itself, however much
 // of the page reads it. browser.ts and react.ts are what an app imports; this is what they share. It
 // imports nothing of Node's, and nothing else of kybersql's but types and a constant.
-import { type Changes, type Events, HASH } from "./wire.ts";
+import { type Changes, type Events, HAVE } from "./wire.ts";
 
 /**
  * `live`: `data` follows every commit. `connecting`: no result yet, or the connection was lost and is
@@ -42,6 +42,9 @@ export type Listener = (state: LiveState<unknown>, changes: readonly Changes[] |
 /** The state of a URL now, for something that is subscribed to it. */
 export const stateOf = (url: string): LiveState<any> => sources.get(url)?.state ?? CONNECTING;
 
+/** Resolves once a URL's result is one read after this was asked, which every commit made before it is in. For something that is subscribed to it. */
+export const confirm = (url: string): Promise<void> | undefined => sources.get(url)?.confirm();
+
 /** Hears a URL's state whenever it changes, connecting where nothing on the page reads that URL yet. */
 export function subscribe(url: string, listener: Listener, options: () => ServedOptions): () => void {
   let source = sources.get(url);
@@ -75,6 +78,10 @@ class Source {
   state: LiveState<any> = CONNECTING;
   /** Ends the connection there is, and stops the wait for the next. */
   #disconnect: (() => void) | undefined;
+  /** Whether the connection there is has sent its first event. */
+  #answered = false;
+  /** Who waits for a connection's first event, not asked for yet. */
+  #waiting: (() => void)[] = [];
   #attempt = 0;
 
   constructor(url: string) {
@@ -83,10 +90,12 @@ class Source {
 
   add(subscriber: Subscriber): void {
     this.#subscribers.add(subscriber);
-    if (this.state.data !== undefined) subscriber.listener(this.state, undefined);
-    // Something new that reads a URL the server refused asks again: whoever is signed in may have changed.
+    // Something new that reads a URL the server refused asks again, and never hears the old refusal: whoever is signed in may have changed.
     if (this.state.status === "error") this.#set({ ...this.state, status: "connecting" });
-    else if (this.#disconnect) return;
+    else {
+      if (this.state.data !== undefined) subscriber.listener(this.state, undefined);
+      if (this.#disconnect) return;
+    }
     this.#connect();
   }
 
@@ -98,6 +107,19 @@ class Source {
       sources.delete(this.#url);
       this.#disconnect?.();
     });
+  }
+
+  /** A connection's first event follows every commit made before it was asked for, so this makes one, with what is shown staying as it is. */
+  confirm(): Promise<void> {
+    return new Promise((resolve) => {
+      this.#waiting.push(resolve);
+      if (this.#answered) this.#reconnect();
+    });
+  }
+
+  #reconnect(): void {
+    this.#disconnect?.();
+    this.#connect();
   }
 
   #set(state: LiveState<unknown>, changes?: readonly Changes[]): void {
@@ -118,10 +140,16 @@ class Source {
     const { signal } = abort;
     let heard = Date.now();
     let since = 0;
+    let waiting = this.#waiting;
+    this.#waiting = [];
+    this.#answered = false;
     const silence = setInterval(() => Date.now() - heard > SILENT_MS && over(), 5_000);
     const stop = (this.#disconnect = () => {
       clearInterval(silence);
       abort.abort();
+      this.#answered = false;
+      this.#waiting.push(...waiting);
+      waiting = [];
     });
 
     /** The connection ended: made again after a wait, unless the server refused. */
@@ -165,7 +193,10 @@ class Source {
       if (error) return over(error);
       if (!current) return;
       since ||= Date.now();
-      this.#set({ status: "live", data, error: undefined }, changes);
+      this.#answered = true;
+      if (data !== this.state.data || this.state.status !== "live") this.#set({ status: "live", data, error: undefined }, changes);
+      for (const resolve of waiting.splice(0)) resolve();
+      if (this.#waiting.length) this.#reconnect();
     };
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
@@ -186,9 +217,9 @@ class Source {
       };
     } else
       (async () => {
-        const have = this.state.data !== undefined && (await hashOf(this.#url, this.state.data));
+        const have = this.state.data !== undefined && (await hashOf(this.state.data));
         const response = await fetch(this.#url, {
-          headers: { ...(typeof headers === "function" ? await headers() : headers), accept: "text/event-stream", ...(have && { "last-event-id": have }) },
+          headers: { ...(typeof headers === "function" ? await headers() : headers), accept: `text/event-stream${have ? `, ${HAVE}${have}` : ""}` },
           ...(credentials && { credentials }),
           cache: "no-store",
           signal,
@@ -237,10 +268,9 @@ function edited(data: any, changes: Changes, owned: boolean): unknown {
   return rows;
 }
 
-/** What names the result held, so that a server whose result is still the same need not send it: to this page's own server, since another's would have to allow the header. */
-async function hashOf(url: string, data: unknown): Promise<string | undefined> {
-  const { location, crypto } = globalThis as { location?: { href: string; origin: string }; crypto?: { subtle?: { digest(name: string, data: Uint8Array): Promise<ArrayBuffer> } } };
-  if (!crypto?.subtle || !location || new URL(url, location.href).origin !== location.origin) return;
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
-  return HASH + [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+/** What names the result held, so that a server whose result is still the same need not send it. */
+async function hashOf(data: unknown): Promise<string | undefined> {
+  const { crypto } = globalThis as { crypto?: { subtle?: { digest(name: string, data: Uint8Array): Promise<ArrayBuffer> } } };
+  const bytes = await crypto?.subtle?.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
+  return bytes && [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

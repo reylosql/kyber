@@ -296,7 +296,7 @@ wss.on("connection", (socket) => {
 });
 ```
 
-Read either transport in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `live()` from `kybersql/browser`:
+Read either transport in React with `useLive()` from `kybersql/react` (optional peer: React 18+), or without React using `watch()` from `kybersql/browser`:
 
 ```tsx
 import { useLive } from "kybersql/react";
@@ -322,6 +322,26 @@ export const appRouter = t.router({
   }),
 });
 ```
+
+To sync a served list into a TanStack DB collection with optimistic writes, pass `kyberCollectionOptions()` from `kybersql/tanstack-db` to `createCollection()` (optional peer: `@tanstack/db` 1.0.0-rc.1.8+; see [TanStack DB](https://kybersql.com/docs/recipes/tanstack-db)).
+
+### Cloudflare Workers
+
+Turn on the `nodejs_compat` flag, set a compatibility date of 2025-05-05 or later, and create the client inside the handler:
+
+```ts
+import { postgres, sse } from "kybersql";
+
+export default {
+  async fetch(req: Request, env: Env) {
+    const sql = postgres(env.DATABASE_URL);
+    return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+  },
+};
+```
+
+- **Connections aren't shared:** A Worker can't use a connection another request opened, so each viewer holds one or two of its own. Serve a page with many viewers from a regular server, where they share one live query.
+- **TLS needs a public certificate:** Workers check the certificate even with `sslmode=require`, and only trust public authorities.
 
 ### Watch options
 

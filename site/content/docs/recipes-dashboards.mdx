@@ -4,7 +4,7 @@ description: Incremental grouped aggregates, single-row KPIs, window functions, 
 ---
 
 
-Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`) by holding Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reading them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Kyber delegates every step to Postgres itself.
+Kyber keeps grouped aggregates incremental (`kyber.delta_aggregates = maintain`). It holds Postgres's own transition states (`aggmtransfn` and `aggminvtransfn`) and reads them with Postgres's final functions. Arithmetic, numeric scale, and overflow match Postgres because Postgres does every step.
 
 ## Leaderboard schema and query
 
@@ -20,7 +20,7 @@ CREATE TABLE scores (
 CREATE INDEX ON scores (player);
 ```
 
-Watch the top ten players with `player` as a tie-breaker (leave `sum(points)` uncast as `bigint` if totals can exceed 2.1B):
+Watch the top ten players, with `player` as a tie-breaker. If totals can exceed 2.1B, leave `sum(points)` uncast as `bigint`:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
@@ -221,7 +221,7 @@ async fn watch_leaderboard(db: &Client) -> Result<(), Error> {
 </Tab>
 </Tabs>
 
-For single-row ungrouped KPI queries like `select count(*)::int as n from scores`, pass `key: () => 0` in `kybersql` (or key the single row by a constant in a [protocol client](/docs/protocol)) so updates emit `changed` instead of `removed` plus `added`.
+For a single-row ungrouped KPI query like `select count(*)::int as n from scores`, key the row by a constant. In `kybersql`, pass `key: () => 0`. In a [protocol client](/docs/protocol), use any constant. Updates then emit `changed` instead of `removed` plus `added`.
 
 ## Aggregate execution paths
 
@@ -244,7 +244,7 @@ JOIN rooms r ON r.id = m.room
 GROUP BY 1, 2;
 ```
 
-Combined with `count(DISTINCT ...)` or a left join onto several tables, such a key reruns the query whole.
+Such a key reruns the query whole when combined with any shape marked **Probed by group**, such as `count(DISTINCT ...)` or a left join onto several tables.
 
 Subqueries in `WHERE`, join conditions, and RLS policies stay maintained too. A change to a table that only a subquery or a policy reads reruns the query.
 
@@ -287,4 +287,4 @@ Window functions and `DISTINCT` follow these rules on the delta path:
 | `SELECT DISTINCT` | **Same as `GROUP BY`** | Follows the same maintenance and probing rules as `GROUP BY` over every column it returns |
 | `SELECT DISTINCT ON` | **Probed by group** | Single table (no joins, `GROUP BY`/`HAVING`, aggregates, or `LIMIT`); `ON` and `ORDER BY` cover a non-deferrable, non-partial unique index on validated `NOT NULL` byte-equal columns |
 
-Share one live subscription per dashboard view across connected clients ([Scaling & fan-out](/docs/scaling)), see the runnable [`examples/leaderboard`](https://github.com/reylosql/kyber/tree/main/examples/leaderboard) SSE starter, and review `kyber.max_worker_memory` and `kyber.rerun_timeout` in [Production](/docs/deploy/production) before putting heavy grouped queries online.
+Share one live subscription per dashboard view across connected clients ([Scaling & fan-out](/docs/scaling)). For a runnable SSE starter, see [`examples/leaderboard`](https://github.com/reylosql/kyber/tree/main/examples/leaderboard). Before putting heavy grouped queries online, review `kyber.max_worker_memory` and `kyber.rerun_timeout` in [Production](/docs/deploy/production).

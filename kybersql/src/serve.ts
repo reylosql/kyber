@@ -16,8 +16,9 @@ import { createHash } from "node:crypto";
 import type { AdaptedQuery } from "./adapted.ts";
 import { asked, type Foreign, type Open, type Own, type Queries, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
 import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
-import { type Changes, type Edit, type Events, HASH, type LiveResponse, type LiveSent } from "./wire.ts";
+import { type Changes, type Edit, type Events, HAVE, type LiveResponse, type LiveSent } from "./wire.ts";
 import { type Deadline, type LiveBatch, type LiveQuery, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
+import { unref } from "./timers.ts";
 
 /** A `Response` for a `Request`, and nothing where it writes to what it was given. */
 type Answer<To, T> = To extends Request ? LiveResponse<T> : LiveSent<T>;
@@ -83,7 +84,7 @@ class Frame {
   }
   /** What a browser that holds this result names it by, when it connects again. */
   get hash(): string {
-    return (this.#hash ??= HASH + createHash("sha256").update(this.data).digest("hex"));
+    return (this.#hash ??= createHash("sha256").update(this.data).digest("hex"));
   }
 }
 
@@ -231,10 +232,6 @@ interface Outlet {
 
 type Joined = [seat: Seat, feed: Feed];
 
-/** Every viewer, for the one timer that writes to each quiet connection. */
-const viewers = new Set<Viewer>();
-let beating: NodeJS.Timeout | undefined;
-
 class Viewer {
   readonly #outlet: Outlet;
   readonly #options: ServeOptions;
@@ -243,6 +240,8 @@ class Viewer {
   /** Whether what it was sent is no longer what the next change applies to: the whole result goes next. */
   #stale = false;
   #retry: NodeJS.Timeout | undefined;
+  /** Its own: a Cloudflare Worker ties a timer to the request that made it, and lets it write to no other's connection. */
+  #beating: NodeJS.Timeout | undefined;
   #size = 0;
 
   constructor(outlet: Outlet, options: ServeOptions) {
@@ -258,10 +257,7 @@ class Viewer {
     this.#feeds = feeds;
     // It left while its queries opened.
     if (this.#done) return this.#unseat();
-    viewers.add(this);
-    beating ??= setInterval(() => {
-      for (const v of viewers) v.#send((outlet) => outlet.beat());
-    }, BEAT_MS).unref();
+    this.#beating = unref(setInterval(() => this.#send((outlet) => outlet.beat()), BEAT_MS));
     const value = this.#value();
     this.#write(have && have === value.hash ? OK : value);
   }
@@ -296,13 +292,13 @@ class Viewer {
 
   /** A viewer that fell behind is sent the result as it is once it has read what it was sent, and none of what came between. */
   #catchUp(): void {
-    this.#retry ??= setTimeout(() => {
+    this.#retry ??= unref(setTimeout(() => {
       this.#retry = undefined;
       if (this.#done) return;
       if (this.#outlet.queued() > 0) return this.#catchUp();
       this.#stale = false;
       this.#write(this.#value());
-    }, 50).unref();
+    }, 50));
   }
 
   /** One of its queries ended, and it with that. Whether its app hears why. */
@@ -319,8 +315,7 @@ class Viewer {
     if (this.#done) return;
     this.#done = true;
     clearTimeout(this.#retry);
-    viewers.delete(this);
-    if (!viewers.size) beating = void clearInterval(beating);
+    clearInterval(this.#beating);
     this.#unseat();
   }
 
@@ -328,6 +323,9 @@ class Viewer {
     for (const [seat, feed] of this.#feeds) feed.leave(seat);
   }
 }
+
+/** The hash of the result that a browser which connects again still holds, by its `Accept`. */
+const held = (accept: string | string[] | null | undefined): string | undefined => String(accept).split(HAVE)[1]?.slice(0, 64);
 
 function errorFrame(error: unknown): Frame {
   const code = (error as { code?: unknown } | null)?.code;
@@ -368,15 +366,14 @@ export interface Serve<Tos> {
 /**
  * Answers a request with a query's result and every change to it, as server-sent events, until the
  * browser goes: a fetch `Request` by the `Response` this returns, and a Node request through its
- * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `live(url)` from `kybersql/browser`, reads it.
+ * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `watch(url)` from `kybersql/browser`, reads it.
  */
 export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Promise<Response | void> => {
   const [queries, options] = asked<ServeOptions>(args);
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
-  const have = to.req?.headers["last-event-id"];
-  await begin(nodeViewer(to, options), queries, options, undefined, typeof have === "string" ? have : undefined, () => {
+  await begin(nodeViewer(to, options), queries, options, undefined, held(to.req?.headers.accept), () => {
     if (!to.headersSent) to.writeHead(500, {});
     to.end();
   });
@@ -384,7 +381,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
 
 /**
  * Sends a query's result and every change to it over a WebSocket the app's server has accepted, until
- * it closes. `useLive("wss://…")` from `kybersql/react`, or `live("wss://…")` from `kybersql/browser`,
+ * it closes. `useLive("wss://…")` from `kybersql/react`, or `watch("wss://…")` from `kybersql/browser`,
  * reads it. The socket is this query's: nothing the browser sends is read.
  */
 export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<void> => {
@@ -453,7 +450,7 @@ async function respond(request: Request, queries: Queries, options: ServeOptions
   if (request.signal.aborted) abort();
   else request.signal.addEventListener("abort", abort, { once: true });
   // A failure before the first result is the handler's: its framework answers it as any other.
-  viewer.start(await join(viewer, queries, options), request.headers.get("last-event-id"));
+  viewer.start(await join(viewer, queries, options), held(request.headers.get("accept")));
   return new Response(body, { headers: SSE });
 }
 
@@ -481,7 +478,11 @@ function socketViewer(to: ServerSocket, options: ServeOptions): Viewer {
     else viewer.leave();
   };
   const viewer: Viewer = new Viewer({ queued: () => to.getBufferedAmount?.() ?? to.bufferedAmount ?? 0, write: (frame) => send(frame.message), beat: () => send(BEAT.message), end: () => void to.close(1000) }, options);
-  to.addEventListener?.("close", () => viewer.leave());
+  to.addEventListener?.("close", () => {
+    viewer.leave();
+    // Still closing: a Cloudflare Worker with a compatibility date before 2026-04-07 answers a close itself, or keeps the request open and all it holds.
+    if (to.readyState === 2) to.close();
+  });
   // A browser that sends what is no frame: with nobody listening, `ws` would end the process.
   to.addEventListener?.("error", () => viewer.leave());
   return viewer;

@@ -33,7 +33,7 @@
     { "imports": { "kybersql/browser": "/kybersql/browser.js" } }
   </script>
   <script type="module">
-    import { live } from "kybersql/browser";
+    import { watch } from "kybersql/browser";
 
     const tbody = document.getElementById("rows");
 
@@ -51,7 +51,7 @@
       );
     }
 
-    live("/leaders", render);
+    watch("/leaders", render);
 
     document.getElementById("add").addEventListener("submit", async (e) => {
       e.preventDefault();

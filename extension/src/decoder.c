@@ -391,6 +391,7 @@ typedef struct OpenTxn
 	XLogRecPtr	rows_read;		/* where in the WAL the last catalog row a block has read was written */
 	bool		unsettled;		/* it had its snapshot before the slot's consistent point */
 	TypeChange	types_changed;	/* the most a block of it changed of a type (changes_a_type) */
+	uint32		reached_all;	/* what its blocks reached every query for, a bit for each RerunCause: counted at its commit */
 	int			nmade_types;	/* the types it made itself, as its blocks found them: a later block's catalog shows them */
 	Oid			made_types[MADE_TYPES];
 	int			nmade_rels;		/* and the relations, a composite type's among them */
@@ -2920,13 +2921,17 @@ note_written(State *st, Oid relid)
 		st->rels[st->nrels++] = relid;
 }
 
-/* Every query, for a transaction whose changes the plugin cannot have been shown truly. */
+/* Every query, for a transaction whose changes the plugin cannot have been shown truly, or whose DDL no read set says who reads. */
 static void
-reach_everything(State *st)
+reach_everything(State *st, RerunCause cause)
 {
 	HASH_SEQ_STATUS seq;
 	SubEntry   *e;
 
+	if (st->stream_txn != NULL)
+		st->stream_txn->reached_all |= 1u << cause;
+	else
+		kyber_reached_all(1u << cause);
 	st->nrels = -1;
 	hash_seq_init(&seq, st->subs);
 	while ((e = hash_seq_search(&seq)) != NULL)
@@ -3615,7 +3620,7 @@ reach_invalidated(State *st, ReorderBufferTXN *txn, uint32 from, bool whole)
 		/* A message for every relation (a publication FOR ALL TABLES). */
 		if (!OidIsValid(relids[i]))
 		{
-			reach_everything(st);
+			reach_everything(st, RERUN_SCHEMA);
 			break;
 		}
 		/* A whole transaction's rows are all there to read. */
@@ -4225,7 +4230,7 @@ match_tracked_rows(State *st, const char *rows, Size bytes)
 
 		if (bytes - at < KYBER_TRACK_HEADER || r->len < KYBER_TRACK_HEADER || r->len > bytes - at || r->len != MAXALIGN(r->len))
 		{
-			reach_everything(st);
+			reach_everything(st, RERUN_MISSED);
 			break;
 		}
 		at += r->len;
@@ -4297,7 +4302,7 @@ kyber_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr lsn
 	if (m.version != KYBER_TRACK_VERSION || m.ntables > listed / sizeof(KyberTrackTable) ||
 		listed != (Size) m.ntables * sizeof(KyberTrackTable))
 	{
-		reach_everything(st);
+		reach_everything(st, RERUN_MISSED);
 		return;
 	}
 	old = MemoryContextSwitchTo(st->txn_cxt);
@@ -4413,13 +4418,13 @@ kyber_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecPtr comm
 		reach_invalidated(st, txn, 0, true);
 	if (st->unsettled)
 	{
-		reach_everything(st);
+		reach_everything(st, RERUN_MISSED);
 		kyber_empty_caches_in_replay();
 	}
 	else if (st->types_changed != NO_TYPE_CHANGE)
 	{
 		if (st->types_changed == TYPE_CHANGE)
-			reach_everything(st);
+			reach_everything(st, RERUN_SCHEMA);
 		else
 			reach_bodies(st);
 		kyber_types_changed(txn->xid);
@@ -4521,6 +4526,7 @@ kyber_stream_start(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 		t->rows_read = InvalidXLogRecPtr;
 		t->unsettled = false;
 		t->types_changed = NO_TYPE_CHANGE;
+		t->reached_all = 0;
 		t->nmade_types = t->nmade_rels = 0;
 	}
 	if (settle_snapshot(st, txn))
@@ -4556,11 +4562,11 @@ kyber_stream_stop(LogicalDecodingContext *ctx, ReorderBufferTXN *txn)
 	if (t->unsettled)
 	{
 		/* Whoever registers next hears of it too, and what is reached counts at its commit, as for any change it streamed. */
-		reach_everything(st);
+		reach_everything(st, RERUN_MISSED);
 		kyber_empty_caches_in_replay();
 	}
 	else if (st->types_changed == TYPE_CHANGE)
-		reach_everything(st);
+		reach_everything(st, RERUN_SCHEMA);
 	else if (st->types_changed == ROW_TYPE_CHANGE)
 		reach_bodies(st);
 	t->nrels = st->nrels;
@@ -4644,6 +4650,7 @@ kyber_stream_commit(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, XLogRecP
 	note_commit(st, txn->xid, txn->end_lsn);
 	if (t->types_changed != NO_TYPE_CHANGE)
 		kyber_types_changed(txn->xid);
+	kyber_reached_all(t->reached_all);
 	dlist_foreach(iter, &t->hits)
 	{
 		OpenHits   *h = dlist_container(OpenHits, node, iter.cur);

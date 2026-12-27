@@ -14,14 +14,14 @@ export type Edit =
 export type Changes = ({ events: Edit[] } | { value: unknown }) & {
   /** Which query it is of, where several are served as one object. */
   at?: string;
-  /** The transactions it is the first to show, as `pg_current_xact_id()::text` prints them. */
+  /** The transactions it is the first to show, as `pg_current_xact_id()::text` prints them: none where the query reads rows its role cannot all see. */
   txids: string[];
 };
 
 export interface Events {
   /** The whole result: the first event, and again where this browser fell too far behind to be sent each change. */
   value: unknown;
-  /** The result is still the one whose hash the request named in `Last-Event-ID`. */
+  /** The result is still the one whose hash the request named (HAVE). */
   ok: {};
   changes: Changes;
   /** The live query ended, by its SQLSTATE. Its message stays on the server. */
@@ -30,8 +30,11 @@ export interface Events {
   beat: {};
 }
 
-/** A result's name, sent back as `Last-Event-ID` by a browser that connects again: this and the SHA-256 of its JSON, in hex. */
-export const HASH = "sha256:";
+/**
+ * What a browser that connects again puts in `Accept`, before the SHA-256 of the JSON it holds, in hex. A page
+ * may send that header to any origin, where the server would have to allow `Last-Event-ID` first.
+ */
+export const HAVE = "text/event-stream;have=";
 
 /** A value as a browser reads it: what JSON has no form for arrives as the string Postgres's own JSON would hold. */
 export type Sent<T> = T extends Date | bigint | Uint8Array

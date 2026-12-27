@@ -4,7 +4,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 
 ## Kyber in brief
 
-- **Any `SELECT`**, including joins, aggregates, window functions, and RLS policies. Each delivered state is a result Postgres returned, or — on [the delta path](design.md#the-delta-path) — the previous state with changed rows, aggregate groups, or window partitions replaced by what Postgres returned for them (or, for supported aggregates, advanced directly by Postgres's own aggregate functions), and any rows a `LIMIT` window lost replaced by the next rows Postgres returns.
+- **Any deterministic `SELECT`**, including joins, aggregates, window functions, and RLS policies. Each delivered state is a result Postgres returned, or — on [the delta path](design.md#the-delta-path) — the previous state with changed rows, aggregate groups, or window partitions replaced by what Postgres returned for them (or, for supported aggregates, advanced directly by Postgres's own aggregate functions), and any rows a `LIMIT` window lost replaced by the next rows Postgres returns.
 - **Precise waking.** A commit reruns only the live queries whose index ranges or rows it touched. Only the rows that changed leave the server.
 - **Postgres's own access rules.** Each live query runs under its subscriber's role and settings, so row-level security applies per subscriber.
 - **In-database and server-side.** Kyber is a C extension inside Postgres and a driver in your server (some hosted providers may not allow arbitrary extension installations). Your app delivers results to its own clients.
@@ -16,7 +16,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | --- | --- |
 | Your hosted Postgres provider restricts extensions (such as RDS, Aurora, Cloud SQL, AlloyDB, Azure, Supabase, Neon, PlanetScale, or Heroku) | A tool that runs beside the database or comes with the host. Some hosted providers restrict extensions to an allowlist ([RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.FeatureSupport.Extensions.html), [Azure](https://learn.microsoft.com/en-us/azure/postgresql/extensions/how-to-create-extensions), [Supabase](https://supabase.com/docs/guides/database/extensions), [Neon](https://neon.com/docs/extensions/pg-extensions)). You can upvote Kyber support on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) and [PlanetScale](https://ps-extensions.io). |
 | A view a few seconds behind is acceptable | Polling, or refetching after your own writes. |
-| You want data synced into the browser, with offline reads or optimistic writes | A sync engine, such as Zero or Electric. |
+| You want data synced into the browser that stays readable offline | A sync engine, such as Zero or Electric. |
 | You want a backend where reactivity is built in, and you are not tied to Postgres | Convex. |
 | You need a large aggregate kept up to date under heavy writes, over full joins, recursive views, or subqueries whose own tables change often | A dedicated incremental view engine, such as [Materialize](https://materialize.com/docs/sql/subscribe/) or [Feldera](https://www.feldera.com/). Kyber maintains per-group aggregate states on one table and across 2–5 tables under inner and left joins, however many change together, including through views and under row-level security, with warm state and each old row known from the log or [remembered](design.md#old-rows-the-log-leaves-out) ([the design](design.md#aggregates-kept-over-joins)). Without those, or over other joins, it probes affected groups or reruns whole. A change to a table that only a subquery reads reruns the query. Unordered float sums, `string_agg`, and `array_agg` also rerun whole (deterministic single-table ordered forms with a unique `NOT NULL` key can probe per group). |
 | You want every row appended to a log, as an unbounded stream | Logical decoding or `LISTEN`/`NOTIFY`. A live query holds its whole result (100,000 rows by default; see [the settings](production.md#the-settings-to-know)), so it tracks a sliding window instead: `where id > (select max(id) - 100 from events) order by id`. |
@@ -37,7 +37,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | [Streamgres](https://github.com/juspay/streamgres) | Full-row views, in memory | Zero client queries (single-table SQL parser) | A Rust service beside Postgres, via logical replication | Yes (`@rocicorp/zero`) | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
-| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | Through your server (`useLive()`, `live()`) | Postgres roles and row-level security |
+| Kyber | Query results, as row events | Any deterministic `SELECT` | A Postgres extension | Through your server (`useLive()`, `watch()`) | Postgres roles and row-level security |
 
 ## Each option in brief
 
