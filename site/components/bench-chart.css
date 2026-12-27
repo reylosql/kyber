@@ -306,9 +306,23 @@
   }
 
   .kh-bench-name {
+    position: relative;
     flex-flow: row wrap;
     align-items: baseline;
     column-gap: 0.5rem;
+  }
+
+  /* Above the whole label and no wider than the card: there's no room beside the icon. */
+  .kh-bench-info {
+    position: static;
+  }
+
+  .kh-bench-pop {
+    inset: auto auto calc(100% + 0.375rem) 0;
+    translate: none;
+    width: max-content;
+    max-width: 100%;
+    white-space: normal;
   }
 
   .kh-bench-track {
