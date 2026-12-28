@@ -1006,7 +1006,7 @@ Calling `live.sync()` resolves once the live query reflects every transaction co
 Both methods track worker progress against flushed WAL positions:
 
 - **WAL target:** both target `kyber.position()`—the current WAL insert position, flushed so commits made under `synchronous_commit = off` are covered. The worker publishes how far it has decoded and rerun (excluding deferred queries), and `kyber.next(…, until_lsn)` returns once passed, ending with that position and all preceding results; untouched writes resolve immediately.
-- **Single-trip sync:** on a single server, the driver captures the position and waits for it in one SQL statement (an earlier position cannot answer because catalog messages may still be in flight; separate watch routes query the writer for the position first). One trip is the minimum possible for `sync()`, down from two statements previously (and three for `awaitTxId()`).
+- **Single-trip sync:** on a single server, the driver captures the position and waits for it in one SQL statement (an earlier position cannot answer because catalog messages may still be in flight; separate watch routes query the writer for the position first). One trip is the minimum possible for `sync()`, down from two statements previously (and three for `awaitTxId()`). Waiting for a free pool connection counts toward `timeout` in both.
 
 Measured for 100 calls on one live query after unrelated writes, with 1 and 10,000 queries in the database (`kybersql/bench/progress.ts`, Postgres 18.7 preloaded on a quiet 8-core VM):
 

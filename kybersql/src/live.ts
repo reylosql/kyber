@@ -408,6 +408,8 @@ export interface SyncOptions {
 }
 
 const SYNC_TIMEOUT_MS = 10_000;
+/** The longest one kyber.next waits on a connection of the pool's: a longer wait asks again. */
+const WAIT_MS = 5_000;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
 const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
@@ -1391,18 +1393,21 @@ export class LiveManager {
       const current = sub.started && !sub.resync;
       if (current && reached) return;
       if (left <= 0) throw catchUpTimeout(timeout, cause ?? (current ? undefined : server.failed));
-      // Once this attempt gets a turn, an earlier refusal no longer explains a timeout.
-      cause = undefined;
       // The worker is asked every time, though it may have said it passed the target: it knows of a catalog change only from a queue of messages, sent after the commit it decoded.
       if (current) {
-        reached = await server.wait(target, Math.min(left, 5000), sub, nudge);
+        const passed = await server.wait(target, deadline, sub, nudge);
+        // No connection came free in time.
+        if (passed === undefined) continue;
+        reached = passed;
         // A truncated reply or a restart: pin a target for all further reads.
-        if (!reached && target === undefined) target = await this.#position();
+        if (!reached && target === undefined && Date.now() < deadline) target = await this.#position();
       } else {
         // Made again since: its new result is what has to reach the target.
         reached = false;
         await this.#progress(Math.min(left, 50));
       }
+      // Once this attempt has had a turn, an earlier refusal no longer explains a timeout.
+      cause = undefined;
     }
   }
 
@@ -1457,7 +1462,6 @@ export class LiveManager {
       for (;;) {
         if (shown()) return;
         faults.status?.(txid);
-        const left = Math.max(1, deadline - Date.now());
         if (this.#elsewhere) {
           // Another route: the status and the position from the writer, then the wait where live queries are read.
           const [status, goal] = (await this.#persist(sub, () => execute(this.#link.sql, "select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid], true, true), deadline, timeout)).rows[0]! as [string | null, string | null];
@@ -1465,7 +1469,7 @@ export class LiveManager {
           this.#settle(txid, status);
         } else {
           const current = sub.started && !sub.resync;
-          const trip = current ? this.#persist(sub, async () => (await this.#start()).awaitCommit(txid, Math.min(left, 5000), sub), deadline, timeout) : undefined;
+          const trip = current ? this.#persist(sub, async () => (await this.#start()).awaitCommit(txid, deadline, sub), deadline, timeout) : undefined;
           // The listener, nudged, can bring a proof before the trip returns.
           const answer = trip && (await Promise.race([trip, this.#shownBy(shown, trip)]));
           if (answer === "shown") return;
@@ -2574,14 +2578,15 @@ class Server {
   }
 
   /**
-   * Waits in kyber.next, on a connection of the pool's, until the worker passes `target` or `ms`
-   * pass, applying the results it returns. The listener may read the same rows; each is applied once.
-   * Returns whether it passed.
+   * Waits in kyber.next, on a connection of the pool's, until the worker passes `target`, or until
+   * `deadline` or WAIT_MS, applying the results it returns. The listener may read the same rows; each
+   * is applied once. Returns whether it passed, or undefined where no connection came free by `deadline`.
    */
-  async wait(target: bigint | undefined, ms: number, sub?: Subscription<any>, nudge = false): Promise<boolean> {
-    const deadline = Date.now() + ms;
-    const h = await this.#link.sql.reserve();
+  async wait(target: bigint | undefined, deadline: number, sub?: Subscription<any>, nudge = false): Promise<boolean | undefined> {
+    const h = await this.#connection(deadline);
+    if (!h) return undefined;
     try {
+      const ms = Math.min(deadline - Date.now(), WAIT_MS);
       const epoch = this.#epoch;
       const id = sub && this.#ids.get(sub);
       const stream = this.#stream;
@@ -2608,7 +2613,7 @@ class Server {
       // Another of this client's reads was told its subscriptions were dropped, and that reply has not come, or was lost: the position says nothing of a result this client no longer has.
       if (this.#expired(told)) return false;
       if (parseLsn(processed) < (target ?? parseLsn(r.rows.at(-1)![3]!))) return false;
-      if (stream && stream.first.subscription[0] === id && !(await stream.confirm(deadline - Date.now()))) return false;
+      if (stream && stream.first.subscription[0] === id && !(await stream.confirm(Math.min(deadline - Date.now(), WAIT_MS)))) return false;
       return epoch === this.#epoch && (!sub || this.#ids.get(sub) === id);
     } catch (e) {
       // #persist owns the deadline and the reason for a failed attempt, including a lost reserve.
@@ -2616,6 +2621,23 @@ class Server {
     } finally {
       h.release();
     }
+  }
+
+  /**
+   * A connection of the pool's to wait on, or undefined once `deadline` passes with none free. The
+   * wait for one is part of the caller's timeout, and one that comes after it goes straight back:
+   * waits nobody is left to hear would hold the pool from everything else.
+   */
+  async #connection(deadline: number): Promise<(PgHandle & { release(): void }) | undefined> {
+    const asked = this.#link.sql.reserve();
+    const left = deadline - Date.now();
+    // The most a timer takes: given more, it fires at once.
+    if (left > 0x7fffffff) return asked;
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), left)));
+    const h = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
+    if (!h) asked.then((unused) => unused.release(), () => {});
+    return h;
   }
 
   /** A subscription named to kyber.next with a position: negative to a worker that sends proofs, when an await also wants the listener to return and read again woken for them. */
@@ -2631,10 +2653,13 @@ class Server {
    * One trip for an await no proof answered: the transaction's status, then, once it has committed, a
    * position taken after it and kyber.next waiting for the worker to pass it, for this subscription.
    * The position is taken only after the status says committed, so it is past the commit record.
+   * Undefined where no connection came free by `deadline`.
    */
-  async awaitCommit(txid: string, ms: number, sub: Subscription<any>): Promise<{ status: string | null; reached: boolean }> {
-    const h = await this.#link.sql.reserve();
+  async awaitCommit(txid: string, deadline: number, sub: Subscription<any>): Promise<{ status: string | null; reached: boolean } | undefined> {
+    const h = await this.#connection(deadline);
+    if (!h) return undefined;
     try {
+      const ms = Math.min(deadline - Date.now(), WAIT_MS);
       const epoch = this.#epoch;
       const r = await execute(h, `select s.status, n.seq::text, n.sub::text, n.body, s.goal::text
         from (select status, case when status = 'committed' then kyber.position() end as goal
