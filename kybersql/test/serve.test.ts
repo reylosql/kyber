@@ -371,19 +371,22 @@ describe("serve", { skip }, () => {
     // Each message fills what it may leave unread, so that the next, whatever it holds, is one too many.
     const slow = { readyState: 1, close() {}, getBufferedAmount: () => queued, send: (m: string) => (data.push(Object.values(JSON.parse(m))), (queued = 8 * 1024 * 1024)) };
     await websocket(slow, home());
-    queued = 0;
-    const watcher = await todos().watch();
-    await writeBoth(3);
-    await watcher.sync();
-    await watcher.close();
-    assert.equal(data.length, 2, "the result, and the first commit it had room for");
-    assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
-    queued = 0;
-    await until(() => data.length === 3, "it was not caught up");
-    assert.deepEqual(data[2], ["value", JSON.parse(JSON.stringify({ todos: await todos(), lists: await home().lists }))]);
-    slow.readyState = 3;
-    queued = 0;
-    await sql`insert into todos values (9, 'i', 'ada')`;
+    try {
+      queued = 0;
+      const watcher = await todos().watch();
+      // Each commit delivered before the next is made, as the worker may take several made together at once.
+      await writeBoth(3, () => watcher.sync());
+      await watcher.close();
+      assert.equal(data.length, 2, "the result, and the first commit it had room for");
+      assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
+      queued = 0;
+      await until(() => data.length === 3, "it was not caught up");
+      assert.deepEqual(data[2], ["value", JSON.parse(JSON.stringify({ todos: await todos(), lists: await home().lists }))]);
+    } finally {
+      slow.readyState = 3;
+      queued = 0;
+      await sql`insert into todos values (9, 'i', 'ada')`;
+    }
   });
 
   test("an identity is served its own rows, until its deadline", async () => {
