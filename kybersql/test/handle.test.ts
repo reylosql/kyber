@@ -210,6 +210,45 @@ describe("a live query's handle", { skip }, () => {
     }
   });
 
+  for (const [where, options] of [["one server", () => ({})], ["a live route of its own", () => ({ watchUrl: dbUrl("kyber_test_handle") })]] as const)
+    test(`sync() and awaitTxId() count the wait for a connection in their timeout, and take none after it, on ${where}`, async () => {
+      const client = new Postgres(dbUrl("kyber_test_handle"), { max: 1, ...options() });
+      await db.query("create table if not exists busy (id int primary key)");
+      let free!: () => void;
+      const until = new Promise<void>((resolve) => (free = resolve));
+      // Lets the test fail rather than hang.
+      const late = setTimeout(free, 3000);
+      try {
+        const live = await client.watch("select id from busy order by id");
+        let took!: () => void;
+        const taken = new Promise<void>((resolve) => (took = resolve));
+        const holding = client.transaction(async (tx) => {
+          await tx.query("select 1");
+          took();
+          await until;
+        });
+        await taken;
+        await db.transaction(async (tx) => {
+          // Never committed while it is awaited, so nothing but the pool's connection could answer.
+          const [{ x }] = (await tx.query("insert into busy values (1) returning pg_current_xact_id()::text as x")) as [{ x: string }];
+          const start = performance.now();
+          await Promise.all([assert.rejects(live.sync({ timeout: 200 }), /within 200 ms/), assert.rejects(live.awaitTxId(x, { timeout: 200 }), /within 200 ms/)]);
+          const ms = performance.now() - start;
+          assert.ok(ms < 1500, `they took ${ms.toFixed(0)} ms`);
+        });
+        free();
+        await holding;
+        // Each connection that came too late went back.
+        await live.sync({ timeout: 10_000 });
+        assert.deepEqual(live.data, [{ id: 1 }]);
+      } finally {
+        clearTimeout(late);
+        free();
+        await client.end();
+        await db.query("drop table busy");
+      }
+    });
+
   test("an identity's role is the same role for a live query as for a query: its exact name", { timeout: 60_000 }, async () => {
     const roles = ["kyber_as_case", '"Kyber_As_Case"', '"kyber.as"'];
     const clean = async () => {

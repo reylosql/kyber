@@ -191,6 +191,16 @@ export async function GET(req: Request) {
 const { data } = useLive<typeof GET>("/api/home");
 ```
 
+A commit that changes several of them updates `data` once, so a new todo never shows without its list. Quick queries wait up to 50 ms for each other.
+
+A query can still update on its own when it:
+
+- Takes 10 ms or longer.
+- Has a [`throttle`](#throttling-expiry-and-errors).
+- Runs [on a standby](/docs/replicas#live-queries-on-a-standby).
+
+When two results must always agree, select both in one query.
+
 ## Drizzle, Kysely, and `.sql` files
 
 Pass `sql` first, then the query it should run:
@@ -282,7 +292,16 @@ The stream is standard server-sent events, so `EventSource` or any other client 
 | `ok` | `{}`: the result the browser already holds is current |
 | `error` | `{ code }`: the live query ended, with its SQLSTATE |
 
-With several queries on one connection, `changes` also has `at`, the name of the query that changed. A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.
+A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.
+
+With several queries on one connection, `changes` is a list: one entry for each query the commit changed, with the query's name as `at`. Apply the whole list before showing anything:
+
+```json
+[
+  {"at":"lists","events":[{"kind":"added","newIndex":0,"row":{"id":1,"name":"Launch"}}],"txids":["299738"]},
+  {"at":"todos","events":[{"kind":"added","newIndex":0,"row":{"id":1,"title":"Ship it"}}],"txids":["299738"]}
+]
+```
 
 Over a [WebSocket](/docs/websockets), each event is one JSON message:
 
