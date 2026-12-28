@@ -10,10 +10,8 @@ export type Edit =
   | { kind: "moved"; oldIndex: number; newIndex: number }
   | { kind: "removed"; oldIndex: number };
 
-/** What a commit changed: a list's edits, or a result that is one value, whole. */
+/** What a commit changed in one query: a list's edits, or a result that is one value, whole. */
 export type Changes = ({ events: Edit[] } | { value: unknown }) & {
-  /** Which query it is of, where several are served as one object. */
-  at?: string;
   /** The transactions it is the first to show, as `pg_current_xact_id()::text` prints them: none where the query reads rows its role cannot all see. */
   txids: string[];
 };
@@ -23,7 +21,11 @@ export interface Events {
   value: unknown;
   /** The result is still the one whose hash the request named (HAVE). */
   ok: {};
-  changes: Changes;
+  /**
+   * What a commit changed. Where several queries are served as one object, each it changed, `at` its name there: in
+   * one event, since what is shown between two is a result the database never held.
+   */
+  changes: Changes | (Changes & { at: string })[];
   /** The live query ended, by its SQLSTATE. Its message stays on the server. */
   error: { code: string };
   /** Over a WebSocket, that the connection is up. As server-sent events, that is a comment. */

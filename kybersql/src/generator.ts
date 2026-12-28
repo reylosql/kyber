@@ -5,7 +5,7 @@
 //
 // `sse()` and `websocket()` (serve.ts) write to a connection instead, and send each change alone.
 import type { AdaptedQuery } from "./adapted.ts";
-import { asked, type Foreign, type Own, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
+import { asked, type Foreign, level, type Own, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
 import { type LiveQueryOptions, type LiveTap, tap } from "./live.ts";
 import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
 
@@ -61,6 +61,7 @@ export const generator = ((...args: unknown[]) => {
     signal.addEventListener("abort", () => wake?.(), { once: true });
     try {
       const lives = await Promise.all(queries.map(([, open]) => open({ ...options, signal, [tap]: hear })));
+      if (lives.length > 1 && !options.throttle) await Promise.all(lives.map(level));
       while (!signal.aborted) {
         if (failure) throw failure.error;
         if (!changed) await new Promise<void>((resolve) => (wake = resolve));

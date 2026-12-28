@@ -55,6 +55,31 @@ async function until(what: () => boolean | Promise<boolean>, message: string): P
   assert.fail(message);
 }
 
+test("the first result of several queries waits for those behind the last to open, once", async () => {
+  /** A live query that opens with `data`, and has `now` once it has caught up. */
+  const lives: Record<string, { data: unknown[]; subscription: object; caughtUp: number; sync(): Promise<void>; close(): Promise<void> }> = {};
+  const opens = (name: string, data: unknown[], now = data): StandardQueryV1<undefined, unknown[], "postgres"> => {
+    const live = (lives[name] ??= { data, subscription: {}, caughtUp: 0, async sync() { live.caughtUp++, (live.data = now); }, async close() {} });
+    return { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: name, ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } };
+  };
+  const client = Object.assign(() => {}, { watch: async (q: ReturnType<typeof opens>) => lives[q["~standard"].query.text] as never });
+  const served = async (queries: Record<string, ReturnType<typeof opens>>, options = {}) => {
+    const sent: string[] = [];
+    await websocket({ readyState: 1, close() {}, send: (m) => sent.push(m) }, client, queries, options);
+    assert.equal(sent.length, 1);
+    return JSON.parse(sent[0]!).data;
+  };
+  // A commit wrote 1 to both after `todos` was first read, and before `lists` was.
+  const both = { todos: opens("todos", [], [1]), lists: opens("lists", [1]) };
+  assert.deepEqual(await served(both), { todos: [1], lists: [1] });
+  assert.deepEqual([lives.todos!.caughtUp, lives.lists!.caughtUp], [1, 1]);
+  await served(both);
+  assert.equal(lives.todos!.caughtUp, 1, "queries that have been together stay so, whoever else comes");
+  await served({ ...both, more: opens("more", [1]) });
+  assert.equal(lives.todos!.caughtUp, 2, "a query that opens later may be ahead of them");
+  assert.deepEqual(await served({ slow: opens("slow", [], [1]), other: opens("other", [1]) }, { throttle: 100 }), { slow: [], other: [1] }, "throttled, each has ticks of its own");
+});
+
 describe("serve", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   let sql: Sql;
@@ -82,6 +107,7 @@ describe("serve", { skip }, () => {
     await sql`create table todos (id int primary key, title text not null, owner text not null default current_user)`;
     await sql`do $$ begin if not exists (select from pg_roles where rolname = 'kyber_test_serve_user') then create role kyber_test_serve_user; end if; end $$`;
     await sql`grant select on todos to kyber_test_serve_user`;
+    await sql`create table lists (id int primary key, name text not null)`;
     await sql`alter table todos enable row level security`;
     await sql`create policy mine on todos for select to kyber_test_serve_user using (owner = current_setting('app.user', true))`;
   });
@@ -92,6 +118,7 @@ describe("serve", { skip }, () => {
     }
     await nothingLeft();
     await sql`delete from todos`;
+    await sql`delete from lists`;
   });
   after(async () => {
     await sql.end();
@@ -230,17 +257,133 @@ describe("serve", { skip }, () => {
     await sql`drop table brief`;
   });
 
-  test("several queries are one object, each change naming its own", async () => {
+  test("several queries are one object, and what a commit changed of them is one event", async () => {
     await sql`insert into todos values (1, 'a', 'ada')`;
     const response = await sse(request(), { todos: todos(), again: todos(), count: sql<{ n: number }[]>`select count(*)::int as n from todos` });
     const frames = framesOf(response);
     assert.deepEqual(await frames.next(), ["value", { todos: await fresh(), again: await fresh(), count: [{ n: 1 }] }]);
     await sql`insert into todos values (2, 'b', 'ada')`;
-    const named = [(await frames.next())![1].at, (await frames.next())![1].at, (await frames.next())![1].at];
-    assert.deepEqual(named.sort(), ["again", "count", "todos"]);
+    const [event, changes] = (await frames.next())!;
+    assert.equal(event, "changes");
+    assert.deepEqual(changes.map((c: { at: string }) => c.at).sort(), ["again", "count", "todos"]);
+    // One that changes one of them names it alone.
+    await sql`update todos set title = 'c' where id = 2`;
+    assert.deepEqual((await frames.next())![1].map((c: { at: string }) => c.at).sort(), ["again", "todos"]);
     await frames.cancel();
     await assert.rejects(sse(request(), { todos: todos(), bad: sql`select * from no_such_table` }), { code: "42P01" });
     await assert.rejects(sse(request(), {}), /is a query, or an object of queries/);
+  });
+
+  // Each list has one todo, which one transaction writes with it: a result with one and not the other is none that Postgres ever held.
+  type Home = { todos: Todo[]; lists: { id: number; name: string }[] };
+  const home = () => ({ todos: todos(), lists: sql<Home["lists"]>`select id, name from lists order by id` });
+  const whole = ({ todos, lists }: Home) => assert.deepEqual(todos.map((t) => t.id), lists.map((l) => l.id), "a todo without its list, or a list without its todo");
+  /** Transactions that write both tables: a list and its todo made, renamed and deleted. */
+  const writeBoth = async (rounds: number, each?: (round: number) => unknown) => {
+    for (let i = 1; i <= rounds; i++) {
+      await sql.begin(async (tx) => {
+        await tx`insert into lists values (${i}, ${`list ${i} — ü`})`;
+        await tx`insert into todos values (${i}, ${`todo ${i} — ü`}, 'ada')`;
+        if (i % 3 === 0) {
+          await tx`delete from todos where id = ${i - 1}`;
+          await tx`delete from lists where id = ${i - 1}`;
+        }
+      });
+      await each?.(i);
+    }
+  };
+
+  for (const over of ["a WebSocket", "server-sent events, however the network splits them"])
+    test(`a browser never holds part of a commit that changed several queries, over ${over}`, async (t) => {
+      let cut = () => {};
+      let at = "http://app/home";
+      if (over === "a WebSocket") {
+        const { server, base } = await listen((_, res) => res.end());
+        const sockets = new WebSocketServer({ server });
+        t.after(() => sockets.close());
+        sockets.on("connection", (ws) => void websocket(ws, home()));
+        cut = () => sockets.clients.forEach((ws) => ws.terminate());
+        at = base.replace("http", "ws");
+      } else {
+        // Sixteen bytes to a read, so that every frame is split, and no two are read together.
+        t.mock.method(globalThis, "fetch", async (_: unknown, init: RequestInit) => {
+          const response = await sse(new Request(at, init), home());
+          const split = new TransformStream<Uint8Array, Uint8Array>({
+            start: (to) => void (cut = () => to.error(new TypeError("terminated"))),
+            async transform(chunk, to) {
+              for (let i = 0; i < chunk.length; i += 16) {
+                to.enqueue(chunk.subarray(i, i + 16));
+                await new Promise((resolve) => setImmediate(resolve));
+              }
+            },
+          });
+          return new Response(response.body!.pipeThrough(split), { headers: response.headers });
+        });
+      }
+      const seen: Home[] = [];
+      const states: string[] = [];
+      const stop = watch<Home>(at, (home) => seen.push(home), { onStatus: (s) => states.push(s.status) });
+      try {
+        await until(() => seen.length === 1, "no result");
+        await writeBoth(60, async (i) => {
+          // Each of the first by itself, then as they come.
+          if (i <= 20) await until(() => seen.at(-1)!.lists.at(-1)?.id === i, "a commit was not shown");
+          if (i % 20) return;
+          cut();
+          await until(() => states.at(-1) === "connecting", "a lost connection was not noticed");
+          // After the second, commits go on while it is away.
+          if (i === 20) await until(() => states.at(-1) === "live", "the browser did not come back");
+        });
+        const want = JSON.stringify({ todos: await fresh(), lists: await home().lists });
+        await until(() => JSON.stringify(seen.at(-1)) === want, "the browser did not converge");
+      } finally {
+        stop();
+      }
+      seen.forEach(whole);
+    });
+
+  test("viewers of several queries, and of one of them, are each sent their own, its bytes made once", async () => {
+    /** A Node response that keeps each chunk it is written, by reference. */
+    const response = () => {
+      const chunks: Uint8Array[] = [];
+      let close = () => {};
+      const to = { headersSent: false, writableLength: 0, writeHead: () => (to.headersSent = true), write: (c: Uint8Array) => (chunks.push(c), true), end() {}, on: (_: "close", f: () => void) => (close = f) };
+      return { to, chunks, close: () => close(), data: (i: number) => JSON.parse(/^data: (.*)$/m.exec(new TextDecoder().decode(chunks[i]))![1]!) };
+    };
+    const viewers = [home(), home(), { lists: home().lists, tasks: todos() }].map((queries) => ({ queries, ...response() }));
+    const alone = [response(), response()];
+    for (const v of viewers) await sse(v.to, v.queries as ReturnType<typeof home>);
+    for (const v of alone) await sse(v.to, todos());
+    await writeBoth(1);
+    const all = [...viewers, ...alone];
+    await until(() => all.every((v) => v.chunks.length === 2), "each hears of the commit, once");
+    const names = (v: (typeof all)[number]) => v.data(1).map((c: { at: string }) => c.at).sort();
+    assert.deepEqual(viewers.map(names), [["lists", "todos"], ["lists", "todos"], ["lists", "tasks"]]);
+    assert.equal(viewers[0]!.chunks[1], viewers[1]!.chunks[1], "one frame for both");
+    assert.deepEqual(Object.keys(alone[0]!.data(1)), ["events", "txids"], "a query served alone is sent its own changes, and no name");
+    assert.equal(alone[0]!.chunks[1], alone[1]!.chunks[1]);
+    for (const v of all) v.close();
+  });
+
+  test("a browser of several queries that falls behind misses whole commits, and catches up with a whole result", async () => {
+    let queued = 0;
+    const data: unknown[][] = [];
+    // Each message fills what it may leave unread, so that the next, whatever it holds, is one too many.
+    const slow = { readyState: 1, close() {}, getBufferedAmount: () => queued, send: (m: string) => (data.push(Object.values(JSON.parse(m))), (queued = 8 * 1024 * 1024)) };
+    await websocket(slow, home());
+    queued = 0;
+    const watcher = await todos().watch();
+    await writeBoth(3);
+    await watcher.sync();
+    await watcher.close();
+    assert.equal(data.length, 2, "the result, and the first commit it had room for");
+    assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
+    queued = 0;
+    await until(() => data.length === 3, "it was not caught up");
+    assert.deepEqual(data[2], ["value", JSON.parse(JSON.stringify({ todos: await todos(), lists: await home().lists }))]);
+    slow.readyState = 3;
+    queued = 0;
+    await sql`insert into todos values (9, 'i', 'ada')`;
   });
 
   test("an identity is served its own rows, until its deadline", async () => {

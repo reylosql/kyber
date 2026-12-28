@@ -393,6 +393,8 @@ export const closeOnOverflow = Symbol("closeOnOverflow");
 export const tap = Symbol("tap");
 export interface LiveTap {
   batch(batch: LiveBatch<unknown>): void;
+  /** Follows a `batch` with events, once every live query the same publication reached has had its own. */
+  published?(): void;
   /** `quietly` for the client's own `end()`. */
   ended(error: unknown, quietly: boolean): void;
 }
@@ -851,6 +853,7 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   #notify(batch: LiveBatch<T>): void {
     if (this.#closed || this.#failure) return;
+    this.#options[tap]?.published?.();
     const o = this.#options as WatchHandlers<unknown[]> & WatchHandlers<{}>;
     for (const e of batch.events as { kind: string }[]) {
       const handler = e.kind === "added" ? o.onAdded : e.kind === "removed" ? o.onRemoved : o.onChanged;

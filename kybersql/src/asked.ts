@@ -24,6 +24,15 @@ export type Open = (options: Pick<LiveQueryOptions<unknown>, "signal" | "throttl
 /** Each query a call names, `at` its name where there are several. */
 export type Queries = readonly [at: string | undefined, open: Open][];
 
+/** How long a first result of several queries waits for them to be of one moment, before it goes as it is: one of them may be slow. */
+const LEVEL_MS = 100;
+
+/**
+ * Brings one of several queries up to the others, once all have opened. Each first result is of the moment it was
+ * made, so the last can show a commit that one before it has not been given yet. From there a commit reaches them together.
+ */
+export const level = (live: LiveQuery<any, any>): Promise<void> => live.sync({ timeout: LEVEL_MS }).catch(() => {});
+
 const isOwn = (q: unknown): q is Own => q instanceof Promise && typeof (q as Partial<Own>).watch === "function";
 /** An `sql`, a function with `watch`: a Standard Query may be one too. */
 const isClient = (x: unknown): x is ServeClient => typeof x === "function" && typeof (x as Partial<ServeClient>).watch === "function" && !standardQuery(x);

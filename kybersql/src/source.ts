@@ -186,7 +186,7 @@ class Source {
         else if (event === "changes") {
           // A list is copied once for all of them, its unchanged rows the same objects.
           data = apply(data, body, data !== this.state.data);
-          changes?.push(body);
+          changes?.push(...[body].flat());
         } else if (event === "error") error = new ServedError(`The live query ended${body.code && ` with SQLSTATE ${body.code}`}`, body);
         current = true;
       }
@@ -253,9 +253,9 @@ class Source {
 const page = globalThis as { addEventListener?(event: string, f: () => void): void; removeEventListener?(event: string, f: () => void): void };
 
 /** A result after a commit's changes, and the one before as it was, unless `owned`. */
-function apply(data: any, changes: Changes, owned: boolean): unknown {
-  if (changes.at === undefined) return edited(data, changes, owned);
-  return { ...data, [changes.at]: edited(data[changes.at], changes, false) };
+function apply(data: any, changes: Events["changes"], owned: boolean): unknown {
+  if (!Array.isArray(changes)) return edited(data, changes, owned);
+  return changes.reduce((all, each) => ({ ...all, [each.at]: edited(all[each.at], each, false) }), data);
 }
 
 function edited(data: any, changes: Changes, owned: boolean): unknown {
