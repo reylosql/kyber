@@ -470,6 +470,16 @@ function catchUpTimeout(timeout: number, cause?: unknown): LiveError {
   return cause === undefined ? new LiveError(message) : new LiveError(`${message}: ${(cause as Error).message}`, { cause });
 }
 
+/** What `asked` resolves to, or undefined once `deadline` passes with no answer. */
+async function by<T>(deadline: number, asked: Promise<T>): Promise<T | undefined> {
+  const left = deadline - Date.now();
+  // The most a timer takes: given more, it fires at once.
+  if (left > 0x7fffffff) return asked;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), Math.max(0, left))));
+  return Promise.race([asked, late]).finally(() => clearTimeout(timer));
+}
+
 /** Freeze as before, but only share plain trees we froze ourselves. Freezing a Date does not
  * freeze its time, and a view's bytes stay writable. Other decoders may have private state too. */
 function freezeForSharing(value: unknown): boolean {
@@ -1335,12 +1345,15 @@ export class LiveManager {
     });
   }
 
-  /** kyber.position(): past the commit of every transaction visible now and flushed (an asynchronous commit is visible before its record is flushed). */
-  #position(): Promise<bigint> {
-    return execute(this.#link.sql, "select kyber.position()::text", [], true, true).then(
+  /** kyber.position(): past the commit of every transaction visible now and flushed (an asynchronous commit is visible before its record is flushed). Asked by `deadline`, for a wait with a timeout. */
+  async #position(deadline = Infinity, timeout = Infinity, cause?: unknown): Promise<bigint> {
+    const asked = execute(this.#link.sql, "select kyber.position()::text", [], true, true).then(
       (r) => parseLsn(r.rows[0]![0]!),
       async (e) => Promise.reject(await lockedOut(e, (t) => this.#query(t))),
     );
+    const position = await by(deadline, asked);
+    if (position === undefined) throw catchUpTimeout(timeout, cause);
+    return position;
   }
 
   /**
@@ -1353,7 +1366,7 @@ export class LiveManager {
   async sync(sub: Subscription<any>, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
     // A separate watch route can lag the writer. Only on the same server may next take its own target.
-    const target = this.#elsewhere ? await this.#persist(sub, () => this.#position(), deadline, timeout) : undefined;
+    const target = this.#elsewhere ? await this.#persist(sub, (cause) => this.#position(deadline, timeout, cause), deadline, timeout) : undefined;
     await this.#persist(sub, (cause) => this.#reach(sub, target, deadline, timeout, cause), deadline, timeout);
     if (sub.held) await this.#waitForTick(sub, deadline, timeout);
   }
@@ -1400,7 +1413,7 @@ export class LiveManager {
         if (passed === undefined) continue;
         reached = passed;
         // A truncated reply or a restart: pin a target for all further reads.
-        if (!reached && target === undefined && Date.now() < deadline) target = await this.#position();
+        if (!reached && target === undefined && Date.now() < deadline) target = await this.#position(deadline, timeout);
       } else {
         // Made again since: its new result is what has to reach the target.
         reached = false;
@@ -1459,14 +1472,20 @@ export class LiveManager {
           }
         }
       }
+      // Whether the writer has said how the transaction stands: without that, a timeout is not the transaction's.
+      let told = false;
       for (;;) {
         if (shown()) return;
         faults.status?.(txid);
         if (this.#elsewhere) {
           // Another route: the status and the position from the writer, then the wait where live queries are read.
-          const [status, goal] = (await this.#persist(sub, () => execute(this.#link.sql, "select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid], true, true), deadline, timeout)).rows[0]! as [string | null, string | null];
-          if (status === "committed") return this.#persist(sub, (cause) => this.#reach(sub, parseLsn(goal!), deadline, timeout, cause, true), deadline, timeout);
-          this.#settle(txid, status);
+          const answer = await this.#persist(sub, () => by(deadline, execute(this.#link.sql, "select status, case when status = 'committed' then kyber.position()::text end from (select pg_xact_status($1::xid8) as status offset 0) x", [txid], true, true)), deadline, timeout);
+          if (answer !== undefined) {
+            const [status, goal] = answer.rows[0]! as [string | null, string | null];
+            if (status === "committed") return this.#persist(sub, (cause) => this.#reach(sub, parseLsn(goal!), deadline, timeout, cause, true), deadline, timeout);
+            this.#settle(txid, status);
+            told = true;
+          } else if (!told) throw catchUpTimeout(timeout);
         } else {
           const current = sub.started && !sub.resync;
           const trip = current ? this.#persist(sub, async () => (await this.#start()).awaitCommit(txid, deadline, sub), deadline, timeout) : undefined;
@@ -2630,12 +2649,7 @@ class Server {
    */
   async #connection(deadline: number): Promise<(PgHandle & { release(): void }) | undefined> {
     const asked = this.#link.sql.reserve();
-    const left = deadline - Date.now();
-    // The most a timer takes: given more, it fires at once.
-    if (left > 0x7fffffff) return asked;
-    let timer: NodeJS.Timeout | undefined;
-    const late = new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), left)));
-    const h = await Promise.race([asked, late]).finally(() => clearTimeout(timer));
+    const h = await by(deadline, asked);
     if (!h) asked.then((unused) => unused.release(), () => {});
     return h;
   }
