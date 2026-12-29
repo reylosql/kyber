@@ -692,9 +692,11 @@ A background process logs in as any session does, as the bootstrap superuser, an
   - `ALTER DATABASE … SET default_transaction_read_only = on`, for a database whose clients should only read, stopped every expiry in it, and dropped every coalesced write, though each had been acknowledged. The sweeper put a few settings back after its login, and this was not one of them.
   - A sweep of every setting then found three more. `row_security = off` dropped each coalesced write under a policy. Under `session_replication_role = replica` an expired row went without its cascade or its triggers, and left the rows that referenced it. With `lock_timeout` set for the server, a live worker could not wait for the transactions open as it made its slot, and no live query started.
   - A run applies its role's settings with a `SET`, where a login passes over a value that no longer holds. `temp_tablespaces` is an error in a `SET` and not at a login, so naming one that was gone failed every live query in the database.
+  - The sweeper's own `lock_timeout`, a second, was first pinned before its login too, and the login waits for the database's lock. Of two `CREATE DATABASE … TEMPLATE` of one database that overlapped, the first let its sweeper go and the second still held the lock: the sweeper gave up, and no other was started.
 - **Check:**
   - A new background process connects through `kyber_connect`, and nothing else calls `BackgroundWorkerInitializeConnection`.
   - A setting its work cannot do without is pinned before that call, with the reason beside it. Any other stays the database's: a user's trigger reads it, `default_transaction_isolation` included.
+  - A limit on what its work may wait for is set after that call, still with `PGC_S_OVERRIDE`. Connecting waits as long as it takes.
   - One pinned in the live worker is one a run may not ask about (`held_by_worker`). A run gets every other from its role and its subscriber.
   - `test/login-settings.test.ts` puts every setting `pg_settings` lists at other values, for a database and for the server. One that takes text needs its values added to that test.
 

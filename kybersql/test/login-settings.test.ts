@@ -12,7 +12,7 @@ const quick = { "kyber.sweep_interval": "20", max_worker_processes: "64" };
 type Setting = { name: string; vartype: "bool" | "enum" | "integer" | "real" | "string"; boot_val: string; min_val: string; max_val: string; enumvals: string[] };
 type Settings = Record<string, string>;
 
-/** How many times each setting is put at another value than its default: enough for a number's least, 1 and its most, and for all but the longest enums. */
+/** How many times each setting is put at another value than its default: enough for a number's least, a small one and its most, and for all but the longest enums. */
 const ROUNDS = 4;
 
 /** Values for the settings that take text, which pg_settings gives no range for. Not here: the libraries a login loads and where Postgres looks for them, as no session starts, or runs PL/pgSQL, with one missing. */
@@ -32,10 +32,13 @@ const TEXT: Record<string, string[]> = {
   wal_consistency_checking: ["all"],
 };
 
+/** A small value for a number. Not 1 ms for transaction_timeout: a server's counts from the start of a login, before the session's own takes its place, and ends a client's or a parallel worker's now and then. This one lets each in, and is over before the slow delete is. */
+const small = (s: Setting) => (s.name === "transaction_timeout" ? "500" : "1");
+
 /** The values to put a setting at, other than its default. */
 function values(s: Setting): string[] {
   if (s.vartype === "string") return TEXT[s.name] ?? [];
-  const all = s.vartype === "bool" ? ["on", "off"] : s.vartype === "enum" ? s.enumvals : [s.min_val, "1", s.max_val].filter((v) => Number(v) >= Number(s.min_val) && Number(v) <= Number(s.max_val));
+  const all = s.vartype === "bool" ? ["on", "off"] : s.vartype === "enum" ? s.enumvals : [s.min_val, small(s), s.max_val].filter((v) => Number(v) >= Number(s.min_val) && Number(v) <= Number(s.max_val));
   return all.filter((v) => v !== s.boot_val);
 }
 
@@ -202,7 +205,7 @@ describe("settings every login takes", { skip, concurrency: false }, () => {
   describe("a server's (ALTER SYSTEM … SET)", () => {
     for (let round = 0; round < ROUNDS; round++) {
       test(`every setting at another value than its default, ${round + 1} of ${ROUNDS}`, async () => {
-        // The file ALTER SYSTEM writes, all at once. A default_tablespace that is gone fails every parallel query of a server that sets it, in any session.
+        // The file ALTER SYSTEM writes, all at once. A default_tablespace that is gone fails every parallel query of a server that sets it, in any session, and the triggers here run some.
         const set = { ...hostile(settings, round), default_tablespace: "ls_private" };
         writeFileSync(server.log.replace(/[.]log$/, "/postgresql.auto.conf"), Object.entries(set).map(([k, v]) => `${k} = ${quoted(v)}\n`).join(""));
         server.restart(quick);

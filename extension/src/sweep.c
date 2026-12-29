@@ -2875,8 +2875,7 @@ await_long_row(int ms)
  * Connects a process that deletes expired rows, and writes coalesced ones, to its database (kyber_connect), with what
  * those writes need set, whatever the server, the database or the role it logs in as has for clients:
  *
- * - They write, and a statement has the box to end in (kyber_box_run), or its process's own time. Each wait for a lock
- *   sets its own limit (LockTimeout).
+ * - They write, and a statement has the box to end in (kyber_box_run), or its process's own time.
  * - A foreign key's cascade and the triggers fire, as for any delete: under session_replication_role = replica an expired
  *   row would go and leave the rows that reference it.
  * - A row-level security policy holds a coalesced write as it held it where it was made. Off, row_security makes the write
@@ -2884,6 +2883,9 @@ await_long_row(int ms)
  *
  * Every other setting is the database's, and so are those the code these writes run reads. Its isolation level too:
  * a trigger may count on it, and a write it refuses is tried again.
+ *
+ * Once connected it waits a second at most for a lock, where the wait sets no limit of its own (LockTimeout). Not before:
+ * a sweeper that gave up on its database's lock, which a copy of the database holds, would leave nothing to start another.
  *
  * A deadlock with a client's statement is broken here, not there: it checks for one 1 ms into a wait, against a client's
  * second, and the delete or write that gives way is tried again. One it waited on first is broken by its lock_timeout,
@@ -2898,14 +2900,14 @@ connect_sweeper(Oid dboid, const char *application_name)
 		{"session_replication_role", "origin"},
 		{"row_security", "on"},
 		{"statement_timeout", "0"},
-		{"lock_timeout", "1000"},
-		{"deadlock_timeout", "1"},
 	};
 	int			i;
 
 	for (i = 0; i < lengthof(settings); i++)
 		SetConfigOption(settings[i][0], settings[i][1], PGC_SUSET, PGC_S_OVERRIDE);
 	kyber_connect(dboid);
+	SetConfigOption("lock_timeout", "1000", PGC_SUSET, PGC_S_OVERRIDE);
+	SetConfigOption("deadlock_timeout", "1", PGC_SUSET, PGC_S_OVERRIDE);
 	SetConfigOption("application_name", application_name, PGC_USERSET, PGC_S_SESSION);
 }
 

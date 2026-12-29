@@ -545,6 +545,23 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.doesNotMatch(readFileSync(server.log, "utf8"), /database \d+ does not exist/, "no sweeper started for a database that was dropped");
   });
 
+  test("two CREATE DATABASE … TEMPLATE of one database that overlap: its sweeper, back after the first, waits for the second as long as it takes", async () => {
+    const db = await database("ex_twice");
+    await db.query("create table t (id int, ends timestamptz)");
+    await db.query("create index on t (ends)");
+    await db.query("select kyber.expiry('t', 'ends')");
+    await db.query("insert into t values (1, now() + interval '1 hour')");
+    await until("its sweeper", 5000, async () => (await sweepers()).includes("ex_twice"));
+    // This test's own session keeps each from its copy: it holds the database's lock for the 5 seconds it waits for the session to leave, then fails.
+    const copy = async (name: string) => assert.match(await refusal(client(server.url, { max: 1 }), `create database ${name} template ex_twice`), /is being accessed by other users/);
+    await Promise.all([copy("ex_twice_a"), sleep(2000).then(() => copy("ex_twice_b"))]);
+    await db.query("update t set ends = now() - interval '1 second'");
+    await until("swept", 5000, async () => (await count(db, "t")) === 0);
+    await db.end();
+    await admin.query("drop database ex_twice");
+    await until("no sweeper left for it", 5000, async () => !(await sweepers()).includes("ex_twice"));
+  });
+
   test("ALTER DATABASE … RENAME in a transaction block: its sweeper comes back under the new name once the block commits, and under the old one if it rolls back", async () => {
     const db = await database("ex_block");
     await db.query("create table t (id int, ends timestamptz)");

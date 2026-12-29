@@ -1182,12 +1182,15 @@ kyber_settings_may_end_session(bool may)
  * bootstrap superuser and takes what any login would: the server's files, ALTER DATABASE … SET and that role's ALTER ROLE …
  * SET, none of them set with it in mind. So what its own work needs is set before this, with PGC_S_OVERRIDE, as
  * autovacuum does: no login's value takes the place of one set so, nor a reload's, and RESET comes back to it. Set
- * here is what every one of them needs: no setting ends it.
+ * here is what every one of them needs. No setting ends it, and it waits for a lock as long as it takes: connecting
+ * waits for its database's, which CREATE DATABASE … TEMPLATE holds until the copy is made, and a live worker's slot for
+ * the transactions open as it is made. A process that gives up on a lock sooner sets its own limit once connected.
  */
 void
 kyber_connect(Oid dboid)
 {
 	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
+	SetConfigOption("lock_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
 #if PG_VERSION_NUM >= 170000
 	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
 #endif
@@ -10640,7 +10643,7 @@ rerunning(void)
 	return rerun_query != NULL || session_rerun;
 }
 
-/* The lock_timeout in the rerun running, as outside one the worker has none; and until when reruns look before they wait. */
+/* The lock_timeout in the rerun running, as outside one the worker has none (kyber_connect); and until when reruns look before they wait. */
 static int	rerun_lock_timeout = 0;
 static TimestampTz lock_wary_until = 0;
 
@@ -11883,7 +11886,7 @@ subscriber_names(int nsettings, char **settings, const char *name)
 }
 
 /*
- * A role's or a database's temp_tablespaces as a login takes it: without a tablespace that is gone, or that the role may not create in. Each is an error in a SET, as a run's settings are set, where any other value that no longer holds is passed over.
+ * A temp_tablespaces as a login takes it, from a role, a database or a client's connection options: without a tablespace that is gone, or that the role may not create in. Each is an error in a SET, which is how a run sets it.
  */
 static char *
 tablespaces_taken(const char *value)
@@ -11924,6 +11927,20 @@ tablespaces_taken(const char *value)
 	return taken.data;
 }
 
+/* One of a run's settings, for the subtransaction it works in. */
+static void
+apply_setting(const char *name, const char *value, GucContext context, int elevel)
+{
+	char	   *taken = NULL;
+
+	if (pg_strcasecmp(name, "temp_tablespaces") == 0)
+		value = taken = tablespaces_taken(value);
+	if (!setting_reads(name, value))
+		(void) set_config_option(name, value, context, PGC_S_SESSION, GUC_ACTION_LOCAL, true, elevel, false);
+	if (taken != NULL)
+		pfree(taken);
+}
+
 /*
  * As a login does: a value no longer valid is passed over, where a login warns, and the run goes on. A TimeZone is held to what a subscriber's is (zone_refusal), since any role may give itself one with ALTER ROLE … SET and the worker would keep each new one it loads for its life; one the subscriber's settings replace is not loaded at all.
  */
@@ -11938,7 +11955,6 @@ apply_role_settings(Oid role, int nsettings, char **settings)
 	for (lc = list_head(rs->settings); lc; lc = lnext(rs->settings, lnext(rs->settings, lc)))
 	{
 		char	   *pair[2] = {lfirst(lc), lfirst(lnext(rs->settings, lc))};
-		char	   *taken = NULL;
 		const char *why;
 
 		if (pg_strcasecmp(pair[0], "timezone") == 0)
@@ -11949,17 +11965,12 @@ apply_role_settings(Oid role, int nsettings, char **settings)
 		}
 		else
 			why = NULL;
-		if (pg_strcasecmp(pair[0], "temp_tablespaces") == 0)
-			pair[1] = taken = tablespaces_taken(pair[1]);
 		if (why != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("%s", why),
 					 errdetail("It is set for the query's role or its database (ALTER ROLE … SET, ALTER DATABASE … SET).")));
-		if (!setting_reads(pair[0], pair[1]))
-			(void) set_config_option(pair[0], pair[1], PGC_SUSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, DEBUG1, false);
-		if (taken != NULL)
-			pfree(taken);
+		apply_setting(pair[0], pair[1], PGC_SUSET, DEBUG1);
 	}
 }
 
@@ -12020,8 +12031,8 @@ apply_settings(Oid role, int nsettings, char **settings)
 	apply_role_settings(role, nsettings, settings);
 	/* As a SET of the role's: before Postgres 15, what a superuser may set is told by the context, not looked up. */
 	for (i = 0; i + 1 < nsettings; i += 2)
-		if (settings[i] && settings[i + 1] && !setting_stays_the_sessions(settings[i]) && !setting_reads(settings[i], settings[i + 1]))
-			(void) set_config_option(settings[i], settings[i + 1], superuser() ? PGC_SUSET : PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+		if (settings[i] && settings[i + 1] && !setting_stays_the_sessions(settings[i]))
+			apply_setting(settings[i], settings[i + 1], superuser() ? PGC_SUSET : PGC_USERSET, ERROR);
 	/*
 	 * As with a timeout, a subscriber's settings can only tighten: this one process is every subscriber's, and one run in progress is outside kyber.max_worker_memory.
 	 */
@@ -22647,8 +22658,6 @@ kyber_worker_main(Datum arg)
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 	remember_server_settings();
-	/* It waits for its slot, and for the catalog, as long as it takes: a run's limit is kyber.rerun_lock_timeout. */
-	SetConfigOption("lock_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
 	kyber_connect(dboid);
 	/*
 	 * One worker to a database, claimed once connected, as a process that holds locks can leave (releasing locks asserts a backend id), and before anything of the database's in kyber's shared memory is touched. A client cancelled while it waits for the worker it launched to start (a statement timeout, or on a standby a recovery conflict) stops that worker and lets the next client launch another, and the first can come up before the stop reaches it. Two would share the request queue, and clients would hold the second's epoch while the first took their requests: when either ended, those subscriptions were gone with no epoch change to say so. So the second leaves at once.
