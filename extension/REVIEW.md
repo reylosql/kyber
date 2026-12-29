@@ -684,6 +684,20 @@ Postgres's own functions run a user's code for a value's type with no node of th
   - The parser makes a literal's value, and the planner can fold its node away: `statement_folds` gives each identity a plan of its own for one.
   - A verdict read from the catalog holds only as of the invalidations taken in (`verdict_epoch`). The plan cache keeps a plan through a new cast, a send function given to a type and the new language of a function no node names, so the plan's lifetime is not the verdict's. Every message the worker hears moves it. Sorting a temporary table's messages from the rest was built and measured, and bought nothing.
 
+### What a login brings a process of kyber's own
+
+A background process logs in as any session does, as the bootstrap superuser, and takes what `ALTER SYSTEM`, `ALTER DATABASE … SET` and that role's `ALTER ROLE … SET` give: settings their owner chose for clients. What a process's own work needs is set before it connects, with `PGC_S_OVERRIDE`, as autovacuum sets its own. No login's value, reload or `RESET` takes the place of one set so. A value set after the connection is a list of what someone thought of, applied once the login has already run under the rest.
+
+- **Taught by:**
+  - `ALTER DATABASE … SET default_transaction_read_only = on`, for a database whose clients should only read, stopped every expiry in it, and dropped every coalesced write, though each had been acknowledged. The sweeper put a few settings back after its login, and this was not one of them.
+  - A sweep of every setting then found three more. `row_security = off` dropped each coalesced write under a policy. Under `session_replication_role = replica` an expired row went without its cascade or its triggers, and left the rows that referenced it. With `lock_timeout` set for the server, a live worker could not wait for the transactions open as it made its slot, and no live query started.
+  - A run applies its role's settings with a `SET`, where a login passes over a value that no longer holds. `temp_tablespaces` is an error in a `SET` and not at a login, so naming one that was gone failed every live query in the database.
+- **Check:**
+  - A new background process connects through `kyber_connect`, and nothing else calls `BackgroundWorkerInitializeConnection`.
+  - A setting its work cannot do without is pinned before that call, with the reason beside it. Any other stays the database's: a user's trigger reads it, `default_transaction_isolation` included.
+  - One pinned in the live worker is one a run may not ask about (`held_by_worker`). A run gets every other from its role and its subscriber.
+  - `test/login-settings.test.ts` puts every setting `pg_settings` lists at other values, for a database and for the server. One that takes text needs its values added to that test.
+
 ### Role changes
 
 Undo a role change in the reverse order of making it: restore the user and security context set for a rerun before setting the session user back.

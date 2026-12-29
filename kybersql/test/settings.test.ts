@@ -339,6 +339,12 @@ describe("a live query's settings", { skip }, () => {
     }
   });
 
+  test("a superuser's own superuser-only setting, which its SET would take, and another role's refused", async () => {
+    const tracked = { track_functions: "all" };
+    await session(undefined, (c) => same(c, "select current_setting('track_functions') as v, who from public.t"), { connection: tracked });
+    await assert.rejects(async () => await (await sql.as({ role: R, settings: tracked }).watch("select who from public.t")).close(), /permission denied to set parameter "track_functions"/);
+  });
+
   test("what startup parameters give a session", () => {
     const sessionSettings = (params: Record<string, string>) => settings(params, DECODED);
     assert.deepEqual(sessionSettings({ application_name: "x", client_encoding: "LATIN1", role: "r", options: "-csearch_path=a --lock-timeout=1s -c a.b=c\\ d" }), { search_path: "a", lock_timeout: "1s", "a.b": "c d", DateStyle: "ISO", extra_float_digits: "1" });

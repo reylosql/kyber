@@ -87,11 +87,13 @@
 #include "catalog/pg_db_role_setting.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_tablespace.h"
 #include "catalog/partition.h"
 #include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "commands/prepare.h"
+#include "commands/tablespace.h"
 #include "common/hashfn.h"
 #include "common/string.h"
 #include "executor/executor.h"
@@ -1173,6 +1175,25 @@ kyber_settings_may_end_session(bool may)
 		ends[i]->context = may ? PGC_USERSET : PGC_INTERNAL;
 	might = may;
 	return was;
+}
+
+/*
+ * How each background process of kyber's connects, to a database or, for InvalidOid, to none. It logs in as the
+ * bootstrap superuser and takes what any login would: the server's files, ALTER DATABASE … SET and that role's ALTER ROLE …
+ * SET, none of them set with it in mind. So what its own work needs is set before this, with PGC_S_OVERRIDE, as
+ * autovacuum does: no login's value takes the place of one set so, nor a reload's, and RESET comes back to it. Set
+ * here is what every one of them needs: no setting ends it.
+ */
+void
+kyber_connect(Oid dboid)
+{
+	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
+#if PG_VERSION_NUM >= 170000
+	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
+#endif
+	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	/* After the login, whose own ALTER DATABASE … SET of either would be a warning in the log. */
+	(void) kyber_settings_may_end_session(false);
 }
 
 /*
@@ -10619,8 +10640,7 @@ rerunning(void)
 	return rerun_query != NULL || session_rerun;
 }
 
-/* The lock_timeout outside a rerun, and in the one running; and until when reruns look before they wait. */
-static int	session_lock_timeout = 0;
+/* The lock_timeout in the rerun running, as outside one the worker has none; and until when reruns look before they wait. */
 static int	rerun_lock_timeout = 0;
 static TimestampTz lock_wary_until = 0;
 
@@ -10945,7 +10965,7 @@ disarm_rerun_limits(void)
 		disable_timeouts(timeouts, 2);
 	}
 	rerun_query = NULL;
-	LockTimeout = session_lock_timeout;
+	LockTimeout = 0;
 	QueryCancelPending = false;
 }
 
@@ -11863,6 +11883,48 @@ subscriber_names(int nsettings, char **settings, const char *name)
 }
 
 /*
+ * A role's or a database's temp_tablespaces as a login takes it: without a tablespace that is gone, or that the role may not create in. Each is an error in a SET, as a run's settings are set, where any other value that no longer holds is passed over.
+ */
+static char *
+tablespaces_taken(const char *value)
+{
+	char	   *raw = pstrdup(value);
+	List	   *names;
+	ListCell   *lc;
+	StringInfoData taken;
+
+	initStringInfo(&taken);
+	/* A list that does not parse is no value: it is passed over as it is set. */
+	if (!SplitIdentifierString(raw, ',', &names))
+		appendStringInfoString(&taken, value);
+	else
+		foreach(lc, names)
+		{
+			const char *name = lfirst(lc);
+
+			/* An empty name is the database's own. */
+			if (name[0] != '\0')
+			{
+				Oid			spc = get_tablespace_oid(name, true);
+
+				if (!OidIsValid(spc))
+					continue;
+#if PG_VERSION_NUM >= 160000
+				if (spc != MyDatabaseTableSpace && object_aclcheck(TableSpaceRelationId, spc, GetUserId(), ACL_CREATE) != ACLCHECK_OK)
+					continue;
+#else
+				if (spc != MyDatabaseTableSpace && pg_tablespace_aclcheck(spc, GetUserId(), ACL_CREATE) != ACLCHECK_OK)
+					continue;
+#endif
+			}
+			appendStringInfo(&taken, "%s%s", taken.len > 0 ? ", " : "", quote_identifier(name));
+		}
+	list_free(names);
+	pfree(raw);
+	return taken.data;
+}
+
+/*
  * As a login does: a value no longer valid is passed over, where a login warns, and the run goes on. A TimeZone is held to what a subscriber's is (zone_refusal), since any role may give itself one with ALTER ROLE … SET and the worker would keep each new one it loads for its life; one the subscriber's settings replace is not loaded at all.
  */
 static void
@@ -11876,6 +11938,7 @@ apply_role_settings(Oid role, int nsettings, char **settings)
 	for (lc = list_head(rs->settings); lc; lc = lnext(rs->settings, lnext(rs->settings, lc)))
 	{
 		char	   *pair[2] = {lfirst(lc), lfirst(lnext(rs->settings, lc))};
+		char	   *taken = NULL;
 		const char *why;
 
 		if (pg_strcasecmp(pair[0], "timezone") == 0)
@@ -11886,6 +11949,8 @@ apply_role_settings(Oid role, int nsettings, char **settings)
 		}
 		else
 			why = NULL;
+		if (pg_strcasecmp(pair[0], "temp_tablespaces") == 0)
+			pair[1] = taken = tablespaces_taken(pair[1]);
 		if (why != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -11893,6 +11958,8 @@ apply_role_settings(Oid role, int nsettings, char **settings)
 					 errdetail("It is set for the query's role or its database (ALTER ROLE … SET, ALTER DATABASE … SET).")));
 		if (!setting_reads(pair[0], pair[1]))
 			(void) set_config_option(pair[0], pair[1], PGC_SUSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, DEBUG1, false);
+		if (taken != NULL)
+			pfree(taken);
 	}
 }
 
@@ -11951,9 +12018,10 @@ apply_settings(Oid role, int nsettings, char **settings)
 
 	apply_role_settings(InvalidOid, nsettings, settings);
 	apply_role_settings(role, nsettings, settings);
+	/* As a SET of the role's: before Postgres 15, what a superuser may set is told by the context, not looked up. */
 	for (i = 0; i + 1 < nsettings; i += 2)
 		if (settings[i] && settings[i + 1] && !setting_stays_the_sessions(settings[i]) && !setting_reads(settings[i], settings[i + 1]))
-			(void) set_config_option(settings[i], settings[i + 1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
+			(void) set_config_option(settings[i], settings[i + 1], superuser() ? PGC_SUSET : PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 	/*
 	 * As with a timeout, a subscriber's settings can only tighten: this one process is every subscriber's, and one run in progress is outside kyber.max_worker_memory.
 	 */
@@ -22579,7 +22647,9 @@ kyber_worker_main(Datum arg)
 	/* Before the connection, which can refuse this worker (a database that takes none): the slot must not stay marked as starting, or no worker starts for it again. */
 	before_shmem_exit(worker_exit, PointerGetDatum(my_db));
 	remember_server_settings();
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	/* It waits for its slot, and for the catalog, as long as it takes: a run's limit is kyber.rerun_lock_timeout. */
+	SetConfigOption("lock_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
+	kyber_connect(dboid);
 	/*
 	 * One worker to a database, claimed once connected, as a process that holds locks can leave (releasing locks asserts a backend id), and before anything of the database's in kyber's shared memory is touched. A client cancelled while it waits for the worker it launched to start (a statement timeout, or on a standby a recovery conflict) stops that worker and lets the next client launch another, and the first can come up before the stop reaches it. Two would share the request queue, and clients would hold the second's epoch while the first took their requests: when either ended, those subscriptions were gone with no epoch change to say so. So the second leaves at once.
 	 */
@@ -22606,12 +22676,6 @@ kyber_worker_main(Datum arg)
 	check_look_timeout = RegisterTimeout(USER_TIMEOUT, check_look);
 	due_timeout = RegisterTimeout(USER_TIMEOUT, due_wake);
 	RegisterSubXactCallback(resend_limits_cancel, NULL);
-	/* From the file or ALTER DATABASE too: a rerun's error is its query's, and a batch is no client's transaction. */
-	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
-#if PG_VERSION_NUM >= 170000
-	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
-#endif
-	(void) kyber_settings_may_end_session(false);
 	read_auto_limit();
 	install_rerun_hooks();
 	/* The cost rule is the worker's: only it tells a function's plans from its own. */
@@ -22626,7 +22690,6 @@ kyber_worker_main(Datum arg)
 
 	SetConfigOption("default_transaction_isolation", "repeatable read", PGC_USERSET, PGC_S_SESSION);
 	SetConfigOption("application_name", "kyber worker", PGC_USERSET, PGC_S_SESSION);
-	session_lock_timeout = LockTimeout;
 	/* Values travel between the observer and the plugin in the server's encoding, whatever ALTER DATABASE … SET said. */
 	SetConfigOption("client_encoding", GetDatabaseEncodingName(), PGC_USERSET, PGC_S_SESSION);
 
@@ -22777,7 +22840,6 @@ kyber_worker_main(Datum arg)
 			ProcessConfigFile(PGC_SIGHUP);
 			kyber_delivery_set_limit();
 			read_auto_limit();
-			session_lock_timeout = LockTimeout;
 #ifdef KYBER_FAULTS
 			kyber_delta_faults_left = kyber_delta_faults;
 			probe_faults_left = kyber_probe_faults;

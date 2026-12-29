@@ -911,7 +911,7 @@ kyber_launcher_main(Datum arg)
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	/* No database: it reads pg_database, which is shared, and nothing else. */
-	BackgroundWorkerInitializeConnection(NULL, NULL, 0);
+	kyber_connect(InvalidOid);
 	launcher_cxt = AllocSetContextCreate(TopMemoryContext, "kyber launcher", ALLOCSET_DEFAULT_SIZES);
 	SpinLockAcquire(&sweep->mutex);
 	sweep->launcher = MyLatch;
@@ -2872,9 +2872,18 @@ await_long_row(int ms)
 }
 
 /*
- * The settings of a process that deletes expired rows. A database's do not make an error end it, or cut short a delete
- * that has a backlog to clear; nor can the code it runs (kyber_settings_may_end_session). Each wait for a lock sets its
- * own limit (LockTimeout).
+ * Connects a process that deletes expired rows, and writes coalesced ones, to its database (kyber_connect), with what
+ * those writes need set, whatever the server, the database or the role it logs in as has for clients:
+ *
+ * - They write, and a statement has the box to end in (kyber_box_run), or its process's own time. Each wait for a lock
+ *   sets its own limit (LockTimeout).
+ * - A foreign key's cascade and the triggers fire, as for any delete: under session_replication_role = replica an expired
+ *   row would go and leave the rows that reference it.
+ * - A row-level security policy holds a coalesced write as it held it where it was made. Off, row_security makes the write
+ *   an error, and it would be dropped.
+ *
+ * Every other setting is the database's, and so are those the code these writes run reads. Its isolation level too:
+ * a trigger may count on it, and a write it refuses is tried again.
  *
  * A deadlock with a client's statement is broken here, not there: it checks for one 1 ms into a wait, against a client's
  * second, and the delete or write that gives way is tried again. One it waited on first is broken by its lock_timeout,
@@ -2882,17 +2891,22 @@ await_long_row(int ms)
  * sweeper's check of that key, and the DROP was the one ended.
  */
 static void
-take_sweepers_settings(const char *application_name)
+connect_sweeper(Oid dboid, const char *application_name)
 {
+	static const char *const settings[][2] = {
+		{"default_transaction_read_only", "off"},
+		{"session_replication_role", "origin"},
+		{"row_security", "on"},
+		{"statement_timeout", "0"},
+		{"lock_timeout", "1000"},
+		{"deadlock_timeout", "1"},
+	};
+	int			i;
+
+	for (i = 0; i < lengthof(settings); i++)
+		SetConfigOption(settings[i][0], settings[i][1], PGC_SUSET, PGC_S_OVERRIDE);
+	kyber_connect(dboid);
 	SetConfigOption("application_name", application_name, PGC_USERSET, PGC_S_SESSION);
-	SetConfigOption("exit_on_error", "off", PGC_SUSET, PGC_S_OVERRIDE);
-	SetConfigOption("statement_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
-#if PG_VERSION_NUM >= 170000
-	SetConfigOption("transaction_timeout", "0", PGC_SUSET, PGC_S_OVERRIDE);
-#endif
-	SetConfigOption("lock_timeout", "1000", PGC_SUSET, PGC_S_OVERRIDE);
-	SetConfigOption("deadlock_timeout", "1", PGC_SUSET, PGC_S_OVERRIDE);
-	(void) kyber_settings_may_end_session(false);
 }
 
 /* Set by the process of a slow row as its time runs out, and the row's table, for the log. */
@@ -2945,9 +2959,8 @@ kyber_long_row_main(Datum arg)
 	memcpy(&long_row, MyBgworkerEntry->bgw_extra, sizeof(long_row));
 	/* As the sweeper's, its deletes from a coalesced table are written at once. */
 	kyber_in_sweeper = true;
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	connect_sweeper(dboid, "kyber delete");
 	before_shmem_exit(long_row_exit, (Datum) 0);
-	take_sweepers_settings("kyber delete");
 	sweep_cxt = AllocSetContextCreate(TopMemoryContext, "kyber delete", ALLOCSET_DEFAULT_SIZES);
 	s = MemoryContextAllocZero(sweep_cxt, sizeof(Sweeping));
 	s->relid = long_row.relid;
@@ -3169,9 +3182,8 @@ kyber_sweeper_main(Datum arg)
 	/* Its upserts and expiry's deletes are written at once, where a coalesced table's would be held. */
 	kyber_in_sweeper = true;
 	(void) kyber_coalesce_ticker(dboid, true);
-	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
+	connect_sweeper(dboid, "kyber sweeper");
 	connected = true;
-	take_sweepers_settings("kyber sweeper");
 	/* statement_timeout, which a background worker's SPI never arms, bounds nothing here: the box does. */
 	box_timeout = RegisterTimeout(USER_TIMEOUT, box_cancel);
 	grace_timeout = RegisterTimeout(USER_TIMEOUT, box_stop);
