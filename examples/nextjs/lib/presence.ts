@@ -7,11 +7,12 @@ import { asPerson, readSession, type Claims } from "./session.ts";
 import { sql } from "./sql.ts";
 import type { Presence } from "./types.ts";
 
-/** Who has the board open, and which job each of them is looking at. */
+/** Who has the board open, and which job each of them is looking at, where it's one you can see. */
 export function presence(socket: WebSocket, claims: Claims) {
   const user = asPerson(claims);
   return websocket(socket, user<Presence[]>`
-    select tab_id, person_id, job_id from presence order by tab_id
+    select tab_id, person_id, case when job_id in (select id from jobs) then job_id end as job_id
+    from presence order by tab_id
   `);
 }
 
@@ -33,9 +34,13 @@ export async function onPresenceSocket(socket: WebSocket, req: IncomingMessage) 
   const id = randomUUID();
   let gone = false;
   // A Postgres crash empties an unlogged table, and the socket stays open right through one, so
-  // nothing says when to write the row again. Write it every few seconds: mostly that changes nothing.
+  // nothing says when to write the row again. Try every few seconds: mostly it's still there.
   const again = setInterval(() => {
-    enter(id, tab, claims).catch(() => {}); // Postgres is away: the next turn will do.
+    const user = asPerson(claims);
+    user`
+      insert into presence (tab_id, socket_id, person_id) values (${tab}, ${id}, ${claims.sub})
+      on conflict do nothing
+    `.catch(() => {}); // Postgres is away: the next turn will do.
   }, 5000);
   socket.on("close", () => {
     gone = true;
@@ -43,17 +48,12 @@ export async function onPresenceSocket(socket: WebSocket, req: IncomingMessage) 
     void leave(id);
   });
 
-  await enter(id, tab, claims);
+  await asPerson(claims)`
+    insert into presence (tab_id, socket_id, person_id) values (${tab}, ${id}, ${claims.sub})
+    on conflict (tab_id) do update set socket_id = excluded.socket_id
+  `;
   if (gone) return leave(id);
   await presence(socket, claims);
-}
-
-async function enter(socketId: string, tab: string, claims: Claims) {
-  await asPerson(claims)`
-    insert into presence (tab_id, socket_id, person_id) values (${tab}, ${socketId}, ${claims.sub})
-    on conflict (tab_id) do update set socket_id = excluded.socket_id
-    where presence.socket_id <> excluded.socket_id
-  `;
 }
 
 /** Keeps trying: a tab closed while Postgres was away would otherwise look present forever. */

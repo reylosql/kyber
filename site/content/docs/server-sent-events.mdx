@@ -277,7 +277,7 @@ export async function GET(req: Request) {
 }
 ```
 
-A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler, `sse(res, ...)` responds with 500, and `onError` isn't called. The browser keeps retrying.
+A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(res, ...)` calls `onError` and responds with 500, while `sse(req, ...)` rejects like any other handler and doesn't call it. The browser keeps retrying.
 
 ## Connection limits
 

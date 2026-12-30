@@ -105,8 +105,7 @@ create policy readable_jobs on notes for select to authenticated
 create policy as_myself on notes for insert to authenticated
   with check (person_id = (select me()) and job_id in (select id from jobs));
 
-create policy visible_jobs on presence for select to authenticated
-  using (job_id is null or job_id in (select id from jobs));
+create policy everyone on presence for select to authenticated using (true);
 create policy server_cleans_up on presence for all to app using (true);
 create policy my_tabs on presence for all to authenticated
   using (person_id = (select me())) with check (person_id = (select me()));

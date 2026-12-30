@@ -20,9 +20,9 @@ nub run db:setup
 nub run dev   # or: nub run build && nub run start
 ```
 
-Open <http://localhost:3500> and pick a person. Open a second browser as somebody else.
+Open <http://localhost:3500> and pick a person. Be somebody else in a second browser, or in a private window.
 
-Keep to two tabs in each browser. A tab holds two connections, and a browser opens six to a site over HTTP/1.1, so a third tab leaves none for saving. [An HTTP/2 proxy](https://kybersql.com/docs/recipes/nextjs#open-connections) lifts that.
+Keep to one tab for each person. A tab holds two connections, and a third while a job is open. Over HTTP/1.1 a browser opens six to a site, and once they're all held, nothing saves. [An HTTP/2 proxy](https://kybersql.com/docs/recipes/nextjs#open-connections) lifts that.
 
 ## Things to try
 

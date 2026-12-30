@@ -45,13 +45,14 @@ export async function addJob(job: Job) {
   return row!;
 }
 
-export async function saveJob(job: Job) {
+const EDITABLE = ["title", "status", "rank", "owner_id", "urgent"] as const;
+
+/** Writes only what changed, so two people can edit different parts of a job at once. */
+export async function saveJob(id: string, changes: Partial<Job>) {
   const user = await currentPerson();
+  const columns = EDITABLE.filter((column) => column in changes);
   const [row] = await user<Txid[]>`
-    update jobs
-    set title = ${job.title}, status = ${job.status}, rank = ${job.rank},
-      owner_id = ${job.owner_id}, urgent = ${job.urgent}
-    where id = ${job.id}
+    update jobs set ${user(changes, ...columns)} where id = ${id}
     returning pg_current_xact_id()::text as txid
   `;
   if (!row) throw new Error("That job is gone");

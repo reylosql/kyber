@@ -12,7 +12,8 @@ export const allJobs = createCollection(
       return addJob(transaction.mutations[0].modified);
     },
     onUpdate: ({ transaction }) => {
-      return saveJob(transaction.mutations[0].modified);
+      const { original, changes } = transaction.mutations[0];
+      return saveJob(original.id, changes);
     },
     onDelete: ({ transaction }) => {
       return strikeJob(transaction.mutations[0].original.id);

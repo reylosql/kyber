@@ -22,10 +22,11 @@ export function Callsheet({ me }: { me: string }) {
   const [editingCrews, setEditingCrews] = useState(false);
 
   const home = useHome();
-  const presence = usePresence(openJob);
   const board = useLiveQuery((q) => {
     return q.from({ job: allJobs }).orderBy(({ job }) => job.rank).orderBy(({ job }) => job.id);
   });
+  const open = board.data.find((job) => job.id === openJob); // Not once somebody has struck it.
+  const presence = usePresence(open?.id ?? null);
 
   useEffect(() => {
     return startTabBadge();
@@ -44,7 +45,6 @@ export function Callsheet({ me }: { me: string }) {
   const chosen = home.data?.crews.some((c) => c.id === crew) ? crew : null;
   const shown = board.data.filter((job) => !chosen || job.crew_id === chosen);
   const lead = home.data?.me[0]?.lead;
-  const open = board.data.find((job) => job.id === openJob);
 
   return (
     <TrpcProvider>
