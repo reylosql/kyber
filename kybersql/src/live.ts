@@ -2357,7 +2357,7 @@ export class LiveManager {
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
-  async end(): Promise<void> {
+  async end(options?: { timeout?: number }): Promise<void> {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
       sub.status = "closed";
@@ -2372,9 +2372,9 @@ export class LiveManager {
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
     await this.#server?.stop();
-    await this.#main?.manager.end();
-    await this.#main?.link.end();
-    await this.#routed?.end();
+    await this.#main?.manager.end(options);
+    await this.#main?.link.end(options);
+    await this.#routed?.end(options);
   }
 }
 
@@ -3745,6 +3745,8 @@ class Server {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    // What the client's end() leaves, which the server would keep current for the channel's lease with nobody to read it. The link's end waits for this, and nothing here does.
+    for (const sub of [...this.#ids.keys()]) void this.unsubscribe(sub);
     this.#stream?.close();
     // The server has taken the acknowledgement of the read running there, the oldest in flight, and of none queued behind
     // it, which the closed connection drops. What the listener applied since reaches it only with another read: else it

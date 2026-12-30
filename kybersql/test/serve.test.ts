@@ -682,6 +682,26 @@ describe("serve", { skip }, () => {
     }
   });
 
+  test("a client that ends takes its live queries out of Postgres, and never waits on a connection that is silent past its timeout", async () => {
+    const way = await relay(db);
+    try {
+      for (const silent of [false, true]) {
+        const other = postgres(way.url, { onnotice: () => {} });
+        const lives = await Promise.all([1, 2, 3].map((n) => other`select id from todos where id > ${n} order by id`.watch({ onError() {} })));
+        if (silent) way.silence();
+        const asked = Date.now();
+        await other.end(silent ? { timeout: 1 } : {});
+        assert.deepEqual(lives.map((l) => l.status), ["closed", "closed", "closed"]);
+        if (silent) assert.ok(Date.now() - asked < 3_000, `it took ${Date.now() - asked} ms`);
+        else await nothingLeft();
+      }
+    } finally {
+      await way.close();
+      // What it could not say over a silent connection, its lease would end within a minute.
+      await restartWorker(admin, name);
+    }
+  });
+
   test("a client from one copy of kybersql is served by another's functions", async () => {
     // As Next.js bundles one copy for its pages and one for its route handlers.
     const hooks = registerHooks({ resolve: (specifier, context, next) => (specifier.startsWith(".") && context.parentURL?.endsWith("?copy") ? next(`${specifier}?copy`, context) : next(specifier, context)) });

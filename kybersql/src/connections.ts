@@ -86,9 +86,9 @@ export class Connections {
     };
   }
 
-  /** Closes the proxy, and with it every connection, before the client's pool ends. */
-  end(): Promise<void> {
-    return this.#ending ??= this.#end();
+  /** Closes the proxy, and with it every connection, before the client's pool ends; waited for up to `timeout` seconds, as a server that is gone never answers. */
+  end({ timeout = 5 }: { timeout?: number } = {}): Promise<void> {
+    return this.#ending ??= Promise.race([this.#end(), new Promise<void>((r) => void unref(setTimeout(r, timeout * 1000)))]);
   }
 
   async #end(): Promise<void> {
