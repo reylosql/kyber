@@ -22,6 +22,8 @@ nub run dev   # or: nub run build && nub run start
 
 Open <http://localhost:3500> and pick a person. Open a second browser as somebody else.
 
+Keep to two tabs in each browser. A tab holds two connections, and a browser opens six to a site over HTTP/1.1, so a third tab leaves none for saving. [An HTTP/2 proxy](https://kybersql.com/docs/recipes/nextjs#open-connections) lifts that.
+
 ## Things to try
 
 Ines sees every crew. Mateo sees catering only, because row-level security decides what each query returns.
