@@ -896,13 +896,36 @@ describe("serve", { skip }, () => {
     await nothingLeft();
   });
 
-  test("a live query's error says where the query was written, whichever way it is read", async () => {
+  test("a live query's error is its caller's, whichever way it was asked for", async () => {
+    const text = "select id, titel from todos";
     const wrong = () => sql`select id, titel from todos`;
-    // In what an app and its framework look at, the first frame.
-    const here = (e: unknown) => (assert.match((e as Error).stack!, /^LiveError: column "titel" does not exist\n.*wrong.*serve\.test\.ts/), true);
-    await assert.rejects(wrong().watch(), here);
-    await assert.rejects(sse(request(), { todos: todos(), wrong: wrong() }), here);
-    await assert.rejects(soon(generator(wrong()).next()), here);
+    const standard = { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } } satisfies StandardQueryV1<undefined, unknown[], "postgres">;
+    const orm = () => drizzled(drizzle({ client: sql as never }).select().from(pgTable("todos", { titel: integer("titel") })));
+    const ways: Record<string, () => Promise<unknown>> = {
+      watch: () => wrong().watch(),
+      watchAs: () => sql.as({ role: "kyber_test_serve_user" })`select id, titel from todos`.watch(),
+      sqlWatch: () => sql.watch`select id, titel from todos`,
+      sqlWatchText: () => sql.watch(text),
+      sqlWatchQuery: () => sql.watch(wrong()),
+      sqlWatchStandard: () => sql.watch(standard),
+      sqlWatchOrm: () => sql.watch(orm()),
+      changes: () => wrong().changes()[Symbol.asyncIterator]().next(),
+      sse: () => sse(request(), { todos: todos(), wrong: wrong() }),
+      sseClient: () => sse(request(), sql, orm()),
+      websocket: async () => {
+        let why: unknown;
+        await websocket({ readyState: 1, send() {}, close() {} } as never, wrong(), { onError: (e) => (why = e) });
+        await until(() => !!why, "it is told");
+        throw why;
+      },
+      generator: () => generator(wrong()).next(),
+    };
+    for (const [way, ask] of Object.entries(ways)) {
+      const e = await soon(ask()).then(() => assert.fail(way), (e: Error & { code?: string }) => e);
+      // The first frame is what an app's framework shows.
+      assert.match(e.stack!, new RegExp(`^LiveError: column "?[a-z.]*titel"? does not exist\\n    at .*\\b${way}\\b.*serve\\.test\\.ts`), way);
+      assert.equal(e.code, "42703");
+    }
     const brief = await sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(Date.now() + 400) })`select id from todos`.watch();
     await assert.rejects(async () => {
       for await (const _ of brief);
