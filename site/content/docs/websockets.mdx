@@ -86,7 +86,9 @@ Deno.serve((req) => {
 </Tab>
 </Tabs>
 
-Then read it with `useLive()`, typed from the exported handler:
+Next.js routes cannot accept a WebSocket, so run one of these beside it.
+
+Then read it with `useLive()`, typed from the exported handler. The URL must be absolute:
 
 ```tsx twoslash title="app/todos.tsx"
 // @filename: server.ts

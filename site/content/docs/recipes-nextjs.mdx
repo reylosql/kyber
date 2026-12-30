@@ -1,0 +1,167 @@
+---
+title: Next.js
+description: Live Postgres queries in the Next.js App Router, with one shared client, cookie sessions, safe sign-outs, and clean shutdowns.
+---
+
+
+Keep one client for the whole app:
+
+```ts twoslash title="lib/sql.ts"
+import { postgres, type Sql } from "kybersql";
+
+const shared = globalThis as { sql?: Sql };
+
+export const sql = (shared.sql ??= postgres(process.env.DATABASE_URL!));
+```
+
+`next dev` runs this file again after each edit. Without `globalThis`, every edit leaves another set of connections open.
+
+## Route handlers
+
+Return the query from a `GET` handler with [`sse()`](/docs/server-sent-events):
+
+```ts twoslash title="app/api/todos/route.ts"
+// @filename: lib/sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: app/api/todos/route.ts
+// ---cut---
+import { sse } from "kybersql";
+import { sql } from "@/lib/sql";
+
+type Todo = { id: number; title: string };
+
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+```
+
+Read it in a client component with [`useLive()`](/docs/browsers):
+
+```tsx twoslash title="app/todos.tsx"
+// @filename: lib/sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: app/api/todos/route.ts
+import { sse } from "kybersql";
+import { sql } from "@/lib/sql";
+type Todo = { id: number; title: string };
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/todos.tsx
+// ---cut---
+// @hover: todos
+"use client";
+import { useLive } from "kybersql/react";
+import type { GET } from "./api/todos/route";
+
+export function Todos() {
+  const { data: todos } = useLive<typeof GET>("/api/todos");
+  return <ul>{todos?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+## Cookie sessions
+
+The browser sends a session cookie with every live request. Read it in the route, and run the query [as that user](/docs/identities):
+
+```ts twoslash title="app/api/todos/route.ts"
+// @filename: next-headers.d.ts
+declare module "next/headers" {
+  export function cookies(): Promise<{ get(name: string): { value: string } | undefined }>;
+}
+// @filename: lib/sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: lib/auth.ts
+export declare function verifyToken(token: string | undefined): Promise<{ sub: string; exp: number } | null>;
+// @filename: app/api/todos/route.ts
+type Todo = { id: number; title: string };
+// ---cut---
+import { sse } from "kybersql";
+import { cookies } from "next/headers";
+import { verifyToken } from "@/lib/auth"; // your JWT library
+import { sql } from "@/lib/sql";
+
+export async function GET(req: Request) {
+  // the JWT you set as a cookie at sign-in
+  const token = (await cookies()).get("session")?.value;
+
+  const claims = await verifyToken(token);
+  if (!claims) return new Response("Unauthorized", { status: 401 });
+
+  const user = sql.as({
+    role: "authenticated",
+    settings: { "request.jwt.claims": JSON.stringify(claims) },
+    expiresAt: claims.exp,
+  });
+  return sse(req, user<Todo[]>`select id, title from todos order by id`);
+}
+```
+
+## Signing out
+
+Load a new page when someone signs out:
+
+```tsx title="app/sign-out.tsx"
+"use client";
+import { deleteSession } from "./actions"; // deletes the cookie
+
+export function SignOut() {
+  async function signOut() {
+    await deleteSession();
+    window.location.assign("/sign-in");
+  }
+  return <button onClick={signOut}>Sign out</button>;
+}
+```
+
+`redirect()` and `router.push()` keep the page's memory, live connections included. The next person to sign in could then see the last person's rows.
+
+## Open connections
+
+`next dev` and `next start` speak HTTP/1.1, where a browser opens six connections to a site across all its tabs. Each live URL in each tab holds one. Once all six are held, every other request waits, page loads and saves included.
+
+Two changes keep you clear of that:
+
+- Serve everything a page needs from one route, as [an object of queries](/docs/server-sent-events#multiple-queries).
+- In production, put a proxy that speaks HTTP/2 in front.
+
+## Shutting down
+
+A live page holds its request open, and `next start` does not exit while it waits for one. End the live queries first:
+
+```ts title="instrumentation.ts"
+export async function register() {
+  if (process.env.NEXT_RUNTIME === "nodejs") {
+    await import("./instrumentation-node");
+  }
+}
+```
+
+```ts twoslash title="instrumentation-node.ts"
+// @filename: lib/sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: instrumentation-node.ts
+// ---cut---
+import { sql } from "@/lib/sql";
+
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.once(signal, async () => {
+    await sql.end();
+    process.exit();
+  });
+}
+```
+
+Open pages reconnect to the new server by themselves.
+
+## WebSockets
+
+A Next.js route cannot accept a WebSocket. Run [`websocket()`](/docs/websockets) from a server of its own.
+
+## Example app
+
+[`examples/nextjs`](https://github.com/reylosql/kyber/tree/main/examples/nextjs) is a film crew's day board. It has row-level security, drag and drop with [TanStack DB](/docs/recipes/tanstack-db), notes over [tRPC](/docs/recipes/trpc), and presence over a WebSocket.

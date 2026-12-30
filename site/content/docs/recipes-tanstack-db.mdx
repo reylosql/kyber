@@ -92,7 +92,14 @@ export async function addTodo({ id, title }: Todo) {
 }
 ```
 
-The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write then asks the server for the list again. Return a `txid` for long lists.
+The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write then asks the server for the list again. Return a `txid` for long lists. Under row-level security, changes carry no transaction IDs, so every write asks again either way.
+
+When a handler throws, the row goes back to what it was. Catch the error to say so:
+
+```ts
+const write = todos.insert({ id: 3, title: "Ship it" });
+write.when("settled").catch((error) => showError(error));
+```
 
 ## Waiting for other writes
 
@@ -100,6 +107,17 @@ To wait for a write made outside the collection's handlers, pass its transaction
 
 ```ts
 await todos.utils.awaitTxId(txid);
+```
+
+A transaction that never touched the list resolves too, once the server has been asked again.
+
+## Signing out
+
+A collection keeps its rows and its connection for five minutes after its last component goes. Load a new page when someone signs out, so the next person starts empty:
+
+```ts
+await deleteSession();
+window.location.assign("/sign-in");
 ```
 
 ## Collection options

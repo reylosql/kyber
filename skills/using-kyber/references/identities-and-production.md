@@ -109,7 +109,7 @@ When multiple sockets watch the same query on one client, `kybersql` shares one 
 | Shared `.watch()` per socket (default) | 15 ms | 19 ms |
 | One `.watch()` per room, broadcast in app code | **0.6 ms** | **1.2 ms** |
 
-Hash rooms to one app instance at the load balancer so each room holds one subscription across the fleet. Manage room watches in a module-scoped cache that deduplicates concurrent joins, sends `live.data` synchronously on join, drops slow sockets, and closes when empty:
+`sse()` and `websocket()` do this for browsers ([Serving browsers](browsers.md)). For a message format of your own, write the cache by hand. Hash rooms to one app instance at the load balancer so each room holds one subscription across the fleet. Manage room watches in a module-scoped cache that deduplicates concurrent joins, sends `live.data` synchronously on join, drops slow sockets, and closes when empty:
 
 ```ts
 import type { LiveQuery } from "kybersql";
