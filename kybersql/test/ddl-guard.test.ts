@@ -305,6 +305,26 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
       await all(tx as unknown as Postgres, ["rollback to s", "alter table saved_expiry add column more int"]);
     });
     assert.deepEqual(await expiries("saved_expiry"), [{ row: "saved_expiry ends" }]);
+    // A rename by the command that loads kyber, before a savepoint: what follows it is the row's, whatever the savepoint takes back.
+    await all(owner, [...shapes.typed("saved_typed"), declare.expiry("saved_typed")]);
+    const fresh = client(OWNER);
+    await fresh.transaction((tx) => all(tx as unknown as Postgres, ["alter type saved_typed_type rename attribute ends to until cascade", "savepoint s", "create table saved_beside (id int)", "rollback to s"]));
+    assert.deepEqual(await expiries("saved_typed"), [{ row: "saved_typed until" }]);
+  });
+
+  test("a command's own table is held to what it was once an event trigger's commands were through with it", async () => {
+    await all(owner, [...table("around"), declare.expiry("around")]);
+    await sql.query("create function around() returns event_trigger language plpgsql as $$ begin if current_setting('around.runs', true) = 'on' then perform set_config('around.runs', 'off', false); alter table around drop column ends, add column ends timestamptz; create index on around (ends); insert into kyber.expirations (relid, attname) values ('around', 'ends'); end if; end $$");
+    await sql.query("create event trigger zz_around on ddl_command_start execute function around()");
+    try {
+      await all(owner, ["set around.runs = on", "alter table around add column more int"]);
+      assert.deepEqual(await expiries("around"), [{ row: "around ends" }]);
+      await owner.query("set around.runs = on");
+      assert.match((await failure(owner.query("alter table around force row level security")))!.message, refusals.expiry);
+      await owner.query("reset around.runs");
+    } finally {
+      await all(sql, ["drop event trigger zz_around", "drop function around()"]);
+    }
   });
 
   test("a role drops what is its own, whatever of another's table goes with it", async () => {

@@ -60,7 +60,7 @@
 typedef struct Touched
 {
 	Oid			relid;
-	int			level;			/* of the command that reached it first */
+	int			level;			/* of the command that reached it */
 	SubTransactionId subid;		/* and the subtransaction that was in */
 	bool		locked;			/* read under the command's lock */
 	bool		window_refused; /* its loss window */
@@ -269,7 +269,7 @@ refuses_expiry(Oid relid, const Declared *d, KyberRefusal *why)
 }
 
 /*
- * Notes a table that a command is changing, once until it is checked, as the catalog's caches show it: before the change, which
+ * Notes a table that a command is changing, once for each command until it is checked, as the catalog's caches show it: before the change, which
  * they do not show until the command counter moves. Nothing for what no row may name: a system catalog, a temporary table, or
  * anything but a table. Nor for a table with no row, once the command holds its lock, which a new row waits for.
  *
@@ -292,7 +292,7 @@ touch(Oid relid, bool locked)
 	if (relid < FirstNormalObjectId)
 		return;
 	foreach(lc, touched)
-		if (((Touched *) lfirst(lc))->relid == relid)
+		if (((Touched *) lfirst(lc))->relid == relid && ((Touched *) lfirst(lc))->level == level)
 			t = lfirst(lc);
 	if (t != NULL && (t->locked || !locked))
 		return;
@@ -336,7 +336,6 @@ touch(Oid relid, bool locked)
 		MemoryContextSwitchTo(old);
 		return;
 	}
-	now.level = t->level;
 	now.subid = t->subid;
 	now.window_refused = now.window_refused && t->window_refused;
 	now.coalescing_refused = now.coalescing_refused && t->coalescing_refused;
@@ -535,15 +534,18 @@ guard_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 
 	ProcessUtility_hook_type next = prev_process_utility != NULL ? prev_process_utility : standard_ProcessUtility;
 
+	/*
+	 * What the command that loaded kyber left, unless this one runs inside it. Before a savepoint too: past it, a rollback would
+	 * take back the row that the check writes, and leave the change that the row follows.
+	 */
+	if (context == PROCESS_UTILITY_TOPLEVEL && (!transaction || ((TransactionStmt *) pstmt->utilityStmt)->kind == TRANS_STMT_SAVEPOINT))
+		check_level(0);
 	/* COMMIT and ROLLBACK only say what the transaction is to do: a commit's check is below. */
 	if (part || transaction)
 	{
 		next(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		return;
 	}
-	/* What the command that loaded kyber left, unless this one runs inside it. */
-	if (context == PROCESS_UTILITY_TOPLEVEL)
-		check_level(0);
 	level++;
 	PG_TRY();
 	{

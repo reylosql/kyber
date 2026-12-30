@@ -77,7 +77,7 @@ Coalesced tables have their own requirements and take a subset of SQL.
 
 <Details summary="Coalesced table rules and statement limits">
 
-- **Table requirements:** Requires a logged table with a non-deferrable primary key, no inheritance, no rules, and preloaded `kyber`. DDL that would break one of these is refused while the table is coalesced.
+- **Table requirements:** Requires a logged table with a non-deferrable primary key, no inheritance, no rules, and preloaded `kyber`. DDL that would break one of these is refused while the table is coalesced. Another role can still take the key by dropping its own type with `CASCADE`, and writes are then refused until you add one.
 - **Supported statements:** Accepts `INSERT`, including `ON CONFLICT` on the primary key that updates all other columns from `EXCLUDED`. Accepts `DELETE` that matches every primary-key column by equality. Plain `UPDATE`, `MERGE`, `RETURNING`, and broader `DELETE` statements are refused, with the rewrite to use. A transaction that writes a coalesced table can write nothing else.
 - **Deferred landing:** The sweeper executes each buffered write under the original role and session settings (`search_path`, `kyber.connection`, and custom GUCs). Privileges, RLS policies, constraints, and triggers still run.
 - **Retries:** Writes blocked by locks retry about every 0.1 s. After slow triggers (over 1 s), serialization failures, or deadlocks, retries slow from 0.1 s to 1 min. Neither blocks other keys.

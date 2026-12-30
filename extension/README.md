@@ -132,7 +132,7 @@ INSERT INTO cursors (id, x, y) VALUES (7, 11, 20)   -- replaces the held row
 DELETE FROM cursors WHERE id = 7;                    -- replaces it too: 7 is deleted
 ```
 
-- **Table requirements:** Non-deferrable primary key, no inheritance, no rules, plus all loss-window rules. DDL that would break one is refused while the table is coalesced.
+- **Table requirements:** Non-deferrable primary key, no inheritance, no rules, plus all loss-window rules. DDL that would break one is refused while the table is coalesced, unless another role's `DROP TYPE … CASCADE` takes the key: writes are then refused until the table has one again.
 - **Accepted statements:** `INSERT` (replacing any buffered row for that key), `INSERT … ON CONFLICT (<pk>) DO UPDATE` setting every non-key column from `EXCLUDED`, and `DELETE` with one equality per PK column. `UPDATE`, `MERGE`, `RETURNING`, and other `DELETE`s are refused with instructions.
 - **Privileges:** `INSERT` requires `SELECT` on key columns and `UPDATE` on non-key columns (matching upsert privileges).
 - **Transaction rules:** Must not write other tables, lock rows, run DDL, or use prepared transactions. Rolled-back savepoints discard their buffered writes.
@@ -159,7 +159,7 @@ SELECT kyber.expiry('sessions', null);          -- ends it
 - **Time limits:** Each row delete (cascades and triggers included) gets 1 s, and tables owned by one role share 0.4 s per sweep (an owner that uses all of it runs last for the next 30 s). A row whose own delete exceeds 1 s moves to a dedicated `kyber delete` worker (1 min first try, 10 min after; failed tries wait 10× their runtime, up to 1 h) while other rows continue. If C code or PL/Tcl `elog FATAL` ends the sweeper, that owner's rows and coalesced writes wait from 1 min up to 1 h while other owners proceed.
 - **DDL protection:** Column renames are tracked automatically. Changing the column away from `timestamptz`, enabling `FORCE ROW LEVEL SECURITY`, or dropping the last leading index is refused until expiry is removed. Dropping the column or table ends expiry.
 
-Expirations live in `kyber.expirations` and survive `pg_dump` ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#expiry-and-connections)).
+Expirations live in `kyber.expirations` and survive `pg_dump` ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#expiry-and-connections)). Another role's `DROP FUNCTION … CASCADE` can take the index with it, and each sweep then reads the whole table until you add another.
 
 ### Connections
 
