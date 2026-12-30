@@ -7,7 +7,7 @@ import { Window } from "happy-dom";
 import { sleep } from "./helpers.ts";
 
 const window = new Window();
-Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
+Object.assign(globalThis, { window, document: window.document, addEventListener: window.addEventListener.bind(window), IS_REACT_ACT_ENVIRONMENT: true });
 const { act, createElement, StrictMode } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { renderToString } = await import("react-dom/server");
@@ -97,10 +97,12 @@ test("a URL read with other headers is another connection, and never shows what 
 });
 
 test("a page that is back asks again at once, live or waiting to retry", async () => {
-  /** How many times the page asks within half a second of an event. */
-  const askedOn = async (event: string) => {
+  /** How many times the page asks within half a second of these events. */
+  const askedOn = async (...events: string[]) => {
     const before = asked.length;
-    await act(() => void window.document.dispatchEvent(new window.Event(event)));
+    await act(() => {
+      for (const event of events) (event === "pageshow" ? window : window.document).dispatchEvent(Object.assign(new window.Event(event), { persisted: true }));
+    });
     await act(() => sleep(500));
     return asked.length - before;
   };
@@ -119,7 +121,7 @@ test("a page that is back asks again at once, live or waiting to retry", async (
   assert.equal(await askedOn("visibilitychange"), 1);
   assert.equal(await askedOn("resume"), 1);
   down = false;
-  assert.equal(await askedOn("visibilitychange"), 1);
+  assert.equal(await askedOn("resume", "pageshow"), 1, "a page gone back to hears both");
   assert.equal(element.textContent, "live");
   await act(() => root.unmount());
 });
