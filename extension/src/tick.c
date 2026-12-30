@@ -889,12 +889,6 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.loss_window needs a table")));
 	relid = PG_GETARG_OID(0);
-	/* Ending it needs no flusher. */
-	if (!kyber_takes_loss_windows() && !PG_ARGISNULL(1))
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("a loss window needs kyber in shared_preload_libraries"),
-				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
 	if (RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
@@ -911,6 +905,12 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 					 errmsg("a loss window is from 1 ms to 1 minute, or 0 for none"),
 					 errdetail("The WAL writer flushes on its own within three times wal_writer_delay, so a longer window would never be reached.")));
 	}
+	/* Ending it needs no flusher. */
+	if (!kyber_takes_loss_windows() && window > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("a loss window needs kyber in shared_preload_libraries"),
+				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
 	if (coalesced && window == 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),

@@ -14,7 +14,9 @@
  *
  * What a restore cannot have as its rows go in (an index on an expiry's column; for a coalesced table, its primary key, no rule
  * and no inheritance) its check leaves out, and a table that lacks it already may go on lacking it: a command is refused only
- * where it takes it away. So is a row that an older kyber let DDL leave behind: its table can be altered, and its row ended.
+ * where it takes it away, and only where the table is its role's: another role's DROP … CASCADE of what is its own takes the
+ * column or the index too, and that role could not end the row. So is a row that an older kyber let DDL leave behind: its table
+ * can be altered, and its row ended.
  */
 #include "postgres.h"
 
@@ -51,18 +53,21 @@
 #include "kyber.h"
 
 /*
- * A table that DDL reached and that has not been checked since: which checks its rows of kyber's failed already, before the
- * command. A row that was not there yet failed none: another session can commit one while the command waits for its lock.
+ * A table that DDL reached and that has not been checked since: which checks its rows of kyber's are not held to, since they
+ * failed them already, before the command. A row that was not there yet failed none: another session can commit one while the
+ * command waits for its lock.
  */
 typedef struct Touched
 {
 	Oid			relid;
 	int			level;			/* of the command that reached it first */
+	SubTransactionId subid;		/* and the subtransaction that was in */
+	bool		locked;			/* read under the command's lock */
 	bool		window_refused; /* its loss window */
-	bool		coalescing_refused;
+	bool		coalescing_refused; /* or the table is not the role's */
 	bool		expiry_refused;
-	bool		unindexed;		/* no index led with the column its rows expire by */
-	AttrNumber	attnum;			/* that column, 0 for none */
+	bool		unindexed;		/* no index led with the column its rows expire by, or the table is not the role's */
+	AttrNumber	attnum;			/* that column, 0 for none, or for one not read under the lock */
 	NameData	attname;
 } Touched;
 
@@ -267,14 +272,20 @@ refuses_expiry(Oid relid, const Declared *d, KyberRefusal *why)
  * Notes a table that a command is changing, once until it is checked, as the catalog's caches show it: before the change, which
  * they do not show until the command counter moves. Nothing for what no row may name: a system catalog, a temporary table, or
  * anything but a table. Nor for a table with no row, once the command holds its lock, which a new row waits for.
+ *
+ * One noted before its lock is read again at the first change under it: a transaction that the command waited for can have
+ * given the table another column by the same name. What it failed before the lock counts only where it fails it still, and the
+ * reverse: FORCE ROW LEVEL SECURITY, which calls no hook before 17, can be done by the time another change of its command does.
  */
 static void
 touch(Oid relid, bool locked)
 {
 	HeapTuple	tuple;
 	bool		table;
+	bool		owned;
 	ListCell   *lc;
-	Touched    *t;
+	Touched    *t = NULL;
+	Touched		now;
 	Declared	d;
 	KyberRefusal why;
 
@@ -282,7 +293,9 @@ touch(Oid relid, bool locked)
 		return;
 	foreach(lc, touched)
 		if (((Touched *) lfirst(lc))->relid == relid)
-			return;
+			t = lfirst(lc);
+	if (t != NULL && (t->locked || !locked))
+		return;
 	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
 	if (!HeapTupleIsValid(tuple))
 		return;
@@ -290,34 +303,45 @@ touch(Oid relid, bool locked)
 		Form_pg_class form = (Form_pg_class) GETSTRUCT(tuple);
 
 		table = (form->relkind == RELKIND_RELATION || form->relkind == RELKIND_PARTITIONED_TABLE) && form->relpersistence != RELPERSISTENCE_TEMP;
+		owned = has_privs_of_role(GetUserId(), form->relowner);
 	}
 	ReleaseSysCache(tuple);
 	if (!table)
 		return;
 	read_declared(relid, &d);
-	if (locked && !d.window && !d.expires)
+	if (t == NULL && locked && !d.window && !d.expires)
 		return;
-	t = MemoryContextAllocZero(TopTransactionContext, sizeof(Touched));
-	t->relid = relid;
-	t->level = level;
-	if (d.window)
+	memset(&now, 0, sizeof(now));
+	now.relid = relid;
+	now.level = level;
+	now.subid = GetCurrentSubTransactionId();
+	now.locked = locked;
+	now.window_refused = d.window && kyber_refuses_loss_window(relid, &why);
+	now.coalescing_refused = !owned || (d.coalesced && kyber_refuses_coalescing(relid, &why));
+	now.expiry_refused = d.expires && refuses_expiry(relid, &d, &why);
+	now.unindexed = !owned || !locked;
+	if (d.expires && locked)
 	{
-		t->window_refused = kyber_refuses_loss_window(relid, &why);
-		t->coalescing_refused = d.coalesced && kyber_refuses_coalescing(relid, &why);
+		now.attnum = Max(get_attnum(relid, NameStr(d.attname)), 0);
+		now.attname = d.attname;
+		now.unindexed = now.unindexed || (now.attnum > 0 && !kyber_expiry_indexed(relid, now.attnum));
 	}
-	if (d.expires)
-	{
-		t->expiry_refused = refuses_expiry(relid, &d, &why);
-		t->attnum = Max(get_attnum(relid, NameStr(d.attname)), 0);
-		t->attname = d.attname;
-		t->unindexed = t->attnum > 0 && !kyber_expiry_indexed(relid, t->attnum);
-	}
+	if (t == NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
 
+		t = palloc(sizeof(Touched));
+		*t = now;
 		touched = lappend(touched, t);
 		MemoryContextSwitchTo(old);
+		return;
 	}
+	now.level = t->level;
+	now.subid = t->subid;
+	now.window_refused = now.window_refused && t->window_refused;
+	now.coalescing_refused = now.coalescing_refused && t->coalescing_refused;
+	now.expiry_refused = now.expiry_refused && t->expiry_refused;
+	*t = now;
 }
 
 /* The table of a rule the command has just made, which its snapshot does not show yet. */
@@ -478,7 +502,7 @@ next_touched(int from)
 	return NULL;
 }
 
-/* Holds those tables to their checks. One refused stays noted: a savepoint can take the error back, and with it only what the failed command did. */
+/* Holds those tables to their checks. */
 static void
 check_level(int from)
 {
@@ -517,8 +541,9 @@ guard_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		next(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		return;
 	}
-	/* What one whose error a savepoint took back left, or, where no command is around this one, the one that loaded kyber. */
-	check_level(context == PROCESS_UTILITY_TOPLEVEL ? 0 : level + 1);
+	/* What the command that loaded kyber left, unless this one runs inside it. */
+	if (context == PROCESS_UTILITY_TOPLEVEL)
+		check_level(0);
 	level++;
 	PG_TRY();
 	{
@@ -553,6 +578,22 @@ guard_xact_callback(XactEvent event, void *arg)
 	}
 }
 
+/* A savepoint's rollback, or a block's that catches an error, takes back what the commands inside it did, and with it what the tables they reached were before. */
+static void
+guard_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
+{
+	ListCell   *lc;
+
+	if (event != SUBXACT_EVENT_ABORT_SUB)
+		return;
+	foreach(lc, touched)
+	{
+		/* Its own, or one that began, and so ended, inside it. */
+		if (((Touched *) lfirst(lc))->subid >= mySubid)
+			touched = foreach_delete_current(touched, lc);
+	}
+}
+
 /* In every session kyber is loaded in, preloaded or not: a restore's rows, and DDL, come to a server that does not preload it too. */
 void
 kyber_guard_init(void)
@@ -562,6 +603,7 @@ kyber_guard_init(void)
 	prev_process_utility = ProcessUtility_hook;
 	ProcessUtility_hook = guard_process_utility;
 	RegisterXactCallback(guard_xact_callback, NULL);
+	RegisterSubXactCallback(guard_subxact_callback, NULL);
 }
 
 PG_FUNCTION_INFO_V1(kyber_check_altered);

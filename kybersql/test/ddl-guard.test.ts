@@ -253,18 +253,34 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
     });
   }
 
+  /** What a command answers that waits for its table while another session's transaction changes it. */
+  const behind = async (statements: string[], command: string) => {
+    let waiting: Promise<Refusal | null> = Promise.resolve(null);
+    await sql.transaction(async (tx) => {
+      await all(tx as unknown as Postgres, statements);
+      waiting = failure(owner.query(command));
+      for (let i = 0; i < 100 && (await admin.query("select 1 from pg_locks where not granted and relation is not null and pid <> pg_backend_pid()")).length === 0; i++) await sleep(20);
+    });
+    return waiting;
+  };
+  const expiries = (like: string) => sql.query<{ row: string }>("select format('%s %s', relid, attname) as row from kyber.expirations where relid::text like $1 order by 1", [like]);
+
   test("a row committed while a command waits for its table is held to the command too", async () => {
     for (const [kind, command] of [["window", "set unlogged"], ["expiry", "force row level security"], ["coalesced", "drop constraint race_coalesced_pkey"]] as const) {
       const t = `race_${kind}`;
       await all(owner, table(t));
-      let waiting: Promise<Refusal | null> = Promise.resolve(null);
-      await sql.transaction(async (tx) => {
-        await tx.query(declare[kind](t));
-        waiting = failure(owner.query(`alter table ${t} ${command}`));
-        for (let i = 0; i < 100 && (await admin.query("select 1 from pg_locks where not granted and relation is not null and pid <> pg_backend_pid()")).length === 0; i++) await sleep(20);
-      });
-      assert.match((await waiting)?.message ?? "allowed", refusals[kind]);
+      assert.match((await behind([declare[kind](t)], `alter table ${t} ${command}`))?.message ?? "allowed", refusals[kind]);
     }
+  });
+
+  test("a command that waited for its table follows the expiry's column as the transaction before it left it", async () => {
+    await all(owner, [...table("queued"), declare.expiry("queued")]);
+    const again = ["alter table queued drop column ends, add column ends timestamptz", "create index on queued (ends)", declare.expiry("queued")];
+    assert.equal(await behind(again, "alter table queued add column more int"), null);
+    assert.deepEqual(await expiries("queued"), [{ row: "queued ends" }]);
+    assert.equal(await behind(["alter table queued rename column ends to until"], "alter table queued add column most int"), null);
+    assert.deepEqual(await expiries("queued"), [{ row: "queued until" }]);
+    assert.match((await behind(again.map((s) => s.replace("drop column ends", "drop column until")), "alter table queued force row level security"))?.message ?? "allowed", refusals.expiry);
   });
 
   test("a refusal a savepoint takes back leaves the transaction as it was, and so does one a block catches", async () => {
@@ -281,6 +297,42 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
       await tx.query("alter table saved set unlogged");
     });
     assert.deepEqual(await sql.query("select relpersistence::text as p from pg_class where relname = 'saved'"), [{ p: "u" }]);
+    // A refused command knew of a column that the savepoint took back with it.
+    await all(owner, [...table("saved_expiry"), declare.expiry("saved_expiry")]);
+    await owner.transaction(async (tx) => {
+      await all(tx as unknown as Postgres, ["savepoint s", "alter table saved_expiry drop column ends", "alter table saved_expiry add column ends timestamptz", "create index on saved_expiry (ends)", declare.expiry("saved_expiry")]);
+      assert.match((await failure(tx.query("alter table saved_expiry force row level security")))!.message, refusals.expiry);
+      await all(tx as unknown as Postgres, ["rollback to s", "alter table saved_expiry add column more int"]);
+    });
+    assert.deepEqual(await expiries("saved_expiry"), [{ row: "saved_expiry ends" }]);
+  });
+
+  test("a role drops what is its own, whatever of another's table goes with it", async () => {
+    const roles = ["kyberddl_ann", "kyberddl_bob"] as const;
+    for (const role of roles) await all(sql, [`create role ${role} login`, `grant create on schema public to ${role}`]);
+    const [ann, bob] = roles.map((role) => client(role)) as [Postgres, Postgres];
+    try {
+      for (const [n, dropped] of ["drop domain bob_domain cascade", "drop function bob_f(text) cascade"].entries()) {
+        await all(bob, ["create domain bob_domain as int", "create function bob_f(text) returns text immutable language sql as 'select $1'"]);
+        await all(ann, [
+          `create table ann_coalesced${n} (id bob_domain primary key, note text)`,
+          `create table ann_expiry${n} (id int primary key, ends timestamptz, note text)`,
+          `create index on ann_expiry${n} (ends, bob_f(note))`,
+          declare.coalesced(`ann_coalesced${n}`),
+          declare.expiry(`ann_expiry${n}`),
+        ]);
+        await bob.query(dropped);
+        await all(bob, ["drop domain if exists bob_domain cascade", "drop function if exists bob_f(text) cascade"]);
+      }
+      // Its own owner is refused the same.
+      await all(ann, ["create domain ann_domain as int", `create table ann_own (id ann_domain primary key, note text)`, declare.coalesced("ann_own")]);
+      assert.match((await failure(ann.query("drop domain ann_domain cascade")))?.message ?? "allowed", refusals.coalesced);
+      assert.equal((await sql.query("select 1 from kyber.loss_windows where relid::text like 'ann_%' and coalesced")).length, 3);
+      assert.equal((await expiries("ann_%")).length, 2);
+    } finally {
+      for (const c of [ann, bob]) await c.end();
+      for (const role of roles) await all(sql, [`reassign owned by ${role} to ${OWNER}`, `drop owned by ${role}`, `drop role ${role}`]);
+    }
   });
 
   test("a row left behind by a kyber that let DDL through keeps no other command from the table, and its owner ends it", async () => {
@@ -300,6 +352,12 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
       for (const t of ["loss_windows", "expirations"]) await tx.query(`alter table kyber.${t} enable always trigger check_owner`);
     });
     for (const t of ["left_window", "left_expiry", "left_coalesced"]) await owner.query(`alter table ${t} add column more int`);
+    // Mended and broken again, it is refused, and once a savepoint takes both back it goes on as it was.
+    await owner.transaction(async (tx) => {
+      await all(tx as unknown as Postgres, ["savepoint s", "alter table left_expiry no force row level security"]);
+      assert.match((await failure(tx.query("alter table left_expiry force row level security")))!.message, refusals.expiry);
+      await all(tx as unknown as Postgres, ["rollback to s", "create table left_beside (id int)", "alter table left_expiry add column most int"]);
+    });
     await owner.query("select kyber.loss_window('left_window', null)");
     await owner.query("select kyber.expiry('left_expiry', null)");
     // Made whole, a table is held to its row again.
@@ -323,7 +381,8 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
       await other.query("reset role");
       await other.query("drop role kyberddl_other");
     }
-    for (const f of ["loss_window", "expiry"]) await owner.query(`select kyber.${f}('ended', null)`);
+    // 0 ends a loss window as null does, preloaded or not.
+    await all(owner, ["select kyber.loss_window('ended', '0')", "select kyber.expiry('ended', null)"]);
     assert.deepEqual(await sql.query("select 1 from kyber.loss_windows where relid = 'ended'::regclass union all select 1 from kyber.expirations where relid = 'ended'::regclass"), []);
   });
 
