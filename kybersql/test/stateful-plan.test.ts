@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { randomFrom } from "./helpers.ts";
 import { Commits, Timeline } from "./stateful/oracle.ts";
 import { fast, makePlan, type Plan, planSql, type Shape, shapeOf, shapes, type Step } from "./stateful/plan.ts";
-import { type Failure, isPair, type Taken } from "./stateful/replay.ts";
+import { Bench, type Counts, type Failure, isPair, lostToCatalog, noCounts, type Taken } from "./stateful/replay.ts";
 import { minimize, reduce } from "./stateful/shrink.ts";
 
 describe("stateful histories, with no server", () => {
@@ -201,6 +201,43 @@ describe("stateful histories, with no server", () => {
     assert.ok(isPair(shapeOf("count"), { ...first, changed: true }, next), "a shape that shows every match shows the first");
     assert.ok(isPair(shapeOf("groups"), { ...first, path: "unprobed" }, next), "a group's aggregates are kept, with no probe");
     assert.ok(isPair(shapeOf("one"), { ...first, path: "run" }, next), "and a LIMIT's window is filled by a run");
+  });
+
+  test("a pair that a catalog change took is one that would have been a pair, and that no other run took", () => {
+    const first: Taken = { tx: 2, takes: { query: 0, note: 91, next: 92 }, path: "probe", changed: false };
+    const next: Taken = { tx: 3, takes: { query: 0, note: 92, next: null }, path: "probe", changed: true };
+    const ran = { path: "run", moved: false } as const;
+    const moved = { path: "run", moved: true } as const;
+    const exists = shapeOf("exists");
+    assert.ok(lostToCatalog(exists, { ...first, ...moved }, next));
+    assert.ok(lostToCatalog(exists, first, { ...next, ...moved }));
+    assert.ok(lostToCatalog(exists, { ...first, ...moved }, { ...next, ...moved }));
+    assert.ok(lostToCatalog(shapeOf("groups"), { ...first, ...moved }, { ...next, path: "unprobed" }));
+    const not: [why: string, shape: Shape, first: Taken | undefined, next: Taken][] = [
+      ["it is a pair", exists, first, next],
+      ["the worker ran the first by itself", exists, { ...first, ...ran }, next],
+      ["the worker ran the second by itself", exists, first, { ...next, ...ran }],
+      ["a catalog change took one, and the worker ran the other by itself", exists, { ...first, ...moved }, { ...next, ...ran }],
+      ["nothing answered the second", exists, { ...first, ...moved }, { ...next, path: "skip" }],
+      ["the second changed nothing", exists, { ...first, ...moved }, { ...next, changed: false }],
+      ["the first was another write", exists, undefined, { ...next, ...moved }],
+      ["a run is what the shape is for", shapeOf("lateral"), { ...first, ...moved }, { ...next, ...moved }],
+    ];
+    for (const [why, ...pair] of not) assert.ok(!lostToCatalog(...pair), why);
+  });
+
+  test("a history is replayed once, and only where catalog changes took every pair it has", async () => {
+    const met = async (...each: { failure?: Failure; counts: Partial<Counts> }[]) => {
+      const left = each.map(({ failure, counts }) => ({ ...(failure && { failure }), counts: { ...noCounts(), commits: 1, ...counts } }));
+      const { again, counts } = await Bench.prototype.meet.call({ replay: async () => left.shift()! } as unknown as Bench, plans[0]!);
+      return { again, replays: each.length - left.length, pairs: counts.pairs, commits: counts.commits };
+    };
+    const second = { counts: { pairs: 2 } };
+    assert.deepEqual(await met({ counts: { lost: 1 } }, second), { again: true, replays: 2, pairs: 2, commits: 2 });
+    assert.deepEqual(await met({ counts: { lost: 1 } }, { counts: { lost: 1 } }, second), { again: true, replays: 2, pairs: 0, commits: 2 }, "not until it meets one");
+    assert.deepEqual(await met({ counts: {} }, second), { again: false, replays: 1, pairs: 0, commits: 1 }, "none taken");
+    assert.deepEqual(await met({ counts: { pairs: 1, lost: 1 } }, second), { again: false, replays: 1, pairs: 1, commits: 1 }, "one left");
+    assert.deepEqual(await met({ failure: failing(plans[0]!)!, counts: { lost: 1 } }, second), { again: false, replays: 1, pairs: 0, commits: 1 }, "a wrong result");
   });
 
   test("a plan that fails every time comes down to one that does, not to a smaller one that fails some of the time", async () => {

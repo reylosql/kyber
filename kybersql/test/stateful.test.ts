@@ -1,9 +1,10 @@
 // Short seeded histories of ordinary SQL (stateful/plan.ts) against the extension as built: every state a live query delivers is one Postgres returned, in order, with nothing to repair a wrong one first. The hunt runs them for longer (extension/test/hunt/stateful.ts). Then results made wrong on purpose, which must be found, and their histories made small.
 import assert from "node:assert/strict";
 import { after, describe, test } from "node:test";
+import postgres from "postgres";
 import { faultsTest, liveSkip } from "./helpers.ts";
 import { fast, makePlan, type Plan, planSql, type Shape, shapeOf, shapes } from "./stateful/plan.ts";
-import { Bench, type Counts, type Failure, noCounts, type ReplayOptions } from "./stateful/replay.ts";
+import { Bench, type Counts, type Failure, mostAgain, noCounts, type ReplayOptions } from "./stateful/replay.ts";
 import { reduce, type Reduction } from "./stateful/shrink.ts";
 
 const url = process.env.KYBER_TEST_PG;
@@ -26,18 +27,21 @@ describe("stateful histories", { skip }, () => {
   /** Replays the histories of `each` seeds for each shape: every one is right, and has the pair of commits it is made for. */
   const hold = async (b: Bench, shapes: readonly Shape[], each: number): Promise<Counts> => {
     const total = noCounts();
+    const replayed: string[] = [];
     for (const shape of shapes)
       for (let seed = 0; seed < each; seed++) {
         const plan = makePlan(seed, [shape]);
-        const { failure, counts } = await b.replay(plan);
+        const { failure, counts, again } = await b.meet(plan);
         const which = `${shape.name}, seed ${seed} (extension/test/hunt/stateful.ts --only '^${shape.name}$' --seed ${seed} --seeds 1)`;
         if (failure) {
           const small = await reduce(plan, failure, async (p) => (await b.replay(p, { grace: 100 })).failure);
           assert.fail(`${which}: ${JSON.stringify(small?.failure ?? failure, null, 1)}\n${planSql(small?.plan ?? plan)}`);
         }
         assert.ok(counts.pairs > 0, `${which}: no match was taken away and then the one after it, each answered by the path the shape is for: ${JSON.stringify(counts)}`);
+        if (again) replayed.push(which);
         for (const k of Object.keys(counts) as (keyof Counts)[]) total[k] += counts[k];
       }
+    assert.ok(replayed.length <= mostAgain(shapes.length * each), `catalog changes took every pair of more histories than chance brings: ${replayed.join("; ")}`);
     return total;
   };
 
@@ -54,6 +58,29 @@ describe("stateful histories", { skip }, () => {
   test("and for every shape answered by runs alone", { timeout: 300_000 }, async () => {
     const total = await hold(await open({ "kyber.delta_path": "off" }), shapes, 1);
     assert.equal(total.deltas, 0);
+  });
+
+  test("while other sessions change the catalog all the time, a probe answers or the worker counts the run as theirs", { timeout: 300_000 }, async () => {
+    const b = await open();
+    const other = postgres(Object.assign(new URL(url!), { pathname: "/kyber_test_stateful" }).href, { max: 1, onnotice: () => {} });
+    let going = true;
+    const changes = (async () => {
+      while (going) await other.unsafe("create table public.passing (id int); drop table public.passing");
+    })();
+    const total = noCounts();
+    try {
+      for (let seed = 0; seed < 8; seed++) {
+        const { failure, counts } = await b.replay(makePlan(seed, [shapeOf("exists")]));
+        assert.equal(failure, undefined);
+        assert.ok(counts.pairs || counts.lost, `seed ${seed}: a run took its pairs, and no catalog change did: ${JSON.stringify(counts)}`);
+        for (const k of Object.keys(counts) as (keyof Counts)[]) total[k] += counts[k];
+      }
+    } finally {
+      going = false;
+      await changes;
+      await other.end();
+    }
+    assert.ok(total.lost > 0, `they took a pair: ${JSON.stringify(total)}`);
   });
 
   const writes = (plan: Plan): string[] => plan.steps.flatMap((s) => ("sql" in s ? [s.sql] : []));

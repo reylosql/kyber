@@ -30,15 +30,29 @@ export type Failure = {
 };
 
 /** A commit that changed the match its query read first, with nothing else since the result was last held to a run. */
-export type Taken = { tx: number; takes: Takes; path: Path; changed: boolean };
+export type Taken = {
+  tx: number;
+  takes: Takes;
+  path: Path;
+  changed: boolean;
+  /** A run answered it for a catalog change that was on its way through decoding, as the worker counts each such run (delta_revalidations). Any process on the server makes one, autovacuum above all. */
+  moved?: boolean;
+};
 /** Whether a commit changes the match its query went on to when an earlier one took the match before it away. */
 export const follows = (first: Taken | undefined, takes: Takes | undefined): first is Taken =>
   !!first && !!takes && first.takes.query === takes.query && first.takes.next === takes.note && first.takes.next !== first.takes.note;
+/** The paths that may answer a pair of a shape's. */
+const meant = (shape: Shape): readonly Path[] => ({ probe: ["probe"], group: ["probe", "unprobed"], window: ["probe", "run"], run: ["run"] } as const)[shape.path];
 /** Whether two commits are the pair a history is made for: the first takes a match away and, unless the shape shows every match, leaves the answer as it was; the second takes the match after it, and changes the answer; and the path the shape is for answered both. */
-export const isPair = (shape: Shape, first: Taken | undefined, next: Taken): boolean => {
-  const meant = { probe: ["probe"], group: ["probe", "unprobed"], window: ["probe", "run"], run: ["run"] }[shape.path];
-  return follows(first, next.takes) && meant.includes(first.path) && meant.includes(next.path) && next.changed && (!!shape.shows || !first.changed);
+export const isPair = (shape: Shape, first: Taken | undefined, next: Taken): boolean =>
+  follows(first, next.takes) && meant(shape).includes(first.path) && meant(shape).includes(next.path) && next.changed && (!!shape.shows || !first.changed);
+/** Whether two commits would be that pair had no catalog change sent either to a run. Where a run answered for any other reason, they are not: that is the worker's to explain. */
+export const lostToCatalog = (shape: Shape, first: Taken | undefined, next: Taken): boolean => {
+  const unmoved = (t: Taken): Taken => (t.moved ? { ...t, path: meant(shape)[0]! } : t);
+  return !isPair(shape, first, next) && isPair(shape, first && unmoved(first), unmoved(next));
 };
+/** The most histories of so many that catalog changes make a run replay (Bench.meet). On CI's servers they take every pair of one in thousands, so more than this is no chance: a worker that takes the path less often than it should and counts it as theirs. */
+export const mostAgain = (histories: number): number => 1 + Math.floor(histories / 100);
 
 const TALLIES = ["deltas", "reruns", "probes", "family_probes", "families", "maintained", "folds", "member_seeds"] as const;
 /** What would mend a wrong result before this read it, or show the right one in its place: each is off here, and counting one fails the replay. */
@@ -52,6 +66,8 @@ export type Counts = Record<(typeof TALLIES)[number], number> & {
   compared: number;
   /** The pairs of commits a history is made for (isPair), made while the server had no other live query, whose probes would count as this one's. */
   pairs: number;
+  /** The pairs that catalog changes took (lostToCatalog). */
+  lost: number;
   /** States in which one statement, with the same parameters, gave two identities two results. */
   apart: number;
 };
@@ -64,7 +80,7 @@ export type ReplayOptions = {
   distort?: (query: Query, rows: Row[], committed: readonly string[]) => Row[];
 };
 
-export const noCounts = (): Counts => ({ commits: 0, rollbacks: 0, states: 0, compared: 0, pairs: 0, apart: 0, deltas: 0, reruns: 0, probes: 0, family_probes: 0, families: 0, maintained: 0, folds: 0, member_seeds: 0 });
+export const noCounts = (): Counts => ({ commits: 0, rollbacks: 0, states: 0, compared: 0, pairs: 0, lost: 0, apart: 0, deltas: 0, reruns: 0, probes: 0, family_probes: 0, families: 0, maintained: 0, folds: 0, member_seeds: 0 });
 
 class Found extends Error {
   readonly query: number | undefined;
@@ -131,6 +147,15 @@ export class Bench {
 
   async server(): Promise<Record<string, number>> {
     return JSON.parse((await this.#sql<[{ s: string }]>`select kyber.server() as s`)[0].s);
+  }
+
+  /** Replays a plan, and once more where catalog changes took every pair it has (lostToCatalog), which says nothing of the path. One that met no pair for any other reason is not replayed. */
+  async meet(plan: Plan, options: ReplayOptions = {}): Promise<Outcome & { again: boolean }> {
+    const first = await this.replay(plan, options);
+    if (first.failure || first.counts.pairs || !first.counts.lost) return { ...first, again: false };
+    const second = await this.replay(plan, options);
+    for (const k of Object.keys(first.counts) as (keyof Counts)[]) second.counts[k] += first.counts[k];
+    return { ...second, again: true };
   }
 
   /** Runs a plan to its end, or to its first failure. */
@@ -247,9 +272,10 @@ export class Bench {
           const [only, more] = recent;
           if (only) {
             const q = only.takes && !more && now.queries === 1 && watched.has(only.takes.query) ? queries[only.takes.query] : undefined;
-            const next = q && { tx: only.tx, takes: only.takes!, path, changed: q.line.changed(commits.latest) };
-            const shape = q && shapeOf(q.query.shape);
-            if (next && isPair(runs ? { ...shape!, path: "run" } : shape!, took, next)) counts.pairs++;
+            const next = q && { tx: only.tx, takes: only.takes!, path, changed: q.line.changed(commits.latest), moved: path === "run" && since(mark, now, "delta_revalidations") > 0 };
+            const shape = q && (runs ? { ...shapeOf(q.query.shape), path: "run" as const } : shapeOf(q.query.shape));
+            if (next && isPair(shape!, took, next)) counts.pairs++;
+            else if (next && lostToCatalog(shape!, took, next)) counts.lost++;
             took = next;
           }
           mark = now;
