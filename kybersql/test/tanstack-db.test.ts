@@ -302,6 +302,31 @@ describe("kyberCollectionOptions", { skip }, () => {
     stop();
   });
 
+  test("while its server has lost Postgres it says so, and still takes what comes", async () => {
+    let send = (_event: string, _data: unknown) => {};
+    const behind = http.createServer((_, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      send = (event, data) => void res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      send("value", [{ id: 1, title: "a", done: false }]);
+    });
+    await new Promise<void>((resolve) => behind.listen(0, "127.0.0.1", resolve));
+    const collection = createCollection(kyberCollectionOptions<Todo[]>({ url: `http://127.0.0.1:${(behind.address() as AddressInfo).port}`, getKey: (t) => t.id }));
+    collections.push(collection);
+    await collection.preload();
+    const reason = () => (collection as unknown as { health: { failureReason?: { cause?: unknown } } }).health.failureReason?.cause as ServedError | undefined;
+    send("stale", {});
+    await until(() => /lost its connection to Postgres$/.test(reason()?.message ?? ""), "it did not say that it may be behind");
+    send("changes", { events: [{ kind: "added", newIndex: 1, row: { id: 2, title: "b", done: false } }], txids: ["7"] });
+    await until(() => collection.size === 2, "a change that came meanwhile was dropped");
+    assert.equal(await collection.utils.awaitTxId("7", 1000), true);
+    assert.ok(reason(), "a change does not say that it has caught up");
+    send("ok", {});
+    await until(() => !reason(), "it did not hear that it follows again");
+    await collection.cleanup();
+    behind.closeAllConnections();
+    behind.close();
+  });
+
   test("a failure is reported while it is asked again, and a refusal or a list it cannot key ends it", async () => {
     await insert({ id: 1, title: "a", done: false });
     const c = collect();

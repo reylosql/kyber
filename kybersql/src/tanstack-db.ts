@@ -10,7 +10,7 @@ import type { Served } from "./wire.ts";
 export { ServedError, type ServedOptions } from "./source.ts";
 
 /** A row of the list a route handler serves, as the browser reads it, or of the list itself: `typeof GET` or `Todo[]`. */
-export type ServedRow<T> = Served<T> extends readonly (infer R extends object)[] ? R : never;
+export type ServedRow<T> = Served<T> extends readonly (infer R extends object)[] ? R : { "A collection reads a route that serves one list of rows": Served<T> };
 
 /** What a mutation handler resolves with: the transaction that wrote, as `pg_current_xact_id()::text` prints it, or several. */
 export type Written = { txid?: string | readonly string[] } | void;
@@ -111,7 +111,8 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
       rowUpdateMode: "full",
       sync({ begin, write, commit, markReady, fail, reportError, reportHealthy }) {
         let held: Map<K, R> | undefined;
-        let failing = false;
+        /** The failure TanStack DB was last told of, until it is told that all is well. */
+        let failing: Error | undefined;
         let stop: (() => void) | undefined;
         loaded = false;
         ended = undefined;
@@ -149,8 +150,9 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
             if (ended) return;
             if (status === "error") return over(error), fail(error);
             if (status === "connecting") {
-              if (error && held) (failing = true), reportError(error);
-              return;
+              if (error && held && error !== failing) reportError((failing = error));
+              // A server that may be behind Postgres still sends each change it hears of.
+              if (!held || !changes) return;
             }
             try {
               if (!Array.isArray(data)) throw new ServedError(`${url} serves no list of rows`);
@@ -172,7 +174,7 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
               if (seen.has(waiter.txid)) waiter.settle();
               else if (changes?.some(({ txids }) => !txids.length)) waiter.ask();
             }
-            if (failing) (failing = false), reportHealthy();
+            if (failing && status === "live") (failing = undefined), reportHealthy();
           },
           () => ({ ...(headers && { headers }), ...(credentials && { credentials }) }),
         );

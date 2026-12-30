@@ -4,6 +4,7 @@
 // what it leaves behind. A database of its own, kyber_test_serve.
 import assert from "node:assert/strict";
 import http from "node:http";
+import { registerHooks } from "node:module";
 import net, { type AddressInfo } from "node:net";
 import { after, afterEach, before, describe, test } from "node:test";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -13,8 +14,9 @@ import { WebSocketServer } from "ws";
 import { watch, type LiveState, type ServedError } from "../src/browser.ts";
 import { live as drizzled } from "../src/drizzle.ts";
 import postgres, { generator, sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
+import { faults, tap } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, randomFrom, restartWorker, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, randomFrom, relay, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -57,9 +59,9 @@ async function until(what: () => boolean | Promise<boolean>, message: string): P
 
 test("the first result of several queries waits for those behind the last to open, once", async () => {
   /** A live query that opens with `data`, and has `now` once it has caught up. */
-  const lives: Record<string, { data: unknown[]; subscription: object; caughtUp: number; sync(): Promise<void>; close(): Promise<void> }> = {};
+  const lives: Record<string, { data: unknown[]; status: string; [tap]: boolean; subscription: object; caughtUp: number; sync(): Promise<void>; close(): Promise<void> }> = {};
   const opens = (name: string, data: unknown[], now = data): StandardQueryV1<undefined, unknown[], "postgres"> => {
-    const live = (lives[name] ??= { data, subscription: {}, caughtUp: 0, async sync() { live.caughtUp++, (live.data = now); }, async close() {} });
+    const live = (lives[name] ??= { data, status: "live", [tap]: true, subscription: {}, caughtUp: 0, async sync() { live.caughtUp++, (live.data = now); }, async close() {} });
     return { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: name, ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } };
   };
   const client = Object.assign(() => {}, { watch: async (q: ReturnType<typeof opens>) => lives[q["~standard"].query.text] as never });
@@ -80,6 +82,22 @@ test("the first result of several queries waits for those behind the last to ope
   assert.deepEqual(await served({ slow: opens("slow", [], [1]), other: opens("other", [1]) }, { throttle: 100 }), { slow: [], other: [1] }, "throttled, each has ticks of its own");
 });
 
+test("a client of another version, which would never say what changes, is refused", async () => {
+  let closed = 0;
+  const query = { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: "", ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } } satisfies StandardQueryV1<undefined, unknown[], "postgres">;
+  const client = Object.assign(() => {}, { watch: async () => ({ data: [], close: async () => void closed++ }) as never });
+  const versions = { name: "TypeError", message: /another version of kybersql/ };
+  await assert.rejects(sse(new Request("http://app/"), client, query), versions);
+  await assert.rejects(generator(client, query).next(), versions);
+  const heard: unknown[] = [];
+  let refused: number | undefined;
+  await websocket({ readyState: 1, send: () => {}, close: (code) => void (refused = code) }, client, query, undefined, { onError: (e) => heard.push(e) });
+  await until(() => heard.length === 1, "onError hears it");
+  assert.match(String(heard[0]), versions.message);
+  assert.equal(refused, 1011);
+  assert.equal(closed, 3);
+});
+
 describe("serve", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   let sql: Sql;
@@ -89,6 +107,9 @@ describe("serve", { skip }, () => {
   const subscriptions = async () => JSON.parse((await sql<{ s: string }[]>`select kyber.server() as s`)[0]!.s).subscriptions as number;
   /** Every live query the test served has ended in the server too. */
   const nothingLeft = () => until(async () => (await subscriptions()) === 0, "a live query outlived the browser it was served to");
+
+  /** What a generator gives next, which is never long in coming. */
+  const soon = <T>(next: Promise<T>): Promise<T> => Promise.race([next, sleep(5000).then(() => assert.fail("the generator said nothing"))]);
 
   /** A Node server for one test, and its sockets, to cut. */
   const servers: http.Server[] = [];
@@ -246,6 +267,7 @@ describe("serve", { skip }, () => {
     assert.equal(states[1]!.status, "connecting");
     assert.equal(states[1]!.error!.code, "42P01");
     assert.equal(states[2]!.error!.status, 500);
+    assert.equal(states[2]!.error!.code, "42P01", "why it ended is still said while it cannot start again");
     await sql`create table brief (id int primary key)`;
     await sql`insert into brief values (1)`;
     await until(() => rows.length === 1, "it came back with the table");
@@ -604,6 +626,111 @@ describe("serve", { skip }, () => {
     }
   });
 
+  test("a page says that it may be behind while its server has lost Postgres, and shows what it missed once it is back", async () => {
+    const way = await relay(db);
+    const other = postgres(way.url, { onnotice: () => {} });
+    const { base } = await listen((req, res) =>
+      req.url === "/both" ? sse(res, { todos: other`select id from todos order by id`, lists: other`select id from lists order by id` }) : sse(res, other`select id from todos order by id`),
+    );
+    const pages = ["/", "/both"].map((path) => {
+      const states: LiveState<unknown>[] = [];
+      return { states, stop: watch(base + path, () => {}, { onStatus: (s) => states.push(s) }), now: () => states.at(-1)?.status };
+    });
+    const all = (status: string) => pages.every((p) => p.now() === status);
+    try {
+      await until(() => all("live"), "both are live");
+      way.cut();
+      await until(() => all("connecting"), "a page went on saying live while its server had lost Postgres");
+      for (const { states } of pages) assert.match(states.at(-1)!.error!.message, /lost its connection to Postgres$/);
+      assert.deepEqual(pages.map(({ states }) => states.at(-1)!.data), [[], { todos: [], lists: [] }], "what it holds stays");
+      await sql`with t as (insert into todos values (1, 'a')) insert into lists values (1, 'l')`;
+      way.open();
+      await until(() => all("live"), "a page did not hear that Postgres is back");
+      for (const { states } of pages) assert.deepEqual(states.map((s) => s.status), ["live", "connecting", "live"], "each hears it once");
+    } finally {
+      for (const { stop } of pages) stop();
+      await nothingLeft();
+      await other.end();
+      await way.close();
+    }
+  });
+
+  test("a connection to Postgres that falls silent is given up for another, and nothing committed meanwhile is lost", { timeout: 60_000 }, async () => {
+    faults.overdueMs = 400;
+    const way = await relay(db);
+    const other = postgres(way.url, { onnotice: () => {} });
+    const states: string[] = [];
+    let rows: unknown;
+    const { base } = await listen((_, res) => sse(res, other`select id from todos order by id`));
+    const stop = watch(base, (r) => (rows = r), { onStatus: (s) => states.push(s.status) });
+    try {
+      await until(() => states.length === 1, "it is live");
+      // Quiet for longer than a read waits: the same connection, asked again.
+      await sleep(6_000);
+      assert.deepEqual(states, ["live"]);
+      way.silence();
+      await sql`insert into todos values (1, 'a')`;
+      await until(() => JSON.stringify(rows) === '[{"id":1}]', "a silent connection was waited on for ever");
+      await until(() => states.length === 3, "it is live again");
+      assert.deepEqual(states, ["live", "connecting", "live"]);
+    } finally {
+      faults.overdueMs = undefined;
+      stop();
+      await nothingLeft();
+      await other.end();
+      await way.close();
+    }
+  });
+
+  test("a client from one copy of kybersql is served by another's functions", async () => {
+    // As Next.js bundles one copy for its pages and one for its route handlers.
+    const hooks = registerHooks({ resolve: (specifier, context, next) => (specifier.startsWith(".") && context.parentURL?.endsWith("?copy") ? next(`${specifier}?copy`, context) : next(specifier, context)) });
+    const copy = await import(`${"../src/index.ts"}?copy`).finally(() => hooks.deregister()) as typeof import("../src/index.ts");
+    assert.notEqual(copy.sse, sse);
+    const query = () => sql<{ id: number }[]>`select id from todos order by id`;
+    const { server, base } = await listen((_, res) => copy.sse(res, query()));
+    const sockets = new WebSocketServer({ server }).on("connection", (ws) => void copy.websocket(ws, query()));
+    const heard: Record<string, unknown> = {};
+    const stops = [base, base.replace("http", "ws")].map((at) => watch(at, (r) => (heard[at] = r)));
+    const results = copy.generator(query());
+    assert.deepEqual((await results.next()).value, []);
+    await until(() => Object.keys(heard).length === 2, "both have the result");
+    await sql`insert into todos values (1, 'a')`;
+    assert.deepEqual((await soon(results.next())).value, [{ id: 1 }]);
+    await until(() => Object.values(heard).every((r) => JSON.stringify(r) === '[{"id":1}]'), "a change did not cross");
+    for (const stop of stops) stop();
+    await results.return();
+    sockets.close();
+  });
+
+  test("a page that its browser froze, or kept to go back to, asks again when it is shown", async () => {
+    const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    const window = new EventTarget();
+    Object.assign(globalThis, { document, addEventListener: window.addEventListener.bind(window), removeEventListener: window.removeEventListener.bind(window) });
+    let asked = 0;
+    const { base } = await listen((_, res) => (asked++, sse(res, todos())));
+    const states: string[] = [];
+    const stop = watch(base, () => {}, { onStatus: (s) => states.push(s.status) });
+    const again = async (n: number) => {
+      await until(() => asked === n && states.at(-1) === "live", `it asked ${asked} times, not ${n}`);
+      assert.equal(states.length, 2 * n - 1);
+    };
+    try {
+      await again(1);
+      document.dispatchEvent(new Event("resume"));
+      await again(2);
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      await again(3);
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await sleep(300);
+      await again(3);
+    } finally {
+      stop();
+      for (const key of ["document", "addEventListener", "removeEventListener"]) delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
+
   test("a page reads a URL over one connection, renews its token, and stops where it is refused", async () => {
     const tokens: (string | undefined)[] = [];
     let refuse = false;
@@ -660,9 +787,6 @@ describe("serve", { skip }, () => {
     stop();
     sockets.close();
   });
-
-  /** What a generator gives next, which is never long in coming. */
-  const soon = <T>(next: Promise<T>): Promise<T> => Promise.race([next, sleep(5000).then(() => assert.fail("the generator said nothing"))]);
 
   test("a generator gives the result, then the whole result after each change, and leaving its loop ends it", async () => {
     const seen: Todo[][] = [];

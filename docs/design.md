@@ -1521,6 +1521,7 @@ The application's server holds each live query over an ordinary Postgres connect
 
 - **Sending results:** kybersql serves a live query from the app's own route with `sse()`, over a WebSocket the app has accepted with `websocket()`, or as a tRPC or oRPC subscription with `generator()`.
 - **Reading them in a browser:** `useLive()` from `kybersql/react` and `watch()` from `kybersql/browser` connect to an `sse()` or `websocket()` endpoint and keep its result current, and `kyberCollectionOptions()` from `kybersql/tanstack-db` holds it in a TanStack DB collection.
+- **Losing Postgres:** a page's status is `live` only while the server's own is. A server that loses Postgres sends each page a `stale` event, and an `ok` once its live query follows every commit again.
 - **Authorization:** the app authenticates each request in its own API framework. With `sql.as()`, Postgres roles and row-level security decide which rows each user's live query returns.
 - **Serverless functions:** one that can't hold a connection open reads live state through that server.
 

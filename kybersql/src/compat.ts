@@ -321,6 +321,9 @@ const textColumns = () => null;
 /** Parameters go as the text they are: of postgres.js's types only `json` would write a string again. */
 const asIs = (x: unknown) => x;
 
+/** The seconds before another attempt to connect: postgres.js's, but for its limit of 20. Live queries are out of date until one succeeds, long after a server came back where the last few had failed. */
+const backoff = (retries: number) => (0.5 + Math.random() / 2) * Math.min(3 ** retries / 100, 1);
+
 /**
  * Options for kybersql's own pools beside an instance: the caller's connection, with none of what
  * changes how postgres.js reads a row or hears from the server, since kybersql reads its own rows as
@@ -329,6 +332,7 @@ const asIs = (x: unknown) => x;
 function ownOptions(o: Record<string, unknown>, max: number): Record<string, unknown> {
   return {
     ...o,
+    backoff: o.backoff ?? backoff,
     max,
     transform: undefined,
     types: { json: { to: 114, from: [114, 3802], serialize: asIs, parse: asIs } },

@@ -44,6 +44,25 @@ const CONFIGS = [
   { name: "exact values and postgres.camel", options: { types: exact, transform: postgres.camel } },
 ] as const;
 
+test("what live queries read through tries a server that is away every second, and the app's own queries as postgres.js does", async () => {
+  /** The longest wait, in seconds, of each connection made. */
+  const waits = async (options: object, run: (sql: ReturnType<typeof postgres>) => PromiseLike<unknown>) => {
+    const longest: number[] = [];
+    const open = async (o: { backoff(retries: number): number }) => {
+      longest.push(Math.max(...Array.from({ length: 50 }, () => o.backoff(20))));
+      throw Object.assign(new Error("no server"), { code: "ECONNREFUSED" });
+    };
+    const sql = postgres("postgres://127.0.0.1:1/none", { ...options, open } as object);
+    await assert.rejects(Promise.resolve(run(sql)));
+    await sql.end({ timeout: 0 });
+    assert.ok(longest.length);
+    return longest;
+  };
+  assert.ok((await waits({}, (sql) => sql`select 1`.watch())).every((s) => s > 0.5 && s <= 1));
+  assert.ok((await waits({}, (sql) => sql`select 1`)).every((s) => s > 10));
+  assert.ok((await waits({ backoff: () => 7 }, (sql) => sql`select 1`.watch())).every((s) => s === 7), "one the app chose stands");
+});
+
 describe("the postgres.js-compatible sql", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   let sql: ReturnType<typeof postgres>;

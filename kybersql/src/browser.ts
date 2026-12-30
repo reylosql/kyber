@@ -7,7 +7,7 @@ import { CONNECTING, type LiveState, type ServedOptions, subscribe } from "./sou
 import type { Served } from "./wire.ts";
 
 export { type LiveState, ServedError, type ServedOptions } from "./source.ts";
-export type { Served } from "./wire.ts";
+export type { NothingServed, Served } from "./wire.ts";
 
 /**
  * The result served at `url`, handed to `onValue` now and after every commit that changes it, until

@@ -4,9 +4,10 @@
 import { type Changes, type Events, HAVE } from "./wire.ts";
 
 /**
- * `live`: `data` follows every commit. `connecting`: no result yet, or the connection was lost and is
- * being made again, with `data` as it last was, and `error` where that or the server failed. `error`: the
- * server refused with a 4xx, or closed a WebSocket with 1008, and is not asked again.
+ * `live`: `data` follows every commit. `connecting`: no result yet, or a connection was lost, this page's
+ * to the server or the server's to Postgres, and is being made again, with `data` as it last was, and
+ * `error` where one of them failed. `error`: the server refused with a 4xx, or closed a WebSocket with
+ * 1008, and is not asked again.
  */
 export type LiveState<T> =
   | { readonly status: "connecting"; readonly data: T | undefined; readonly error: ServedError | undefined }
@@ -67,6 +68,8 @@ const sources = new Map<string, Source>();
 
 /** The server writes to a quiet connection every 15 seconds: this long without hearing it, the connection is gone. */
 const SILENT_MS = 40_000;
+/** The same for a page shown again, which may have been suspended meanwhile: one beat missed. */
+const MISSED_MS = 20_000;
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 10_000;
 /** Refusals that ask to be asked again. */
@@ -140,6 +143,8 @@ class Source {
     const { signal } = abort;
     let heard = Date.now();
     let since = 0;
+    /** Why what arrives may miss a commit, until the server says that it does not. */
+    let stale: ServedError | undefined;
     let waiting = this.#waiting;
     this.#waiting = [];
     this.#answered = false;
@@ -156,6 +161,8 @@ class Source {
     const over = (error?: ServedError) => {
       if (signal.aborted) return;
       stop();
+      // What ended the live query says more than the server's 500 to each request to start it again.
+      if (error?.status! >= 500 && this.state.error?.code) error = new ServedError(error!.message, { status: error!.status!, code: this.state.error.code });
       const refused = error?.status !== undefined && error.status < 500 && !LATER.includes(error.status);
       if (refused || error || this.state.status === "live") this.#set({ status: refused ? "error" : "connecting", data: this.state.data, error } as LiveState<unknown>);
       if (refused) return;
@@ -182,7 +189,9 @@ class Source {
       let current = false;
       for (const [event, body] of frames as { [E in keyof Events]: [E, Events[E]] }[keyof Events][]) {
         if (event === "beat") continue;
-        if (event === "value") [data, changes] = [body, undefined];
+        if (event === "stale") stale = new ServedError(`The server of ${this.#url} lost its connection to Postgres`);
+        else if (event === "ok") stale = undefined;
+        else if (event === "value") [data, changes] = [body, undefined];
         else if (event === "changes") {
           // A list is copied once for all of them, its unchanged rows the same objects.
           data = apply(data, body, data !== this.state.data);
@@ -194,10 +203,15 @@ class Source {
       if (!current) return;
       since ||= Date.now();
       this.#answered = true;
-      if (data !== this.state.data || this.state.status !== "live") this.#set({ status: "live", data, error: undefined }, changes);
+      if (data !== this.state.data || this.state.error !== stale || this.state.status !== (stale ? "connecting" : "live")) this.#set((stale ? { status: "connecting", data, error: stale } : { status: "live", data, error: undefined }) as LiveState<unknown>, changes);
       for (const resolve of waiting.splice(0)) resolve();
       if (this.#waiting.length) this.#reconnect();
     };
+
+    // A browser that froze this page, or kept it to go back to, dropped its connections, and tells it nothing of that.
+    page.document?.addEventListener("resume", () => over(), { signal });
+    page.addEventListener?.("pageshow", (e) => e.persisted && over(), { signal });
+    page.document?.addEventListener("visibilitychange", () => page.document!.visibilityState === "visible" && Date.now() - heard > MISSED_MS && over(), { signal });
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
     const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
@@ -249,8 +263,12 @@ class Source {
   }
 }
 
-/** A page, whose network returning is when to connect again; elsewhere, neither. */
-const page = globalThis as { addEventListener?(event: string, f: () => void): void; removeEventListener?(event: string, f: () => void): void };
+/** A page, whose network returning is when to connect again; elsewhere, none of these. */
+const page = globalThis as {
+  addEventListener?(event: string, f: (e: { persisted?: boolean }) => void, options?: { signal: AbortSignal }): void;
+  removeEventListener?(event: string, f: () => void): void;
+  document?: { readonly visibilityState: string; addEventListener(event: string, f: () => void, options: { signal: AbortSignal }): void };
+};
 
 /** A result after a commit's changes, and the one before as it was, unless `owned`. */
 function apply(data: any, changes: Events["changes"], owned: boolean): unknown {
