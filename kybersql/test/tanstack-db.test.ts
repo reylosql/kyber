@@ -91,11 +91,12 @@ describe("kyberCollectionOptions", { skip }, () => {
   const write = async (query: PromiseLike<unknown>) => ((await query) as { txid: string }[])[0]!;
   const insert = ({ id, title, done }: Todo) => write(sql`insert into todos values (${id}, ${title}, ${done}) returning pg_current_xact_id()::text as txid`);
   const collections: { cleanup(): Promise<void> }[] = [];
-  const collect = (path = "/todos", named = true) => {
+  const collect = (path = "/todos", named = true, headers?: Record<string, string>) => {
     const collection = createCollection(
       kyberCollectionOptions<Todo[], number>({
         url: path === "/socket" ? base.replace("http", "ws") : base + path,
         getKey: (t) => t.id,
+        ...(headers && { headers }),
         onInsert: async ({ transaction }) => {
           const { txid } = await insert(transaction.mutations[0].modified);
           return named ? { txid } : undefined;
@@ -147,8 +148,10 @@ describe("kyberCollectionOptions", { skip }, () => {
     assert.deepEqual(published.map((p) => (p as { type: string; key: number }).key), [2, 2], "only the row that came and went");
     watching.unsubscribe();
 
-    const unnamed = collect("/todos", false);
+    const token = { authorization: "Bearer 1" };
+    const unnamed = collect("/todos", false, token);
     await unnamed.preload();
+    token.authorization = "Bearer 2"; // renewed in place, for the next request to send
     requests = asked;
     const sizes = new Set<number>();
     const counting = unnamed.subscribeChanges(() => void sizes.add(unnamed.size));

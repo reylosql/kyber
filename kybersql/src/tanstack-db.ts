@@ -58,6 +58,8 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
   let loaded = false;
   /** Whether changes come that name no transaction, as all of a query's do under row-level security. */
   let unnamed = false;
+  /** The connection it is kept current by. */
+  let connection = "";
   /** Why the collection is not kept current any more. */
   let ended: Error | undefined;
 
@@ -73,7 +75,7 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
         txid,
         ask() {
           clearTimeout(ask);
-          void confirm(keyOf(url, options))?.then(() => waiter.settle());
+          void confirm(connection)?.then(() => waiter.settle());
         },
         settle(error) {
           clearTimeout(ask);
@@ -145,6 +147,7 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
           if (first) markReady();
         };
 
+        connection = keyOf(url, options);
         stop = subscribe(
           url,
           ({ status, data, error }, changes) => {

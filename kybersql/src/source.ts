@@ -223,7 +223,8 @@ class Source {
       if (this.#waiting.length) this.#reconnect();
     };
 
-    onReturn((suspended) => (suspended || Date.now() - heard > MISSED_MS) && over(), abort);
+    // From the next turn on: a page gone back to hears of it twice in one, and the first may be what made this connection.
+    setTimeout(() => onReturn((suspended) => (suspended || Date.now() - heard > MISSED_MS) && over(), abort));
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
     const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
