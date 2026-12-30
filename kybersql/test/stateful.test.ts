@@ -41,7 +41,7 @@ describe("stateful histories", { skip }, () => {
         if (again) replayed.push(which);
         for (const k of Object.keys(counts) as (keyof Counts)[]) total[k] += counts[k];
       }
-    assert.ok(replayed.length <= mostAgain(shapes.length * each), `catalog changes took every pair of more histories than chance brings: ${replayed.join("; ")}`);
+    assert.ok(replayed.length <= mostAgain(shapes.length * each), `catalog changes took the pair that more histories open with than chance brings: ${replayed.join("; ")}`);
     return total;
   };
 
@@ -62,17 +62,20 @@ describe("stateful histories", { skip }, () => {
 
   test("while other sessions change the catalog all the time, a probe answers or the worker counts the run as theirs", { timeout: 300_000 }, async () => {
     const b = await open();
-    const other = postgres(Object.assign(new URL(url!), { pathname: "/kyber_test_stateful" }).href, { max: 1, onnotice: () => {} });
+    const other = postgres(Object.assign(new URL(url!), { pathname: "/kyber_test_stateful" }).href, { max: 3, onnotice: () => {} });
     let going = true;
-    const changes = (async () => {
-      while (going) await other.unsafe("create table public.passing (id int); drop table public.passing");
-    })();
+    const changes = Promise.all(
+      [1, 2, 3].map(async (n) => {
+        while (going) await other.unsafe(`create table public.passing_${n} (id int); drop table public.passing_${n}`);
+      }),
+    );
     const total = noCounts();
     try {
-      for (let seed = 0; seed < 8; seed++) {
-        const { failure, counts } = await b.replay(makePlan(seed, [shapeOf("exists")]));
+      // The worker often finds a change decoded already, and then no pair is lost: this goes on until one is.
+      for (let seed = 0; seed < 8 || (!total.lost && seed < 60); seed++) {
+        const { failure, opening, counts } = await b.replay(makePlan(seed, [shapeOf("exists")]));
         assert.equal(failure, undefined);
-        assert.ok(counts.pairs || counts.lost, `seed ${seed}: a run took its pairs, and no catalog change did: ${JSON.stringify(counts)}`);
+        assert.ok(opening === "met" || opening === "lost", `seed ${seed}: a run took the pair it opens with, and no catalog change did: ${JSON.stringify({ opening, counts })}`);
         for (const k of Object.keys(counts) as (keyof Counts)[]) total[k] += counts[k];
       }
     } finally {

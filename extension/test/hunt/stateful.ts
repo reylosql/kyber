@@ -10,7 +10,7 @@
 //
 // It makes and drops the database it names, so several run at once on one server under names of their own, and creates the extension in the database of --url if it is not there. `--set` gives that database a setting: `kyber.delta_path=off` holds the same histories to runs alone, whose read sets meet the same hazard.
 //
-// A seed is a plan and nothing else is: the tables, their rows, the queries and every statement in order. A failure leaves out of its plan what it can while what is left fails the same way (the same wrong result where the same one is right, at the same commit, answered by the same path, after the same commit before it), and is written to --out three ways: `.json` to replay, `.sql` to read or run by hand, and the seed, which makes the whole plan again. It exits nonzero on a failure, and where it proved nothing: no state compared, a history in which no match went and then the one after it, each answered by the path its shape is for, or a shape that --minutes left no time for. A catalog change on its way through decoding, autovacuum's above all, sends a commit to a run and can take a history's every pair: such a history alone is replayed, once, and a run with more of them than chance brings fails.
+// A seed is a plan and nothing else is: the tables, their rows, the queries and every statement in order. A failure leaves out of its plan what it can while what is left fails the same way (the same wrong result where the same one is right, at the same commit, answered by the same path, after the same commit before it), and is written to --out three ways: `.json` to replay, `.sql` to read or run by hand, and the seed, which makes the whole plan again. It exits nonzero on a failure, and where it proved nothing: no state compared, a history in which no match went and then the one after it, each answered by the path its shape is for, or a shape that --minutes left no time for. A catalog change on its way through decoding, autovacuum's above all, sends a commit to a run: a history that lost the pair it opens with this way, and met no other, is replayed, once, and a run with more of them than chance brings fails.
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -87,7 +87,7 @@ const report = async (plan: Plan, failure: Failure): Promise<void> => {
 const by = new Map<string, { histories: number; counts: Counts }>();
 const failures: Failure[] = [];
 const unseen: string[] = [];
-/** Histories replayed because catalog changes took every pair they have. */
+/** Histories replayed because catalog changes took the pair they open with, and they met no other. */
 const replayed: string[] = [];
 const last = args.minutes ? Infinity : Number(args.seed) + Number(args.seeds ?? only.length);
 let seed = Number(args.seed);
@@ -121,7 +121,7 @@ if (!total.compared || !total.states) idle.push("no result was compared");
 const reached = seed - Number(args.seed);
 if (args.minutes && !failures.length && reached < only.length) idle.push(`${args.minutes} minutes were enough for ${reached} of ${only.length} shapes`);
 idle.push(...unseen.map((s) => `${s}: no match taken away and then the one after it, each answered by the path the shape is for`));
-if (replayed.length > mostAgain(reached)) idle.push(`catalog changes took every pair of ${replayed.length} of ${reached} histories, and ${mostAgain(reached)} is the most that chance brings: ${replayed.join("; ")}`);
+if (replayed.length > mostAgain(reached)) idle.push(`catalog changes took the pair that ${replayed.length} of ${reached} histories open with, and ${mostAgain(reached)} is the most that chance brings: ${replayed.join("; ")}`);
 const server = args.log ? scanServer(args.log, logStart, began) : undefined;
 const said = server ? [...server.traps, ...server.signals, ...server.sanitizer, ...server.probation, ...server.mismatches] : [];
 for (const line of [...idle.map((s) => `PROVED NOTHING: ${s}`), ...said.map((s) => `SERVER: ${s}`)]) console.log(line);

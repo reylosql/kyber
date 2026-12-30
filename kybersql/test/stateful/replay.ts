@@ -43,15 +43,15 @@ export const follows = (first: Taken | undefined, takes: Takes | undefined): fir
   !!first && !!takes && first.takes.query === takes.query && first.takes.next === takes.note && first.takes.next !== first.takes.note;
 /** The paths that may answer a pair of a shape's. */
 const meant = (shape: Shape): readonly Path[] => ({ probe: ["probe"], group: ["probe", "unprobed"], window: ["probe", "run"], run: ["run"] } as const)[shape.path];
-/** Whether two commits are the pair a history is made for: the first takes a match away and, unless the shape shows every match, leaves the answer as it was; the second takes the match after it, and changes the answer; and the path the shape is for answered both. */
-export const isPair = (shape: Shape, first: Taken | undefined, next: Taken): boolean =>
-  follows(first, next.takes) && meant(shape).includes(first.path) && meant(shape).includes(next.path) && next.changed && (!!shape.shows || !first.changed);
-/** Whether two commits would be that pair had no catalog change sent either to a run. Where a run answered for any other reason, they are not: that is the worker's to explain. */
-export const lostToCatalog = (shape: Shape, first: Taken | undefined, next: Taken): boolean => {
-  const unmoved = (t: Taken): Taken => (t.moved ? { ...t, path: meant(shape)[0]! } : t);
-  return !isPair(shape, first, next) && isPair(shape, first && unmoved(first), unmoved(next));
+/** What became of a pair of commits a history is made for: the path its shape is for answered both; or catalog changes sent each one it did not answer to a run; or something else did, which is the worker's to explain. */
+export type Pair = "met" | "lost" | "missed";
+/** What became of two commits that make such a pair, if they do: the first takes a match away and, unless the shape shows every match, leaves the answer as it was; the second takes the match after it, and changes the answer. */
+export const pairOf = (shape: Shape, first: Taken | undefined, next: Taken): Pair | undefined => {
+  if (!follows(first, next.takes) || !next.changed || (!shape.shows && first.changed)) return undefined;
+  const astray = [first, next].filter((t) => !meant(shape).includes(t.path));
+  return !astray.length ? "met" : astray.every((t) => t.moved) ? "lost" : "missed";
 };
-/** The most histories of so many that catalog changes make a run replay (Bench.meet). On CI's servers they take every pair of one in thousands, so more than this is no chance: a worker that takes the path less often than it should and counts it as theirs. */
+/** The most histories of so many that catalog changes make a run replay (Bench.meet). On CI's servers they take the opening pair of about one in a thousand, and one with no other is rarer still, so more than this is no chance: a worker that takes the path less often than it should and counts it as theirs. */
 export const mostAgain = (histories: number): number => 1 + Math.floor(histories / 100);
 
 const TALLIES = ["deltas", "reruns", "probes", "family_probes", "families", "maintained", "folds", "member_seeds"] as const;
@@ -64,14 +64,19 @@ export type Counts = Record<(typeof TALLIES)[number], number> & {
   states: number;
   /** Results held to a run of their statement with nothing left to come. */
   compared: number;
-  /** The pairs of commits a history is made for (isPair), made while the server had no other live query, whose probes would count as this one's. */
+  /** The pairs of commits a history is made for (pairOf), made while the server had no other live query, whose probes would count as this one's. */
   pairs: number;
-  /** The pairs that catalog changes took (lostToCatalog). */
+  /** Those that catalog changes took. */
   lost: number;
   /** States in which one statement, with the same parameters, gave two identities two results. */
   apart: number;
 };
-export type Outcome = { failure?: Failure; counts: Counts };
+export type Outcome = {
+  failure?: Failure;
+  /** What became of the first pair, which is made before the worker has measured enough to answer with a run for its cost, as it may a later one. */
+  opening?: Pair;
+  counts: Counts;
+};
 export type ReplayOptions = {
   /** How long a result that is not the latest state may take to become it, which says whether sync() resolved early or the result is wrong. */
   grace?: number;
@@ -149,10 +154,10 @@ export class Bench {
     return JSON.parse((await this.#sql<[{ s: string }]>`select kyber.server() as s`)[0].s);
   }
 
-  /** Replays a plan, and once more where catalog changes took every pair it has (lostToCatalog), which says nothing of the path. One that met no pair for any other reason is not replayed. */
+  /** Replays a plan, and once more where catalog changes took the pair it opens with and it met no other, which says nothing of the path. One whose opening pair was missed for any other reason is not replayed. */
   async meet(plan: Plan, options: ReplayOptions = {}): Promise<Outcome & { again: boolean }> {
     const first = await this.replay(plan, options);
-    if (first.failure || first.counts.pairs || !first.counts.lost) return { ...first, again: false };
+    if (first.failure || first.counts.pairs || first.opening !== "lost") return { ...first, again: false };
     const second = await this.replay(plan, options);
     for (const k of Object.keys(first.counts) as (keyof Counts)[]) second.counts[k] += first.counts[k];
     return { ...second, again: true };
@@ -250,6 +255,7 @@ export class Bench {
     /** The commits since every result was last held to a run, and the one before them, if it was alone and took a match away. */
     let recent: { tx: number; takes: Takes | undefined }[] = [];
     let took: Taken | undefined;
+    let opening: Pair | undefined;
     let failure: Failure | undefined;
     try {
       await record();
@@ -272,10 +278,12 @@ export class Bench {
           const [only, more] = recent;
           if (only) {
             const q = only.takes && !more && now.queries === 1 && watched.has(only.takes.query) ? queries[only.takes.query] : undefined;
-            const next = q && { tx: only.tx, takes: only.takes!, path, changed: q.line.changed(commits.latest), moved: path === "run" && since(mark, now, "delta_revalidations") > 0 };
+            const next: Taken | undefined = q && { tx: only.tx, takes: only.takes!, path, changed: q.line.changed(commits.latest), moved: path === "run" && since(mark, now, "delta_revalidations") > 0 };
             const shape = q && (runs ? { ...shapeOf(q.query.shape), path: "run" as const } : shapeOf(q.query.shape));
-            if (next && isPair(shape!, took, next)) counts.pairs++;
-            else if (next && lostToCatalog(shape!, took, next)) counts.lost++;
+            const pair = next && pairOf(shape!, took, next);
+            if (pair === "met") counts.pairs++;
+            if (pair === "lost") counts.lost++;
+            opening ??= pair;
             took = next;
           }
           mark = now;
@@ -350,7 +358,7 @@ export class Bench {
     if (repaired.length) throw new Error(`the worker checked or repaired results, which this counts on it not doing: ${repaired.join(", ")}`);
     if (ended.worker !== began.worker) failure ??= { kind: "the worker ended, and another took its place", shape: plan.shape, tx: null, path: "skip", handoff: null, step: at, detail: {} };
     await this.#drop(schema);
-    return { ...(failure && { failure }), counts };
+    return { ...(failure && { failure }), ...(opening && { opening }), counts };
   }
 
   /** Drops a history's schema. Its live queries have closed and its transactions have ended, so nothing should hold a lock on it: where something does for as long as lock_timeout, the error says what, as it was each second. */
