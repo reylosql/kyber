@@ -404,11 +404,18 @@ export interface LiveTap {
   ended(error: unknown, quietly: boolean): void;
 }
 
-/** Where the live query's template was written, as postgres.js keeps it: a line, then the caller's stack frame. */
-export const origin: unique symbol = Symbol("origin");
+/** Where a live query was asked for, by `callerOf`. For every copy of kybersql in a process, as `tap` is. */
+export const origin: unique symbol = Symbol.for("kybersql.origin");
+
+/** The stack of whoever called `api`, which the engine writes out only if it is read. */
+export function callerOf(api: (...args: never[]) => unknown): { readonly stack?: string } {
+  const caller: { stack?: string } = {};
+  Error.captureStackTrace?.(caller, api);
+  return caller;
+}
 
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap; [origin]?: string | undefined };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap; [origin]?: ReturnType<typeof callerOf> };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -468,15 +475,15 @@ export class LiveError extends Error {
 }
 
 /**
- * A live query's error as its caller's own, its stack from where the query was written, as an awaited query's is: the
- * error is made where the worker's reply is read, for everyone the live query is shared by.
+ * A live query's error as its caller's own, its stack from where the live query was asked for: the error is made
+ * where the worker's reply is read, for everyone the live query is shared by.
  */
-function placed(e: unknown, origin: string | undefined): unknown {
-  if (!origin || !(e instanceof LiveError) || e === STALE_STATEMENT) return e;
-  const own = new LiveError(e.message, { ...("cause" in e && { cause: e.cause }), code: e.code });
-  const stack = e.stack ?? "";
+function placed(e: unknown, caller: { readonly stack?: string } | undefined): unknown {
+  const stack = caller?.stack ?? "";
   const frames = stack.indexOf("\n    at ");
-  own.stack = `${frames < 0 ? stack : stack.slice(0, frames)}${origin.replace(/^.*/, "")}${frames < 0 ? "" : stack.slice(frames)}`;
+  if (frames < 0 || !(e instanceof LiveError) || e === STALE_STATEMENT) return e;
+  const own = new LiveError(e.message, { ...("cause" in e && { cause: e.cause }), code: e.code });
+  own.stack = `${own.name}: ${own.message}${stack.slice(frames)}`;
   return own;
 }
 

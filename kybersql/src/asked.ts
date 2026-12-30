@@ -3,7 +3,7 @@
 // where they are sent, and `generator()` (generator.ts) alone.
 import { type AdaptedQuery, adaptedQuery } from "./adapted.ts";
 import type { PendingQuery } from "./compat.ts";
-import { type LiveQuery, type LiveQueryOptions, type LiveTap, tap } from "./live.ts";
+import { callerOf, type LiveQuery, type LiveQueryOptions, type LiveTap, origin, tap } from "./live.ts";
 import { type PostgresQuery, standardQuery, type StandardTypedV1 } from "./standard.ts";
 
 /** One query of the client's own: `` sql`…` ``. */
@@ -39,10 +39,11 @@ const isClient = (x: unknown): x is ServeClient => typeof x === "function" && ty
 
 const NOT_A_QUERY = "What is served is a query, or an object of queries by name";
 
-/** How a query opens: through its own `watch`, or the client's. */
-function opener(client: ServeClient | undefined, query: unknown, input: unknown[]): Open {
-  if (client) return (options) => client.watch(query, ...input, options).then(heard);
-  if (isOwn(query)) return (options) => query.watch(options).then(heard);
+/** How a query opens: through its own `watch`, or the client's, as its app's `caller` asked. */
+function opener(client: ServeClient | undefined, query: unknown, input: unknown[], caller: ReturnType<typeof callerOf>): Open {
+  const from = (options: Parameters<Open>[0]) => ({ ...options, [origin]: caller });
+  if (client) return (options) => client.watch(query, ...input, from(options)).then(heard);
+  if (isOwn(query)) return (options) => query.watch(from(options)).then(heard);
   if (adaptedQuery(query) || standardQuery(query)) throw new TypeError("This query names no client: name the one that runs it before it, as in sse(req, sql, query)");
   throw new TypeError(NOT_A_QUERY);
 }
@@ -54,13 +55,14 @@ function heard(live: LiveQuery<any, any>): LiveQuery<any, any> {
   throw new TypeError("This query's client is from another version of kybersql than what serves it, so its changes would never arrive: install one version (`npm ls kybersql` lists them)");
 }
 
-/** The queries a call's arguments name, and its options. */
-export function asked<O extends object>(args: unknown[]): [Queries, O] {
+/** The queries a call of `api` names by its arguments, and its options. */
+export function asked<O extends object>(api: (...args: never[]) => unknown, args: unknown[]): [Queries, O] {
+  const caller = callerOf(api);
   const client = isClient(args[0]) ? (args.shift() as ServeClient) : undefined;
   const query = args.shift();
   const queries: Queries = isOwn(query) || adaptedQuery(query) || standardQuery(query)
-    ? [[undefined, opener(client, query, standardQuery(query) ? [args.shift()] : [])]]
-    : Object.entries((query ?? {}) as object).map(([name, q]) => [name, opener(client, q, standardQuery(q) ? [undefined] : [])]);
+    ? [[undefined, opener(client, query, standardQuery(query) ? [args.shift()] : [], caller)]]
+    : Object.entries((query ?? {}) as object).map(([name, q]) => [name, opener(client, q, standardQuery(q) ? [undefined] : [], caller)]);
   if (!queries.length) throw new TypeError(NOT_A_QUERY);
   return [queries, (args[0] ?? {}) as O];
 }
