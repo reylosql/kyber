@@ -685,6 +685,15 @@ describe("serve", { skip }, () => {
   test("a client that ends takes its live queries out of Postgres, and never waits on a connection that is silent past its timeout", async () => {
     const way = await relay(db);
     try {
+      // Those still being made, which have no id to end them by yet, as well as one that is live.
+      const busy = postgres(db, { onnotice: () => {} });
+      const open = (n: number) => busy`select id from todos where id > ${n} order by id`.watch({ onError() {} });
+      await open(0);
+      const opening = Array.from({ length: 20 }, (_, n) => open(n + 1).catch(() => {}));
+      await sleep(2);
+      await busy.end();
+      await Promise.all(opening);
+      await nothingLeft();
       for (const silent of [false, true]) {
         const other = postgres(way.url, { onnotice: () => {} });
         const lives = await Promise.all([1, 2, 3].map((n) => other`select id from todos where id > ${n} order by id`.watch({ onError() {} })));

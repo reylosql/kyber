@@ -2357,6 +2357,7 @@ export class LiveManager {
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
+  /** Takes what the server keeps for this client away, waiting up to `timeout` seconds for its replies, five unless given. */
   async end(options?: { timeout?: number }): Promise<void> {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
@@ -2371,6 +2372,8 @@ export class LiveManager {
     this.#request?.abort();
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
+    // A live query being made has no id to end it by until its reply, and ends itself then, while there is a connection to say so on.
+    await Promise.race([this.#server?.made(), new Promise((r) => void unref(setTimeout(r, 1000 * (options?.timeout ?? 5))))]);
     await this.#server?.stop();
     await this.#main?.manager.end(options);
     await this.#main?.link.end(options);
@@ -3125,6 +3128,11 @@ class Server {
     } finally {
       this.#making.delete(making);
     }
+  }
+
+  /** Once each live query being made is, or is refused. */
+  made(): Promise<unknown> {
+    return Promise.allSettled([...this.#making]);
   }
 
   /**
