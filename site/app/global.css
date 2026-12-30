@@ -56,7 +56,7 @@
   /* Architectural drafting-plate surfaces and 6px corner-bracket tones (shared with Darjeeling). */
   --dk-plate: hsl(0 0% 97%);
   --dk-plate-bar: hsl(0 0% 94.5%);
-  --dk-tick: var(--color-fd-muted-foreground);
+  --dk-tick: color-mix(in srgb, var(--color-fd-muted-foreground) 55%, var(--color-fd-background));
   --dk-tick-hover: #6d28d9;
 }
 
@@ -88,7 +88,7 @@
 
   --dk-plate: #09090c;
   --dk-plate-bar: #111115;
-  --dk-tick: var(--color-fd-muted-foreground);
+  --dk-tick: color-mix(in srgb, var(--color-fd-muted-foreground) 55%, var(--color-fd-background));
   --dk-tick-hover: #c490ff;
 }
 
