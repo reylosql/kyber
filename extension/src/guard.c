@@ -57,6 +57,7 @@
 typedef struct Touched
 {
 	Oid			relid;
+	int			level;			/* of the command that reached it first */
 	bool		window_refused; /* its loss window */
 	bool		coalescing_refused;
 	bool		expiry_refused;
@@ -77,6 +78,13 @@ typedef struct Declared
 
 /* In TopTransactionContext, each until it is checked. */
 static List *touched = NIL;
+
+/*
+ * How many commands the one running now is inside of, itself included: an event trigger, or a function a default or a USING
+ * calls, runs commands inside another. Their ends check the tables that they reached, never those of a command around them,
+ * whose change can be still to come. 0 outside any, and in the command that loaded kyber.
+ */
+static int	level = 0;
 
 static object_access_hook_type prev_object_access = NULL;
 static ProcessUtility_hook_type prev_process_utility = NULL;
@@ -291,6 +299,7 @@ touch(Oid relid, bool locked)
 		return;
 	t = MemoryContextAllocZero(TopTransactionContext, sizeof(Touched));
 	t->relid = relid;
+	t->level = level;
 	if (d.window)
 	{
 		t->window_refused = kyber_refuses_loss_window(relid, &why);
@@ -453,21 +462,44 @@ check_touched(const Touched *t)
 		kyber_refuse_unindexed(relid, NameStr(d.attname));
 }
 
-/* Holds every table touched since the last time to its checks. One refused stays noted: a savepoint can take the error back, and with it only what the failed command did. */
+/* The first table noted by a command of a level or by one inside it, or NULL. */
+static Touched *
+next_touched(int from)
+{
+	ListCell   *lc;
+
+	foreach(lc, touched)
+	{
+		Touched    *t = lfirst(lc);
+
+		if (t->level >= from)
+			return t;
+	}
+	return NULL;
+}
+
+/* Holds those tables to their checks. One refused stays noted: a savepoint can take the error back, and with it only what the failed command did. */
+static void
+check_level(int from)
+{
+	Touched    *t = next_touched(from);
+
+	if (t == NULL)
+		return;
+	CommandCounterIncrement();
+	for (; t != NULL; t = next_touched(from))
+	{
+		check_touched(t);
+		touched = list_delete_ptr(touched, t);
+		pfree(t);
+	}
+}
+
+/* At the end of the command running now. */
 void
 kyber_guard_check(void)
 {
-	if (touched == NIL)
-		return;
-	CommandCounterIncrement();
-	while (touched != NIL)
-	{
-		Touched    *t = linitial(touched);
-
-		check_touched(t);
-		touched = list_delete_first(touched);
-		pfree(t);
-	}
+	check_level(level);
 }
 
 static void
@@ -477,19 +509,28 @@ guard_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	bool		part = context == PROCESS_UTILITY_SUBCOMMAND;
 	bool		transaction = IsA(pstmt->utilityStmt, TransactionStmt);
 
-	if (!part && !transaction)
-	{
-		/* What the command that loaded kyber left, or one whose error a savepoint took back. */
-		kyber_guard_check();
-		kyber_guard_begin(pstmt->utilityStmt);
-	}
-	if (prev_process_utility)
-		prev_process_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
-	else
-		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	ProcessUtility_hook_type next = prev_process_utility != NULL ? prev_process_utility : standard_ProcessUtility;
+
 	/* COMMIT and ROLLBACK only say what the transaction is to do: a commit's check is below. */
-	if (!part && !transaction)
+	if (part || transaction)
+	{
+		next(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+		return;
+	}
+	/* What one whose error a savepoint took back left, or, where no command is around this one, the one that loaded kyber. */
+	check_level(context == PROCESS_UTILITY_TOPLEVEL ? 0 : level + 1);
+	level++;
+	PG_TRY();
+	{
+		kyber_guard_begin(pstmt->utilityStmt);
+		next(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		kyber_guard_check();
+	}
+	PG_FINALLY();
+	{
+		level--;
+	}
+	PG_END_TRY();
 }
 
 /* A command that kyber was loaded during, or that commits as it goes, as DROP INDEX CONCURRENTLY does. */
@@ -500,7 +541,7 @@ guard_xact_callback(XactEvent event, void *arg)
 	{
 		case XACT_EVENT_PRE_COMMIT:
 		case XACT_EVENT_PRE_PREPARE:
-			kyber_guard_check();
+			check_level(0);
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_PREPARE:

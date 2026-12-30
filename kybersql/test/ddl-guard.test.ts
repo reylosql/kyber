@@ -1,4 +1,4 @@
-// What DDL may not undo: a table that kyber holds a loss window or an expiry for goes on qualifying for it whatever is done to the table, so the database dumps and restores. Every command below runs against every kind of row, four ways, and what they leave goes through the real pg_dump, psql and pg_restore. Needs kyber in the test database, preloaded or not; the dump needs the test server's pg_dump on this machine.
+// What DDL may not undo: a table that kyber holds a loss window or an expiry for goes on qualifying for it whatever is done to the table, so the database dumps and restores. Every command below runs against every kind of row, five ways, and what they leave goes through the real pg_dump, psql and pg_restore. Needs kyber in the test database, preloaded or not; the dump needs the test server's pg_dump on this machine.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -164,6 +164,9 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
     await sql.query(`grant create on schema public to ${OWNER}`);
     owner = client(OWNER);
     await owner.query("create schema elsewhere");
+    // Event triggers of someone else's, which fire after kyber's, by name, and run a command of their own where a session asks.
+    await sql.query("create function site() returns event_trigger language plpgsql as $$ begin if current_setting('site.runs', true) = 'on' then set local application_name = 'site'; end if; end $$");
+    for (const event of ["ddl_command_start", "ddl_command_end", "sql_drop"]) await sql.query(`create event trigger site_${event} on ${event} execute function site()`);
     replica = client();
     await replica.query("set session_replication_role = replica");
     preloaded = JSON.parse((await sql.query<{ s: string }>("select kyber.server() as s"))[0]!.s).preloaded;
@@ -186,27 +189,31 @@ describe("DDL on a table kyber holds a row for", { skip }, () => {
     window: await sql.query<{ coalesced: boolean }>("select coalesced from kyber.loss_windows where relid::oid = $1::oid", [oid]),
     expiry: await sql.query<{ attname: string }>("select attname::text from kyber.expirations where relid::oid = $1::oid", [oid]),
   });
-  /** Every way a command comes: from the table's owner, inside a transaction, where session_replication_role fires no ordinary trigger, and as the first of a session, which loads kyber where it is not preloaded. */
+  /** The last statement in a session of its own, after what that session sets. */
+  const first = async (statements: string[], ...set: string[]) => {
+    await all(owner, statements.slice(0, -1));
+    const fresh = new Postgres(at(name, OWNER), { max: 1 });
+    try {
+      await all(fresh, [...set, statements.at(-1)!]);
+    } finally {
+      await fresh.end();
+    }
+  };
+  /** Every way a command comes: from the table's owner, inside a transaction, where session_replication_role fires no ordinary trigger, as the first of a session, which loads kyber where it is not preloaded, and so again where another's event triggers run commands inside it. */
   const ways: Record<string, (statements: string[]) => Promise<void>> = {
     alone: (statements) => all(owner, statements),
     "in a transaction": (statements) => owner.transaction((tx) => all(tx as unknown as Postgres, statements)),
     "as a replica": (statements) => all(replica, statements),
-    "first in a session": async (statements) => {
-      await all(owner, statements.slice(0, -1));
-      const fresh = new Postgres(at(name, OWNER), { max: 1 });
-      try {
-        await fresh.query(statements.at(-1)!);
-      } finally {
-        await fresh.end();
-      }
-    },
+    "first in a session": (statements) => first(statements),
+    "first in a session, around an event trigger's commands": (statements) => first(statements, "set site.runs = on"),
   };
 
   let n = 0;
   for (const [what, ddl] of Object.entries(commands)) {
     const outcome = [ddl.undoes && `refused for ${ddl.undoes.join(" and ")}`, ddl.forgets && `forgets ${ddl.forgets.join(", ")}`].filter(Boolean).join(", ") || "allowed";
     test(`${what}: ${outcome}`, async (t) => {
-      if ((ddl.since ?? 0) > version || version >= (ddl.before ?? Infinity)) return t.skip(`not on Postgres ${Math.floor(version / 10000)}`);
+      if (version < (ddl.since ?? 0)) return t.skip(`needs server_version_num ${ddl.since}`);
+      if (version >= (ddl.before ?? Infinity)) return t.skip(`runs before Postgres ${ddl.before! / 10000} only`);
       for (const kind of ddl.kinds ?? KINDS)
         for (const [way, run] of Object.entries(ways)) {
           if (ddl.alone && way === "in a transaction") continue;

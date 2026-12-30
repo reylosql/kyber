@@ -632,6 +632,7 @@ A row of `kyber.loss_windows` or `kyber.expirations` goes in only for a table th
 - **Check:**
   - What a row's insert refuses is a `kyber_refuses_…` function, and `check_touched` (`guard.c`) asks it after DDL. A requirement a restore's row cannot meet yet is one of its own, held to only where the command took it away.
   - What DDL reached comes from `object_access_hook`, never from a list of command tags. Postgres before 17 tells it nothing of `FORCE ROW LEVEL SECURITY`: for a catalog field a new requirement reads, find what changes it in every supported version, and whether it calls the hook.
+  - A command can run others inside it: an event trigger's, or a function's in a `USING`. The end of one settles only what it reached (`level`). Settling all of it took an `ALTER TABLE`'s own table off the list before its change, and on Postgres 14 to 16 `FORCE ROW LEVEL SECURITY` went through beside anyone's `ddl_command_start` trigger that ran a `SET LOCAL`.
   - A call that ends a row goes through `kyber_check_ending`, preloaded or not: the refusal's hint says to run it, so it asks nothing of the table but its owner, and refuses kyber's own. Without that last, `kyber.expiry('kyber.proxies', null)` kept every lapsed proxy.
   - A new requirement, or a new table of kyber's that names one, gets its rows in `kybersql/test/ddl-guard.test.ts`, whose dump restores what every command left.
 
