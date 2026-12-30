@@ -6,7 +6,8 @@ import { asPerson, COOKIE, SESSION_SECONDS, signSession, verifySession } from ".
 import { sql } from "./sql";
 import type { Job } from "./types";
 
-type Txid = { txid: string };
+/** The transaction a write was made in, which tells the page when its own list holds it. */
+export type Written = { txid: string };
 
 export async function signIn(form: FormData) {
   const id = String(form.get("person"));
@@ -37,7 +38,7 @@ async function currentPerson() {
 
 export async function addJob(job: Job) {
   const user = await currentPerson();
-  const [row] = await user<Txid[]>`
+  const [row] = await user<Written[]>`
     insert into jobs (id, crew_id, title, status, rank, owner_id, urgent)
     values (${job.id}, ${job.crew_id}, ${job.title}, ${job.status}, ${job.rank}, ${job.owner_id}, ${job.urgent})
     returning pg_current_xact_id()::text as txid
@@ -52,7 +53,7 @@ export async function saveJob(id: string, changes: Partial<Job>) {
   const user = await currentPerson();
   const columns = EDITABLE.filter((column) => column in changes);
   if (!columns.length) throw new Error("Nothing to save"); // Given no columns, user(changes) writes them all.
-  const [row] = await user<Txid[]>`
+  const [row] = await user<Written[]>`
     update jobs set ${user(changes, ...columns)} where id = ${id}
     returning pg_current_xact_id()::text as txid
   `;
@@ -62,10 +63,11 @@ export async function saveJob(id: string, changes: Partial<Job>) {
 
 export async function strikeJob(id: string) {
   const user = await currentPerson();
-  const [row] = await user<Txid[]>`
-    delete from jobs where id = ${id} returning pg_current_xact_id()::text as txid
+  const [row] = await user<Written[]>`
+    with struck as (delete from jobs where id = ${id})
+    select pg_current_xact_id()::text as txid
   `;
-  return row;
+  return row!; // Somebody else may have struck it first, which is as good.
 }
 
 /** Records which job a tab has open, for everyone else's board. */

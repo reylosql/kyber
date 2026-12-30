@@ -4,18 +4,19 @@ A film crew's day board, live on every screen. Next.js, Postgres, and [kybersql]
 
 ## Run it
 
-Start Postgres with the Kyber extension:
+Start Postgres with the Kyber extension, in Docker:
 
 ```sh
 docker run -d --name kyber -p 5432:5432 -e POSTGRES_PASSWORD=postgres ghcr.io/reylosql/kyber:18
 ```
 
-`.env.example` points at that container. Another Postgres works too, with both URLs changed to match. `db:setup` drops the `callsheet` database and builds it again.
+Then run the app, with Node 24 or later and [nub](https://nubjs.com). `db:setup` makes the `callsheet` database, and builds it again each time you run it:
 
 ```sh
-nub install -C ../../kybersql && nub run -C ../../kybersql build
+cd examples/nextjs
+nub -C ../../kybersql install && nub -C ../../kybersql run build
 nub install
-cp .env.example .env.local
+cp .env.example .env.local   # both URLs point at that container
 nub run db:setup
 nub run dev   # or: nub run build && nub run start
 ```
@@ -36,7 +37,7 @@ Ines sees every crew. Mateo sees catering only, because row-level security decid
 Changes made outside the app show up too:
 
 ```sh
-psql postgres://postgres:postgres@127.0.0.1:5432/callsheet \
+docker exec kyber psql -U postgres callsheet \
   -c "update jobs set status = 'done' where title like 'Charge the%'"
 ```
 

@@ -16,6 +16,7 @@ const upgradeNext = app.getUpgradeHandler();
 
 const sockets = new WebSocketServer({ noServer: true });
 sockets.on("connection", (socket, req) => {
+  socket.on("error", console.error); // Without a listener, one bad frame would end the server.
   onPresenceSocket(socket, req).catch((error) => {
     console.error("presence:", error);
     socket.close(1011);
@@ -39,9 +40,10 @@ server.listen(port, "127.0.0.1", () => {
 });
 
 // Every open page holds a request open, and Node waits for those before it exits. Ending the client
-// ends them, and the pages reconnect to the next server.
+// ends them, and the pages reconnect to the next server. `on`, not `once`: `npm start` passes Ctrl-C on
+// a second time, which would kill Node halfway through.
 for (const signal of ["SIGTERM", "SIGINT"] as const) {
-  process.once(signal, async () => {
+  process.on(signal, async () => {
     await sql.end();
     process.exit();
   });

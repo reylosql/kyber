@@ -4,9 +4,9 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "dev": "node --env-file=.env.local server.ts",
+    "dev": "node --enable-source-maps --env-file=.env.local server.ts",
     "build": "next build",
-    "start": "NODE_ENV=production node --env-file=.env.local server.ts",
+    "start": "NODE_ENV=production node --enable-source-maps --env-file=.env.local server.ts",
     "db:setup": "node --env-file=.env.local db/setup.ts",
     "typecheck": "next typegen && tsc --noEmit",
     "lint": "eslint"

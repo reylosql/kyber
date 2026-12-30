@@ -28,6 +28,7 @@ export async function onPresenceSocket(socket: WebSocket, req: IncomingMessage) 
   const claims = await readSession(req.headers.cookie);
   if (!claims) return socket.close(1008, "sign in first");
   if (!/^[0-9a-f-]{36}$/.test(tab)) return socket.close(1008, "bad tab id");
+  if (socket.readyState !== socket.OPEN) return; // It closed meanwhile, and "close" won't be said again.
 
   // A tab that reconnects keeps its id, and its old socket may close after the new one has opened.
   // The socket's own id stops that late close from deleting the new socket's row.

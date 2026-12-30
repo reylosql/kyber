@@ -1,7 +1,7 @@
 import { createCollection } from "@tanstack/react-db";
 import { kyberCollectionOptions } from "kybersql/tanstack-db";
 import type { GET } from "@/app/api/jobs/route";
-import { addJob, saveJob, strikeJob } from "./actions";
+import { addJob, saveJob, strikeJob, type Written } from "./actions";
 
 /** Every job you can see. Writes show at once, and roll back if the server refuses them. */
 export const allJobs = createCollection(
@@ -9,14 +9,19 @@ export const allJobs = createCollection(
     url: "/api/jobs",
     getKey: (job) => job.id,
     onInsert: ({ transaction }) => {
-      return addJob(transaction.mutations[0].modified);
+      return each(transaction.mutations, (m) => addJob(m.modified));
     },
     onUpdate: ({ transaction }) => {
-      const { original, changes } = transaction.mutations[0];
-      return saveJob(original.id, changes);
+      return each(transaction.mutations, (m) => saveJob(m.original.id, m.changes));
     },
     onDelete: ({ transaction }) => {
-      return strikeJob(transaction.mutations[0].original.id);
+      return each(transaction.mutations, (m) => strikeJob(m.original.id));
     },
   }),
 );
+
+/** One edit can change several rows, and each is a write of its own. */
+async function each<M>(mutations: M[], write: (mutation: M) => Promise<Written>) {
+  const written = await Promise.all(mutations.map(write));
+  return { txid: written.map((row) => row.txid) };
+}

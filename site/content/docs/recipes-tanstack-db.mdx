@@ -43,6 +43,13 @@ export function Todos() {
 }
 ```
 
+TanStack DB's `status` stays `"ready"` when the connection is lost, since the rows are still there. Read `health` to say that they may be out of date:
+
+```tsx title="app/todos.tsx"
+const { data, health } = useLiveQuery((q) => q.from({ todo: todos }));
+if (health?.hasErrors) return <p>Reconnecting…</p>;
+```
+
 Requires `@tanstack/db` 1.0.0-rc.1.8 or later. The collection reads the same route as `useLive()`, and a page that uses both with the same `headers` shares one connection. It works with a `wss://` URL from [`websocket()`](/docs/websockets) too.
 
 ## Optimistic writes
@@ -61,14 +68,14 @@ export async function GET(req: Request) {
 import { createCollection } from "@tanstack/react-db";
 import { kyberCollectionOptions } from "kybersql/tanstack-db";
 import type { GET } from "./api/todos/route";
-declare function addTodo(todo: { id: number; title: string }): Promise<{ txid: string }>;
+declare function addTodos(todos: { id: number; title: string }[]): Promise<{ txid: string }>;
 // ---cut---
 export const todos = createCollection(
   kyberCollectionOptions<typeof GET>({
     url: "/api/todos",
     getKey: (todo) => todo.id,
     onInsert: ({ transaction }) => {
-      return addTodo(transaction.mutations[0].modified);
+      return addTodos(transaction.mutations.map((m) => m.modified));
     },
   }),
 );
@@ -76,16 +83,16 @@ export const todos = createCollection(
 todos.insert({ id: 3, title: "Ship it" }); // on screen at once
 ```
 
-Return Postgres's transaction ID from that endpoint:
+One insert can add several rows, so save every mutation it carries. Return Postgres's transaction ID from that endpoint:
 
 ```ts twoslash title="app/actions.ts"
 import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 type Todo = { id: number; title: string };
 // ---cut---
-export async function addTodo({ id, title }: Todo) {
+export async function addTodos(todos: Todo[]) {
   const [row] = await sql<{ txid: string }[]>`
-    insert into todos (id, title) values (${id}, ${title})
+    insert into todos ${sql(todos, "id", "title")}
     returning pg_current_xact_id()::text as txid
   `;
   return row!;

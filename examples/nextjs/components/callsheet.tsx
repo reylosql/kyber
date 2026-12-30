@@ -62,7 +62,7 @@ export function Callsheet({ me }: { me: string }) {
               Edit crews
             </button>
           )}
-          <Connection className={lead ? "" : "ml-auto"} home={home.status} board={board.status} presence={presence.status} />
+          <Connection className={lead ? "" : "ml-auto"} home={home.status} board={board.status} stale={!!board.health?.hasErrors} presence={presence.status} />
           <form action={leave} className="flex md:hidden">
             <button className="-mr-2 h-8 rounded px-2 text-ink-2">Leave</button>
           </form>

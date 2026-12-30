@@ -7,6 +7,9 @@ function handler(req: Request) {
     endpoint: "/api/trpc",
     req,
     router: appRouter,
+    onError: ({ path, error }) => {
+      console.error(path, error);
+    },
     createContext: async () => {
       return { claims: await readSession(req.headers.get("cookie")) };
     },

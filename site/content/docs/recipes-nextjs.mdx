@@ -149,14 +149,14 @@ export const sql = postgres(process.env.DATABASE_URL!);
 import { sql } from "@/lib/sql";
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, async () => {
+  process.on(signal, async () => {
     await sql.end();
     process.exit();
   });
 }
 ```
 
-Open pages reconnect to the new server by themselves.
+Open pages reconnect to the new server by themselves. Use `on`, not `once`: `npm start` sends Ctrl-C to Node twice, and the second would kill it before the queries end.
 
 ## WebSockets
 

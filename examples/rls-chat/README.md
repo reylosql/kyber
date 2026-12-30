@@ -20,7 +20,7 @@ psql "$DATABASE_URL" -f setup.sql
 Build the workspace `kybersql` package once (when running from this repository), install dependencies, and run the script:
 
 ```sh
-nub install -C ../../kybersql && nub run -C ../../kybersql build
+nub -C ../../kybersql install && nub -C ../../kybersql run build
 nub install
 nub run start
 ```

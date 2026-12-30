@@ -90,13 +90,15 @@ export const todos = createCollection(
     url: "/api/todos",
     getKey: (todo) => todo.id,
     onInsert: ({ transaction }) => {
-      return addTodo(transaction.mutations[0].modified); // resolves to { txid }
+      return addTodos(transaction.mutations.map((m) => m.modified)); // resolves to { txid }
     },
   }),
 );
 ```
 
 - **Writes:** Return `pg_current_xact_id()::text` as `txid` from the endpoint, so the write settles without asking for the list again. Under row-level security every write makes one small request either way.
+- **Several rows:** One `insert()` can carry several mutations. Save them all, never `mutations[0]` alone.
+- **Lost connection:** `status` stays `"ready"`. `health?.hasErrors` from `useLiveQuery()` says the rows may be out of date.
 - **Failures:** A handler that throws rolls the row back. Catch it with `todos.insert(row).when("settled").catch(...)`.
 
 ## tRPC and oRPC
