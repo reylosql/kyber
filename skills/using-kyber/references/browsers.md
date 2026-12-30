@@ -96,7 +96,7 @@ export const todos = createCollection(
 );
 ```
 
-- **Writes:** Return `pg_current_xact_id()::text` as `txid` from the endpoint, so the write settles without asking for the list again. Under row-level security every write asks again.
+- **Writes:** Return `pg_current_xact_id()::text` as `txid` from the endpoint, so the write settles without asking for the list again. Under row-level security every write makes one small request either way.
 - **Failures:** A handler that throws rolls the row back. Catch it with `todos.insert(row).when("settled").catch(...)`.
 
 ## tRPC and oRPC

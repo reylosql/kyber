@@ -92,7 +92,7 @@ export async function addTodo({ id, title }: Todo) {
 }
 ```
 
-The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write then asks the server for the list again. Return a `txid` for long lists. Under row-level security, changes carry no transaction IDs, so every write asks again either way.
+The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write then asks the server for the list again. Return a `txid` for long lists. Under row-level security, changes carry no transaction IDs, so every write makes one small request either way.
 
 When a handler throws, the row goes back to what it was. Catch the error to say so:
 
