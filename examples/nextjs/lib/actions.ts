@@ -1,0 +1,84 @@
+"use server";
+
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { asPerson, COOKIE, SESSION_SECONDS, signSession, verifySession } from "./session";
+import { sql } from "./sql";
+import type { Job } from "./types";
+
+type Txid = { txid: string };
+
+export async function signIn(form: FormData) {
+  const id = String(form.get("person"));
+  const [person] = await sql<{ id: string }[]>`select id from people where id = ${id}`;
+  if (!person) redirect("/sign-in");
+
+  const jar = await cookies();
+  jar.set(COOKIE, await signSession(person.id), {
+    httpOnly: true,
+    sameSite: "lax",
+    path: "/",
+    maxAge: SESSION_SECONDS,
+  });
+  redirect("/");
+}
+
+export async function signOut() {
+  const jar = await cookies();
+  jar.delete(COOKIE);
+}
+
+async function currentPerson() {
+  const jar = await cookies();
+  const claims = await verifySession(jar.get(COOKIE)?.value);
+  if (!claims) throw new Error("Signed out");
+  return asPerson(claims);
+}
+
+export async function addJob(job: Job) {
+  const user = await currentPerson();
+  const [row] = await user<Txid[]>`
+    insert into jobs (id, crew_id, title, status, rank, owner_id, urgent)
+    values (${job.id}, ${job.crew_id}, ${job.title}, ${job.status}, ${job.rank}, ${job.owner_id}, ${job.urgent})
+    returning pg_current_xact_id()::text as txid
+  `;
+  return row!;
+}
+
+export async function saveJob(job: Job) {
+  const user = await currentPerson();
+  const [row] = await user<Txid[]>`
+    update jobs
+    set title = ${job.title}, status = ${job.status}, rank = ${job.rank},
+      owner_id = ${job.owner_id}, urgent = ${job.urgent}
+    where id = ${job.id}
+    returning pg_current_xact_id()::text as txid
+  `;
+  if (!row) throw new Error("That job is gone");
+  return row;
+}
+
+export async function strikeJob(id: string) {
+  const user = await currentPerson();
+  const [row] = await user<Txid[]>`
+    delete from jobs where id = ${id} returning pg_current_xact_id()::text as txid
+  `;
+  return row;
+}
+
+/** Records which job a tab has open, for everyone else's board. */
+export async function lookAt(tabId: string, jobId: string | null) {
+  const user = await currentPerson();
+  await user`update presence set job_id = ${jobId} where tab_id = ${tabId}`;
+}
+
+export async function setMember(crewId: string, personId: string, member: boolean) {
+  const user = await currentPerson();
+  if (member) {
+    await user`
+      insert into members (crew_id, person_id) values (${crewId}, ${personId}) on conflict do nothing
+    `;
+  } else {
+    await user`delete from members where crew_id = ${crewId} and person_id = ${personId}`;
+  }
+}

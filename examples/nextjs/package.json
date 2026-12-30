@@ -1,0 +1,47 @@
+{
+  "name": "kyber-example-nextjs",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "node --env-file=.env.local server.ts",
+    "build": "next build",
+    "start": "NODE_ENV=production node --env-file=.env.local server.ts",
+    "db:setup": "node --env-file=.env.local db/setup.ts",
+    "typecheck": "next typegen && tsc --noEmit",
+    "lint": "eslint"
+  },
+  "dependencies": {
+    "@tanstack/db": "^1.0.0-rc.1.10",
+    "@tanstack/react-db": "^1.0.0-rc.1.10",
+    "@tanstack/react-query": "^5.108.9",
+    "@trpc/client": "^11.37.2",
+    "@trpc/server": "^11.37.2",
+    "@trpc/tanstack-react-query": "^11.37.2",
+    "jose": "^6.3.1",
+    "kybersql": "file:../../kybersql",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/turbopack": "4.3.3",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/ws": "^8.18.2",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.3",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "nub",
+      "version": "^0.10.0",
+      "onFail": "ignore"
+    }
+  }
+}
