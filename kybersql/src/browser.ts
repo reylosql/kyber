@@ -1,5 +1,5 @@
 // The browser's end of `sse()` and `websocket()`: a query's result by its URL, kept current. It connects
-// again by itself, and everything on a page that reads one URL shares one connection.
+// again by itself, and everything on a page that reads one URL with the same headers shares one connection.
 //
 //   import { watch } from "kybersql/browser";
 //   const stop = watch("/api/todos", (todos) => render(todos));

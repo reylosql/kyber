@@ -28,7 +28,7 @@ export function Todos() {
 
 The hook needs React 18 or later and adds 2 kB gzipped. Without React, use [plain JavaScript](#plain-javascript).
 
-Components reading the same URL share one connection. Unchanged rows keep the same object reference, so memoized rows do not render again.
+Components reading the same URL with the same `headers` share one connection. Unchanged rows keep the same object reference, so memoized rows do not render again.
 
 ## Inferred row types
 
@@ -103,7 +103,7 @@ const { data: todos } = useLive<Todo[]>(listId && `/api/lists/${listId}`);
 
 ## Auth headers and cookies
 
-Same-origin cookies are sent automatically. For a token, pass `headers`. Use a function when you want each reconnect to pick up a renewed token:
+Same-origin cookies are sent automatically. For a token, pass `headers`. A function is called again at each reconnect, so it can send a renewed token. An object that changes opens a new connection, and its rows start over:
 
 ```ts twoslash
 import { useLive } from "kybersql/react";

@@ -417,6 +417,7 @@ const SYNC_TIMEOUT_MS = 10_000;
 const WAIT_MS = 5_000;
 /** How long past its wait a read's answer may take before its connection is held to be gone, though nothing closed it: a route that drops packets says nothing. */
 const OVERDUE_MS = 10_000;
+export const overdueMs = (): number => faults.overdueMs ?? OVERDUE_MS;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
 const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
@@ -2570,7 +2571,7 @@ class Server {
   #publishedAt = 0;
   /** When the read the listener waits for is overdue, and how long past its wait that is. */
   #due = Infinity;
-  #patience = faults.overdueMs ?? OVERDUE_MS;
+  #patience = overdueMs();
   /** The connection the reads in flight, and what was asked and timed on it, belong to. */
   #readsOn: PgClient | undefined;
   /** Whether the listener's last reply brought results. */
@@ -3346,7 +3347,7 @@ class Server {
         void this.subscribe(owner);
       }
     }
-    const overdue = unref(setInterval(() => setImmediate(() => this.#endOverdue()), (faults.overdueMs ?? OVERDUE_MS) / 4));
+    const overdue = unref(setInterval(() => setImmediate(() => this.#endOverdue()), overdueMs() / 4));
     // Whether the last reply asks for reads sent ahead: they go out at the top of the next turn, as every read does.
     let more = false;
     while (!this.#stopped) {
@@ -3374,7 +3375,7 @@ class Server {
         const { reply, asked, nudged, placing, serial, epoch, sent: readSent, after: readAfter, ms } = this.#reads[0]!;
         this.#due = performance.now() + ms + this.#patience;
         const r = await reply;
-        this.#patience = faults.overdueMs ?? OVERDUE_MS;
+        this.#patience = overdueMs();
         this.#reads.shift();
         this.#readAfter = readAfter;
         this.#rtt = Math.min(this.#rtt, performance.now() - readSent);

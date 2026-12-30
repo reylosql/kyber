@@ -4,7 +4,7 @@
 //
 //   const todos = createCollection(kyberCollectionOptions<typeof GET>({ url: "/api/todos", getKey: (t) => t.id }));
 import type { CollectionConfig, DeleteMutationFnParams, InsertMutationFnParams, UpdateMutationFnParams } from "@tanstack/db";
-import { confirm, ServedError, type ServedOptions, subscribe } from "./source.ts";
+import { confirm, keyOf, ServedError, type ServedOptions, subscribe } from "./source.ts";
 import type { Served } from "./wire.ts";
 
 export { ServedError, type ServedOptions } from "./source.ts";
@@ -51,6 +51,7 @@ interface Waiter {
 export function kyberCollectionOptions<T, K extends string | number = string | number>(config: KyberCollectionConfig<ServedRow<T>, K>): CollectionConfig<ServedRow<T>, K, never, KyberCollectionUtils> & { utils: KyberCollectionUtils; schema?: never } {
   type R = ServedRow<T>;
   const { url, headers, credentials, onInsert, onUpdate, onDelete, ...rest } = config;
+  const options: ServedOptions = { ...(headers && { headers }), ...(credentials && { credentials }) };
   const seen = new Set<string>();
   const waiters = new Set<Waiter>();
   /** Whether the collection holds rows from this run of its sync, so that what is in `seen` is in them. */
@@ -72,7 +73,7 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
         txid,
         ask() {
           clearTimeout(ask);
-          void confirm(url)?.then(() => waiter.settle());
+          void confirm(keyOf(url, options))?.then(() => waiter.settle());
         },
         settle(error) {
           clearTimeout(ask);
@@ -176,7 +177,7 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
             }
             if (failing && status === "live") (failing = undefined), reportHealthy();
           },
-          () => ({ ...(headers && { headers }), ...(credentials && { credentials }) }),
+          () => options,
         );
         // Something else on the page may have read the URL already, so that its first result was heard before this returned.
         if (ended) stop();
