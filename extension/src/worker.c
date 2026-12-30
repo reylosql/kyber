@@ -17898,6 +17898,9 @@ standby_caught_up(MemoryContext batch, Snapshot *snap)
 		(void) replay_reaches(batch_replay_end, REPLAY_WAIT_MS);
 #ifdef KYBER_FAULTS
 		kyber_catching_up = true;
+		/* As after a commit that moved the catalog: decoding builds the catalogs' own entries again, which takes a snapshot (kyber_change). */
+		if (kyber_decode_pause > 0)
+			empty_caches();
 #endif
 		decode_available();
 #ifdef KYBER_FAULTS

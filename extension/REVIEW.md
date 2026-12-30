@@ -302,6 +302,13 @@ A statement's portal holds the backend's xmin for as long as the statement runs.
 - **Taught by:** a waiting `kyber.next` held its xmin for its whole wait, and on a standby with feedback it held the primary's too (526482f).
 - **Check:** a wait inside a SQL function states which snapshot it holds while it waits.
 
+### The snapshot decoding can leave behind
+
+Decoding reads the catalog with a historic snapshot, which holds no xmin. Building a catalog's own relcache entry is the exception: `RelationInitPhysicalAddr` reads `pg_class` with a snapshot of the present, and Postgres keeps that one, xmin included, until the transaction being decoded ends.
+
+- **Taught by:** a standby's worker decoded a large transaction holding an xmin whenever its caches had been emptied before, so replay could wait on it. The test that says it holds none passed by itself, and failed once the whole file ran before it.
+- **Check:** code that decodes, and says it holds no snapshot, lets go of this one too (`InvalidateCatalogSnapshotConditionally`, in `kyber_change`).
+
 ### A new slot's first snapshots
 
 A new slot's snapshot builder reads no catalog change while it is building its snapshot. Until it decodes another catalog commit, it hands out snapshots that miss catalog changes.

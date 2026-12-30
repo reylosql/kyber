@@ -1086,11 +1086,13 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     });
   }
 
-  // A standby decodes only outside a transaction: decoding hands each commit over in a subtransaction, which a recovery conflict must not meet, and holding the conflict off there would hold a shutdown off too, for as long as a large transaction takes to decode. The fault build's pause, at the first change of each transaction decoded to catch up with a probe's snapshot, stands for that decoding. Held decoding fails both checks: a snapshot held throughout, and a termination that waited out the pause.
+  // A standby decodes only outside a transaction: decoding hands each commit over in a subtransaction, which a recovery conflict must not meet, and holding the conflict off there would hold a shutdown off too, for as long as a large transaction takes to decode. The fault build's pause, at the first change of each transaction decoded to catch up with a probe's snapshot, stands for that decoding, and its caches are emptied first, so that decoding builds the catalogs' own entries again and takes the snapshot Postgres reads pg_class with there. Held decoding fails both checks: a snapshot held throughout, and a termination that waited out the pause.
   faultsTest("a large transaction a standby probe must decode first: the worker decodes it holding no snapshot, and a termination ends it at once", { timeout: 180_000 }, async (t) => {
     const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
     // No scrub or check takes a batch of its own, so the batch the test sees stop is the probe's.
-    configure("set kyber.rerun_max_share = 100", "set kyber.delta_scrub_share = 0", "set kyber.delta_check_seconds = 0");
+    // The feedback on again, which the tests before this one turn off: without it, a catalog row pruned on the primary meanwhile invalidates the slot, and the worker ends before it decodes the large transaction.
+    configure("set kyber.rerun_max_share = 100", "set kyber.delta_scrub_share = 0", "set kyber.delta_check_seconds = 0", "reset hot_standby_feedback");
+    await until("the feedback is on", async () => (await primary.query("select 1 from pg_replication_slots where slot_name = 'standby' and xmin is not null")).length > 0);
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     // No autovacuum, whose catalog writes replayed here would send the probe to a run before it catches up.
     await sql.query("create table decode_live (id int primary key, owner int, v int) with (autovacuum_enabled = off)");
