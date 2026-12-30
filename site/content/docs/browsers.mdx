@@ -85,7 +85,7 @@ The `status` field reports the connection state:
 
 The hook reconnects on its own:
 
-- **Retries.** It waits up to 10 seconds between tries, and retries right away when the browser comes back online or wakes a sleeping tab. Status codes 408, 425, and 429 retry too.
+- **Retries.** It waits up to 10 seconds between tries, and retries right away when the browser comes back online or wakes a sleeping tab. Once one connection on a page gets through, the others try at once. Status codes 408, 425, and 429 retry too.
 - **Silent networks.** A network can drop a connection without closing it. The status then stays `"live"` for up to 45 seconds, until enough of the server's 15-second heartbeats are missed.
 - **Ended queries.** When Postgres ends the query, `error.code` holds the SQLSTATE, such as `28000` after `expiresAt` passes.
 

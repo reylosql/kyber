@@ -404,8 +404,11 @@ export interface LiveTap {
   ended(error: unknown, quietly: boolean): void;
 }
 
+/** Where the live query's template was written, as postgres.js keeps it: a line, then the caller's stack frame. */
+export const origin: unique symbol = Symbol("origin");
+
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap; [origin]?: string | undefined };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -462,6 +465,19 @@ export class LiveError extends Error {
     super(message, options && "cause" in options ? { cause: options.cause } : undefined);
     if (options?.code !== undefined) this.code = options.code;
   }
+}
+
+/**
+ * A live query's error as its caller's own, its stack from where the query was written, as an awaited query's is: the
+ * error is made where the worker's reply is read, for everyone the live query is shared by.
+ */
+function placed(e: unknown, origin: string | undefined): unknown {
+  if (!origin || !(e instanceof LiveError) || e === STALE_STATEMENT) return e;
+  const own = new LiveError(e.message, { ...("cause" in e && { cause: e.cause }), code: e.code });
+  const stack = e.stack ?? "";
+  const frames = stack.indexOf("\n    at ");
+  own.stack = `${frames < 0 ? stack : stack.slice(0, frames)}${origin.replace(/^.*/, "")}${frames < 0 ? "" : stack.slice(frames)}`;
+  return own;
 }
 
 /** The SQLSTATE of an error the server reported, if `e` is one. */
@@ -971,6 +987,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       this.#held.push(() => this.fail(e, quietly));
       return;
     }
+    e = placed(e, this.#options[origin]);
     this.#stop();
     this.#failure = { reason: e, quietly };
     this.#unlisten?.();

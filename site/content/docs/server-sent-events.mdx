@@ -164,7 +164,7 @@ export async function GET(req: Request) {
 }
 ```
 
-When the token expires, the live query ends and the browser reconnects with a new one from `getAccessToken()`. If you keep the token in a cookie, a same-origin request already carries it, so skip `headers` and read the cookie in the route.
+When the token expires, the live query ends and the browser reconnects with a new one from `getAccessToken()`. If you keep the token in a cookie, a same-origin request already carries it, so skip `headers` and read the cookie in the route. If the token has already expired when the route runs, `sse()` answers with a 401.
 
 Each user gets a live query of their own. For a big shared room, check membership in the route and run the query [as one shared role](/docs/scaling#shared-rooms-and-feeds).
 

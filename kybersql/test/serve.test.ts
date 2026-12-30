@@ -896,6 +896,62 @@ describe("serve", { skip }, () => {
     await nothingLeft();
   });
 
+  test("a live query's error says where the query was written, whichever way it is read", async () => {
+    const wrong = () => sql`select id, titel from todos`;
+    // In what an app and its framework look at, the first frame.
+    const here = (e: unknown) => (assert.match((e as Error).stack!, /^LiveError: column "titel" does not exist\n.*wrong.*serve\.test\.ts/), true);
+    await assert.rejects(wrong().watch(), here);
+    await assert.rejects(sse(request(), { todos: todos(), wrong: wrong() }), here);
+    await assert.rejects(soon(generator(wrong()).next()), here);
+    const brief = await sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(Date.now() + 400) })`select id from todos`.watch();
+    await assert.rejects(async () => {
+      for await (const _ of brief);
+    }, (e) => /^LiveError: .* expired at .*\n.*serve\.test\.ts/.test((e as Error).stack!));
+  });
+
+  test("a session that is over by Postgres's clock, and not by the app's, is refused as the app would refuse it", async () => {
+    const mine = () => sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(Date.now() - 1_000) })<Todo[]>`select id from todos`;
+    const heard: unknown[] = [];
+    const onError = (e: unknown) => void heard.push(e);
+    assert.equal((await sse(request(), mine(), { onError })).status, 401);
+    let asked = 0;
+    const { server, base } = await listen((_, res) => (asked++, sse(res, mine(), { onError })));
+    new WebSocketServer({ server }).on("connection", (ws) => void (asked++, websocket(ws, mine(), { onError })));
+    for (const [url, status] of [[base, 401], [base.replace("http", "ws"), 403]] as const) {
+      asked = 0;
+      const states: LiveState<unknown>[] = [];
+      const stop = watch(url, () => {}, { onStatus: (s) => states.push(s) });
+      await until(() => states.at(-1)?.status === "error", "it is refused for good");
+      await sleep(600);
+      assert.deepEqual([states.length, states[0]!.error?.status, asked], [1, status, 1]);
+      stop();
+    }
+    assert.deepEqual(heard.map((e) => (e as { code: string }).code), ["28000", "28000", "28000"]);
+  });
+
+  test("a page's connections come back together once its server does", async () => {
+    let up = true;
+    const asked: Record<string, number> = {};
+    const { server, base } = await listen((req, res) => {
+      asked[req.url!] = (asked[req.url!] ?? 0) + 1;
+      if (up) void sse(res, todos());
+      else res.writeHead(503).end();
+    });
+    const back: Record<string, number> = {};
+    const urls = ["/a", "/b", "/c", "/d"];
+    const stops = urls.map((url) => watch(base + url, () => {}, { onStatus: ({ status }) => void (status === "live" ? (back[url] = Date.now()) : delete back[url]) }));
+    await until(() => Object.keys(back).length === 4, "all are live");
+    up = false;
+    server.closeAllConnections();
+    // By now each waits a second or more, for a time of its own.
+    await until(() => urls.every((url) => asked[url]! >= 5), "each has asked again");
+    up = true;
+    await until(() => Object.keys(back).length === 4, "all are live again");
+    const at = Object.values(back);
+    assert.ok(Math.max(...at) - Math.min(...at) < 200, `they came back over ${Math.max(...at) - Math.min(...at)} ms`);
+    for (const stop of stops) stop();
+  });
+
   test("a generator throws why its query never began, or ended", async () => {
     await assert.rejects(soon(generator(sql`select * from absent`).next()), { code: "42P01" });
     await assert.rejects(soon(generator({ todos: todos(), absent: sql`select * from absent` }).next()), { code: "42P01" });
@@ -912,7 +968,5 @@ describe("serve", { skip }, () => {
     assert.equal((await frames.next())![0], "value");
     await other.end();
     assert.equal(await frames.next(), undefined);
-    // An ended client's live queries stay in the server until its lease runs out, or its worker does.
-    await restartWorker(admin, name);
   });
 });
