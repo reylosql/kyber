@@ -932,24 +932,21 @@ describe("serve", { skip }, () => {
     }, (e) => /^LiveError: .* expired at .*\n.*serve\.test\.ts/.test((e as Error).stack!));
   });
 
-  test("a session that is over by Postgres's clock, and not by the app's, is refused as the app would refuse it", async () => {
-    const mine = () => sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(Date.now() - 1_000) })<Todo[]>`select id from todos`;
+  test("a session that is over by Postgres's clock before the app's is asked for again, until it is renewed", async () => {
+    let session = Date.now() - 1_000;
+    const mine = () => sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(session) })<Todo[]>`select id from todos`;
     const heard: unknown[] = [];
     const onError = (e: unknown) => void heard.push(e);
-    assert.equal((await sse(request(), mine(), { onError })).status, 401);
-    let asked = 0;
-    const { server, base } = await listen((_, res) => (asked++, sse(res, mine(), { onError })));
-    new WebSocketServer({ server }).on("connection", (ws) => void (asked++, websocket(ws, mine(), { onError })));
-    for (const [url, status] of [[base, 401], [base.replace("http", "ws"), 403]] as const) {
-      asked = 0;
-      const states: LiveState<unknown>[] = [];
-      const stop = watch(url, () => {}, { onStatus: (s) => states.push(s) });
-      await until(() => states.at(-1)?.status === "error", "it is refused for good");
-      await sleep(600);
-      assert.deepEqual([states.length, states[0]!.error?.status, asked], [1, status, 1]);
-      stop();
-    }
-    assert.deepEqual(heard.map((e) => (e as { code: string }).code), ["28000", "28000", "28000"]);
+    const { server, base } = await listen((_, res) => sse(res, mine(), { onError }));
+    new WebSocketServer({ server }).on("connection", (ws) => void websocket(ws, mine(), { onError }));
+    const states: Record<string, LiveState<unknown>> = {};
+    const stops = [base, base.replace("http", "ws")].map((url) => watch(url, () => {}, { onStatus: (s) => (states[url] = s) }));
+    await until(() => heard.length >= 4, "both have been refused, and have asked again");
+    assert.deepEqual([...new Set(heard.map((e) => (e as { code: string }).code))], ["28000"]);
+    assert.deepEqual(Object.values(states).map((s) => s.status), ["connecting", "connecting"]);
+    session += 60_000;
+    await until(() => Object.values(states).every((s) => s.status === "live"), "both are live");
+    for (const stop of stops) stop();
   });
 
   test("a page's connections come back together once its server does", async () => {
@@ -972,6 +969,23 @@ describe("serve", { skip }, () => {
     await until(() => Object.keys(back).length === 4, "all are live again");
     const at = Object.values(back);
     assert.ok(Math.max(...at) - Math.min(...at) < 200, `they came back over ${Math.max(...at) - Math.min(...at)} ms`);
+    for (const stop of stops) stop();
+  });
+
+  test("connections a server keeps cutting off wait their own times, whichever of them gets through", async () => {
+    let asked = 0;
+    const { base } = await listen(async (_, res) => {
+      asked++;
+      // As far away as a server is: one is cut off before the other's first event.
+      await sleep(40);
+      res.writeHead(200, { "content-type": "text/event-stream" }).write("event: value\ndata: []\n\n");
+      await sleep(20);
+      res.destroy();
+    });
+    const stops = ["/a", "/b"].map((url) => watch(base + url, () => {}));
+    await sleep(2_500);
+    // Each tries at 0 s, and then about 0.2, 0.6, 1.3 and 2.8 s, and once more where the other came back first.
+    assert.ok(asked <= 12, `asked ${asked} times`);
     for (const stop of stops) stop();
   });
 

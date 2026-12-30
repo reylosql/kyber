@@ -76,7 +76,7 @@ interface Subscriber {
 
 /** What the page is reading, by its key. */
 const sources = new Map<string, Source>();
-/** What makes each connection that was lost again at once, while it waits to be. */
+/** What makes each connection that was lost again at once, while it waits to be: all that have not hurried so already. */
 const lost = new Set<() => void>();
 
 /** The server writes to a quiet connection every 15 seconds: this long without hearing it, the connection is gone. */
@@ -100,6 +100,8 @@ class Source {
   /** Who waits for a connection's first event, not asked for yet. */
   #waiting: (() => void)[] = [];
   #attempt = 0;
+  /** Whether it has skipped a wait because another of the page's connections came back, since one of its own last lasted. */
+  #hurried = false;
 
   constructor(url: string, key: string) {
     this.#url = url;
@@ -182,7 +184,7 @@ class Source {
       if (refused || error || this.state.status === "live") this.#set({ status: refused ? "error" : "connecting", data: this.state.data, error } as LiveState<unknown>);
       if (refused) return;
       // One that lasted starts the waits again. A server that restarts loses every browser at once, so each waits its own time.
-      if (since && Date.now() - since > RETRY_MAX_MS) this.#attempt = 0;
+      if (since && Date.now() - since > RETRY_MAX_MS) [this.#attempt, this.#hurried] = [0, false];
       const wait = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** this.#attempt++) * (0.5 + Math.random() / 2);
       const waits = new AbortController();
       const again = () => {
@@ -192,12 +194,17 @@ class Source {
       const cancel = (this.#disconnect = () => {
         clearTimeout(retry);
         waits.abort();
-        lost.delete(again);
+        lost.delete(hurry);
       });
       const retry = setTimeout(again, wait);
       page.addEventListener?.("online", again, waits);
       onReturn(again, waits);
-      lost.add(again);
+      // Once: two that a server keeps cutting off would otherwise wake each other with no wait at all.
+      const hurry = () => {
+        this.#hurried = true;
+        again();
+      };
+      if (!this.#hurried) lost.add(hurry);
     };
 
     /** What arrived together, shown together. */
@@ -222,7 +229,7 @@ class Source {
       if (!current) return;
       since ||= Date.now();
       // The server is back, so the page's others need not wait their turns.
-      if (!this.#answered) for (const again of [...lost]) again();
+      if (!this.#answered) for (const hurry of [...lost]) hurry();
       this.#answered = true;
       if (data !== this.state.data || this.state.error !== stale || this.state.status !== (stale ? "connecting" : "live")) this.#set((stale ? { status: "connecting", data, error: stale } : { status: "live", data, error: undefined }) as LiveState<unknown>, changes);
       for (const resolve of waiting.splice(0)) resolve();
