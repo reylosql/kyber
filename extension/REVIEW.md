@@ -733,6 +733,30 @@ Limit a role's work by whose it is, the owner of the table it is for, and not by
   - What is tried again waits longer each time, and is tried after what was never tried.
   - A wait for a lock in a shared process is bounded by what the rest of it can wait.
 
+### Every database has its turn at a fixed number of places
+
+Where work can outnumber the processes that do it, a place is lent, and given up while another waits. A process that keeps its place for as long as it has work leaves nothing to whoever came too late for one, for good. What a process knows and the next one needs then outlives it.
+
+- **Taught by:**
+  - A sweeper kept its place while its database had expirations. With 40 databases and 32 places, 8 were never swept: their rows stayed past their time, and their coalesced writes stayed in memory. Too low a `max_worker_processes` did the same below 32. The server logged that a database had no sweeper, and nothing else changed.
+  - A database's queue of coalesced writes was one of `kyber.max_databases` places too, so a commit failed for want of one while as many other databases had writes waiting. The review of the turns found it before they shipped.
+  - A commit asks for a sweeper only when its write is due first in its database's queue, so one request lost kept every later write waiting too. The review lost one two ways: to a launcher refused a worker just then, and to more databases asking at once than there was room to note.
+  - The first turns handed on the last 16 lines logged and nothing of the rest, so 60 tables that refused were logged at every turn, 3 MB in 45 s.
+  - The owners whose rows are slow take turns, and a turn has the time to find one owner's. The first turns handed on nothing of that, and the review saw one owner's go before every other's. Handing on whose was last was not enough: while the row found ran its two turns, the other owner's was found and forgotten, and up to six of one owner's went in a row. The row that waits is handed on too, and the late owner whose turn was last.
+  - `PREPARE TRANSACTION` ends a transaction for its backend, which forgets what it noted for its commit. `COMMIT PREPARED` is another transaction, of any session, and asked for no sweeper, so a first expiry set up that way was never swept.
+  - A commit's callback runs before the commit tells other processes which catalog rows it changed. The launcher it woke read the old row from its cache, took a database that was a template no more for one still, and forgot it. Read by an index instead, the launcher ended at each start of the server: with no database, it has no index until the shared catalogs' relcache file is written.
+  - The first turns handed on one time before which nothing was logged, in place of a time for each message. A refused row's line then hid that a coalesced write of another table was dropped. The coalesced writes' tests caught it before turns shipped.
+- **Check:**
+  - `kybersql/test/sweepers.test.ts` holds each database's lateness to a bound, with more of them than places, by either limit.
+  - A process asked for its place finishes a whole round first, so a turn always gets something done, and starts from a table no rule picks, so the same ones are not cut each time.
+  - For each static a sweeper keeps from one round to the next, say who has it after a turn: the next sweeper through `SweepNotes` or `LongDelete`, or nobody, as the next finds it again within its turn. Where the notes have room for some of it, say what the next does about the rest.
+  - A request wakes the launcher and carries nothing it cannot read again: which databases have coalesced writes, and when they are due, is read from the queues at each look (`take_in`), and work that only a commit knows of is looked for in every database after an overflow (`rescan`).
+  - What a transaction notes for its commit, `COMMIT PREPARED` looks up again (`database_expires`): after `AcceptInvalidationMessages`, by a snapshot and locks that wait for nothing, as the transaction is committed.
+  - A place a commit claims is one of as many as there can be claimants (`find_queue`), not as there are processes.
+  - What a process woken by a commit's callback reads of the catalogs, it reads by a scan and not from its cache (`database_takes_sweeper`), and by an index only once `criticalSharedRelcachesBuilt`.
+  - What limits a log line names what the line is about (`kyber_sweeper_log_due`).
+  - A process that ends for want of work decides so under the lock a commit asks under (`launcher_done`, `want_sweeper`), so that no request falls between the two.
+
 ### Every kind of waiting query leads a batch in its turn
 
 A batch ends at its time, so only what it begins with is sure to run in it. So the kinds of waiting query take turns to begin one, and within a kind a query that has had its turn goes behind the others. An exception for one kind over another starves a third: the rule is one function (`turn_leads`), with no flag for a pair of them. A wait that lets one kind go ahead ends where that kind has no query: a new query once waited out its 50 ms behind an expensive one that had just run, and so waited for its next run too.

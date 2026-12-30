@@ -223,7 +223,7 @@ if [ "$part" = shared ]; then
   fi
 fi
 
-own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts test/registration.test.ts test/wraparound.test.ts test/loss-window.test.ts test/expiry.test.ts test/coalesce.test.ts)
+own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts test/registration.test.ts test/wraparound.test.ts test/loss-window.test.ts test/expiry.test.ts test/coalesce.test.ts test/sweepers.test.ts)
 files=()
 for file in kybersql/test/*.test.ts; do
   file="${file#kybersql/}"

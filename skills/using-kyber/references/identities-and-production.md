@@ -261,7 +261,7 @@ Change `kyber.*` GUCs as a superuser via `ALTER SYSTEM SET ...` plus `SELECT pg_
 | `kyber.delivery_memory` | `64 MB` | Server-wide shared memory for unread batches; slow clients past 25% evict and resync |
 | `kyber.rerun_max_share` | `10` (10%) | Max worker CPU share per live query; prevents one hot query from starving others |
 | `kyber.rerun_lock_timeout` | `50 ms` | Keeps reruns from queueing behind migrations (`ALTER TABLE`) |
-| `max_worker_processes`, `max_replication_slots` | Postgres defaults | Reserve 1 worker and 1 slot per active database, plus 1 flusher (loss windows), 1 launcher plus 1 sweeper/db (expiry or coalesced writes), and up to 1 `kyber delete` worker/db while a slow row is deleted |
+| `max_worker_processes`, `max_replication_slots` | Postgres defaults | Reserve 1 worker and 1 slot per active database, plus 1 flusher (loss windows), 1 launcher plus 1 sweeper/db (expiry or coalesced writes; databases take turns where there are fewer), and up to 1 `kyber delete` worker/db while a slow row is deleted |
 | `max_slot_wal_keep_size` | `-1` (unlimited) | Set a cap so Postgres drops the slot at the next checkpoint (even during a stuck run); the worker releases its slot between decodes so `pg_replication_slots` shows it inactive most of the time (except Postgres 16, where it stays active and waits for stuck runs) |
 
 ## Access control and role limits
