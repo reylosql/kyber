@@ -4733,6 +4733,24 @@ fault_gate(FaultGate gate)
 	if (gate == GATE_VERIFIED)
 		AcceptInvalidationMessages();
 }
+
+/*
+ * A build for tests' pause (kyber.release_pause before the worker lets go of its slot, kyber.check_pause before a check reads its rows, kyber.family_pause after a family probe's pass reads its own), for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing. A test sees it as kyber.probe_pause's: the setting's name as the activity, waiting as pg_sleep does.
+ */
+static void
+fault_pause(int ms, const char *setting)
+{
+	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+	long		left;
+
+	if (ms <= 0)
+		return;
+	pgstat_report_activity(STATE_RUNNING, setting);
+	pgstat_report_wait_start(WAIT_EVENT_PG_SLEEP);
+	while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
+		pg_usleep(left * 1000L);
+	pgstat_report_wait_end();
+}
 #endif
 
 /* The position in the queue of messages other sessions sent, at the last message handled. */
@@ -6619,12 +6637,29 @@ let_slot_go(void)
 		SpinLockRelease(&s->mutex);
 		ReplicationSlotsComputeRequiredXmin(false);
 	}
+#ifdef KYBER_FAULTS
+	/* A build for tests' stop, with recovery held in the gap below: whoever has read that the slot is held cannot queue while this has the condition variable's spinlock, and the slot goes right after it. */
+	if (kyber_release_pause > 0)
+	{
+		SpinLockAcquire(&s->active_cv.mutex);
+		fault_pause(kyber_release_pause, "kyber.release_pause");
+		SpinLockRelease(&s->active_cv.mutex);
+	}
+#endif
+	/*
+	 * Under this lock, as Postgres drops a slot. What invalidates a slot reads who holds it under the slot's spinlock,
+	 * lets go of that, and only then queues on the condition variable, holding this lock across the two. A slot let go of
+	 * in between would wake nobody, and a standby's replay would wait for good: it signals a holder once, and a worker
+	 * that holds no slot takes that for an ordinary conflict (slot_wanted).
+	 */
+	LWLockAcquire(ReplicationSlotControlLock, LW_EXCLUSIVE);
 	SpinLockAcquire(&s->mutex);
 	s->data.persistency = RS_EPHEMERAL;
 	SLOT_UNHOLD(s);
 	/* inactive_since stays unset, as it is for a slot held: idle_replication_slot_timeout counts only a slot that has one, and this one is in use, decoded from whenever WAL comes. */
 	let_go_at = s->data.confirmed_flush;
 	SpinLockRelease(&s->mutex);
+	LWLockRelease(ReplicationSlotControlLock);
 	ConditionVariableBroadcast(&s->active_cv);
 	MyReplicationSlot = NULL;
 }
@@ -9061,26 +9096,6 @@ check_should_yield(void)
 		return pg_atomic_read_u64(&my_db->commits) != commits_before_decoding;
 	return flush_ptr() > decoded_lsn();
 }
-
-#ifdef KYBER_FAULTS
-/*
- * A build for tests' pause (kyber.check_pause before a check reads its rows, kyber.family_pause after a family probe's pass reads its own), for its whole time. pg_usleep returns early at any signal: on x64 the pause of a check run right after another gave way often lasted a millisecond, so that check ended before a test could read that the change it gave way to was delivered first. A worker told to end stops pausing. A test sees it as kyber.probe_pause's: the setting's name as the activity, waiting as pg_sleep does.
- */
-static void
-fault_pause(int ms, const char *setting)
-{
-	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
-	long		left;
-
-	if (ms <= 0)
-		return;
-	pgstat_report_activity(STATE_RUNNING, setting);
-	pgstat_report_wait_start(WAIT_EVENT_PG_SLEEP);
-	while (!ProcDiePending && (left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), until)) > 0)
-		pg_usleep(left * 1000L);
-	pgstat_report_wait_end();
-}
-#endif
 
 /*
  * The timeout's look, in its signal handler: an atomic read, and a cancel as a client's would raise it, with the latch set. The run is cancelled at the next place it looks for interrupts, which a scan does page by page, and its subtransaction ends as a canceled run's does. Only while a check may give way: a cancel held off outside a run is dropped (hold_cancel).
