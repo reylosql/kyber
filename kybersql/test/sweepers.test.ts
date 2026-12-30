@@ -391,6 +391,26 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     await drop(all);
   });
 
+  test("a first expiry committed in its database's turn is swept, though the turn ends before the next sweep is due", async () => {
+    restart({ "kyber.max_databases": "1", "kyber.sweep_interval": "1000" });
+    const all = await copies(2);
+    const [{ db }] = all as [Copy];
+    await db.query("select kyber.expiry('t', null)");
+    await db.query("create table held (id int primary key, n int)");
+    await db.query("select kyber.loss_window('held', '1 ms', coalesced => true)");
+    for (let i = 0; i < 3; i++) {
+      await until("the other database's turn", 5000, async () => (await sweepers()).map((s) => s.datname).join() === "sw_1");
+      await db.query("insert into t values (1, now())");
+      // Its turn comes for this write alone, and nothing asks for another.
+      await db.query("insert into held values (1, $1) on conflict (id) do update set n = excluded.n", [i]);
+      await until("its turn", 5000, async () => (await sweepers()).map((s) => s.datname).join() === "sw_0");
+      await db.query("select kyber.expiry('t', 'ends')");
+      await until("the expired row", 5000, async () => (await count(db, "t")) === 0);
+      await db.query("select kyber.expiry('t', null)");
+    }
+    await drop(all);
+  });
+
   test("a statement that needs a database to itself gets it, whoever has the places, and its database is swept after", async () => {
     restart({ "kyber.max_databases": "2" });
     const all = await copies(6);

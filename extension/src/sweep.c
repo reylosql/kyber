@@ -265,7 +265,7 @@ typedef struct SweepSlot
 	bool		starting;		/* asked of the postmaster, not yet running */
 	pid_t		pid;			/* the sweeper's, while it runs */
 	Latch	   *latch;
-	bool		wanted;			/* a commit asked for the database's expiring rows or proxies since its sweeper last looked */
+	bool		wanted;			/* a commit asked for the database's expiring rows or proxies since its sweeper last began a sweep */
 	bool		hand_on;		/* another database is due and has no place: the sweeper gives up this one once it has swept */
 	bool		ended;			/* the sweeper is gone, and the launcher is to take the place back */
 	bool		has_work;		/* its database is known to have some (Waiting) */
@@ -3948,7 +3948,6 @@ kyber_sweeper_main(Datum arg)
 	Oid			dboid = DatumGetObjectId(arg);
 	TimestampTz now = GetCurrentTimestamp();
 	bool		work = true;
-	bool		looked = false;	/* the last sweep began after every commit that asked for one */
 	bool		mine;
 	bool		held = false;
 	Latch	   *launcher = NULL;
@@ -4013,8 +4012,6 @@ kyber_sweeper_main(Datum arg)
 		}
 		now = GetCurrentTimestamp();
 		SpinLockAcquire(&sweep->mutex);
-		looked = looked && !my_slot->wanted;
-		my_slot->wanted = false;
 		held = is_held(dboid, now);
 		SpinLockRelease(&sweep->mutex);
 		/* Ending: what it holds is written first, as at a clean shutdown. */
@@ -4025,8 +4022,11 @@ kyber_sweeper_main(Datum arg)
 		}
 		if (now >= next_sweep)
 		{
+			/* What commits asked for is this sweep's from here. Until one begins it stays asked for, and whichever way this process ends, the launcher finds it (take_back). */
+			SpinLockAcquire(&sweep->mutex);
+			my_slot->wanted = false;
+			SpinLockRelease(&sweep->mutex);
 			work = sweep_once();
-			looked = true;
 			next_sweep = TimestampTzPlusMilliseconds(now, kyber_sweep_interval);
 		}
 		apply_due();
@@ -4044,8 +4044,13 @@ kyber_sweeper_main(Datum arg)
 		}
 		if (!work && !kyber_coalesce_waiting(dboid))
 		{
-			/* Nor does a commit since the last sweep, which may have brought some. */
-			if (!looked)
+			bool		wanted;
+
+			/* Nor does a commit since the last sweep began, which may have brought some. */
+			SpinLockAcquire(&sweep->mutex);
+			wanted = my_slot->wanted;
+			SpinLockRelease(&sweep->mutex);
+			if (wanted)
 			{
 				next_sweep = 0;
 				continue;
