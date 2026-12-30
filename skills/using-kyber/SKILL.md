@@ -11,7 +11,7 @@ Kyber turns any Postgres `SELECT` into a live subscription inside Postgres 14 to
 
 - Docs: https://kybersql.com/docs
 - Recipes: https://kybersql.com/docs#recipes
-- Full docs as Markdown: https://kybersql.com/llms.txt
+- Docs as Markdown: https://kybersql.com/llms.txt
 
 ## Patterns
 

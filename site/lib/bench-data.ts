@@ -227,7 +227,7 @@ export function benchMatchups(): { id: BenchVersusId; href: string; title: strin
   });
 }
 
-/** The chart as a Markdown table, for the pages' `.md` addresses and /llms.txt. */
+/** The chart as a Markdown table, for the pages' `.md` addresses and /llms-full.txt. */
 export function benchMarkdown(chart: BenchChart): string {
   return [
     `**${chart.title}: ${benchLead(chart)}** ${chart.lead.text}. ${chart.sub}`,
