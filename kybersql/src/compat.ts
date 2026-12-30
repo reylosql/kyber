@@ -376,7 +376,7 @@ function linkOf(url: string | undefined, options: Record<string, unknown>, sessi
     session,
     open: (params) => instance(url, { ...options, max: 1, idle_timeout: null, max_lifetime: null, unref_sockets: true, connection: { ...connection, ...params } }) as unknown as PgClient,
     with: (params) => linkOf(url, { ...options, connection: { ...connection, ...params } }, session),
-    end: () => sql.end(),
+    end: (options) => sql.end(options),
   };
 }
 
@@ -433,7 +433,10 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
     const closing = inner.end(o);
-    await Promise.all([closing, lanes.end(), Promise.all([manager.end(), replicas?.end(), connections.end()]).then(() => Promise.all([watching?.end(), own.end()]))]);
+    // The rest tells the server which live queries and connections are over, and a server that is gone never answers: five seconds of it, or the app's `timeout`, and one at least.
+    const by = Date.now() + 1000 * Math.max(1, o?.timeout ?? 5);
+    const left = () => ({ timeout: Math.max(0, by - Date.now()) / 1000 });
+    await Promise.all([closing, lanes.end(), Promise.all([manager.end(left()), replicas?.end(o), connections.end(left())]).then(() => Promise.all([watching?.end(left()), own.end(left())]))]);
   };
   return client(parts, end, undefined) as unknown as Sql<{}>;
 }
