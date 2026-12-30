@@ -331,7 +331,9 @@ test("loss_window: NULLs, extremes, every kind of relation, other roles, and ins
   q(`insert into h_lw select g, 'x' from generate_series(1, 2000) g on conflict (id) do update set v = excluded.v`);
   q(`begin; insert into h_lw values (-1, 'a') on conflict do nothing; select lo_create(0); savepoint s; insert into h_lw values (-2, 'b'); rollback to s; commit`);
   q(`do $$ begin for i in 1..200 loop update h_lw set v = i::text where id = i; end loop; end $$`);
-  q(`alter table h_lw set unlogged; insert into h_lw values (-3, 'c'); alter table h_lw set logged`);
+  must(!q(`alter table h_lw set unlogged`).ok, "a table with a window made unlogged");
+  q(`begin; savepoint s; alter table h_lw set unlogged; rollback to s; do $$ begin alter table h_lw set unlogged; exception when others then null; end $$; alter table h_lw add column w int; commit; alter table h_lw drop column w`);
+  q(`begin; select kyber.loss_window('h_lw', null); alter table h_lw set unlogged; insert into h_lw values (-3, 'c'); alter table h_lw set logged; select kyber.loss_window('h_lw', '1 ms'); commit`);
   q(`begin; insert into h_lw values (-4, 'd'); drop table h_lw cascade; commit`);
   must(q(`select count(*) from kyber.loss_windows where relid::oid not in (select oid from pg_class)`).out === "0", "a dropped table's window left behind");
   q(`drop table if exists h_lw_parted, h_lw_unlogged; drop view if exists h_lw_view; drop sequence if exists h_lw_seq`);
@@ -526,7 +528,9 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
     `alter table h_co_ddl drop column w`,
     `alter table h_co_ddl alter column v type varchar(10)`,
     `alter table h_co_ddl rename to h_co_ddl2; alter table h_co_ddl2 rename to h_co_ddl`,
-    `alter table h_co_ddl drop constraint h_co_ddl_pkey; alter table h_co_ddl add primary key (id)`,
+    `alter table h_co_ddl drop constraint h_co_ddl_pkey, add primary key (id)`,
+    `alter table h_co_ddl drop constraint h_co_ddl_pkey`,
+    `select kyber.loss_window('h_co_ddl', '1 second'); alter table h_co_ddl drop constraint h_co_ddl_pkey; alter table h_co_ddl add primary key (id); select kyber.loss_window('h_co_ddl', '1 second', true)`,
     `alter table h_co_ddl enable row level security; alter table h_co_ddl force row level security`,
     `alter table h_co_ddl disable row level security`,
     `truncate h_co_ddl`,
@@ -535,7 +539,8 @@ test("coalesced writes: every relation, every statement's shape, savepoints, tri
     `select kyber.loss_window('h_co_ddl', null); select kyber.loss_window('h_co_ddl', '1 second', true)`,
     `begin; lock table h_co_ddl in access exclusive mode; select pg_sleep(1.5); commit`,
     `begin; select * from h_co_ddl for update; select pg_sleep(1.5); commit`,
-    `alter table h_co_ddl set unlogged; alter table h_co_ddl set logged`,
+    `alter table h_co_ddl set unlogged`,
+    `select kyber.loss_window('h_co_ddl', null); alter table h_co_ddl set unlogged; alter table h_co_ddl set logged; select kyber.loss_window('h_co_ddl', '1 second', true)`,
   ]) {
     q(`insert into h_co_ddl select g, 'd' from generate_series(1, 200) g`);
     q(ddl);

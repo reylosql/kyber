@@ -98,7 +98,7 @@ A Postgres host can allow non-superusers to run `CREATE EXTENSION kyber` by hand
 - enabling `wal_level = logical` on Postgres 14–18 and sizing `max_worker_processes` / `max_replication_slots` for one worker and slot per active database;
 - granting database roles permission to set limits: `GRANT SET ON PARAMETER kyber.rerun_timeout, kyber.rerun_max_share, kyber.max_result_rows, kyber.max_result_bytes TO <role>` (Postgres 15+, or `supautils.privileged_role_allowed_configs`). Note that a granted role can also raise its own limits.
 
-The install script creates schema `kyber` itself and refuses an existing one so no untrusted role can pre-create or own it. Database owners can `pg_dump` and `pg_restore` databases including expiry, loss windows, proxies, and connections (pass `pg_restore --no-comments` to skip the extension comment).
+The install script creates schema `kyber` itself and refuses an existing one so no untrusted role can pre-create or own it. Database owners can `pg_dump` and `pg_restore` databases including expiry, loss windows, proxies, and connections (pass `pg_restore --no-comments` to skip the extension comment). `pg_restore --clean` drops keys and indexes before their tables, so it reports a refusal for each one a coalesced table or an expiry needs, then drops the table and restores it all the same. With `--exit-on-error`, restore into a new database.
 
 ## Loss windows
 
@@ -115,6 +115,7 @@ SELECT kyber.loss_window('positions', null);     -- ends it, as 0 does
 - **Flusher worker:** One server-wide background worker (`max_worker_processes`) starts on the first loss-window commit; commits wait until it is running.
 - **Live queries:** Decoding reads only flushed WAL, so every state live queries deliver survives a crash.
 - **Failover:** Commits do not wait for synchronous standbys, so failover can also lose up to one window.
+- **DDL protection:** `SET UNLOGGED` and `ATTACH PARTITION` on the table are refused until the window ends. The error's hint has the call that ends it.
 
 Windows live in `kyber.loss_windows`, survive `pg_dump`, and drop with their table ([design](https://github.com/reylosql/kyber/blob/main/docs/design.md#loss-windows)).
 
@@ -131,7 +132,7 @@ INSERT INTO cursors (id, x, y) VALUES (7, 11, 20)   -- replaces the held row
 DELETE FROM cursors WHERE id = 7;                    -- replaces it too: 7 is deleted
 ```
 
-- **Table requirements:** Non-deferrable primary key, no inheritance, no rules, plus all loss-window rules.
+- **Table requirements:** Non-deferrable primary key, no inheritance, no rules, plus all loss-window rules. DDL that would break one is refused while the table is coalesced.
 - **Accepted statements:** `INSERT` (replacing any buffered row for that key), `INSERT … ON CONFLICT (<pk>) DO UPDATE` setting every non-key column from `EXCLUDED`, and `DELETE` with one equality per PK column. `UPDATE`, `MERGE`, `RETURNING`, and other `DELETE`s are refused with instructions.
 - **Privileges:** `INSERT` requires `SELECT` on key columns and `UPDATE` on non-key columns (matching upsert privileges).
 - **Transaction rules:** Must not write other tables, lock rows, run DDL, or use prepared transactions. Rolled-back savepoints discard their buffered writes.

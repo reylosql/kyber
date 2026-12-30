@@ -364,6 +364,37 @@ extern bool kyber_any_coalesced(void);
 /* references.c: a foreign key onto kyber's tables takes a column of the type it references */
 extern void kyber_references_init(void);
 
+/*
+ * guard.c: the checks a table passes for a loss window or an expiry, held to as its row goes in and after any DDL that reaches
+ * the table. Each says whether the table is refused, and why, as an error's parts: a new row's error is made of them, and a
+ * command's gives the message as its detail.
+ */
+typedef struct KyberRefusal
+{
+	int			code;
+	const char *message;
+	const char *detail;			/* or NULL */
+	const char *hint;			/* what would let the row in, or NULL */
+} KyberRefusal;
+
+extern bool kyber_refusal(KyberRefusal *why, int code, const char *message, const char *detail, const char *hint);
+extern void kyber_raise_refusal(const KyberRefusal *why);
+extern bool kyber_is_own_relation(Oid relid);
+extern Oid	kyber_table(const char *name);
+extern void kyber_check_table_owner(Oid relid);
+extern void kyber_check_ending(Oid relid);
+extern void kyber_guard_init(void);
+extern void kyber_guard_begin(Node *stmt);
+extern void kyber_guard_check(void);
+/* tick.c's checks, and sweep.c's */
+extern bool kyber_takes_loss_windows(void);
+extern bool kyber_refuses_loss_window(Oid relid, KyberRefusal *why);
+extern bool kyber_refuses_coalescing(Oid relid, KyberRefusal *why);
+extern bool kyber_refuses_expiry(Oid relid, KyberRefusal *why);
+extern bool kyber_refuses_expiry_column(Oid relid, const char *column, KyberRefusal *why);
+extern bool kyber_expiry_indexed(Oid relid, AttrNumber attnum);
+extern void kyber_refuse_unindexed(Oid relid, const char *column);
+
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);
