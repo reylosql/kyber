@@ -76,6 +76,8 @@ interface Subscriber {
 
 /** What the page is reading, by its key. */
 const sources = new Map<string, Source>();
+/** What makes each connection that was lost again at once, while it waits to be. */
+const lost = new Set<() => void>();
 
 /** The server writes to a quiet connection every 15 seconds: this long without hearing it, the connection is gone. */
 const SILENT_MS = 40_000;
@@ -190,10 +192,12 @@ class Source {
       const cancel = (this.#disconnect = () => {
         clearTimeout(retry);
         waits.abort();
+        lost.delete(again);
       });
       const retry = setTimeout(again, wait);
       page.addEventListener?.("online", again, waits);
       onReturn(again, waits);
+      lost.add(again);
     };
 
     /** What arrived together, shown together. */
@@ -217,6 +221,8 @@ class Source {
       if (error) return over(error);
       if (!current) return;
       since ||= Date.now();
+      // The server is back, so the page's others need not wait their turns.
+      if (!this.#answered) for (const again of [...lost]) again();
       this.#answered = true;
       if (data !== this.state.data || this.state.error !== stale || this.state.status !== (stale ? "connecting" : "live")) this.#set((stale ? { status: "connecting", data, error: stale } : { status: "live", data, error: undefined }) as LiveState<unknown>, changes);
       for (const resolve of waiting.splice(0)) resolve();
@@ -227,7 +233,7 @@ class Source {
     setTimeout(() => onReturn((suspended) => (suspended || Date.now() - heard > MISSED_MS) && over(), abort));
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
-    const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
+    const broke = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
     if (/^wss?:/.test(this.#url)) {
       if (headers) return over(new ServedError("A WebSocket cannot send headers: serve the query with sse(), or name the token in the URL", { status: 400 }));
       const socket = new WebSocket(this.#url);
@@ -240,7 +246,7 @@ class Source {
       socket.onclose = (e) => {
         // 1008 is how a server turns away a socket it had to accept first, as it answers a request with 403.
         if (e.code === 1008) over(new ServedError(`${this.#url} was refused${e.reason && `: ${e.reason}`}`, { status: 403 }));
-        else e.wasClean ? over() : lost();
+        else e.wasClean ? over() : broke();
       };
     } else
       (async () => {
@@ -272,7 +278,7 @@ class Source {
             }),
           );
         }
-      })().catch(lost);
+      })().catch(broke);
   }
 }
 

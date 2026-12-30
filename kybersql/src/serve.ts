@@ -393,6 +393,9 @@ function errorFrame(error: unknown): Frame {
   return new Frame("error", JSON.stringify({ code: typeof code === "string" ? code : "" }));
 }
 
+/** Whether a live query was refused for a deadline already past. A login Postgres refuses has the same code, and is no `LiveError`. */
+const expired = (e: unknown): boolean => (e as Error | null)?.name === "LiveError" && (e as { code?: string }).code === "28000";
+
 /** Tells `onError`, where there is one, apart from whatever is on the stack. */
 function tell(error: unknown, { onError }: ServeOptions): boolean {
   if (onError) queueMicrotask(() => onError(error));
@@ -434,8 +437,8 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
-  await begin(nodeViewer(to, options), queries, options, undefined, held(to.req?.headers.accept), () => {
-    if (!to.headersSent) to.writeHead(500, {});
+  await begin(nodeViewer(to, options), queries, options, undefined, held(to.req?.headers.accept), (e) => {
+    if (!to.headersSent) to.writeHead(expired(e) ? 401 : 500, {});
     to.end();
   });
 }) as Serve<Request | NodeResponse>;
@@ -450,6 +453,7 @@ export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<
   if (isSocket(to?.raw)) to = to.raw;
   if (!isSocket(to)) throw new TypeError("websocket() takes a WebSocket the server has accepted, and sse() a request");
   await begin(socketViewer(to, options), queries, options, opened(to), undefined, (e) => {
+    if (expired(e)) return to.close(1008, "expired");
     if (to.readyState === 1) to.send(errorFrame(e).message);
     to.close(1011);
   });
@@ -514,8 +518,14 @@ async function respond(request: Request, queries: Queries, options: ServeOptions
   };
   if (request.signal.aborted) abort();
   else request.signal.addEventListener("abort", abort, { once: true });
-  // A failure before the first result is the handler's: its framework answers it as any other.
-  viewer.start(await join(viewer, queries, options), held(request.headers.get("accept")));
+  try {
+    viewer.start(await join(viewer, queries, options), held(request.headers.get("accept")));
+  } catch (e) {
+    // A failure before the first result is the handler's: its framework answers it as any other. Not a session that ran out by Postgres's clock before it did by the app's, which the browser would ask with again and again.
+    if (!expired(e)) throw e;
+    tell(e, options);
+    return new Response(null, { status: 401 });
+  }
   return new Response(body, { headers: SSE });
 }
 

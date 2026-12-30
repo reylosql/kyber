@@ -32,7 +32,7 @@ import { close, type Identity, identityOf, putBack, settled } from "./identity.t
 import { Lanes } from "./lanes.ts";
 import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
 import { type AdaptedList, type AdaptedQuery, adaptedProps, adaptedQuery, type AdaptedResult } from "./adapted.ts";
-import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, STALE_STATEMENT, staleColumns, type Statement, type WatchOptions } from "./live.ts";
+import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, origin, sameColumns, STALE_STATEMENT, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
@@ -861,7 +861,7 @@ const identityKeys = new WeakMap<WatchFn, string>();
 /** `.watch()` for the queries of an `sql`: as its client's role, or as `identity`. */
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
   const watch = function watch(this: Query, options?: object) {
-    return watchStatement(p, () => this, runAs(options, identity));
+    return watchStatement(p, () => this, { ...runAs(options, identity), ...(this.tagged && { [origin]: this.origin }) });
   };
   identityKeys.set(watch, JSON.stringify(identity ? [identity.role ?? null, Object.entries(identity.settings ?? {})] : null));
   return watch;

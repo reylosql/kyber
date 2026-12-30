@@ -404,8 +404,11 @@ export interface LiveTap {
   ended(error: unknown, quietly: boolean): void;
 }
 
+/** Where the live query's template was written, as postgres.js keeps it: a line, then the caller's stack frame. */
+export const origin: unique symbol = Symbol("origin");
+
 /** Whom a live query runs as, every time it runs, as `db.as()` gave it. */
-export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap };
+export type Subscribed<T> = LiveQueryOptions<T> & { as?: { role?: string; settings?: Record<string, string>; expiresAt?: Deadline }; [closeOnOverflow]?: boolean; [tap]?: LiveTap; [origin]?: string | undefined };
 
 export interface SyncOptions {
   /** How long to wait, in milliseconds; 10 seconds by default. */
@@ -462,6 +465,19 @@ export class LiveError extends Error {
     super(message, options && "cause" in options ? { cause: options.cause } : undefined);
     if (options?.code !== undefined) this.code = options.code;
   }
+}
+
+/**
+ * A live query's error as its caller's own, its stack from where the query was written, as an awaited query's is: the
+ * error is made where the worker's reply is read, for everyone the live query is shared by.
+ */
+function placed(e: unknown, origin: string | undefined): unknown {
+  if (!origin || !(e instanceof LiveError) || e === STALE_STATEMENT) return e;
+  const own = new LiveError(e.message, { ...("cause" in e && { cause: e.cause }), code: e.code });
+  const stack = e.stack ?? "";
+  const frames = stack.indexOf("\n    at ");
+  own.stack = `${frames < 0 ? stack : stack.slice(0, frames)}${origin.replace(/^.*/, "")}${frames < 0 ? "" : stack.slice(frames)}`;
+  return own;
 }
 
 /** The SQLSTATE of an error the server reported, if `e` is one. */
@@ -971,6 +987,7 @@ class LiveHandle<T> implements LiveQuery<T> {
       this.#held.push(() => this.fail(e, quietly));
       return;
     }
+    e = placed(e, this.#options[origin]);
     this.#stop();
     this.#failure = { reason: e, quietly };
     this.#unlisten?.();
@@ -2357,6 +2374,7 @@ export class LiveManager {
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
+  /** Takes what the server keeps for this client away, waiting up to `timeout` seconds for its replies, five unless given. */
   async end(options?: { timeout?: number }): Promise<void> {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
@@ -2371,6 +2389,8 @@ export class LiveManager {
     this.#request?.abort();
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
+    // A live query being made has no id to end it by until its reply, and ends itself then, while there is a connection to say so on.
+    await Promise.race([this.#server?.made(), new Promise((r) => void unref(setTimeout(r, 1000 * (options?.timeout ?? 5))))]);
     await this.#server?.stop();
     await this.#main?.manager.end(options);
     await this.#main?.link.end(options);
@@ -3125,6 +3145,11 @@ class Server {
     } finally {
       this.#making.delete(making);
     }
+  }
+
+  /** Once each live query being made is, or is refused. */
+  made(): Promise<unknown> {
+    return Promise.allSettled([...this.#making]);
   }
 
   /**
