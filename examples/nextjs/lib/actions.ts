@@ -51,6 +51,7 @@ const EDITABLE = ["title", "status", "rank", "owner_id", "urgent"] as const;
 export async function saveJob(id: string, changes: Partial<Job>) {
   const user = await currentPerson();
   const columns = EDITABLE.filter((column) => column in changes);
+  if (!columns.length) throw new Error("Nothing to save"); // Given no columns, user(changes) writes them all.
   const [row] = await user<Txid[]>`
     update jobs set ${user(changes, ...columns)} where id = ${id}
     returning pg_current_xact_id()::text as txid
