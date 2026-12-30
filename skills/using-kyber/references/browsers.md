@@ -77,7 +77,7 @@ A same-origin cookie is sent by itself. For a token, pass `headers` as a functio
 
 ## Signing out
 
-Load a new page on sign-out with `window.location.assign("/sign-in")`. `redirect()` and `router.push()` keep the page's connections, and the next person to sign in could see the last person's rows.
+Load a new page on sign-out with `window.location.replace("/sign-in")`. `redirect()` and `router.push()` keep the page's connections, and the next person to sign in could see the last person's rows.
 
 ## TanStack DB
 

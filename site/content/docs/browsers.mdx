@@ -124,6 +124,15 @@ const { data: shared } = useLive<Todo[]>("https://api.example.com/todos", {
 
 Browsers cannot send headers on a WebSocket, so passing `headers` with a `wss://` URL ends with an error. For the server's side, see [Signed-in users](/docs/server-sent-events#signed-in-users).
 
+## Signing out
+
+A page keeps its connections, and the rows they brought, when someone signs out. That goes for a cookie and for a `headers` function alike. Load a new page, so the next person starts empty:
+
+```ts
+await deleteSession();
+window.location.replace("/sign-in");
+```
+
 ## Plain JavaScript
 
 Outside React, call `watch()` with a callback. The callback gets the whole result when it arrives and again after every change:

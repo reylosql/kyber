@@ -111,7 +111,7 @@ import { deleteSession } from "./actions"; // deletes the cookie
 export function SignOut() {
   async function signOut() {
     await deleteSession();
-    window.location.assign("/sign-in");
+    window.location.replace("/sign-in");
   }
   return <button onClick={signOut}>Sign out</button>;
 }
