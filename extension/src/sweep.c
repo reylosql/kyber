@@ -1557,8 +1557,7 @@ has_rows(Oid relid)
 static bool
 scan_expirations(MemoryContext cxt, Expiring **found, int *n, Oid *proxies)
 {
-	Oid			ns = get_namespace_oid("kyber", true);
-	Oid			expirations = OidIsValid(ns) ? get_relname_relid("expirations", ns) : InvalidOid;
+	Oid			expirations = kyber_table("expirations");
 	Relation	rel;
 	TupleDesc	desc;
 	SysScanDesc scan;
@@ -1566,7 +1565,7 @@ scan_expirations(MemoryContext cxt, Expiring **found, int *n, Oid *proxies)
 	int			cap = 8;
 
 	*n = 0;
-	*proxies = OidIsValid(ns) ? get_relname_relid("proxies", ns) : InvalidOid;
+	*proxies = kyber_table("proxies");
 	if (!OidIsValid(expirations))
 		return false;
 	rel = table_open(expirations, AccessShareLock);
@@ -3247,37 +3246,42 @@ kyber_sweeper_main(Datum arg)
 
 /* ---------- kyber.expiry */
 
+/* Whether a table cannot expire its rows, and why: asked as its row goes in, and after any DDL that reaches it (guard.c). */
+bool
+kyber_refuses_expiry(Oid relid, KyberRefusal *why)
+{
+	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	FormData_pg_class form;
+	const char *name;
+
+	if (!HeapTupleIsValid(tuple))
+		return kyber_refusal(why, ERRCODE_UNDEFINED_TABLE, psprintf("relation with OID %u does not exist", relid), NULL, NULL);
+	memcpy(&form, GETSTRUCT(tuple), CLASS_TUPLE_SIZE);
+	ReleaseSysCache(tuple);
+	name = pstrdup(NameStr(form.relname));
+	if (IsCatalogRelationOid(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is a system catalog, whose rows do not expire", name), NULL, NULL);
+	if (kyber_is_own_relation(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is kyber's own, whose rows do not expire", name), NULL, NULL);
+	if (form.relkind != RELKIND_RELATION && form.relkind != RELKIND_PARTITIONED_TABLE)
+		return kyber_refusal(why, ERRCODE_WRONG_OBJECT_TYPE, psprintf("\"%s\" is not a table", name), NULL, NULL);
+	if (form.relpersistence == RELPERSISTENCE_TEMP)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is temporary, which the sweeper, a session of its own, cannot see", name), NULL, NULL);
+	if (form.relforcerowsecurity)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" forces row-level security, so its owner's deletes would go through its policies", name), NULL,
+							 psprintf("ALTER TABLE %s NO FORCE ROW LEVEL SECURITY first.", quote_identifier(name)));
+	return false;
+}
+
 /* Refuses a table that cannot expire its rows, or a role that may not say it should. */
 static void
 check_expiring(Oid relid)
 {
-	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	Form_pg_class form;
-	const char *name;
-	Oid			extension = get_extension_oid("kyber", true);
+	KyberRefusal why;
 
-	if (!HeapTupleIsValid(tuple))
-		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE), errmsg("relation with OID %u does not exist", relid)));
-	form = (Form_pg_class) GETSTRUCT(tuple);
-	name = NameStr(form->relname);
-	if (!has_privs_of_role(GetUserId(), form->relowner))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, name);
-	if (IsCatalogRelationOid(relid))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is a system catalog, whose rows do not expire", name)));
-	if (OidIsValid(extension) && getExtensionOfObject(RelationRelationId, relid) == extension)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is kyber's own, whose rows do not expire", name)));
-	if (form->relkind != RELKIND_RELATION && form->relkind != RELKIND_PARTITIONED_TABLE)
-		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("\"%s\" is not a table", name)));
-	if (form->relpersistence == RELPERSISTENCE_TEMP)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" is temporary, which the sweeper, a session of its own, cannot see", name)));
-	if (form->relforcerowsecurity)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" forces row-level security, so its owner's deletes would go through its policies", name),
-				 errhint("ALTER TABLE %s NO FORCE ROW LEVEL SECURITY first.", quote_identifier(name))));
-	ReleaseSysCache(tuple);
+	kyber_check_table_owner(relid);
+	if (kyber_refuses_expiry(relid, &why))
+		kyber_raise_refusal(&why);
 }
 
 /* Whether an index is a valid btree on the whole table that leads with the column. */
@@ -3319,10 +3323,28 @@ leading_index(Oid relid, AttrNumber attnum, List *except)
 	return found;
 }
 
+/* The same, of any index: guard.c's, for a command that took one away. */
+bool
+kyber_expiry_indexed(Oid relid, AttrNumber attnum)
+{
+	return leading_index(relid, attnum, NIL);
+}
+
+void
+kyber_refuse_unindexed(Oid relid, const char *column)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+			 errmsg("the rows of \"%s\" expire by its column \"%s\", which no index would lead with", get_rel_name(relid), column),
+			 errhint("Create another index on (\"%s\") first, or end its expiry: SELECT kyber.expiry(%s, null).", column,
+					 quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
+}
+
 /*
  * Refuses DROP INDEX of the last index that leads with the column a table's rows expire by, which
  * would leave each sweep reading the whole table; another made first lets it go. Before the
- * statement runs, which DROP INDEX CONCURRENTLY commits as it goes.
+ * statement runs: DROP INDEX CONCURRENTLY waits for every transaction on the table first. Every other
+ * way to lose the index, a constraint's or a column's drop among them, is guard.c's.
  */
 static void
 check_index_drop(DropStmt *stmt)
@@ -3359,11 +3381,7 @@ check_index_drop(DropStmt *stmt)
 			if (IndexGetRelation(lfirst_oid(lc), true) == relid && index_leads(lfirst_oid(lc), attnum))
 				leads = true;
 		if (leads && !leading_index(relid, attnum, indexes))
-			ereport(ERROR,
-					(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
-					 errmsg("the rows of \"%s\" expire by its column \"%s\", which no index would lead with", get_rel_name(relid), NameStr(tables[i].attname)),
-					 errhint("Create another index on (\"%s\") first, or end its expiry: SELECT kyber.expiry(%s, null).", NameStr(tables[i].attname),
-							 quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
+			kyber_refuse_unindexed(relid, NameStr(tables[i].attname));
 	}
 	list_free(indexes);
 }
@@ -3381,26 +3399,33 @@ hold_expiring(Oid relid)
 	check_expiring(relid);
 }
 
-/* The column a table's rows would expire by: one of its own, of a timestamptz. Its number. */
-static AttrNumber
-check_expiry_column(Oid relid, const char *column)
+/* Whether a table's rows cannot expire by a column, and why: it is one of the table's own, of a timestamptz. */
+bool
+kyber_refuses_expiry_column(Oid relid, const char *column, KyberRefusal *why)
 {
 	AttrNumber	attnum = get_attnum(relid, column);
 	Oid			type;
 
 	if (attnum == InvalidAttrNumber)
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_COLUMN),
-				 errmsg("column \"%s\" of relation \"%s\" does not exist", column, get_rel_name(relid))));
+		return kyber_refusal(why, ERRCODE_UNDEFINED_COLUMN, psprintf("column \"%s\" of relation \"%s\" does not exist", column, get_rel_name(relid)), NULL, NULL);
 	if (attnum < 0)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is a system column, which ends no row", column)));
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is a system column, which ends no row", column), NULL, NULL);
 	type = get_atttype(relid, attnum);
 	if (getBaseType(type) != TIMESTAMPTZOID)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("column \"%s\" is %s, and a row's time to expire is a timestamptz", column, format_type_be(type)),
-				 errdetail("A timestamp without a time zone is one moment in one zone and another in the next.")));
-	return attnum;
+		return kyber_refusal(why, ERRCODE_DATATYPE_MISMATCH, psprintf("column \"%s\" is %s, and a row's time to expire is a timestamptz", column, format_type_be(type)),
+							 "A timestamp without a time zone is one moment in one zone and another in the next.", NULL);
+	return false;
+}
+
+/* The column a table's rows would expire by. Its number. */
+static AttrNumber
+check_expiry_column(Oid relid, const char *column)
+{
+	KyberRefusal why;
+
+	if (kyber_refuses_expiry_column(relid, column, &why))
+		kyber_raise_refusal(&why);
+	return get_attnum(relid, column);
 }
 
 PG_FUNCTION_INFO_V1(kyber_check_owner);
@@ -3489,15 +3514,19 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
 	if (RecoveryInProgress())
 		ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("a standby's rows expire as its primary deletes them"), errhint("Name the column on the primary.")));
-	hold_expiring(relid);
 	if (PG_ARGISNULL(1))
 	{
 		Oid			types[] = {OIDOID};
 		Datum		values[] = {ObjectIdGetDatum(relid)};
 
+		/* Held from dropping meanwhile, which deletes the row too. */
+		kyber_check_ending(relid);
+		LockRelationOid(relid, AccessShareLock);
+		kyber_check_ending(relid);
 		(void) kyber_write_as_owner("expirations", "delete from kyber.expirations where relid = $1::regclass", 1, types, values);
 		PG_RETURN_NULL();
 	}
+	hold_expiring(relid);
 	column = PG_GETARG_NAME(1);
 	attnum = check_expiry_column(relid, NameStr(*column));
 	if (!leading_index(relid, attnum, NIL))
@@ -3513,124 +3542,6 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 		(void) kyber_write_as_owner("expirations", "insert into kyber.expirations (relid, attname) values ($1::regclass, $2) on conflict (relid) do update set attname = excluded.attname", 2, types, values);
 	}
 	PG_RETURN_DATUM(PG_GETARG_DATUM(1));
-}
-
-PG_FUNCTION_INFO_V1(kyber_check_altered);
-
-/* Whether a table forces row-level security, as the statement left it. */
-static bool
-forces_row_security(Oid relid)
-{
-	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	bool		forces = false;
-
-	if (HeapTupleIsValid(tuple))
-	{
-		forces = ((Form_pg_class) GETSTRUCT(tuple))->relforcerowsecurity;
-		ReleaseSysCache(tuple);
-	}
-	return forces;
-}
-
-/*
- * An event trigger at the end of ALTER TABLE. A rename of the column a table's rows expire by is
- * followed, in the table and in the tables that inherit it, which take the same rename. A change that
- * leaves such a table with no timestamptz column of that name is refused, and so is forcing its
- * row-level security, which kyber.expiry refuses too: its rows would stop expiring.
- */
-Datum
-kyber_check_altered(PG_FUNCTION_ARGS)
-{
-	Expiring   *tables = NULL;
-	int			n = 0;
-	Oid			proxies;
-	Oid		   *objids;
-	AttrNumber *subids;
-	int			ncommands;
-	int			c;
-	int			nest;
-	bool		found;
-
-	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
-		ereport(ERROR, (errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED), errmsg("kyber.check_altered is called as an event trigger only")));
-	/* As the statement left it: a column it dropped has taken its row with it (kyber_forget_dropped). */
-	CommandCounterIncrement();
-	PushCopiedSnapshot(ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot());
-	UpdateActiveSnapshotCommandId();
-	found = scan_expirations(CurrentMemoryContext, &tables, &n, &proxies);
-	PopActiveSnapshot();
-	if (!found || n == 0)
-		PG_RETURN_NULL();
-	/*
-	 * In the session of whoever altered a table, as that role: under its search_path, an operator of
-	 * a schema it names (`=` of oid and regclass, which pg_catalog lacks) would run as that role,
-	 * a superuser's among them. So under kyber's own, and every name qualified.
-	 */
-	nest = kyber_fixed_path_begin();
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "kyber: SPI_connect failed");
-	if (SPI_execute("select c.objid, c.objsubid::pg_catalog.int2 from pg_catalog.pg_event_trigger_ddl_commands() c where c.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid", true, 0) != SPI_OK_SELECT)
-		elog(ERROR, "kyber: reading the commands of ALTER TABLE failed");
-	ncommands = (int) SPI_processed;
-	objids = SPI_palloc(sizeof(Oid) * Max(ncommands, 1));
-	subids = SPI_palloc(sizeof(AttrNumber) * Max(ncommands, 1));
-	for (c = 0; c < ncommands; c++)
-	{
-		bool		isnull;
-
-		objids[c] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[c], SPI_tuptable->tupdesc, 1, &isnull));
-		subids[c] = DatumGetInt16(SPI_getbinval(SPI_tuptable->vals[c], SPI_tuptable->tupdesc, 2, &isnull));
-	}
-	SPI_finish();
-	kyber_fixed_path_end(nest);
-
-	for (c = 0; c < ncommands; c++)
-	{
-		/* A rename reports the column it renamed; nothing else ALTER TABLE does names a column. */
-		char	   *renamed = subids[c] > 0 ? get_attname(objids[c], subids[c], true) : NULL;
-		List	   *rels = find_all_inheritors(objids[c], NoLock, NULL);
-		ListCell   *lc;
-
-		foreach(lc, rels)
-		{
-			Oid			relid = lfirst_oid(lc);
-			int			i;
-
-			for (i = 0; i < n; i++)
-			{
-				AttrNumber	attnum;
-
-				if (tables[i].relid != relid)
-					continue;
-				attnum = get_attnum(relid, NameStr(tables[i].attname));
-				if (attnum == InvalidAttrNumber && renamed != NULL && get_attnum(relid, renamed) > 0)
-				{
-					NameData	newname;
-					Oid			types[] = {OIDOID, NAMEOID};
-					Datum		values[2];
-
-					namestrcpy(&newname, renamed);
-					values[0] = ObjectIdGetDatum(relid);
-					values[1] = NameGetDatum(&newname);
-					(void) kyber_write_as_owner("expirations", "update kyber.expirations set attname = $2 where relid = $1::regclass", 2, types, values);
-					tables[i].attname = newname;
-					attnum = get_attnum(relid, renamed);
-				}
-				if (attnum <= 0 || getBaseType(get_atttype(relid, attnum)) != TIMESTAMPTZOID)
-					ereport(ERROR,
-							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
-							 errmsg("the rows of \"%s\" expire by its column \"%s\", which would no longer be a timestamptz column", get_rel_name(relid), NameStr(tables[i].attname)),
-							 errhint("End that first: SELECT kyber.expiry(%s, null).", quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
-				/* Its owner's deletes would go through its policies, which may hide every row. */
-				if (forces_row_security(relid))
-					ereport(ERROR,
-							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
-							 errmsg("the rows of \"%s\" expire by its owner's deletes, which forced row-level security would put through its policies", get_rel_name(relid)),
-							 errhint("End that first: SELECT kyber.expiry(%s, null).", quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
-			}
-		}
-	}
-	PG_RETURN_NULL();
 }
 
 /* ---------- kyber.connection_id */

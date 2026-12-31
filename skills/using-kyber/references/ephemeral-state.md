@@ -62,7 +62,7 @@ Transactions touching only windowed tables commit with `synchronous_commit = off
 - **Mixed transactions wait as normal:** Writing any non-windowed logged table, changing a catalog, or running `SET synchronous_commit` forces a synchronous commit. Temporary and unlogged tables do not force sync.
 - **Live queries stay crash-safe:** Logical decoding reads only flushed WAL, so delivered states survive a crash and reach subscribers within the window.
 - **Upper bound and failover:** The WAL writer already flushes within `3 * wal_writer_delay` (600 ms default), so longer windows add nothing. Windowed commits do not wait for synchronous standbys, so failover can drop up to one window.
-- **Table requirements:** Requires preloaded `kyber` and a logged table that is neither partitioned nor a partition.
+- **Table requirements:** Requires preloaded `kyber` and a logged table that is neither partitioned nor a partition. `SET UNLOGGED` and `ATTACH PARTITION` are refused until the window ends via `SELECT kyber.loss_window('positions', null)`.
 
 ## Coalesced writes
 
@@ -87,7 +87,7 @@ Coalesced tables enforce strict rules, and violating them fails the statement or
 
 | Constraint | Rule |
 | --- | --- |
-| Schema | Logged table, non-deferrable primary key, no inheritance, no rules, preloaded `kyber` |
+| Schema | Logged table, non-deferrable primary key, no inheritance, no rules, preloaded `kyber`; DDL that would break one is refused, with the call to make first in its hint. Another role's `DROP TYPE … CASCADE` can still take the key: writes fail until it is added back |
 | Allowed writes | Plain `INSERT` (overwrites matching PK), `INSERT ... ON CONFLICT (<pk>) DO UPDATE SET` updating every non-key column from `EXCLUDED`, and `DELETE` matching every PK column by equality |
 | Refused writes | `ON CONFLICT ... DO NOTHING`, `UPDATE`, `MERGE`, `RETURNING`, and broader `DELETE` statements |
 | Privileges | `INSERT` requires `SELECT` on key columns and `UPDATE` on non-key columns |
@@ -119,7 +119,7 @@ SELECT kyber.expiry('sessions', 'expires_at');
 
 Expiry rules and time limits:
 
-- **Requirements:** Use `kyber.expiry()` instead of `WHERE expires_at > now()`, which Kyber refuses because the clock advances without a commit. Requires preloaded Kyber, a non-temporary table (logged or unlogged) without `FORCE ROW LEVEL SECURITY`, a `timestamptz` column (`timestamp` without time zone is refused), and a non-partial index leading with that column. Dropping the last such index is refused until expiry ends via `SELECT kyber.expiry('sessions', null)`.
+- **Requirements:** Use `kyber.expiry()` instead of `WHERE expires_at > now()`, which Kyber refuses because the clock advances without a commit. Requires preloaded Kyber, a non-temporary table (logged or unlogged) without `FORCE ROW LEVEL SECURITY`, a `timestamptz` column (`timestamp` without time zone is refused), and a non-partial index leading with that column. Losing the last such index, retyping the column, and `FORCE ROW LEVEL SECURITY` are refused until expiry ends via `SELECT kyber.expiry('sessions', null)`. Another role's `DROP FUNCTION … CASCADE` can still take the index, and each sweep then reads the whole table.
 - **Time limits and locks:** Locked tables skip immediately until the next sweep, and locked rows skip while others delete. Each row delete (cascades and triggers included) gets 1 s, and tables owned by one role share 0.4 s per sweep (owners using all of it run last for 30 s). Rows whose delete exceeds 1 s (such as large lapsed proxies) move to a dedicated `kyber delete` worker (1 min first try, 10 min after; failed tries wait 10× their runtime, up to 1 h) while other rows continue.
 
 ### Socket-bound connections

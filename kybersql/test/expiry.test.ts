@@ -44,7 +44,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     server?.stop();
   });
 
-  const failure = async (db: Postgres, statement: string): Promise<{ message: string; hint?: string }> => {
+  const failure = async (db: Postgres, statement: string): Promise<{ message: string; detail?: string; hint?: string }> => {
     try {
       await db.query(statement);
     } catch (e) {
@@ -169,10 +169,12 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.equal(await expiry(admin, "ex_alter"), "expires");
     await admin.query("insert into ex_alter values (1, now() - interval '1 second')");
     await until("swept by its new name", 2000, async () => (await count(admin, "ex_alter")) === 0);
-    assert.match(await refusal(admin, "alter table ex_alter alter column expires type timestamp"), /the rows of "ex_alter" expire by its column "expires", which would no longer be a timestamptz column/);
-    assert.equal((await failure(admin, "alter table ex_alter alter column expires type timestamp")).hint, "End that first: SELECT kyber.expiry('public.ex_alter', null).");
+    const retyped = await failure(admin, "alter table ex_alter alter column expires type timestamp");
+    assert.equal(retyped.message, 'the rows of "ex_alter" could no longer expire by its column "expires"');
+    assert.equal(retyped.detail, 'After the command, column "expires" is timestamp without time zone, and a row\'s time to expire is a timestamptz.');
+    assert.equal(retyped.hint, "End that first: SELECT kyber.expiry('public.ex_alter', null).");
     // Forced row-level security would put the owner's deletes through its policies, as kyber.expiry says.
-    assert.match(await refusal(admin, "alter table ex_alter force row level security"), /the rows of "ex_alter" expire by its owner's deletes, which forced row-level security would put through its policies/);
+    assert.equal((await failure(admin, "alter table ex_alter force row level security")).detail, 'After the command, "ex_alter" forces row-level security, so its owner\'s deletes would go through its policies.');
     // Other changes pass, row-level security its owner bypasses among them.
     await admin.query("alter table ex_alter enable row level security");
     await admin.query("alter table ex_alter add column note text");

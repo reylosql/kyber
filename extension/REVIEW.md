@@ -626,6 +626,29 @@ A row of kyber's that names a table by OID must go when the table goes. After wr
   - Anything that writes such a row, a restore's `INSERT` included (`kyber.check_owner`), refuses a temporary table and holds the table with a lock until it commits.
   - kyber's own reads and writes of these tables use the latest snapshot (`kyber_write_as_owner`), as foreign keys do.
 
+### A relation of kyber's found by name
+
+A preloaded kyber runs in every database, those without the extension among them. There a schema named `kyber`, and what is in it, can be any role's that may create one.
+
+- **Taught by:** `kyber.loss_windows` and `kyber.expirations` were found by name alone, so in a database without kyber its hooks opened whatever had the name. A view or a partitioned table has no table access method to scan it by, and a table's rows and locks held everyone's commands there.
+- **Check:**
+  - A hook, or anything else that can run where kyber is not created, finds a table of kyber's through `kyber_table`, which returns only the extension's own, before it opens or locks it.
+  - `kybersql/test/ddl-guard.test.ts` gives those names to tables, partitioned tables and views in a database without kyber, and writes and alters tables beside them.
+
+### What a row's table must go on being
+
+A row of `kyber.loss_windows` or `kyber.expirations` goes in only for a table that passes a check, and a restore asks it again. DDL can take away what the check asked for. The database then dumps, and its dump does not restore.
+
+- **Taught by:** `ALTER TABLE … SET UNLOGGED` and `ATTACH PARTITION` were let through on a table with a loss window. So were `ALTER TYPE … CASCADE` and `ALTER VIEW … RENAME COLUMN` on one whose rows expire, since the check after DDL was an event trigger on the tag `ALTER TABLE`, and every command under `session_replication_role = replica`. The restore of each failed at the row.
+- **Check:**
+  - What a row's insert refuses is a `kyber_refuses_…` function, and `check_touched` (`guard.c`) asks it after DDL. A requirement a restore's row cannot meet yet is one of its own, held to only where the command took it away.
+  - What DDL reached comes from `object_access_hook`, never from a list of command tags. Postgres before 17 tells it nothing of `FORCE ROW LEVEL SECURITY`: for a catalog field a new requirement reads, find what changes it in every supported version, and whether it calls the hook.
+  - A command can run others inside it: an event trigger's, or a function's in a `USING`. The end of one settles only what it reached (`level`). Settling all of it took an `ALTER TABLE`'s own table off the list before its change, and on Postgres 14 to 16 `FORCE ROW LEVEL SECURITY` went through beside anyone's `ddl_command_start` trigger that ran a `SET LOCAL`.
+  - What is noted of a table before a command is true only while nothing else can change it. Read before the command's lock, a transaction it waits for can change it, and a savepoint's rollback takes it back. Either way `ALTER TABLE t ADD COLUMN` deleted a live expiry, whose column another by the same name had replaced. So a column's number is read under the lock (`touch`), and a rollback drops what its subtransaction noted (`guard_subxact_callback`). What the check writes belongs to the subtransaction it runs in, so nothing noted waits past a `SAVEPOINT`.
+  - A role can always drop what is its own. `DROP DOMAIN … CASCADE` takes a coalesced table's key with it, and the table can be another role's, which alone can end the row. Only a requirement that a restore checks may refuse a role that does not own the table.
+  - A call that ends a row goes through `kyber_check_ending`, preloaded or not: the refusal's hint says to run it, so it asks nothing of the table but its owner, and refuses kyber's own. Without that last, `kyber.expiry('kyber.proxies', null)` kept every lapsed proxy.
+  - A new requirement, or a new table of kyber's that names one, gets its rows in `kybersql/test/ddl-guard.test.ts`, whose dump restores what every command left.
+
 ### Functions a lock-down grants
 
 The usual lock-down grants `EXECUTE` on every function in the schema, so a function's `REVOKE ... FROM PUBLIC` keeps no role out. A function that makes a replication slot or changes state shared with other roles checks its caller's attributes itself.
