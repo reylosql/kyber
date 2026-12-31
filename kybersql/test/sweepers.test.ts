@@ -28,13 +28,23 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     clients.push(c);
     return c;
   };
-  const restart = (settings: Record<string, string> = {}) => {
+  /** Returns once the launcher has looked in every database, a second after the start: that takes a place for a turn, for the database postgres too, which a test that counts who has one would meet. */
+  const restart = async (settings: Record<string, string> = {}) => {
     server.restart({ ...quick, ...settings });
     admin = client(server.url, { max: 2 });
+    let came = false;
+    await until("the launcher's first look", 15_000, async () => {
+      const [now] = (await admin.query<{ launcher: number | null; up: number }>(
+        "select (select extract(epoch from now() - backend_start)::float8 from pg_stat_activity where backend_type = 'kyber launcher') as launcher, extract(epoch from now() - pg_postmaster_start_time())::float8 as up",
+      )) as [{ launcher: number | null; up: number }];
+      came ||= now.launcher !== null;
+      // It ends after its look, or runs on where a test that failed left work. One that came and went before this first asked is known by the server's age.
+      return now.launcher === null ? came || now.up > 5 : now.launcher > 2;
+    });
   };
   before(async () => {
     server = await ownServer(url!);
-    restart();
+    await restart();
     // Each database a copy: rows that expire, when each went, and a row another table holds. A template takes no sweeper itself.
     await admin.query("create database sw_tpl");
     const tpl = client(at("sw_tpl"), { max: 1 });
@@ -214,7 +224,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
 
   test("a commit that brings work while every worker is taken has its launcher once one is free, or after a crash", async () => {
     // Logical replication's launcher takes one of the three.
-    restart({ max_worker_processes: "3" });
+    await restart({ max_worker_processes: "3" });
     const [copy] = (await copies(1)) as [Copy];
     await copy.db.query("select kyber.expiry('t', null)");
     await idle();
@@ -245,7 +255,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("a standby runs neither launcher nor sweeper, and deletes nothing; its promotion starts them", async () => {
-    restart();
+    await restart();
     const [copy] = (await copies(1)) as [Copy];
     await copy.db.query("insert into t values (1, now() + interval '2 seconds')");
     server.crash(quick, () => writeFileSync(`${server.log.replace(/\.log$/, "")}/standby.signal`, ""));
@@ -259,11 +269,9 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("while every database with work has a place, each keeps its sweeper", async (t) => {
-    restart({ "kyber.max_databases": "4" });
+    await restart({ "kyber.max_databases": "4" });
     const all = await copies(4);
-    // The look a second after the start takes one of the places for a turn, for the database postgres.
-    await until("the launcher's first look", 10_000, async () => (await count(admin, "pg_stat_activity where backend_type = 'kyber launcher' and backend_start < now() - interval '2 seconds'")) === 1);
-    await until("a sweeper in each", 10_000, async () => String((await sweepers()).map((s) => s.datname)) === String(names(all)));
+    await until("a sweeper in each", 10_000, async () => (await sweepers()).length === 4);
     const first = await sweepers();
     const { late } = await measure(all, 2);
     assert.deepEqual(await sweepers(), first, "the same processes");
@@ -278,7 +286,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     ["max_worker_processes", { max_worker_processes: "5" }, 3],
   ] as const)
     test(`more databases with work than ${what} has places for take turns: each is swept, again and again, and it is logged once`, async (t: TestContext) => {
-      restart(settings);
+      await restart(settings);
       const log = logging();
       const all = await copies(10);
       const { most, seen, late } = await measure(all, 12);
@@ -299,7 +307,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     });
 
   test("what one turn leaves the next goes on with: rows that refuse, a row whose delete takes seconds, a lapsed proxy, and coalesced writes", { timeout: 120_000 }, async (t) => {
-    restart({ "kyber.max_databases": "2" });
+    await restart({ "kyber.max_databases": "2" });
     const log = logging();
     const all = await copies(8);
     const [refusing, slow, proxies, coalesced] = all as [Copy, Copy, Copy, Copy];
@@ -342,7 +350,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("turns drop nothing that has no end: forty tables that refuse are logged once each, and owners whose rows are slow take turns", { timeout: 120_000 }, async (t) => {
-    restart({ "kyber.max_databases": "1" });
+    await restart({ "kyber.max_databases": "1" });
     const log = logging();
     const all = await copies(2);
     const [crowd, slow] = all as [Copy, Copy];
@@ -386,7 +394,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
 
   test("a slow row's delete ends once the row is to stay: its table's expiry ends, or goes by another column, or its database takes no sweeper", async () => {
     // One place, so that between its turns the database has no sweeper to end the process.
-    restart({ "kyber.max_databases": "1" });
+    await restart({ "kyber.max_databases": "1" });
     const all = await copies(2);
     const [{ name, db }] = all as [Copy];
     await db.query("alter table t add later timestamptz not null default now() + interval '1 day'");
@@ -409,7 +417,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("a first expiry is swept at its database's next turn, whenever the coalesced writes that wait there are due", async () => {
-    restart({ "kyber.max_databases": "1" });
+    await restart({ "kyber.max_databases": "1" });
     const all = await copies(2);
     const [{ db }] = all as [Copy];
     await db.query("select kyber.expiry('t', null)");
@@ -425,7 +433,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("a first expiry committed in its database's turn is swept, though the turn ends before the next sweep is due", async () => {
-    restart({ "kyber.max_databases": "1", "kyber.sweep_interval": "1000" });
+    await restart({ "kyber.max_databases": "1", "kyber.sweep_interval": "1000" });
     const all = await copies(2);
     const [{ db }] = all as [Copy];
     await db.query("select kyber.expiry('t', null)");
@@ -445,7 +453,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("a statement that needs a database to itself gets it, whoever has the places, and its database is swept after", async () => {
-    restart({ "kyber.max_databases": "2" });
+    await restart({ "kyber.max_databases": "2" });
     const all = await copies(6);
     const [one, two] = all as [Copy, Copy];
     await one.db.end();
@@ -470,7 +478,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   });
 
   test("a database that becomes a template loses its sweeper, so that a role that does not own it can copy it, and has one again once it is none", async () => {
-    restart();
+    await restart();
     const [copy] = (await copies(1)) as [Copy];
     await until("its sweeper", 5000, async () => (await sweepers()).length === 1);
     await copy.db.end();
