@@ -188,8 +188,10 @@ test('only hovering pointers wait longer on a busy canvas, always keeping their 
 
 test('the first packet can leave before the rush is known; the next waits for the feed', () => {
   const p = new Pace(0);
+  const pressed = 9_999;
   const now = 10_000;
-  p.status({ now, subscribers: 1000, every: 16 }, 'pen', now);
+  p.status({ now: pressed, subscribers: 1000, every: 16 }, 'pen', pressed);
+  assert.equal(p.wait(pressed, false), 1);
   assert.equal(p.wait(now, false), 0);
   const down = ink('drag_started', 3, 4, now);
   assert.deepEqual(p.packet([down], now), [down]);

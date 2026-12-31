@@ -43,7 +43,14 @@ export function Todos() {
 }
 ```
 
-Requires `@tanstack/db` 1.0.0-rc.1.8 or later. It reads the same route as `useLive()`, sharing one connection when a page uses both, and works with a `wss://` URL from [`websocket()`](/docs/websockets) too.
+TanStack DB's `status` stays `"ready"` when the connection is lost, since the rows are still there. Read `health` to say that they may be out of date:
+
+```tsx title="app/todos.tsx"
+const { data, health } = useLiveQuery((q) => q.from({ todo: todos }));
+if (health?.hasErrors) return <p>Reconnecting…</p>;
+```
+
+Requires `@tanstack/db` 1.0.0-rc.1.8 or later. The collection reads the same route as `useLive()`, and a page that uses both with the same `headers` shares one connection. It works with a `wss://` URL from [`websocket()`](/docs/websockets) too.
 
 ## Optimistic writes
 
@@ -61,14 +68,14 @@ export async function GET(req: Request) {
 import { createCollection } from "@tanstack/react-db";
 import { kyberCollectionOptions } from "kybersql/tanstack-db";
 import type { GET } from "./api/todos/route";
-declare function addTodo(todo: { id: number; title: string }): Promise<{ txid: string }>;
+declare function addTodos(todos: { id: number; title: string }[]): Promise<{ txid: string }>;
 // ---cut---
 export const todos = createCollection(
   kyberCollectionOptions<typeof GET>({
     url: "/api/todos",
     getKey: (todo) => todo.id,
     onInsert: ({ transaction }) => {
-      return addTodo(transaction.mutations[0].modified);
+      return addTodos(transaction.mutations.map((m) => m.modified));
     },
   }),
 );
@@ -76,30 +83,48 @@ export const todos = createCollection(
 todos.insert({ id: 3, title: "Ship it" }); // on screen at once
 ```
 
-Return Postgres's transaction ID from that endpoint:
+One insert can add several rows, so save every mutation it carries. Return Postgres's transaction ID from that endpoint:
 
 ```ts twoslash title="app/actions.ts"
 import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
 type Todo = { id: number; title: string };
 // ---cut---
-export async function addTodo({ id, title }: Todo) {
+export async function addTodos(todos: Todo[]) {
   const [row] = await sql<{ txid: string }[]>`
-    insert into todos (id, title) values (${id}, ${title})
+    insert into todos ${sql(todos, "id", "title")}
     returning pg_current_xact_id()::text as txid
   `;
   return row!;
 }
 ```
 
-The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write asks the server for the list again, so return one for long lists.
+The optimistic row stays on screen until the collection holds that transaction, even while the connection is down, so it never flickers. Skipping `txid` still works, but every write then asks the server for the list again. Return a `txid` for long lists. Under row-level security, changes carry no transaction IDs, so every write makes one small request either way.
+
+When a handler throws, the row goes back to what it was. Catch the error to say so:
+
+```ts
+const write = todos.insert({ id: 3, title: "Ship it" });
+write.when("settled").catch((error) => showError(error));
+```
 
 ## Waiting for other writes
 
-Pass a transaction ID to wait for a write made outside the collection's handlers, using the 5-second default timeout or a custom one:
+To wait for a write made outside the collection's handlers, pass its transaction ID. The timeout is 5 seconds unless you pass another, in milliseconds:
 
 ```ts
 await todos.utils.awaitTxId(txid);
+```
+
+A transaction that never touched the list resolves too, once the server has been asked again.
+
+## Signing out
+
+A collection keeps its rows and its connection for five minutes after its last component goes. Load a new page when someone signs out, so the next person starts empty:
+
+```ts
+await deleteSession();
+window.location.replace("/sign-in");
 ```
 
 ## Collection options

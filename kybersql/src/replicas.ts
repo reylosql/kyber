@@ -234,8 +234,8 @@ export class Replicas {
     }
   }
 
-  end(): Promise<unknown> {
-    return Promise.all(this.replicas.map((r) => r.link.end()));
+  end(options?: { timeout?: number }): Promise<unknown> {
+    return Promise.all(this.replicas.map((r) => r.link.end(options)));
   }
 }
 

@@ -4,7 +4,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 
 ## Kyber in brief
 
-- **Any `SELECT`**, including joins, aggregates, window functions, and RLS policies. Each delivered state is a result Postgres returned, or — on [the delta path](design.md#the-delta-path) — the previous state with changed rows, aggregate groups, or window partitions replaced by what Postgres returned for them (or, for supported aggregates, advanced directly by Postgres's own aggregate functions), and any rows a `LIMIT` window lost replaced by the next rows Postgres returns.
+- **Any deterministic `SELECT`**, including joins, aggregates, window functions, and RLS policies. Each delivered state is a result Postgres returned, or — on [the delta path](design.md#the-delta-path) — the previous state with changed rows, aggregate groups, or window partitions replaced by what Postgres returned for them (or, for supported aggregates, advanced directly by Postgres's own aggregate functions), and any rows a `LIMIT` window lost replaced by the next rows Postgres returns.
 - **Precise waking.** A commit reruns only the live queries whose index ranges or rows it touched. Only the rows that changed leave the server.
 - **Postgres's own access rules.** Each live query runs under its subscriber's role and settings, so row-level security applies per subscriber.
 - **In-database and server-side.** Kyber is a C extension inside Postgres and a driver in your server (some hosted providers may not allow arbitrary extension installations). Your app delivers results to its own clients.
@@ -37,7 +37,7 @@ Most apps do not need live queries. Kyber makes a Postgres `SELECT` live on a se
 | [Streamgres](https://github.com/juspay/streamgres) | Full-row views, in memory | Zero client queries (single-table SQL parser) | A Rust service beside Postgres, via logical replication | Yes (`@rocicorp/zero`) | Your backend's query and mutation endpoints |
 | [Convex](https://docs.convex.dev/understanding/) | Query results | TypeScript functions | Convex's own database | Yes | In your functions |
 | [Hasura](https://hasura.io/docs/2.0/subscriptions/postgres/livequery/execution/) | Query results, polled | GraphQL | A service beside any Postgres | Yes | Hasura's permission rules |
-| Kyber | Query results, as row events | Any `SELECT` | A Postgres extension | Through your server (`useLive()`, `watch()`) | Postgres roles and row-level security |
+| Kyber | Query results, as row events | Any deterministic `SELECT` | A Postgres extension | Through your server (`useLive()`, `watch()`) | Postgres roles and row-level security |
 
 ## Each option in brief
 

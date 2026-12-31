@@ -9,37 +9,43 @@ Design notes, refusal edge cases, and benchmark details live in [design.md](http
 <Accordions>
 <Accordion title="Does Kyber work on hosted Postgres providers (RDS, Neon, Supabase, Cloud SQL)?" id="faq-managed">
 
-Kyber runs on any vanilla Postgres 14 to 19, including Docker (`ghcr.io/reylosql/kyber:18`), VMs, bare metal, and Kubernetes. Managed providers such as RDS, Cloud SQL, Neon, Supabase, and PlanetScale restrict third-party C extensions behind allowlists, so support depends on each host adding `kyber`. Upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) or [PlanetScale](https://ps-extensions.io), and see [Cloud platforms](/docs/deploy/platforms) for hosts where you can run the container today.
+Kyber runs on any vanilla Postgres 14 to 19, including Docker (`ghcr.io/reylosql/kyber:18`), VMs, bare metal, and Kubernetes. Managed providers such as RDS, Cloud SQL, Neon, Supabase, and PlanetScale restrict third-party C extensions behind allowlists. Support depends on each host adding `kyber`.
+
+Upvote Kyber on [Supabase](https://github.com/supabase/supabase/discussions/33754#discussioncomment-20436945) or [PlanetScale](https://ps-extensions.io). For hosts where you can run the container today, see [Cloud platforms](/docs/deploy/platforms).
 
 </Accordion>
 <Accordion title="How do live queries reach the browser, and who handles auth?" id="faq-server-only">
 
-Kyber runs in Postgres and your backend process, not directly in the browser. Use `sse()` or `websocket()` with `useLive()` or `watch()` to stream results and row edits over SSE or WebSockets; your backend still owns authentication, mutations, and any offline caching. See [Server-sent events](/docs/server-sent-events) and [Scaling & fan-out](/docs/scaling).
+Kyber runs in Postgres and your backend process, not directly in the browser. To stream results and row edits over SSE or WebSockets, use `sse()` or `websocket()` with `useLive()` or `watch()`. Your backend still owns authentication, mutations, and any offline caching. See [Server-sent events](/docs/server-sent-events) and [Scaling & fan-out](/docs/scaling).
 
 </Accordion>
 <Accordion title="Why not just use LISTEN/NOTIFY?" id="faq-listen-notify">
 
-`NOTIFY` caps payloads at 8,000 bytes, holds a global commit lock that serializes notifying transactions, and runs only on the primary. Kyber decodes WAL asynchronously after commit, runs on Postgres 16+ physical standbys, and computes query diffs inside Postgres. See [LISTEN/NOTIFY & Polling](/docs/compare/listen-notify).
+Postgres's `NOTIFY` caps payloads at 8,000 bytes and runs only on the primary. It holds a global commit lock that serializes notifying transactions. Kyber decodes WAL asynchronously after commit, runs on Postgres 16+ physical standbys, and computes query diffs inside Postgres. See [LISTEN/NOTIFY & Polling](/docs/compare/listen-notify).
 
 </Accordion>
 <Accordion title="What happens if the Kyber worker crashes or runs out of memory?" id="faq-crash">
 
-Because the worker is a Postgres background worker, an abnormal exit (`SIGKILL` or OOM) triggers Postgres crash recovery across the server, just like any C extension crash. Setting `kyber.max_worker_memory` caps worker allocations before OOM ([Production](/docs/deploy/production)), and running Kyber on a Postgres 16+ physical standby ([Read replicas](/docs/replicas#live-queries-on-a-standby)) isolates the primary completely. Active `kybersql` watches reconnect and resync automatically.
+The worker is a Postgres background worker. An abnormal exit (`SIGKILL` or OOM) triggers Postgres crash recovery across the server, just like any C extension crash. Active `kybersql` watches reconnect and resync automatically.
+
+To cap worker allocations before OOM, set `kyber.max_worker_memory` ([Production](/docs/deploy/production)). To isolate the primary completely, run Kyber on a Postgres 16+ physical standby ([Read replicas](/docs/replicas#live-queries-on-a-standby)).
 
 </Accordion>
 <Accordion title="Do I need wal_level = logical and a restart?" id="faq-wal-level">
 
-On Postgres 14 to 18, yes: logical decoding requires `wal_level = logical` and one server restart. Postgres 19 enables logical WAL dynamically on the first live query with no restart. Preloading via `shared_preload_libraries = 'kyber'` is optional on every version.
+On Postgres 14 to 18, yes: logical decoding requires `wal_level = logical` and one server restart. Postgres 19 enables logical WAL on the first live query, with no restart. Preloading via `shared_preload_libraries = 'kyber'` is optional on every version.
 
 </Accordion>
 <Accordion title="How does Kyber guarantee the delta path does not drift?" id="faq-delta-safety">
 
-Changed queries are re-verified against full runs every 60 seconds. Queries under 50 ms are also checked in idle worker time, often within milliseconds on a quiet server. Any mismatch repairs every subscriber with a full run and disables the delta path for that statement until restart ([How it works](/docs/how-it-works#continuous-verification)).
+Changed queries are checked against full runs every 60 seconds. Queries under 50 ms are also checked in idle worker time, often within milliseconds on a quiet server. On any mismatch, a full run repairs every subscriber, and the delta path is disabled for that statement until restart ([How it works](/docs/how-it-works#continuous-verification)).
 
 </Accordion>
 <Accordion title="Why did DROP DATABASE fail while live queries were running?" id="faq-drop-db">
 
-Without `shared_preload_libraries = 'kyber'`, `DROP DATABASE` fails while a worker is running. Adding `WITH (FORCE)` ends the worker unless it is decoding at that moment, except on Postgres 16 where the worker holds its slot continuously and force-drop is always refused. Stop the worker first with `ALTER DATABASE <name> ALLOW_CONNECTIONS false`, then drop the database (or preload Kyber to drop immediately).
+Without `shared_preload_libraries = 'kyber'`, `DROP DATABASE` fails while a worker is running. Adding `WITH (FORCE)` ends the worker unless it is decoding at that moment. On Postgres 16, the worker holds its slot continuously, so a forced drop is always refused.
+
+Stop the worker first with `ALTER DATABASE <name> ALLOW_CONNECTIONS false`, then drop the database. To drop immediately, preload Kyber.
 
 </Accordion>
 </Accordions>

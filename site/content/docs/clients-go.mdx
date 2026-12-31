@@ -4,11 +4,11 @@ description: Watch Kyber live queries from Go with pgx/v5, apply incremental row
 ---
 
 
-Use `pgx/v5` to subscribe, long-poll, and unsubscribe over a standard Postgres connection with `context.Context` cancellation. Dedicate one connection to the `kyber.next()` loop so waiting reads do not tie up pooled query slots.
+Use `pgx/v5` to subscribe, long-poll, and unsubscribe over a standard Postgres connection, with `context.Context` cancellation. Dedicate one connection to the `kyber.next()` loop, so waiting reads do not tie up pooled query slots.
 
 ## Setup
 
-Create a Go module, install `pgx/v5`, and export `DATABASE_URL` (for the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`):
+Create a Go module, install `pgx/v5`, and export `DATABASE_URL`. For the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`:
 
 ```sh
 mkdir kyber-go && cd kyber-go
@@ -27,7 +27,7 @@ insert into kyber_todos values (1, 'ada', 'Draft');
 
 ## Applying deliveries to a slice
 
-Represent each row as `[]*string` so SQL `NULL` values decode as `nil`. Each delivery either replaces the slice with `rows` or applies `a`, `r`, and `m` operations from `edits` in order:
+Represent each row as `[]*string`, so SQL `NULL` values decode as `nil`. Each delivery either replaces the slice with `rows` or applies the `a`, `r`, and `m` operations in `edits`, in order:
 
 ```go title="apply.go"
 type Delivery struct {
@@ -93,7 +93,7 @@ func applyDelivery(rows [][]*string, body string) ([][]*string, error) {
 
 ## Watching a query with context cancellation
 
-Save this watcher as `main.go`. It drains each `kyber.next()` batch before closing the cursor so resubscribes on `sub = 0` worker restarts (`epoch`) or lease loss (`expired`) reuse the connection cleanly, and unsubscribes on `SIGINT` or `SIGTERM`:
+Save this watcher as `main.go`. It resubscribes when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`). It drains each `kyber.next()` batch before closing the cursor, so a resubscribe reuses the connection cleanly. On `SIGINT` or `SIGTERM`, it closes the connection:
 
 ```go title="main.go"
 package main
@@ -304,7 +304,7 @@ go run .
 
 ## Row-level security with settings and roles
 
-Pass session settings as a flat `[]string` of alternating key and value pairs (`text[]`, not `jsonb`), and pass `as_role` through `quote_ident($3)::regrole`:
+Pass session settings as a flat `[]string` of alternating keys and values (`text[]`, not `jsonb`). Pass `as_role` through `quote_ident($3)::regrole`:
 
 ```go
 claimsJSON, err := json.Marshal(map[string]string{"sub": "ada", "role": "authenticated"})
@@ -327,4 +327,4 @@ err = db.QueryRow(
 ).Scan(&id, &epoch, &lease)
 ```
 
-For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or share one channel across multiple subscriptions, see the [SQL protocol](/docs/protocol).
+Production clients should also verify FNV-1a row digests. They can run `sync()` with `kyber.position()` and share one channel across several subscriptions. See the [SQL protocol](/docs/protocol).

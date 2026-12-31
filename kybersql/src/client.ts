@@ -539,5 +539,6 @@ export interface Link {
   open(params: Record<string, string>): PgClient;
   /** A pool of its own to the same server, its startup parameters with `params` added; none for a client made elsewhere. */
   with?(params: Record<string, string>): Link;
-  end(): Promise<void>;
+  /** Once what it was asked is answered, or after `timeout` seconds. */
+  end(options?: { timeout?: number }): Promise<void>;
 }

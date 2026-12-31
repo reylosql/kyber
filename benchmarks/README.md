@@ -658,7 +658,7 @@ Preloading Kyber and holding 1,000 active live joins adds no measurable latency 
 
 Concurrent writers update disjoint rows across three rotated rounds on `c3-standard-4` (`fsync` and `synchronous_commit` enabled). Every setup runs in [notify-compare.mjs](../kybersql/bench/rooms/notify-compare.mjs) with zero application refetches:
 
-- **Plain Postgres:** Stock Postgres (`wal_level = replica`) with no triggers or extension, matching primary write capacity when Kyber runs on a read replica.
+- **Plain Postgres:** Stock Postgres (`wal_level = replica`) with no triggers or extension.
 - **Kyber:** Preloaded on the primary (`wal_level = logical`) while actively watching 1,000 live queries on the updated table, with zero triggers.
 - **Bare `NOTIFY` trigger:** Stock Postgres (`wal_level = replica`) with a minimal `AFTER UPDATE` `pg_notify` trigger sending only `NEW.id::text`, no refetch, and one listener draining every event.
 

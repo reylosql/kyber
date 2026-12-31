@@ -4,7 +4,7 @@ description: Schemas, queries, and fan-out patterns for live feeds, chat, dashbo
 ---
 
 
-Most recipes pair a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload, and work from `psql`, `kybersql`, or [any Postgres driver](/docs/protocol). The tRPC, oRPC, and TanStack DB guides connect `kybersql` to those libraries.
+Most recipes pair a Postgres schema, an incremental query shape, and a server fan-out pattern for a common live workload. They work from `psql`, `kybersql`, or [any Postgres driver](/docs/protocol). The Next.js, tRPC, oRPC, and TanStack DB guides connect `kybersql` to those libraries.
 
 ## Guides
 
@@ -28,6 +28,12 @@ Start with the guide closest to your workload:
     title="Presence & live cursors"
     href="/docs/recipes/presence"
     description="Tracked unlogged tables, batched jsonb upserts, rolling motion trails, and smooth 60 Hz playback."
+  />
+  <LinkCard
+    icon="globe"
+    title="Next.js"
+    href="/docs/recipes/nextjs"
+    description="One shared client, cookie sessions, safe sign-outs, and clean shutdowns in the App Router."
   />
   <LinkCard
     icon="protocol"
@@ -71,6 +77,7 @@ Match your workload to its table setup, query shape, and fan-out model:
 
 Clone and run a self-contained starter from the repository:
 
+- [Next.js day board](https://github.com/reylosql/kyber/tree/main/examples/nextjs) — every browser function in one app, with row-level security and optimistic writes.
 - [Live leaderboard](https://github.com/reylosql/kyber/tree/main/examples/leaderboard) — grouped top-10 query streamed over Server-Sent Events.
 - [RLS chat](https://github.com/reylosql/kyber/tree/main/examples/rls-chat) — per-user Row-Level Security with `sql.as()` over a shared pool.
 - [Socket-bound presence](https://github.com/reylosql/kyber/tree/main/examples/presence) — tracked `UNLOGGED` table linked to `kyber.connections` with `ON DELETE CASCADE`.
@@ -80,7 +87,7 @@ Clone and run a self-contained starter from the repository:
 
 ## Agent skill
 
-Install Kyber's companion agent skill so coding agents apply these patterns along with [Ephemeral state](/docs/ephemeral-state), [Identities & RLS](/docs/identities), and [Production](/docs/deploy/production) automatically:
+Install Kyber's companion agent skill. Coding agents then apply these patterns automatically, along with [Ephemeral state](/docs/ephemeral-state), [Identities & RLS](/docs/identities), and [Production](/docs/deploy/production):
 
 ```sh
 npx skills add reylosql/kyber --skill using-kyber

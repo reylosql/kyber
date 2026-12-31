@@ -14,7 +14,7 @@
 // browsers show it.
 import { createHash } from "node:crypto";
 import type { AdaptedQuery } from "./adapted.ts";
-import { asked, type Foreign, type Open, type Own, type Queries, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
+import { asked, type Foreign, level, type Open, type Own, type Queries, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
 import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
 import { type Changes, type Edit, type Events, HAVE, type LiveResponse, type LiveSent } from "./wire.ts";
 import { type Deadline, type LiveBatch, type LiveQuery, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
@@ -72,6 +72,7 @@ class Frame {
   #sse: Uint8Array | undefined;
   #message: string | undefined;
   #hash: string | undefined;
+  #and: Map<Frame, Frame> | undefined;
   constructor(event: keyof Events, data: string) {
     this.event = event;
     this.data = data;
@@ -86,9 +87,16 @@ class Frame {
   get hash(): string {
     return (this.#hash ??= createHash("sha256").update(this.data).digest("hex"));
   }
+  /** Two lists of changes as one. */
+  and(next: Frame): Frame {
+    let both = (this.#and ??= new Map()).get(next);
+    if (!both) this.#and.set(next, (both = new Frame(this.event, `${this.data.slice(0, -1)},${next.data.slice(1)}`)));
+    return both;
+  }
 }
 
 const OK = new Frame("ok", "{}");
+const STALE = new Frame("stale", "{}");
 const BEAT = new Frame("beat", "{}");
 /** A comment, which a reader of server-sent events skips. */
 const SSE_BEAT = encoder.encode(":\n\n");
@@ -105,15 +113,21 @@ interface Seat {
 
 class Feed {
   static readonly #of = new WeakMap<object, Feed>();
+  static #opened = 0;
+  readonly #nth = ++Feed.#opened;
+  /** Its last `level()`, and how many feeds had opened by then. */
+  #level: { with: number; done: Promise<void> } | undefined;
   readonly #live: LiveQuery<unknown>;
   readonly #key: object;
   readonly #seats = new Set<Seat>();
   #value: Frame | undefined;
-  #tagged: { frame: Frame; by: Map<string, Frame> } | undefined;
+  /** Whether its result follows every commit now. */
+  following: boolean;
 
   private constructor(live: LiveQuery<unknown>, key: object) {
     this.#live = live;
     this.#key = key;
+    this.following = live.status === "live";
   }
 
   /**
@@ -125,7 +139,7 @@ class Feed {
     const live = (await open({
       ...(options.throttle === undefined ? {} : { throttle: options.throttle }),
       ...(options.expiresAt === undefined ? {} : { expiresAt: options.expiresAt }),
-      [tap]: { batch: (b) => feed && feed.#push(b), ended: (e, quietly) => feed && feed.#end(e, quietly) },
+      [tap]: { batch: (b) => feed && feed.#push(b), published: () => feed && feed.#published(), turned: () => feed && feed.#turned(), ended: (e, quietly) => feed && feed.#end(e, quietly) },
     })) as LiveQuery<unknown>;
     const key = sharedBy(live).subscription;
     const shared = Feed.#of.get(key);
@@ -136,6 +150,17 @@ class Feed {
     // A handle that has just opened is still to be handed what came meanwhile, which this viewer's own handle had.
     if (shared) await sharedBy(shared.#live).opening;
     return joined;
+  }
+
+  /** Brings the queries of one viewer to one moment, which those that have been together before are at already. */
+  static async level(feeds: Feed[]): Promise<void> {
+    const newest = Math.max(...feeds.map((f) => f.#nth));
+    await Promise.all(
+      feeds.map((f) => {
+        if (!f.#level || f.#level.with < newest) f.#level = { with: Feed.#opened, done: level(f.#live) };
+        return f.#level.done;
+      }),
+    );
   }
 
   /** The whole result now. */
@@ -157,15 +182,26 @@ class Feed {
     if (!batch.events.length) return;
     this.#value = undefined;
     const frame = new Frame("changes", stringify(changesOf(batch)));
-    for (const { viewer, at } of this.#seats) viewer.changed(at === undefined ? frame : this.#at(frame, at));
+    const named = new Map<string, Frame>();
+    for (const { viewer, at } of this.#seats) {
+      if (at === undefined) viewer.changed(frame);
+      else {
+        let its = named.get(at);
+        if (!its) named.set(at, (its = new Frame("changes", `[{"at":${JSON.stringify(at)},${frame.data.slice(1)}]`)));
+        viewer.changing(its);
+      }
+    }
   }
 
-  /** A frame that names which of a viewer's queries it is of. */
-  #at(frame: Frame, at: string): Frame {
-    if (this.#tagged?.frame !== frame) this.#tagged = { frame, by: new Map() };
-    let tagged = this.#tagged.by.get(at);
-    if (!tagged) this.#tagged.by.set(at, (tagged = new Frame(frame.event, `{"at":${JSON.stringify(at)},${frame.data.slice(1)}`)));
-    return tagged;
+  #published(): void {
+    for (const { viewer } of this.#seats) viewer.published();
+  }
+
+  #turned(): void {
+    const following = this.#live.status === "live";
+    if (following === this.following) return;
+    this.following = following;
+    for (const { viewer } of this.#seats) viewer.turned();
   }
 
   #end(error: unknown, quietly: boolean): void {
@@ -238,11 +274,15 @@ class Viewer {
   #feeds: Joined[] = [];
   #done = false;
   /** Whether what it was sent is no longer what the next change applies to: the whole result goes next. */
-  #stale = false;
+  #behind = false;
   #retry: NodeJS.Timeout | undefined;
   /** Its own: a Cloudflare Worker ties a timer to the request that made it, and lets it write to no other's connection. */
   #beating: NodeJS.Timeout | undefined;
   #size = 0;
+  /** Whether what it is sent follows every commit, as it was last told. */
+  #following = true;
+  /** What a publication has changed of its several queries, until each has been heard from. */
+  #changes: Frame | undefined;
 
   constructor(outlet: Outlet, options: ServeOptions) {
     this.#outlet = outlet;
@@ -260,6 +300,16 @@ class Viewer {
     this.#beating = unref(setInterval(() => this.#send((outlet) => outlet.beat()), BEAT_MS));
     const value = this.#value();
     this.#write(have && have === value.hash ? OK : value);
+    this.turned();
+  }
+
+  /** One of its queries stopped following every commit, or does again. */
+  turned(): void {
+    if (this.#done || !this.#feeds.length) return;
+    const following = this.#feeds.every(([, feed]) => feed.following);
+    if (following === this.#following) return;
+    this.#following = following;
+    this.#write(following ? OK : STALE);
   }
 
   #write(frame: Frame): void {
@@ -282,10 +332,21 @@ class Viewer {
     return value;
   }
 
+  /** One of its several queries changed. A browser shows each frame as it comes, so whatever else the commit changed goes in the same one. */
+  changing(frame: Frame): void {
+    if (this.#feeds.length) this.#changes = this.#changes?.and(frame) ?? frame;
+  }
+
+  published(): void {
+    const changes = this.#changes;
+    this.#changes = undefined;
+    if (changes) this.changed(changes);
+  }
+
   changed(frame: Frame): void {
     if (this.#done || !this.#feeds.length) return;
-    if (this.#stale || this.#outlet.queued() > BEHIND_BYTES + this.#size) {
-      this.#stale = true;
+    if (this.#behind || this.#outlet.queued() > BEHIND_BYTES + this.#size) {
+      this.#behind = true;
       this.#catchUp();
     } else this.#write(frame);
   }
@@ -296,7 +357,7 @@ class Viewer {
       this.#retry = undefined;
       if (this.#done) return;
       if (this.#outlet.queued() > 0) return this.#catchUp();
-      this.#stale = false;
+      this.#behind = false;
       this.#write(this.#value());
     }, 50));
   }
@@ -369,7 +430,7 @@ export interface Serve<Tos> {
  * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `watch(url)` from `kybersql/browser`, reads it.
  */
 export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Promise<Response | void> => {
-  const [queries, options] = asked<ServeOptions>(args);
+  const [queries, options] = asked<ServeOptions>(sse, args);
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
@@ -385,7 +446,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
  * reads it. The socket is this query's: nothing the browser sends is read.
  */
 export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<void> => {
-  const [queries, options] = asked<ServeOptions>(args);
+  const [queries, options] = asked<ServeOptions>(websocket, args);
   if (isSocket(to?.raw)) to = to.raw;
   if (!isSocket(to)) throw new TypeError("websocket() takes a WebSocket the server has accepted, and sse() a request");
   await begin(socketViewer(to, options), queries, options, opened(to), undefined, (e) => {
@@ -422,7 +483,11 @@ async function join(viewer: Viewer, queries: Queries, options: ServeOptions): Pr
   );
   const feeds = opened.flatMap((o) => (o.status === "fulfilled" ? [o.value] : []));
   const failed = opened.find((o) => o.status === "rejected");
-  if (!failed) return feeds;
+  if (!failed) {
+    // Throttled, each has ticks of its own.
+    if (feeds.length > 1 && !options.throttle) await Feed.level(feeds.map(([, feed]) => feed));
+    return feeds;
+  }
   for (const [seat, feed] of feeds) feed.leave(seat);
   throw failed.reason;
 }

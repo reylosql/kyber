@@ -109,7 +109,7 @@ When multiple sockets watch the same query on one client, `kybersql` shares one 
 | Shared `.watch()` per socket (default) | 15 ms | 19 ms |
 | One `.watch()` per room, broadcast in app code | **0.6 ms** | **1.2 ms** |
 
-Hash rooms to one app instance at the load balancer so each room holds one subscription across the fleet. Manage room watches in a module-scoped cache that deduplicates concurrent joins, sends `live.data` synchronously on join, drops slow sockets, and closes when empty:
+`sse()` and `websocket()` do this for browsers ([Serving browsers](browsers.md)). For a message format of your own, write the cache by hand. Hash rooms to one app instance at the load balancer so each room holds one subscription across the fleet. Manage room watches in a module-scoped cache that deduplicates concurrent joins, sends `live.data` synchronously on join, drops slow sockets, and closes when empty:
 
 ```ts
 import type { LiveQuery } from "kybersql";
@@ -291,7 +291,7 @@ Live queries work without `shared_preload_libraries = 'kyber'`, but preloading (
 
 ## Monitoring with `kyber.server()`
 
-Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)` (counters require `pg_read_all_stats` privileges; other roles get JSON without counts and no error):
+Inspect worker health in the current database with `SELECT jsonb_pretty(kyber.server()::jsonb)` (counters require `pg_read_all_stats` privileges; other roles get JSON without most counts and no error):
 
 | Field | Healthy state | Action when elevated |
 | --- | --- | --- |
@@ -311,7 +311,7 @@ Worker memory scales with result row count: with ~100-byte rows on the delta pat
 - **Reconnects:** A dropped connection, standby restart, or worker crash (~1.2 s recovery) is not a terminal error. The handle's `status` becomes `"connecting"`, `kybersql` reconnects, and it delivers a resync batch (`batch.resynced === true`).
 - **Terminal errors:** A SQL error, refusal, revoked grant, dropped extension, or thrown callback ends the watch (`status === "error"`), calls `onError`, and rejects every active `for await` reader, `sync()`, and `awaitTxId()` with `LiveError`. Passing `onError` does not suppress reader rejections, so always catch every `for await` loop.
 - **Graceful shutdown:** Call `await sql.end()` on `SIGTERM` and `SIGINT` so `sql.openConnection()` proxy leases and server subscriptions close immediately instead of lingering until lapse.
-- **Startup slot waits and slow readers:** The first live query in a database waits for open transactions to finish before creating its slot; pass `onWaiting` to log blocking PIDs. An unread `for await` loop buffers up to ~256 MB before dropping unread events and throwing `LiveError` on its next read while `live.data` continues updating.
+- **Startup slot waits and slow readers:** The first live query in a database waits for every open transaction that has written, in any database on the server, before creating its slot; pass `onWaiting` to log blocking PIDs. An unread `for await` loop buffers up to ~256 MB before dropping unread events and throwing `LiveError` on its next read while `live.data` continues updating.
 
 Use `types: { timestamptz: exact.timestamptz }` when you need microsecond timestamps without converting `bigint` to `BigInt` (full `types: exact` throws in `JSON.stringify` without a replacer). Subscribe to `kybersql:live` for tracing, and pass `prepareWrites` or `isolateCancels` as needed:
 

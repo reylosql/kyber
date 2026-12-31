@@ -51,7 +51,7 @@ export function Todos() {
 
 The row type comes from the route, and `todos` updates after every commit that changes the result. The browser gets the whole result once, then only the rows that changed.
 
-Everyone viewing the same query shares one live query in Postgres, which ends when the last of them closes the page. Loading states, errors, and plain JavaScript are covered in [Browsers](/docs/browsers).
+Everyone viewing the same query shares one live query in Postgres. It ends when the last of them closes the page. For loading states, errors, and plain JavaScript, see [Browsers](/docs/browsers).
 
 ## Frameworks
 
@@ -65,6 +65,8 @@ export async function GET(req: Request) {
   return sse(req, sql<Todo[]>`select id, title from todos order by id`);
 }
 ```
+
+See the [Next.js recipe](/docs/recipes/nextjs) for the `sql` client, sessions, and shutdowns.
 
 </Tab>
 <Tab value="Hono">
@@ -131,7 +133,7 @@ const { data: todos } = useLive<typeof GET>("/api/todos", {
 });
 ```
 
-The route reads that token, verifies it, and runs the query as the user with [`sql.as()`](/docs/identities), so row-level security applies:
+The route verifies that token and runs the query as the user with [`sql.as()`](/docs/identities), so row-level security applies:
 
 ```ts twoslash title="app/api/todos/route.ts"
 // @filename: sql.ts
@@ -190,6 +192,16 @@ export async function GET(req: Request) {
 // in the browser: { todos, lists }
 const { data } = useLive<typeof GET>("/api/home");
 ```
+
+A commit that changes several of them updates `data` once, so a new todo never shows without its list. Quick queries wait up to 50 ms for each other.
+
+A query can still update on its own when it:
+
+- Takes 10 ms or longer.
+- Has a [`throttle`](#throttling-expiry-and-errors).
+- Runs [on a standby](/docs/replicas#live-queries-on-a-standby).
+
+When two results must always agree, select both in one query.
 
 ## Drizzle, Kysely, and `.sql` files
 
@@ -265,11 +277,11 @@ export async function GET(req: Request) {
 }
 ```
 
-A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or emits a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler and `sse(res, ...)` responds with 500.
+A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(res, ...)` calls `onError` and responds with 500, while `sse(req, ...)` rejects like any other handler and doesn't call it. The browser keeps retrying.
 
 ## Connection limits
 
-Over HTTP/1.1, a browser opens about six connections to one site, and each live URL holds one. HTTP/2 has no such limit in practice. Without it, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
+Over HTTP/1.1, a browser opens six connections to one site across all its tabs, and each live URL in each tab holds one. Once all six are held, the site's other requests wait too. HTTP/2 has no such limit in practice. Without HTTP/2, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
 
 ## Event format
 
@@ -279,10 +291,20 @@ The stream is standard server-sent events, so `EventSource` or any other client 
 | --- | --- |
 | `value` | The whole result |
 | `changes` | `{ events, txids }`, each event with its `kind`, `row`, `oldIndex`, and `newIndex` |
-| `ok` | `{}`: the result the browser already holds is current |
+| `ok` | `{}`: the result the browser holds is current |
+| `stale` | `{}`: the server lost Postgres, so the result may be out of date until the next `ok` |
 | `error` | `{ code }`: the live query ended, with its SQLSTATE |
 
-With several queries on one connection, `changes` also has `at`, the name of the query that changed. A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.
+A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.
+
+With several queries on one connection, `changes` is a list: one entry for each query the commit changed, with the query's name as `at`. Apply the whole list before showing anything:
+
+```json
+[
+  {"at":"lists","events":[{"kind":"added","newIndex":0,"row":{"id":1,"name":"Launch"}}],"txids":["299738"]},
+  {"at":"todos","events":[{"kind":"added","newIndex":0,"row":{"id":1,"title":"Ship it"}}],"txids":["299738"]}
+]
+```
 
 Over a [WebSocket](/docs/websockets), each event is one JSON message:
 

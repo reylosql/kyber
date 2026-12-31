@@ -284,6 +284,19 @@ test('a visitor can draw before the older paper arrives, and a clear beats that 
   }
 });
 
+test('a press on a crowded page sends its line with its pointer, whatever the random wait before them', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+  for (const random of [0, 0.5, 0.999]) {
+    t.mock.method(Math, 'random', () => random);
+    const { board, finger, update, sent } = await page(false);
+    update({ kind: 'status', now: Date.now(), active: 1000, subscribers: 1000, every: 100 });
+    finger('pointerdown', 1, 100, 200);
+    t.mock.timers.tick(100);
+    assert.ok(sent.includes('drag_started') && sent.includes('cursor_moved'), `${random}: ${sent.join()}`);
+    board.destroy();
+  }
+});
+
 test('hiding a page or taking it down sends the pending end before the next crowded packet', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
   for (const hide of [true, false]) {

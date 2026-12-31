@@ -110,6 +110,8 @@ extern int kyber_standby_pause;
 extern bool kyber_parallel_always;
 /* How long, on a standby, the worker stops before each batch transaction's snapshot and at the first change of each transaction it decodes to catch up with a probe's snapshot, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. */
 extern int kyber_decode_pause;
+/* How long the worker holds the spinlock of its slot's condition variable before each release of the slot, from kyber.release_pause, so that a test can have recovery find the slot held and start to wait once it is gone; 0 but in a build for tests. */
+extern int kyber_release_pause;
 /* How long a primary's worker stops before each batch transaction's snapshot, from kyber.snapshot_pause, so that a test can commit after decoding and before the snapshot. */
 extern int kyber_snapshot_pause;
 /* How long a primary's worker stops after a batch's snapshot and before it catches up with it, from kyber.catch_up_pause, so that a test can commit something the snapshot does not show and the batch reads. */
@@ -298,6 +300,20 @@ extern bool kyber_term_fault(int code);
 extern void kyber_empty_caches_in_replay(void);
 extern void kyber_invalidations_seen(void);
 extern void kyber_types_changed(TransactionId xid);
+
+/*
+ * What sends every live query to a run, whatever a commit wrote: kyber.server() counts each (reruns_of_all), since nothing else says why a server's queries all ran at once.
+ */
+typedef enum RerunCause
+{
+	RERUN_SETTINGS,				/* the configuration was reloaded, or ALTER DATABASE or ALTER ROLE ALL set or reset one */
+	RERUN_ROLES,				/* a role made, changed or dropped, a membership, or the database's owner */
+	RERUN_SCHEMA,				/* DDL no read set says who reads: a type, an operator, a cast, a schema, a text search configuration */
+	RERUN_MISSED,				/* messages or changes were lost before the worker read them, so any may have been anything */
+	RERUN_CAUSES
+} RerunCause;
+
+extern void kyber_reached_all(uint32 causes);
 
 /*
  * A catalog row a frame of the commit ring carries (decoder.c, kyber_ring_changes_only_storage): a version of a row its

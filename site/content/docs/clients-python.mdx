@@ -4,11 +4,11 @@ description: Watch Kyber live queries from Python with Psycopg 3, apply incremen
 ---
 
 
-Connect with Psycopg 3 using `autocommit=True` so subscriptions and `kyber.next()` acknowledgements commit immediately instead of holding an idle transaction open. Every delivery arrives as JSON over your existing Postgres connection.
+Connect with Psycopg 3 and `autocommit=True`. Subscriptions and `kyber.next()` acknowledgements then commit immediately, instead of holding an idle transaction open. Every delivery arrives as JSON over your existing Postgres connection.
 
 ## Setup
 
-Install Psycopg 3 in a virtual environment and set `DATABASE_URL` (for the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`):
+Install Psycopg 3 in a virtual environment and set `DATABASE_URL`. For the [Docker setup](/docs/deploy/docker), use `postgres://postgres:postgres@127.0.0.1:5432/postgres`:
 
 ```sh
 python3 -m venv .venv
@@ -26,7 +26,7 @@ insert into kyber_todos values (1, 'ada', 'Draft');
 
 ## Applying deliveries in memory
 
-The first delivery carries a whole result (`cols` and `rows`); subsequent deliveries carry incremental `edits` (`a` insert, `r` remove, `m` move) applied in order to the local row list:
+The first delivery carries a whole result (`cols` and `rows`). Later deliveries usually carry incremental `edits` (`a` insert, `r` remove, `m` move). Apply them in order to the local row list:
 
 ```python title="apply.py"
 def apply_delivery(rows: list[list[str | None]], payload: dict) -> list[list[str | None]]:
@@ -45,11 +45,11 @@ def apply_delivery(rows: list[list[str | None]], payload: dict) -> list[list[str
     return rows
 ```
 
-Non-fatal `warning` payloads carry neither `rows` nor `edits` and leave the current list unchanged.
+Non-fatal `warning` payloads carry neither `rows` nor `edits`. They leave the current list unchanged.
 
 ## Watching a query with reconnects
 
-Save this watcher as `live.py` to subscribe, apply each delivery, and resubscribe automatically on `sub = 0` worker restarts (`epoch`) or lease loss (`expired`):
+Save this watcher as `live.py`. It subscribes, applies each delivery, and resubscribes automatically when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`):
 
 ```python title="live.py"
 import json
@@ -136,7 +136,7 @@ Start the watcher, then run an `UPDATE` or `INSERT` against `kyber_todos` in `ps
 
 ## Row-level security with settings and roles
 
-Pass session settings as a flat `list[str]` of alternating key and value pairs (`text[]`, not `jsonb`), and pass `as_role` through `quote_ident(%s)::regrole` so the worker evaluates row-level security policies under that role:
+Pass session settings as a flat `list[str]` of alternating keys and values (`text[]`, not `jsonb`). Pass `as_role` through `quote_ident(%s)::regrole`. The worker then evaluates row-level security policies under that role:
 
 ```python
 claims = json.dumps({"sub": "ada", "role": "authenticated"})
@@ -156,4 +156,4 @@ sub_id, epoch, lease = db.execute(
 ).fetchone()
 ```
 
-For production clients that verify FNV-1a row digests, run `sync()` with `kyber.position()`, or multiplex multiple subscriptions on one channel, see the [SQL protocol](/docs/protocol).
+Production clients should also verify FNV-1a row digests. They can run `sync()` with `kyber.position()` and share one channel across several subscriptions. See the [SQL protocol](/docs/protocol).

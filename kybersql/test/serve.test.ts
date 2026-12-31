@@ -4,6 +4,7 @@
 // what it leaves behind. A database of its own, kyber_test_serve.
 import assert from "node:assert/strict";
 import http from "node:http";
+import { registerHooks } from "node:module";
 import net, { type AddressInfo } from "node:net";
 import { after, afterEach, before, describe, test } from "node:test";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -13,8 +14,9 @@ import { WebSocketServer } from "ws";
 import { watch, type LiveState, type ServedError } from "../src/browser.ts";
 import { live as drizzled } from "../src/drizzle.ts";
 import postgres, { generator, sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
+import { faults, tap } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, randomFrom, restartWorker, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, randomFrom, relay, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -55,6 +57,47 @@ async function until(what: () => boolean | Promise<boolean>, message: string): P
   assert.fail(message);
 }
 
+test("the first result of several queries waits for those behind the last to open, once", async () => {
+  /** A live query that opens with `data`, and has `now` once it has caught up. */
+  const lives: Record<string, { data: unknown[]; status: string; [tap]: boolean; subscription: object; caughtUp: number; sync(): Promise<void>; close(): Promise<void> }> = {};
+  const opens = (name: string, data: unknown[], now = data): StandardQueryV1<undefined, unknown[], "postgres"> => {
+    const live = (lives[name] ??= { data, status: "live", [tap]: true, subscription: {}, caughtUp: 0, async sync() { live.caughtUp++, (live.data = now); }, async close() {} });
+    return { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: name, ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } };
+  };
+  const client = Object.assign(() => {}, { watch: async (q: ReturnType<typeof opens>) => lives[q["~standard"].query.text] as never });
+  const served = async (queries: Record<string, ReturnType<typeof opens>>, options = {}) => {
+    const sent: string[] = [];
+    await websocket({ readyState: 1, close() {}, send: (m) => sent.push(m) }, client, queries, options);
+    assert.equal(sent.length, 1);
+    return JSON.parse(sent[0]!).data;
+  };
+  // A commit wrote 1 to both after `todos` was first read, and before `lists` was.
+  const both = { todos: opens("todos", [], [1]), lists: opens("lists", [1]) };
+  assert.deepEqual(await served(both), { todos: [1], lists: [1] });
+  assert.deepEqual([lives.todos!.caughtUp, lives.lists!.caughtUp], [1, 1]);
+  await served(both);
+  assert.equal(lives.todos!.caughtUp, 1, "queries that have been together stay so, whoever else comes");
+  await served({ ...both, more: opens("more", [1]) });
+  assert.equal(lives.todos!.caughtUp, 2, "a query that opens later may be ahead of them");
+  assert.deepEqual(await served({ slow: opens("slow", [], [1]), other: opens("other", [1]) }, { throttle: 100 }), { slow: [], other: [1] }, "throttled, each has ticks of its own");
+});
+
+test("a client of another version, which would never say what changes, is refused", async () => {
+  let closed = 0;
+  const query = { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text: "", ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } } satisfies StandardQueryV1<undefined, unknown[], "postgres">;
+  const client = Object.assign(() => {}, { watch: async () => ({ data: [], close: async () => void closed++ }) as never });
+  const versions = { name: "TypeError", message: /another version of kybersql/ };
+  await assert.rejects(sse(new Request("http://app/"), client, query), versions);
+  await assert.rejects(generator(client, query).next(), versions);
+  const heard: unknown[] = [];
+  let refused: number | undefined;
+  await websocket({ readyState: 1, send: () => {}, close: (code) => void (refused = code) }, client, query, undefined, { onError: (e) => heard.push(e) });
+  await until(() => heard.length === 1, "onError hears it");
+  assert.match(String(heard[0]), versions.message);
+  assert.equal(refused, 1011);
+  assert.equal(closed, 3);
+});
+
 describe("serve", { skip }, () => {
   const admin = new Postgres(url!, { max: 1 });
   let sql: Sql;
@@ -64,6 +107,9 @@ describe("serve", { skip }, () => {
   const subscriptions = async () => JSON.parse((await sql<{ s: string }[]>`select kyber.server() as s`)[0]!.s).subscriptions as number;
   /** Every live query the test served has ended in the server too. */
   const nothingLeft = () => until(async () => (await subscriptions()) === 0, "a live query outlived the browser it was served to");
+
+  /** What a generator gives next, which is never long in coming. */
+  const soon = <T>(next: Promise<T>): Promise<T> => Promise.race([next, sleep(5000).then(() => assert.fail("the generator said nothing"))]);
 
   /** A Node server for one test, and its sockets, to cut. */
   const servers: http.Server[] = [];
@@ -82,6 +128,7 @@ describe("serve", { skip }, () => {
     await sql`create table todos (id int primary key, title text not null, owner text not null default current_user)`;
     await sql`do $$ begin if not exists (select from pg_roles where rolname = 'kyber_test_serve_user') then create role kyber_test_serve_user; end if; end $$`;
     await sql`grant select on todos to kyber_test_serve_user`;
+    await sql`create table lists (id int primary key, name text not null)`;
     await sql`alter table todos enable row level security`;
     await sql`create policy mine on todos for select to kyber_test_serve_user using (owner = current_setting('app.user', true))`;
   });
@@ -92,6 +139,7 @@ describe("serve", { skip }, () => {
     }
     await nothingLeft();
     await sql`delete from todos`;
+    await sql`delete from lists`;
   });
   after(async () => {
     await sql.end();
@@ -219,6 +267,7 @@ describe("serve", { skip }, () => {
     assert.equal(states[1]!.status, "connecting");
     assert.equal(states[1]!.error!.code, "42P01");
     assert.equal(states[2]!.error!.status, 500);
+    assert.equal(states[2]!.error!.code, "42P01", "why it ended is still said while it cannot start again");
     await sql`create table brief (id int primary key)`;
     await sql`insert into brief values (1)`;
     await until(() => rows.length === 1, "it came back with the table");
@@ -230,17 +279,136 @@ describe("serve", { skip }, () => {
     await sql`drop table brief`;
   });
 
-  test("several queries are one object, each change naming its own", async () => {
+  test("several queries are one object, and what a commit changed of them is one event", async () => {
     await sql`insert into todos values (1, 'a', 'ada')`;
     const response = await sse(request(), { todos: todos(), again: todos(), count: sql<{ n: number }[]>`select count(*)::int as n from todos` });
     const frames = framesOf(response);
     assert.deepEqual(await frames.next(), ["value", { todos: await fresh(), again: await fresh(), count: [{ n: 1 }] }]);
     await sql`insert into todos values (2, 'b', 'ada')`;
-    const named = [(await frames.next())![1].at, (await frames.next())![1].at, (await frames.next())![1].at];
-    assert.deepEqual(named.sort(), ["again", "count", "todos"]);
+    const [event, changes] = (await frames.next())!;
+    assert.equal(event, "changes");
+    assert.deepEqual(changes.map((c: { at: string }) => c.at).sort(), ["again", "count", "todos"]);
+    // One that changes one of them names it alone.
+    await sql`update todos set title = 'c' where id = 2`;
+    assert.deepEqual((await frames.next())![1].map((c: { at: string }) => c.at).sort(), ["again", "todos"]);
     await frames.cancel();
     await assert.rejects(sse(request(), { todos: todos(), bad: sql`select * from no_such_table` }), { code: "42P01" });
     await assert.rejects(sse(request(), {}), /is a query, or an object of queries/);
+  });
+
+  // Each list has one todo, which one transaction writes with it: a result with one and not the other is none that Postgres ever held.
+  type Home = { todos: Todo[]; lists: { id: number; name: string }[] };
+  const home = () => ({ todos: todos(), lists: sql<Home["lists"]>`select id, name from lists order by id` });
+  const whole = ({ todos, lists }: Home) => assert.deepEqual(todos.map((t) => t.id), lists.map((l) => l.id), "a todo without its list, or a list without its todo");
+  /** Transactions that write both tables: a list and its todo made, renamed and deleted. */
+  const writeBoth = async (rounds: number, each?: (round: number) => unknown) => {
+    for (let i = 1; i <= rounds; i++) {
+      await sql.begin(async (tx) => {
+        await tx`insert into lists values (${i}, ${`list ${i} — ü`})`;
+        await tx`insert into todos values (${i}, ${`todo ${i} — ü`}, 'ada')`;
+        if (i % 3 === 0) {
+          await tx`delete from todos where id = ${i - 1}`;
+          await tx`delete from lists where id = ${i - 1}`;
+        }
+      });
+      await each?.(i);
+    }
+  };
+
+  for (const over of ["a WebSocket", "server-sent events, however the network splits them"])
+    test(`a browser never holds part of a commit that changed several queries, over ${over}`, async (t) => {
+      let cut = () => {};
+      let at = "http://app/home";
+      if (over === "a WebSocket") {
+        const { server, base } = await listen((_, res) => res.end());
+        const sockets = new WebSocketServer({ server });
+        t.after(() => sockets.close());
+        sockets.on("connection", (ws) => void websocket(ws, home()));
+        cut = () => sockets.clients.forEach((ws) => ws.terminate());
+        at = base.replace("http", "ws");
+      } else {
+        // Sixteen bytes to a read, so that every frame is split, and no two are read together.
+        t.mock.method(globalThis, "fetch", async (_: unknown, init: RequestInit) => {
+          const response = await sse(new Request(at, init), home());
+          const split = new TransformStream<Uint8Array, Uint8Array>({
+            start: (to) => void (cut = () => to.error(new TypeError("terminated"))),
+            async transform(chunk, to) {
+              for (let i = 0; i < chunk.length; i += 16) {
+                to.enqueue(chunk.subarray(i, i + 16));
+                await new Promise((resolve) => setImmediate(resolve));
+              }
+            },
+          });
+          return new Response(response.body!.pipeThrough(split), { headers: response.headers });
+        });
+      }
+      const seen: Home[] = [];
+      const states: string[] = [];
+      const stop = watch<Home>(at, (home) => seen.push(home), { onStatus: (s) => states.push(s.status) });
+      try {
+        await until(() => seen.length === 1, "no result");
+        await writeBoth(60, async (i) => {
+          // Each of the first by itself, then as they come.
+          if (i <= 20) await until(() => seen.at(-1)!.lists.at(-1)?.id === i, "a commit was not shown");
+          if (i % 20) return;
+          cut();
+          await until(() => states.at(-1) === "connecting", "a lost connection was not noticed");
+          // After the second, commits go on while it is away.
+          if (i === 20) await until(() => states.at(-1) === "live", "the browser did not come back");
+        });
+        const want = JSON.stringify({ todos: await fresh(), lists: await home().lists });
+        await until(() => JSON.stringify(seen.at(-1)) === want, "the browser did not converge");
+      } finally {
+        stop();
+      }
+      seen.forEach(whole);
+    });
+
+  test("viewers of several queries, and of one of them, are each sent their own, its bytes made once", async () => {
+    /** A Node response that keeps each chunk it is written, by reference. */
+    const response = () => {
+      const chunks: Uint8Array[] = [];
+      let close = () => {};
+      const to = { headersSent: false, writableLength: 0, writeHead: () => (to.headersSent = true), write: (c: Uint8Array) => (chunks.push(c), true), end() {}, on: (_: "close", f: () => void) => (close = f) };
+      return { to, chunks, close: () => close(), data: (i: number) => JSON.parse(/^data: (.*)$/m.exec(new TextDecoder().decode(chunks[i]))![1]!) };
+    };
+    const viewers = [home(), home(), { lists: home().lists, tasks: todos() }].map((queries) => ({ queries, ...response() }));
+    const alone = [response(), response()];
+    for (const v of viewers) await sse(v.to, v.queries as ReturnType<typeof home>);
+    for (const v of alone) await sse(v.to, todos());
+    await writeBoth(1);
+    const all = [...viewers, ...alone];
+    await until(() => all.every((v) => v.chunks.length === 2), "each hears of the commit, once");
+    const names = (v: (typeof all)[number]) => v.data(1).map((c: { at: string }) => c.at).sort();
+    assert.deepEqual(viewers.map(names), [["lists", "todos"], ["lists", "todos"], ["lists", "tasks"]]);
+    assert.equal(viewers[0]!.chunks[1], viewers[1]!.chunks[1], "one frame for both");
+    assert.deepEqual(Object.keys(alone[0]!.data(1)), ["events", "txids"], "a query served alone is sent its own changes, and no name");
+    assert.equal(alone[0]!.chunks[1], alone[1]!.chunks[1]);
+    for (const v of all) v.close();
+  });
+
+  test("a browser of several queries that falls behind misses whole commits, and catches up with a whole result", async () => {
+    let queued = 0;
+    const data: unknown[][] = [];
+    // Each message fills what it may leave unread, so that the next, whatever it holds, is one too many.
+    const slow = { readyState: 1, close() {}, getBufferedAmount: () => queued, send: (m: string) => (data.push(Object.values(JSON.parse(m))), (queued = 8 * 1024 * 1024)) };
+    await websocket(slow, home());
+    try {
+      queued = 0;
+      const watcher = await todos().watch();
+      // Each commit delivered before the next is made, as the worker may take several made together at once.
+      await writeBoth(3, () => watcher.sync());
+      await watcher.close();
+      assert.equal(data.length, 2, "the result, and the first commit it had room for");
+      assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
+      queued = 0;
+      await until(() => data.length === 3, "it was not caught up");
+      assert.deepEqual(data[2], ["value", JSON.parse(JSON.stringify({ todos: await todos(), lists: await home().lists }))]);
+    } finally {
+      slow.readyState = 3;
+      queued = 0;
+      await sql`insert into todos values (9, 'i', 'ada')`;
+    }
   });
 
   test("an identity is served its own rows, until its deadline", async () => {
@@ -458,6 +626,140 @@ describe("serve", { skip }, () => {
     }
   });
 
+  test("a page says that it may be behind while its server has lost Postgres, and shows what it missed once it is back", async () => {
+    const way = await relay(db);
+    const other = postgres(way.url, { onnotice: () => {} });
+    const { base } = await listen((req, res) =>
+      req.url === "/both" ? sse(res, { todos: other`select id from todos order by id`, lists: other`select id from lists order by id` }) : sse(res, other`select id from todos order by id`),
+    );
+    const pages = ["/", "/both"].map((path) => {
+      const states: LiveState<unknown>[] = [];
+      return { states, stop: watch(base + path, () => {}, { onStatus: (s) => states.push(s) }), now: () => states.at(-1)?.status };
+    });
+    const all = (status: string) => pages.every((p) => p.now() === status);
+    try {
+      await until(() => all("live"), "both are live");
+      way.cut();
+      await until(() => all("connecting"), "a page went on saying live while its server had lost Postgres");
+      for (const { states } of pages) assert.match(states.at(-1)!.error!.message, /lost its connection to Postgres$/);
+      assert.deepEqual(pages.map(({ states }) => states.at(-1)!.data), [[], { todos: [], lists: [] }], "what it holds stays");
+      await sql`with t as (insert into todos values (1, 'a')) insert into lists values (1, 'l')`;
+      way.open();
+      await until(() => all("live"), "a page did not hear that Postgres is back");
+      for (const { states } of pages) assert.deepEqual(states.map((s) => s.status), ["live", "connecting", "live"], "each hears it once");
+    } finally {
+      for (const { stop } of pages) stop();
+      await nothingLeft();
+      await other.end();
+      await way.close();
+    }
+  });
+
+  test("a connection to Postgres that falls silent is given up for another, and nothing committed meanwhile is lost", { timeout: 60_000 }, async () => {
+    faults.overdueMs = 400;
+    const way = await relay(db);
+    const other = postgres(way.url, { onnotice: () => {} });
+    const states: string[] = [];
+    let rows: unknown;
+    const { base } = await listen((_, res) => sse(res, other`select id from todos order by id`));
+    const stop = watch(base, (r) => (rows = r), { onStatus: (s) => states.push(s.status) });
+    try {
+      await until(() => states.length === 1, "it is live");
+      // Quiet for longer than a read waits: the same connection, asked again.
+      await sleep(6_000);
+      assert.deepEqual(states, ["live"]);
+      way.silence();
+      await sql`insert into todos values (1, 'a')`;
+      await until(() => JSON.stringify(rows) === '[{"id":1}]', "a silent connection was waited on for ever");
+      await until(() => states.length === 3, "it is live again");
+      assert.deepEqual(states, ["live", "connecting", "live"]);
+    } finally {
+      faults.overdueMs = undefined;
+      stop();
+      await nothingLeft();
+      await other.end();
+      await way.close();
+    }
+  });
+
+  test("a client that ends takes its live queries out of Postgres, and never waits on a connection that is silent past its timeout", async () => {
+    const way = await relay(db);
+    try {
+      // Those still being made, which have no id to end them by yet, as well as one that is live.
+      const busy = postgres(db, { onnotice: () => {} });
+      const open = (n: number) => busy`select id from todos where id > ${n} order by id`.watch({ onError() {} });
+      await open(0);
+      const opening = Array.from({ length: 20 }, (_, n) => open(n + 1).catch(() => {}));
+      await sleep(2);
+      await busy.end();
+      await Promise.all(opening);
+      await nothingLeft();
+      for (const silent of [false, true]) {
+        const other = postgres(way.url, { onnotice: () => {} });
+        const lives = await Promise.all([1, 2, 3].map((n) => other`select id from todos where id > ${n} order by id`.watch({ onError() {} })));
+        if (silent) way.silence();
+        const asked = Date.now();
+        await other.end(silent ? { timeout: 1 } : {});
+        assert.deepEqual(lives.map((l) => l.status), ["closed", "closed", "closed"]);
+        if (silent) assert.ok(Date.now() - asked < 3_000, `it took ${Date.now() - asked} ms`);
+        else await nothingLeft();
+      }
+    } finally {
+      await way.close();
+      // What it could not say over a silent connection, its lease would end within a minute.
+      await restartWorker(admin, name);
+    }
+  });
+
+  test("a client from one copy of kybersql is served by another's functions", async () => {
+    // As Next.js bundles one copy for its pages and one for its route handlers.
+    const hooks = registerHooks({ resolve: (specifier, context, next) => (specifier.startsWith(".") && context.parentURL?.endsWith("?copy") ? next(`${specifier}?copy`, context) : next(specifier, context)) });
+    const copy = await import(`${"../src/index.ts"}?copy`).finally(() => hooks.deregister()) as typeof import("../src/index.ts");
+    assert.notEqual(copy.sse, sse);
+    const query = () => sql<{ id: number }[]>`select id from todos order by id`;
+    const { server, base } = await listen((_, res) => copy.sse(res, query()));
+    const sockets = new WebSocketServer({ server }).on("connection", (ws) => void copy.websocket(ws, query()));
+    const heard: Record<string, unknown> = {};
+    const stops = [base, base.replace("http", "ws")].map((at) => watch(at, (r) => (heard[at] = r)));
+    const results = copy.generator(query());
+    assert.deepEqual((await results.next()).value, []);
+    await until(() => Object.keys(heard).length === 2, "both have the result");
+    await sql`insert into todos values (1, 'a')`;
+    assert.deepEqual((await soon(results.next())).value, [{ id: 1 }]);
+    await until(() => Object.values(heard).every((r) => JSON.stringify(r) === '[{"id":1}]'), "a change did not cross");
+    for (const stop of stops) stop();
+    await results.return();
+    sockets.close();
+  });
+
+  test("a page that its browser froze, or kept to go back to, asks again when it is shown", async () => {
+    const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+    const window = new EventTarget();
+    Object.assign(globalThis, { document, addEventListener: window.addEventListener.bind(window), removeEventListener: window.removeEventListener.bind(window) });
+    let asked = 0;
+    const { base } = await listen((_, res) => (asked++, sse(res, todos())));
+    const states: string[] = [];
+    const stop = watch(base, () => {}, { onStatus: (s) => states.push(s.status) });
+    const again = async (n: number) => {
+      await until(() => asked === n && states.at(-1) === "live", `it asked ${asked} times, not ${n}`);
+      assert.equal(states.length, 2 * n - 1);
+    };
+    try {
+      await again(1);
+      document.dispatchEvent(new Event("resume"));
+      await again(2);
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      await again(3);
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await sleep(300);
+      await again(3);
+    } finally {
+      stop();
+      for (const key of ["document", "addEventListener", "removeEventListener"]) delete (globalThis as Record<string, unknown>)[key];
+    }
+  });
+
   test("a page reads a URL over one connection, renews its token, and stops where it is refused", async () => {
     const tokens: (string | undefined)[] = [];
     let refuse = false;
@@ -514,9 +816,6 @@ describe("serve", { skip }, () => {
     stop();
     sockets.close();
   });
-
-  /** What a generator gives next, which is never long in coming. */
-  const soon = <T>(next: Promise<T>): Promise<T> => Promise.race([next, sleep(5000).then(() => assert.fail("the generator said nothing"))]);
 
   test("a generator gives the result, then the whole result after each change, and leaving its loop ends it", async () => {
     const seen: Todo[][] = [];
@@ -597,6 +896,99 @@ describe("serve", { skip }, () => {
     await nothingLeft();
   });
 
+  test("a live query's error is its caller's, whichever way it was asked for", async () => {
+    const text = "select id, titel from todos";
+    const wrong = () => sql`select id, titel from todos`;
+    const standard = { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } } satisfies StandardQueryV1<undefined, unknown[], "postgres">;
+    const orm = () => drizzled(drizzle({ client: sql as never }).select().from(pgTable("todos", { titel: integer("titel") })));
+    const ways: Record<string, () => Promise<unknown>> = {
+      watch: () => wrong().watch(),
+      watchAs: () => sql.as({ role: "kyber_test_serve_user" })`select id, titel from todos`.watch(),
+      sqlWatch: () => sql.watch`select id, titel from todos`,
+      sqlWatchText: () => sql.watch(text),
+      sqlWatchQuery: () => sql.watch(wrong()),
+      sqlWatchStandard: () => sql.watch(standard),
+      sqlWatchOrm: () => sql.watch(orm()),
+      changes: () => wrong().changes()[Symbol.asyncIterator]().next(),
+      sse: () => sse(request(), { todos: todos(), wrong: wrong() }),
+      sseClient: () => sse(request(), sql, orm()),
+      websocket: async () => {
+        let why: unknown;
+        await websocket({ readyState: 1, send() {}, close() {} } as never, wrong(), { onError: (e) => (why = e) });
+        await until(() => !!why, "it is told");
+        throw why;
+      },
+      generator: () => generator(wrong()).next(),
+    };
+    for (const [way, ask] of Object.entries(ways)) {
+      const e = await soon(ask()).then(() => assert.fail(way), (e: Error & { code?: string }) => e);
+      // The first frame is what an app's framework shows.
+      assert.match(e.stack!, new RegExp(`^LiveError: column "?[a-z.]*titel"? does not exist\\n    at .*\\b${way}\\b.*serve\\.test\\.ts`), way);
+      assert.equal(e.code, "42703");
+    }
+    const brief = await sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(Date.now() + 400) })`select id from todos`.watch();
+    await assert.rejects(async () => {
+      for await (const _ of brief);
+    }, (e) => /^LiveError: .* expired at .*\n.*serve\.test\.ts/.test((e as Error).stack!));
+  });
+
+  test("a session that is over by Postgres's clock before the app's is asked for again, until it is renewed", async () => {
+    let session = Date.now() - 1_000;
+    const mine = () => sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(session) })<Todo[]>`select id from todos`;
+    const heard: unknown[] = [];
+    const onError = (e: unknown) => void heard.push(e);
+    const { server, base } = await listen((_, res) => sse(res, mine(), { onError }));
+    new WebSocketServer({ server }).on("connection", (ws) => void websocket(ws, mine(), { onError }));
+    const states: Record<string, LiveState<unknown>> = {};
+    const stops = [base, base.replace("http", "ws")].map((url) => watch(url, () => {}, { onStatus: (s) => (states[url] = s) }));
+    await until(() => heard.length >= 4, "both have been refused, and have asked again");
+    assert.deepEqual([...new Set(heard.map((e) => (e as { code: string }).code))], ["28000"]);
+    assert.deepEqual(Object.values(states).map((s) => s.status), ["connecting", "connecting"]);
+    session += 60_000;
+    await until(() => Object.values(states).every((s) => s.status === "live"), "both are live");
+    for (const stop of stops) stop();
+  });
+
+  test("a page's connections come back together once its server does", async () => {
+    let up = true;
+    const asked: Record<string, number> = {};
+    const { server, base } = await listen((req, res) => {
+      asked[req.url!] = (asked[req.url!] ?? 0) + 1;
+      if (up) void sse(res, todos());
+      else res.writeHead(503).end();
+    });
+    const back: Record<string, number> = {};
+    const urls = ["/a", "/b", "/c", "/d"];
+    const stops = urls.map((url) => watch(base + url, () => {}, { onStatus: ({ status }) => void (status === "live" ? (back[url] = Date.now()) : delete back[url]) }));
+    await until(() => Object.keys(back).length === 4, "all are live");
+    up = false;
+    server.closeAllConnections();
+    // By now each waits a second or more, for a time of its own.
+    await until(() => urls.every((url) => asked[url]! >= 5), "each has asked again");
+    up = true;
+    await until(() => Object.keys(back).length === 4, "all are live again");
+    const at = Object.values(back);
+    assert.ok(Math.max(...at) - Math.min(...at) < 200, `they came back over ${Math.max(...at) - Math.min(...at)} ms`);
+    for (const stop of stops) stop();
+  });
+
+  test("connections a server keeps cutting off wait their own times, whichever of them gets through", async () => {
+    let asked = 0;
+    const { base } = await listen(async (_, res) => {
+      asked++;
+      // As far away as a server is: one is cut off before the other's first event.
+      await sleep(40);
+      res.writeHead(200, { "content-type": "text/event-stream" }).write("event: value\ndata: []\n\n");
+      await sleep(20);
+      res.destroy();
+    });
+    const stops = ["/a", "/b"].map((url) => watch(base + url, () => {}));
+    await sleep(2_500);
+    // Each tries at 0 s, and then about 0.2, 0.6, 1.3 and 2.8 s, and once more where the other came back first.
+    assert.ok(asked <= 12, `asked ${asked} times`);
+    for (const stop of stops) stop();
+  });
+
   test("a generator throws why its query never began, or ended", async () => {
     await assert.rejects(soon(generator(sql`select * from absent`).next()), { code: "42P01" });
     await assert.rejects(soon(generator({ todos: todos(), absent: sql`select * from absent` }).next()), { code: "42P01" });
@@ -613,7 +1005,5 @@ describe("serve", { skip }, () => {
     assert.equal((await frames.next())![0], "value");
     await other.end();
     assert.equal(await frames.next(), undefined);
-    // An ended client's live queries stay in the server until its lease runs out, or its worker does.
-    await restartWorker(admin, name);
   });
 });

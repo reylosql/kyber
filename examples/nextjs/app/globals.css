@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+/* Paper on a production desk. Crews take the colors of script revision pages. */
+:root {
+  color-scheme: light;
+  --desk: #e6e9ea;
+  --sheet: #ffffff;
+  --well: #dbdfe1;
+  --line: #cdd3d6;
+  --ink: #15191c;
+  --ink-2: #4d565c;
+  --ink-3: #6b757b;
+  --lamp: #c2410c;
+  --live: #1f7a4d;
+  --shade: rgb(21 25 28 / 0.32);
+  --camera: #4f97d1;
+  --electric: #d69e1f;
+  --art: #d9668a;
+  --wardrobe: #4f9e68;
+  --catering: #b9764a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --desk: #121517;
+    --sheet: #1e2326;
+    --well: #171b1d;
+    --line: #30373b;
+    --ink: #eceff0;
+    --ink-2: #a9b3b8;
+    --ink-3: #8b969c;
+    --lamp: #f2793a;
+    --live: #5cc48d;
+    --shade: rgb(0 0 0 / 0.55);
+    --camera: #6cb2ea;
+    --electric: #e7b43c;
+    --art: #ec86a5;
+    --wardrobe: #6bbd85;
+    --catering: #d4915f;
+  }
+}
+
+@theme inline {
+  --color-desk: var(--desk);
+  --color-sheet: var(--sheet);
+  --color-well: var(--well);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-lamp: var(--lamp);
+  --color-live: var(--live);
+  --color-shade: var(--shade);
+  --font-sans: var(--font-archivo);
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+  }
+
+  body {
+    background: var(--desk);
+    color: var(--ink);
+    font-family: var(--font-archivo), system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 20px;
+  }
+}
+
+/* Archivo's narrow, heavy cut, for the few things that are headings. */
+.slate {
+  font-stretch: 78%;
+  font-weight: 750;
+  word-spacing: 0.06em;
+}
+
+@layer base {
+  button,
+  select,
+  input,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--lamp);
+    outline-offset: 2px;
+  }
+}
+
+@keyframes arrive {
+  from {
+    background: color-mix(in srgb, var(--lamp) 22%, var(--sheet));
+  }
+}
+
+.arrived {
+  animation: arrive 1.2s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arrived {
+    animation: none;
+  }
+}

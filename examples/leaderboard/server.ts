@@ -76,5 +76,5 @@ async function shutdown() {
   await sql.end(); // ends every stream it serves
 }
 
-process.once("SIGINT", () => void shutdown());
-process.once("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());

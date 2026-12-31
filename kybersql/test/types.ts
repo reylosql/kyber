@@ -5,6 +5,7 @@ import { createCollection } from "@tanstack/db";
 import type { WebSocket as Socket } from "ws";
 import type { AdaptedQuery } from "../src/adapted.ts";
 import { generator, type LiveQuery, type Sql, sse, type StandardQueryV1, type StandardWatchV1, type WatchOptions, websocket } from "../src/index.ts";
+import { type NothingServed, watch } from "../src/browser.ts";
 import { useLive } from "../src/react.ts";
 import { kyberCollectionOptions } from "../src/tanstack-db.ts";
 import type { Postgres, PostgresRow as Row, Queryable, Transaction } from "./reference/index.ts";
@@ -348,6 +349,42 @@ export function served(req: Request, node: ServerResponse, incoming: IncomingMes
   const several = () => sse(req, { todos: pg<Todo[]>`select 1`, count: pg<{ n: number }[]>`select 1` });
   same<ReturnType<typeof useLive<typeof several>>["data"], { todos: Todo[]; count: { n: number }[] } | undefined>(true);
 
+  // A route that may answer otherwise first, as one that checks who asks does, serves the same rows.
+  const guarded = async (r: Request) => {
+    if (!r.headers.get("authorization")) return new Response("Unauthorized", { status: 401 });
+    if (r.method === "HEAD") return Response.json({});
+    return sse(r, pg<Stored[]>`select 1`);
+  };
+  same<ReturnType<typeof useLive<typeof guarded>>["data"], Read>(true);
+  const caught = async (r: Request) => {
+    try {
+      return await sse(r, pg<Stored[]>`select 1`);
+    } catch {
+      return new Response(null, { status: 503 });
+    }
+  };
+  same<ReturnType<typeof useLive<typeof caught>>["data"], Read>(true);
+  const either = (r: Request) => (r.signal.aborted ? new Response() : sse(r, pg<Stored[]>`select 1`));
+  same<ReturnType<typeof useLive<typeof either>>["data"], Read>(true);
+  const answered = async (_: IncomingMessage, res: ServerResponse) => {
+    if (res.closed) return;
+    return sse(res, pg<Stored[]>`select 1`);
+  };
+  same<ReturnType<typeof useLive<typeof answered>>["data"], Read>(true);
+  // What a framework asks of a handler: a Response, or the promise of one.
+  const handlers: ((r: Request) => Response | Promise<Response>)[] = [GET, guarded, caught, either];
+  // One that carries no result says so wherever its result is read.
+  const annotated = async (r: Request): Promise<Response> => sse(r, pg<Stored[]>`select 1`);
+  same<ReturnType<typeof useLive<typeof annotated>>["data"], NothingServed | undefined>(true);
+  // @ts-expect-error it is no list
+  watch<typeof annotated>("/api/todos", (todos) => todos.map(String));
+  // @ts-expect-error nor an object of several
+  watch<typeof annotated>("/api/home", ({ todos }) => todos);
+  void handlers;
+  // One row, or none.
+  const one = () => sse(req, pg, maybe, { owner: "ada" });
+  same<ReturnType<typeof useLive<typeof one>>["data"], Todo | null | undefined>(true);
+
   // A query that names no client takes the one that runs it, and a Standard Query its input.
   const list = () => sse(req, pg, ordered, { owner: "ada" });
   same<ReturnType<typeof useLive<typeof list>>["data"], Todo[] | undefined>(true);
@@ -399,6 +436,11 @@ export function collected(req: Request) {
   createCollection(kyberCollectionOptions<Todo[]>({ url: "/api/todos", getKey: (t) => t.id }));
   // @ts-expect-error a row has no such column
   kyberCollectionOptions<typeof GET>({ url: "/api/todos", getKey: (t) => t.nope });
+  const guarded = async () => (req.signal.aborted ? new Response(null, { status: 401 }) : GET());
+  kyberCollectionOptions<typeof guarded>({ url: "/api/todos", getKey: (t) => t.id });
+  const several = () => sse(req, { todos: pg<Todo[]>`select 1` });
+  // @ts-expect-error several queries are no list of rows
+  kyberCollectionOptions<typeof several>({ url: "/api/todos", getKey: (t) => t.id });
   // @ts-expect-error what it resolves with names no transaction
   kyberCollectionOptions<typeof GET>({ url: "/api/todos", getKey: (t) => t.id, onUpdate: async () => ({ id: 1 }) });
 }
