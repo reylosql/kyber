@@ -31,6 +31,7 @@ export default defineSite({
     'recipes-feeds-chat',
     'recipes-dashboards',
     'recipes-presence',
+    'recipes-nextjs',
     'recipes-trpc',
     'recipes-tanstack-db',
     'clients',

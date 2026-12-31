@@ -66,6 +66,8 @@ export async function GET(req: Request) {
 }
 ```
 
+See the [Next.js recipe](/docs/recipes/nextjs) for the `sql` client, sessions, and shutdowns.
+
 </Tab>
 <Tab value="Hono">
 
@@ -275,11 +277,11 @@ export async function GET(req: Request) {
 }
 ```
 
-A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler, and `sse(res, ...)` responds with 500.
+A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(res, ...)` calls `onError` and responds with 500, while `sse(req, ...)` rejects like any other handler and doesn't call it. The browser keeps retrying.
 
 ## Connection limits
 
-Over HTTP/1.1, a browser opens about six connections to one site, and each live URL holds one. HTTP/2 has no such limit in practice. Without HTTP/2, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
+Over HTTP/1.1, a browser opens six connections to one site across all its tabs, and each live URL in each tab holds one. Once all six are held, the site's other requests wait too. HTTP/2 has no such limit in practice. Without HTTP/2, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
 
 ## Event format
 

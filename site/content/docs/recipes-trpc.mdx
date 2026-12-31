@@ -103,7 +103,9 @@ list: t.procedure
   }),
 ```
 
-Options are `signal`, `throttle`, and `expiresAt`. A failed query throws like any other procedure error. Passing [several queries](/docs/server-sent-events#multiple-queries) or [an ORM's query](/docs/server-sent-events#drizzle-kysely-and-sql-files) works the same way as with `sse()`.
+A failed query throws like any other procedure error. tRPC logs nothing by itself, so pass `onError` to its request handler to see why.
+
+Options are `signal`, `throttle`, and `expiresAt`. Passing [several queries](/docs/server-sent-events#multiple-queries) or [an ORM's query](/docs/server-sent-events#drizzle-kysely-and-sql-files) works the same way as with `sse()`.
 
 ## Whole results
 
