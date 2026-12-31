@@ -7,19 +7,25 @@ import { Window } from "happy-dom";
 import { sleep } from "./helpers.ts";
 
 const window = new Window();
-Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
+Object.assign(globalThis, { window, document: window.document, addEventListener: window.addEventListener.bind(window), IS_REACT_ACT_ENVIRONMENT: true });
 const { act, createElement, StrictMode } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { renderToString } = await import("react-dom/server");
 const { useLive } = await import("../src/react.ts");
 
 const open: { path: string; res: http.ServerResponse }[] = [];
+const asked: string[] = [];
+let down = false;
 const server = http.createServer((req, res) => {
   const it = { path: req.url!, res };
+  asked.push(it.path);
+  if (down) return void res.writeHead(500).end();
   open.push(it);
   res.on("close", () => open.splice(open.indexOf(it), 1));
   res.writeHead(200, { "content-type": "text/event-stream" });
-  send(it.path, "value", [{ id: 1, title: `first of ${it.path}` }]);
+  const { authorization } = req.headers;
+  if (authorization) res.write(`event: value\ndata: ${JSON.stringify([{ id: 1, title: `${authorization}'s` }])}\n\n`);
+  else send(it.path, "value", [{ id: 1, title: `first of ${it.path}` }]);
 });
 const send = (path: string, event: string, data: unknown) => {
   for (const o of open) if (o.path === path) o.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -67,5 +73,55 @@ test("components show the result and each change over one connection, and end it
   await act(() => root.render(createElement(App, { path: null })));
   await settle();
   assert.deepEqual(open, []);
+  await act(() => root.unmount());
+});
+
+test("a URL read with other headers is another connection, and never shows what the first was sent", async () => {
+  const List = ({ as }: { as: string }) => {
+    const { data } = useLive<{ title: string }[]>(`${base}/mine`, { headers: { authorization: as } });
+    return createElement("p", null, String(data?.map((t) => t.title)));
+  };
+  const element = window.document.createElement("div");
+  const root = createRoot(element as never);
+  const show = (...who: string[]) => act(() => root.render(createElement("main", null, ...who.map((as) => createElement(List, { as })))));
+  await show("ada", "ada", "bob");
+  await settle();
+  assert.equal(element.innerHTML, "<main><p>ada's</p><p>ada's</p><p>bob's</p></main>");
+  assert.equal(open.length, 2);
+  await show("bob", "cy", "bob");
+  assert.equal(element.innerHTML, "<main><p>bob's</p><p>undefined</p><p>bob's</p></main>", "nothing of the last person's while the next one's is asked for");
+  await settle();
+  assert.equal(element.innerHTML, "<main><p>bob's</p><p>cy's</p><p>bob's</p></main>");
+  assert.equal(open.length, 2, "the first person's ended");
+  await act(() => root.unmount());
+});
+
+test("a page that is back asks again at once, live or waiting to retry", async () => {
+  /** How many times the page asks within half a second of these events. */
+  const askedOn = async (...events: string[]) => {
+    const before = asked.length;
+    await act(() => {
+      for (const event of events) (event === "pageshow" ? window : window.document).dispatchEvent(Object.assign(new window.Event(event), { persisted: true }));
+    });
+    await act(() => sleep(500));
+    return asked.length - before;
+  };
+  const Page = () => createElement("p", null, useLive(`${base}/back`).status);
+  const element = window.document.createElement("div");
+  const root = createRoot(element as never);
+  await act(() => root.render(createElement(Page)));
+  await settle();
+  assert.equal(element.textContent, "live");
+  assert.equal(await askedOn("visibilitychange"), 0, "it heard from the server a moment ago");
+  assert.equal(await askedOn("resume"), 1);
+  down = true;
+  for (const { res } of open) res.destroy();
+  // Each failure doubles the wait before the next, to seconds.
+  while (await askedOn("none")) assert.equal(element.textContent, "connecting");
+  assert.equal(await askedOn("visibilitychange"), 1);
+  assert.equal(await askedOn("resume"), 1);
+  down = false;
+  assert.equal(await askedOn("resume", "pageshow"), 1, "a page gone back to hears both");
+  assert.equal(element.textContent, "live");
   await act(() => root.unmount());
 });

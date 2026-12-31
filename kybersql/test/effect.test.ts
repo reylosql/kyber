@@ -6,10 +6,11 @@ import { PgClient, PgTypes } from "@effect/sql-pg";
 import { Cause, Effect, Exit, Fiber, ManagedRuntime, Queue, Redacted, Stream } from "effect";
 import { SqlClient, SqlError, Statement } from "effect/sql";
 import { watch } from "../src/effect.ts";
+import { faults } from "../src/live.ts";
 import { decoderFor } from "../src/effect-values.ts";
 import { Postgres } from "./reference/index.ts";
 import type { StandardQueryV1 } from "../src/standard.ts";
-import { dropWithWorker, liveSkip } from "./helpers.ts";
+import { dropWithWorker, liveSkip, relay } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -17,7 +18,7 @@ const DB = "kyber_test_effect";
 const db = url ? Object.assign(new URL(url), { pathname: `/${DB}` }).href : "";
 
 /** A client of Effect's on the test's database, with these options. */
-function runtime(options: Omit<PgClient.PgPoolConfig, "url"> = {}) {
+function runtime(options: Partial<PgClient.PgPoolConfig> = {}) {
   return ManagedRuntime.make(PgClient.layer({ url: Redacted.make(db), ...options }));
 }
 
@@ -366,6 +367,38 @@ describe("kybersql/effect", { skip }, () => {
         yield* sql`delete from effect_todos`;
       }),
     );
+  });
+
+  test("a connection to Postgres that falls silent is given up for another, the pool's idle ones too, and nothing committed meanwhile is lost", { timeout: 60_000 }, async () => {
+    faults.overdueMs = 400;
+    const way = await relay(db);
+    const silenced = runtime({ url: Redacted.make(way.url), maxConnections: 4 });
+    try {
+      await run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const live = yield* reader(watch(sql<{ id: number }>`select id from effect_todos where owner = 'quiet' order by id`));
+          assert.deepStrictEqual(yield* live.next, []);
+          // The pool keeps these idle, and hands them out first.
+          yield* Effect.all([sql`select pg_sleep(0.1)`, sql`select pg_sleep(0.1)`], { concurrency: 2 });
+          way.silence();
+          yield* Effect.promise(() => other.query("insert into effect_todos values (30, 'quiet', 'Committed meanwhile')"));
+          assert.deepStrictEqual(yield* live.next, [{ id: 30 }]);
+          yield* Effect.promise(() => other.query("insert into effect_todos values (31, 'quiet', 'Committed since')"));
+          assert.deepStrictEqual(yield* live.next, [{ id: 30 }, { id: 31 }]);
+          // What is silent of the pool's closes, or the statement that unsubscribes could wait on it.
+          way.cut();
+          way.open();
+          yield* live.stop;
+          yield* Effect.promise(() => other.query("delete from effect_todos"));
+        }),
+        silenced,
+      );
+    } finally {
+      faults.overdueMs = undefined;
+      await silenced.dispose();
+      await way.close();
+    }
   });
 
   test("a stream that ends unsubscribes, and its client's connection to the worker is given back", async () => {

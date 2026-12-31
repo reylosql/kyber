@@ -307,9 +307,12 @@ const { data: todos, status, error } = useLive<typeof GET>("/api/todos");
 
 Both functions take the same query arguments: an object of queries (`sse(req, { todos, lists })`) to send several over one connection, where each commit updates every query it changed [at once](#watch-options), `sql` before a Drizzle, Kysely, or Standard Query, or `sql.as(user)` for row-level security.
 
-- **Options and sharing:** Both accept `throttle`, `expiresAt`, and `onError`, and share one live query and one JSON encoding across all viewers of the same query and identity. Bundlers keep only whichever function you import.
+- **Options and sharing:** Both accept `throttle`, `expiresAt`, and `onError` (called when a query ends, or when one cannot start on a `ServerResponse` or a WebSocket), and share one live query and one JSON encoding across all viewers of the same query and identity. Bundlers keep only whichever function you import.
 - **Reconnects and values:** Sends the full result once and row edits thereafter, reconnects automatically, sends only SQLSTATE codes on Postgres errors, and encodes `Date`, `bigint`, and `bytea` as JSON strings.
-- **Limits:** HTTP/1.1 allows about six connections per origin (use HTTP/2, `websocket()`, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
+- **Sign-out:** Load a new page (`window.location.replace()`) when someone signs out. A client-side redirect keeps the page's connections, and the next person could see the last person's rows.
+- **Limits:** HTTP/1.1 allows six connections per origin across all of a browser's tabs, and the site's other requests wait once live queries hold them all (use HTTP/2, `websocket()`, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
+
+In Next.js, keep `sql` on `globalThis` so that `next dev` doesn't open more connections on each edit. The [Next.js recipe](https://kybersql.com/docs/recipes/nextjs) covers that, cookie sessions, and shutdowns.
 
 For tRPC or oRPC subscriptions that stream an async generator, pass the query and the subscription's `signal` to `generator()` (yields the full result on each change; use `sse()` or `websocket()` outside those frameworks for row-level diffs):
 
@@ -422,8 +425,8 @@ Pass `expiresAt` as epoch seconds (a JWT's `exp`), a `Date`, a `Temporal.Instant
 | `closed` | After `close()`. |
 | `error` | The live query terminated due to an error. |
 
-- **Terminal errors:** Runtime SQL failures, refusals, schema/column mismatches on typed queries, revoked permissions, dropped extension, or an uncaught error/rejection in a callback set `status` to `"error"`, call `onError`, and fail active readers, `sync()`, and `awaitTxId()` with `LiveError`. Its `code` is the server's SQLSTATE when the server ended the query (`42501` for a revoked grant, `0A000` for a refusal, `28000` for a passed `expiresAt`). Without `onError` or an active reader, Node emits a process warning.
-- **Reconnects and worker restarts:** Dropped connections and worker restarts are not errors — `status` becomes `"connecting"`, `live.data` keeps the last known state, and the client resyncs automatically once the new worker's slot catches up past any open transactions.
+- **Terminal errors:** Runtime SQL failures, refusals, schema/column mismatches on typed queries, revoked permissions, dropped extension, or an uncaught error/rejection in a callback set `status` to `"error"`, call `onError`, and fail active readers, `sync()`, and `awaitTxId()` with `LiveError`. Its `code` is the server's SQLSTATE when the server ended the query (`42501` for a revoked grant, `0A000` for a refusal, `28000` for a passed `expiresAt`), and its stack starts at the call that asked for the query. Without `onError` or an active reader, Node emits a process warning.
+- **Reconnects and worker restarts:** Dropped connections and worker restarts are not errors — `status` becomes `"connecting"`, `live.data` keeps the last known state, and the client reconnects (at least once a second, unless you set `backoff`) and resyncs automatically once the new worker's slot catches up past any open transactions.
 - **Backpressure:** A stalled `for await` iterator buffers up to ~256 MB before dropping updates and throwing `LiveError` on its next read (the handle and `live.data` stay alive, and a new loop resumes cleanly). Callbacks run synchronously as batches arrive and never buffer.
 - **Warnings:** Slow-rerun and worker-share warnings emit `KyberWarning` process warnings at most once per minute while the query keeps running. On first startup, `onWaiting` receives slot-wait blockers (or emits a process warning if unset).
 

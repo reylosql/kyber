@@ -193,9 +193,9 @@ describe("kyber.expires_at", { skip }, () => {
   });
 
   test("a sync() waiting at the deadline rejects with the expiry", async () => {
-    // A throttle of a minute holds the write's delivery until the next whole minute, so this sync() is still waiting when the deadline comes, unless that minute turns before it.
+    // A throttle of a minute holds the write's delivery until the next whole minute, so this sync() is still waiting when the deadline comes, unless that minute turns before it. Past the turn, not to it: a timer can fire a few milliseconds early, and a first result worked out before the turn lets the write after it go at once.
     const left = 60_000 - (Date.now() % 60_000);
-    if (left < 2000) await sleep(left);
+    if (left < 2000) await sleep(left + 100);
     const deadline = soon(600);
     await using live = await sql.watch<Row>(text, [], { expiresAt: deadline, throttle: 60_000, share: false });
     await write(3);

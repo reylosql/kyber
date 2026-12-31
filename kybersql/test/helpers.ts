@@ -6,6 +6,8 @@ import net from "node:net";
 import { test, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 import { faults, LiveManager, type SyncOptions } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
@@ -281,6 +283,16 @@ export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+let gc: (() => void) | undefined;
+/** Collects what nothing holds any more. */
+export function collect(): void {
+  if (!gc) {
+    setFlagsFromString("--expose-gc");
+    gc = runInNewContext("gc") as () => void;
+  }
+  gc();
+}
 
 /** The first await can get its status reply before the listener wakes. Count trips only once the listener has brought a proof. */
 export async function warmProofs(live: Pick<LiveQuery<unknown>, "awaitTxId">, write: () => Promise<string>, options?: SyncOptions): Promise<void> {
@@ -758,6 +770,56 @@ export async function proxy(target: string, announce: boolean, oneFlight = false
         for (const s of sockets) s.destroy();
         server.close(() => resolve());
       }),
+  };
+}
+
+/** A way to the server at `target` for a test to lose. */
+export interface Relay {
+  url: string;
+  /** Closes every connection, and each new one until `open()`. */
+  cut(): void;
+  /** Every connection there is stays open and carries nothing more, as where a route drops packets. New ones pass. */
+  silence(): void;
+  open(): void;
+  close(): Promise<void>;
+}
+
+export async function relay(target: string): Promise<Relay> {
+  const to = new URL(target);
+  let down = false;
+  const pairs = new Set<{ silent: boolean; ends: net.Socket[] }>();
+  const server = net.createServer({ noDelay: true }, (client) => {
+    if (down) return void client.destroy();
+    const upstream = net.connect({ port: Number(to.port || 5432), host: to.hostname, noDelay: true });
+    const pair = { silent: false, ends: [client, upstream] };
+    pairs.add(pair);
+    for (const [from, into] of [[client, upstream], [upstream, client]] as const) {
+      from.on("data", (d) => pair.silent || into.write(d));
+      from.on("error", () => {});
+      from.on("close", () => {
+        if (!pair.silent) into.destroy();
+      });
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const end = () => {
+    for (const { ends } of pairs) for (const s of ends) s.destroy();
+    pairs.clear();
+  };
+  return {
+    url: Object.assign(new URL(target), { hostname: "127.0.0.1", port: String((server.address() as net.AddressInfo).port) }).href,
+    cut() {
+      down = true;
+      end();
+    },
+    silence() {
+      for (const pair of pairs) pair.silent = true;
+    },
+    open: () => void (down = false),
+    close() {
+      end();
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
   };
 }
 

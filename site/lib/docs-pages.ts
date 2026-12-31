@@ -36,6 +36,7 @@ export const DOC_PAGES: readonly DocPageDef[] = [
   { slug: 'recipes-feeds-chat', href: '/docs/recipes/feeds-chat', title: 'Feeds & chat', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-dashboards', href: '/docs/recipes/dashboards', title: 'Dashboards & aggregates', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-presence', href: '/docs/recipes/presence', title: 'Presence & live cursors', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
+  { slug: 'recipes-nextjs', href: '/docs/recipes/nextjs', title: 'Next.js', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-trpc', href: '/docs/recipes/trpc', title: 'tRPC & oRPC', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
   { slug: 'recipes-tanstack-db', href: '/docs/recipes/tanstack-db', title: 'TanStack DB', breadcrumbs: ['Docs', 'Recipes'], parent: 'recipes' },
 

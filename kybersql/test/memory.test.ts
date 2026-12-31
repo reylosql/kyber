@@ -3,12 +3,10 @@ import assert from "node:assert/strict";
 import { totalmem } from "node:os";
 import { after, afterEach, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, Reader } from "./helpers.ts";
+import { collect, dropWithWorker, faultsTest, liveSkip, Reader } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -182,10 +180,6 @@ describe("the worker keeps a hash per row", { skip }, () => {
 
 describe("what a client lets go of", { skip }, () => {
   const sql = new Postgres(url!, { max: 4 });
-  const collect = (() => {
-    setFlagsFromString("--expose-gc");
-    return runInNewContext("gc") as () => void;
-  })();
   /** Whether nothing holds what these refer to any more. */
   const collected = async (refs: WeakRef<object>[]) => {
     // A WeakRef read keeps its target until the job ends, so a collection comes in a job after any read.

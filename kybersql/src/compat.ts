@@ -32,7 +32,7 @@ import { close, type Identity, identityOf, putBack, settled } from "./identity.t
 import { Lanes } from "./lanes.ts";
 import { endpoint, HTTPS_ROUTE, type Options as HttpsOptions } from "./https.ts";
 import { type AdaptedList, type AdaptedQuery, adaptedProps, adaptedQuery, type AdaptedResult } from "./adapted.ts";
-import { closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, sameColumns, STALE_STATEMENT, staleColumns, type Statement, type WatchOptions } from "./live.ts";
+import { callerOf, closeOnOverflow, type LiveEvent, LiveManager, type LiveQuery, type LiveQueryOptions, origin, sameColumns, STALE_STATEMENT, staleColumns, type Statement, type WatchOptions } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import { checkReplica, learnReplica, readOnly, replicaFault, replicaGone, Replicas, reserveReplica } from "./replicas.ts";
 import { type PostgresQuery, type StandardQueryV1, standardQuery, type StandardTypedV1, type StandardWatchV1 } from "./standard.ts";
@@ -321,6 +321,9 @@ const textColumns = () => null;
 /** Parameters go as the text they are: of postgres.js's types only `json` would write a string again. */
 const asIs = (x: unknown) => x;
 
+/** The seconds before another attempt to connect: postgres.js's, but for its limit of 20. Live queries are out of date until one succeeds, long after a server came back where the last few had failed. */
+const backoff = (retries: number) => (0.5 + Math.random() / 2) * Math.min(3 ** retries / 100, 1);
+
 /**
  * Options for kybersql's own pools beside an instance: the caller's connection, with none of what
  * changes how postgres.js reads a row or hears from the server, since kybersql reads its own rows as
@@ -329,6 +332,7 @@ const asIs = (x: unknown) => x;
 function ownOptions(o: Record<string, unknown>, max: number): Record<string, unknown> {
   return {
     ...o,
+    backoff: o.backoff ?? backoff,
     max,
     transform: undefined,
     types: { json: { to: 114, from: [114, 3802], serialize: asIs, parse: asIs } },
@@ -372,7 +376,7 @@ function linkOf(url: string | undefined, options: Record<string, unknown>, sessi
     session,
     open: (params) => instance(url, { ...options, max: 1, idle_timeout: null, max_lifetime: null, unref_sockets: true, connection: { ...connection, ...params } }) as unknown as PgClient,
     with: (params) => linkOf(url, { ...options, connection: { ...connection, ...params } }, session),
-    end: () => sql.end(),
+    end: (options) => sql.end(options),
   };
 }
 
@@ -429,7 +433,10 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
     const closing = inner.end(o);
-    await Promise.all([closing, lanes.end(), Promise.all([manager.end(), replicas?.end(), connections.end()]).then(() => Promise.all([watching?.end(), own.end()]))]);
+    // The rest tells the server which live queries and connections are over, and a server that is gone never answers: five seconds of it, or the app's `timeout`, and one at least.
+    const by = Date.now() + 1000 * Math.max(1, o?.timeout ?? 5);
+    const left = () => ({ timeout: Math.max(0, by - Date.now()) / 1000 });
+    await Promise.all([closing, lanes.end(), Promise.all([manager.end(left()), replicas?.end(o), connections.end(left())]).then(() => Promise.all([watching?.end(left()), own.end(left())]))]);
   };
   return client(parts, end, undefined) as unknown as Sql<{}>;
 }
@@ -640,6 +647,7 @@ function watchable<Q extends Query>(q: Q, watch: WatchFn): Q {
 
 function changes(this: Query, options?: { signal?: AbortSignal }): AsyncIterable<unknown> {
   const query = this;
+  const caller = callerOf(changes);
   return {
     [Symbol.asyncIterator]() {
       // An async generator alone queues return() behind a pending next(), possibly forever.
@@ -648,7 +656,7 @@ function changes(this: Query, options?: { signal?: AbortSignal }): AsyncIterable
       async function* read() {
         const signal = options?.signal ? AbortSignal.any([options.signal, cancel.signal]) : cancel.signal;
         try {
-          live = await query.watch!({ ...options, [closeOnOverflow]: true, signal });
+          live = await query.watch!({ ...options, [origin]: caller, [closeOnOverflow]: true, signal });
           yield* live;
         } catch (error) {
           if (error !== cancel.signal.reason || !cancel.signal.aborted) throw error;
@@ -748,30 +756,34 @@ function reserved(p: Parts, r: PgSql, watch: WatchFn, identity?: Identity, held?
   return sql;
 }
 
-/** Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, adapted queries and Standard Queries. */
+/**
+ * Dispatches `sql.watch(...)` across tagged templates, plain SQL strings, PendingQuery, adapted queries and Standard
+ * Queries. `called` is the function the caller called.
+ */
 function dispatchWatch(p: Parts, inner: PgSql, watch: WatchFn, identity: Identity | undefined, called: (...args: never[]) => unknown, q: unknown, rest: unknown[]): Promise<LiveQuery<unknown>> {
+  const from = (options?: unknown) => ({ [origin]: callerOf(called), ...(options as object | undefined) });
   if (Array.isArray((q as { raw?: unknown })?.raw)) {
-    return watch.call(located(inner(q, ...rest), called), undefined);
+    return watch.call(located(inner(q, ...rest), called), from());
   }
   if (typeof q === "string") {
     const [first, second] = rest;
     const hasParams = Array.isArray(first);
     const params = hasParams ? (first as unknown[]) : [];
     const options = (hasParams ? second : first) as object | undefined;
-    return watch.call(inner.unsafe(q, params), options);
+    return watch.call(inner.unsafe(q, params), from(options));
   }
   if (isQuery(q)) {
     // A query runs as the identity of the sql that made it: watched through an sql of another, it would run as the
     // one it was made with, not the one it was watched through.
-    if (q.watch === inTransactionWatch || identityKeys.get(q.watch as WatchFn) === identityKeys.get(watch)) return q.watch!.call(q, rest[0] as object | undefined);
+    if (q.watch === inTransactionWatch || identityKeys.get(q.watch as WatchFn) === identityKeys.get(watch)) return q.watch!.call(q, from(rest[0]));
     return Promise.reject(new TypeError("A query runs as the identity of the sql that made it: watch it through that sql, or make it on this one, as sql.as(identity)`...`"));
   }
   try {
     if (adaptedQuery(q) && !standardQuery(q)) {
       const adapted = adaptedProps(q);
-      return watchStatement(p, () => inner.unsafe(adapted.text, [...adapted.params] as never[]), runAs(rest[0], identity), adapted);
+      return watchStatement(p, () => inner.unsafe(adapted.text, [...adapted.params] as never[]), runAs(from(rest[0]), identity), adapted);
     }
-    return p.manager.subscribe(standardStatement(q, rest[0]), runAs(rest[1], identity) as WatchOptions<unknown>);
+    return p.manager.subscribe(standardStatement(q, rest[0]), runAs(from(rest[1]), identity) as WatchOptions<unknown>);
   } catch (e) {
     return Promise.reject(e);
   }
@@ -854,7 +866,7 @@ const identityKeys = new WeakMap<WatchFn, string>();
 /** `.watch()` for the queries of an `sql`: as its client's role, or as `identity`. */
 function watcher(p: Parts, identity: Identity | undefined): WatchFn {
   const watch = function watch(this: Query, options?: object) {
-    return watchStatement(p, () => this, runAs(options, identity));
+    return watchStatement(p, () => this, runAs({ [origin]: callerOf(watch), ...options }, identity));
   };
   identityKeys.set(watch, JSON.stringify(identity ? [identity.role ?? null, Object.entries(identity.settings ?? {})] : null));
   return watch;

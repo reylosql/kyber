@@ -4,13 +4,13 @@
 //
 //   const todos = createCollection(kyberCollectionOptions<typeof GET>({ url: "/api/todos", getKey: (t) => t.id }));
 import type { CollectionConfig, DeleteMutationFnParams, InsertMutationFnParams, UpdateMutationFnParams } from "@tanstack/db";
-import { confirm, ServedError, type ServedOptions, subscribe } from "./source.ts";
+import { confirm, keyOf, ServedError, type ServedOptions, subscribe } from "./source.ts";
 import type { Served } from "./wire.ts";
 
 export { ServedError, type ServedOptions } from "./source.ts";
 
 /** A row of the list a route handler serves, as the browser reads it, or of the list itself: `typeof GET` or `Todo[]`. */
-export type ServedRow<T> = Served<T> extends readonly (infer R extends object)[] ? R : never;
+export type ServedRow<T> = Served<T> extends readonly (infer R extends object)[] ? R : { "A collection reads a route that serves one list of rows": Served<T> };
 
 /** What a mutation handler resolves with: the transaction that wrote, as `pg_current_xact_id()::text` prints it, or several. */
 export type Written = { txid?: string | readonly string[] } | void;
@@ -51,12 +51,15 @@ interface Waiter {
 export function kyberCollectionOptions<T, K extends string | number = string | number>(config: KyberCollectionConfig<ServedRow<T>, K>): CollectionConfig<ServedRow<T>, K, never, KyberCollectionUtils> & { utils: KyberCollectionUtils; schema?: never } {
   type R = ServedRow<T>;
   const { url, headers, credentials, onInsert, onUpdate, onDelete, ...rest } = config;
+  const options: ServedOptions = { ...(headers && { headers }), ...(credentials && { credentials }) };
   const seen = new Set<string>();
   const waiters = new Set<Waiter>();
   /** Whether the collection holds rows from this run of its sync, so that what is in `seen` is in them. */
   let loaded = false;
   /** Whether changes come that name no transaction, as all of a query's do under row-level security. */
   let unnamed = false;
+  /** The connection it is kept current by. */
+  let connection = "";
   /** Why the collection is not kept current any more. */
   let ended: Error | undefined;
 
@@ -72,7 +75,7 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
         txid,
         ask() {
           clearTimeout(ask);
-          void confirm(url)?.then(() => waiter.settle());
+          void confirm(connection)?.then(() => waiter.settle());
         },
         settle(error) {
           clearTimeout(ask);
@@ -111,7 +114,8 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
       rowUpdateMode: "full",
       sync({ begin, write, commit, markReady, fail, reportError, reportHealthy }) {
         let held: Map<K, R> | undefined;
-        let failing = false;
+        /** The failure TanStack DB was last told of, until it is told that all is well. */
+        let failing: Error | undefined;
         let stop: (() => void) | undefined;
         loaded = false;
         ended = undefined;
@@ -143,14 +147,16 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
           if (first) markReady();
         };
 
+        connection = keyOf(url, options);
         stop = subscribe(
           url,
           ({ status, data, error }, changes) => {
             if (ended) return;
             if (status === "error") return over(error), fail(error);
             if (status === "connecting") {
-              if (error && held) (failing = true), reportError(error);
-              return;
+              if (error && held && error !== failing) reportError((failing = error));
+              // A server that may be behind Postgres still sends each change it hears of.
+              if (!held || !changes) return;
             }
             try {
               if (!Array.isArray(data)) throw new ServedError(`${url} serves no list of rows`);
@@ -172,9 +178,9 @@ export function kyberCollectionOptions<T, K extends string | number = string | n
               if (seen.has(waiter.txid)) waiter.settle();
               else if (changes?.some(({ txids }) => !txids.length)) waiter.ask();
             }
-            if (failing) (failing = false), reportHealthy();
+            if (failing && status === "live") (failing = undefined), reportHealthy();
           },
-          () => ({ ...(headers && { headers }), ...(credentials && { credentials }) }),
+          () => options,
         );
         // Something else on the page may have read the URL already, so that its first result was heard before this returned.
         if (ended) stop();

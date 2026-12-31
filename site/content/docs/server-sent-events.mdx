@@ -66,6 +66,8 @@ export async function GET(req: Request) {
 }
 ```
 
+See the [Next.js recipe](/docs/recipes/nextjs) for the `sql` client, sessions, and shutdowns.
+
 </Tab>
 <Tab value="Hono">
 
@@ -105,6 +107,8 @@ http.createServer((req, res) => {
 
 </Tab>
 </Tabs>
+
+On React Router, use version 7.16 or later. Before that, its server can miss a browser leaving, and the live query keeps running.
 
 ## Signed-in users
 
@@ -275,11 +279,11 @@ export async function GET(req: Request) {
 }
 ```
 
-A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(req, ...)` rejects like any other handler, and `sse(res, ...)` responds with 500.
+A browser only ever receives an error's SQLSTATE. The message goes to `onError`, or to a Node process warning if you omit it. When a query cannot start, `sse(res, ...)` calls `onError` and responds with 500, while `sse(req, ...)` rejects like any other handler and doesn't call it. The browser keeps retrying.
 
 ## Connection limits
 
-Over HTTP/1.1, a browser opens about six connections to one site, and each live URL holds one. HTTP/2 has no such limit in practice. Without HTTP/2, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
+Over HTTP/1.1, a browser opens six connections to one site across all its tabs, and each live URL in each tab holds one. Once all six are held, the site's other requests wait too. HTTP/2 has no such limit in practice. Without HTTP/2, send [several queries over one connection](#multiple-queries) or use a [WebSocket](/docs/websockets).
 
 ## Event format
 
@@ -289,7 +293,8 @@ The stream is standard server-sent events, so `EventSource` or any other client 
 | --- | --- |
 | `value` | The whole result |
 | `changes` | `{ events, txids }`, each event with its `kind`, `row`, `oldIndex`, and `newIndex` |
-| `ok` | `{}`: the result the browser already holds is current |
+| `ok` | `{}`: the result the browser holds is current |
+| `stale` | `{}`: the server lost Postgres, so the result may be out of date until the next `ok` |
 | `error` | `{ code }`: the live query ended, with its SQLSTATE |
 
 A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.

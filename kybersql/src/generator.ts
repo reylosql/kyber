@@ -40,7 +40,7 @@ export interface Generate {
  * between. It throws what ends the live query: the statement's error, or its deadline's.
  */
 export const generator = ((...args: unknown[]) => {
-  const [queries, options] = asked<GeneratorOptions>(args);
+  const [queries, options] = asked<GeneratorOptions>(generator, args);
   const left = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, left.signal]) : left.signal;
   let changed = true;

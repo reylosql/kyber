@@ -96,6 +96,7 @@ class Frame {
 }
 
 const OK = new Frame("ok", "{}");
+const STALE = new Frame("stale", "{}");
 const BEAT = new Frame("beat", "{}");
 /** A comment, which a reader of server-sent events skips. */
 const SSE_BEAT = encoder.encode(":\n\n");
@@ -120,10 +121,13 @@ class Feed {
   readonly #key: object;
   readonly #seats = new Set<Seat>();
   #value: Frame | undefined;
+  /** Whether its result follows every commit now. */
+  following: boolean;
 
   private constructor(live: LiveQuery<unknown>, key: object) {
     this.#live = live;
     this.#key = key;
+    this.following = live.status === "live";
   }
 
   /**
@@ -135,7 +139,7 @@ class Feed {
     const live = (await open({
       ...(options.throttle === undefined ? {} : { throttle: options.throttle }),
       ...(options.expiresAt === undefined ? {} : { expiresAt: options.expiresAt }),
-      [tap]: { batch: (b) => feed && feed.#push(b), published: () => feed && feed.#published(), ended: (e, quietly) => feed && feed.#end(e, quietly) },
+      [tap]: { batch: (b) => feed && feed.#push(b), published: () => feed && feed.#published(), turned: () => feed && feed.#turned(), ended: (e, quietly) => feed && feed.#end(e, quietly) },
     })) as LiveQuery<unknown>;
     const key = sharedBy(live).subscription;
     const shared = Feed.#of.get(key);
@@ -191,6 +195,13 @@ class Feed {
 
   #published(): void {
     for (const { viewer } of this.#seats) viewer.published();
+  }
+
+  #turned(): void {
+    const following = this.#live.status === "live";
+    if (following === this.following) return;
+    this.following = following;
+    for (const { viewer } of this.#seats) viewer.turned();
   }
 
   #end(error: unknown, quietly: boolean): void {
@@ -253,6 +264,8 @@ interface Outlet {
   write(frame: Frame): void;
   beat(): void;
   end(): void;
+  /** Its viewer has left: called once. */
+  left?(): void;
 }
 
 type Joined = [seat: Seat, feed: Feed];
@@ -263,11 +276,13 @@ class Viewer {
   #feeds: Joined[] = [];
   #done = false;
   /** Whether what it was sent is no longer what the next change applies to: the whole result goes next. */
-  #stale = false;
+  #behind = false;
   #retry: NodeJS.Timeout | undefined;
   /** Its own: a Cloudflare Worker ties a timer to the request that made it, and lets it write to no other's connection. */
   #beating: NodeJS.Timeout | undefined;
   #size = 0;
+  /** Whether what it is sent follows every commit, as it was last told. */
+  #following = true;
   /** What a publication has changed of its several queries, until each has been heard from. */
   #changes: Frame | undefined;
 
@@ -287,6 +302,16 @@ class Viewer {
     this.#beating = unref(setInterval(() => this.#send((outlet) => outlet.beat()), BEAT_MS));
     const value = this.#value();
     this.#write(have && have === value.hash ? OK : value);
+    this.turned();
+  }
+
+  /** One of its queries stopped following every commit, or does again. */
+  turned(): void {
+    if (this.#done || !this.#feeds.length) return;
+    const following = this.#feeds.every(([, feed]) => feed.following);
+    if (following === this.#following) return;
+    this.#following = following;
+    this.#write(following ? OK : STALE);
   }
 
   #write(frame: Frame): void {
@@ -322,8 +347,8 @@ class Viewer {
 
   changed(frame: Frame): void {
     if (this.#done || !this.#feeds.length) return;
-    if (this.#stale || this.#outlet.queued() > BEHIND_BYTES + this.#size) {
-      this.#stale = true;
+    if (this.#behind || this.#outlet.queued() > BEHIND_BYTES + this.#size) {
+      this.#behind = true;
       this.#catchUp();
     } else this.#write(frame);
   }
@@ -334,7 +359,7 @@ class Viewer {
       this.#retry = undefined;
       if (this.#done) return;
       if (this.#outlet.queued() > 0) return this.#catchUp();
-      this.#stale = false;
+      this.#behind = false;
       this.#write(this.#value());
     }, 50));
   }
@@ -354,6 +379,7 @@ class Viewer {
     this.#done = true;
     clearTimeout(this.#retry);
     clearInterval(this.#beating);
+    this.#outlet.left?.();
     this.#unseat();
   }
 
@@ -407,7 +433,7 @@ export interface Serve<Tos> {
  * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `watch(url)` from `kybersql/browser`, reads it.
  */
 export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Promise<Response | void> => {
-  const [queries, options] = asked<ServeOptions>(args);
+  const [queries, options] = asked<ServeOptions>(sse, args);
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
@@ -423,7 +449,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
  * reads it. The socket is this query's: nothing the browser sends is read.
  */
 export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<void> => {
-  const [queries, options] = asked<ServeOptions>(args);
+  const [queries, options] = asked<ServeOptions>(websocket, args);
   if (isSocket(to?.raw)) to = to.raw;
   if (!isSocket(to)) throw new TypeError("websocket() takes a WebSocket the server has accepted, and sse() a request");
   await begin(socketViewer(to, options), queries, options, opened(to), undefined, (e) => {
@@ -479,6 +505,8 @@ async function respond(request: Request, queries: Queries, options: ServeOptions
       write: (frame) => controller.enqueue(frame.sse),
       beat: () => controller.enqueue(SSE_BEAT),
       end: () => controller.close(),
+      // This holds the request until its viewer has left. In Node a collected request's signal never fires, and a handler that has returned holds none, so the browser's going would be missed and its live query left running.
+      left: () => request.signal.removeEventListener("abort", abort),
     },
     options,
   );
