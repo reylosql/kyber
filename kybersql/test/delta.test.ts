@@ -4029,26 +4029,36 @@ describe("the delta path", { skip }, () => {
       `select k, tens from delta_arm_avv union all ${b}`,
       `select id, g + 1 as g, 'a' as src from (select * from delta_arm_av where g < 9) s where g >= 0 union all select id, g, 'b' from delta_arm_b where active order by g, id, src`,
       `(with x as (select id, g from delta_arm_a where v > 30) select id, g from x) union all ${b}`,
+      // The statement's own WITH: read by one arm, one for each, and one that reads another.
+      `with x as (select id, g from delta_arm_a where v > 30) select id, g from x union all ${b}`,
+      `with x as (select id, g from delta_arm_a where v > 30), y as (${b}) select id, g from x union all select id, g from y order by g, id`,
+      `with x as (select * from delta_arm_a where v > 30), y as (select id, g from x where g >= 0) select id, g from y union all ${b}`,
     ])
       await held(text, delta);
-    // Each runs: a barrier view, a subquery with a LIMIT, one that groups, a join.
+    // Each runs: a barrier view, a subquery with a LIMIT, one that groups, a join, a WITH that is MATERIALIZED, and one both arms read.
     for (const text of [
       `select id, g from delta_arm_ab union all ${b}`,
       `select id, g from (select id, g from delta_arm_a where v > 30 order by id limit 3000) s union all ${b}`,
       `select id, c::int from (select id, count(*) as c from delta_arm_a where v > 30 group by id) s union all ${b}`,
       `select s.id, s.g from (select x.id, x.g from delta_arm_a x join delta_arm_a y using (id) where x.v > 30) s union all ${b}`,
+      `with x as materialized (select id, g from delta_arm_a where v > 30) select id, g from x union all ${b}`,
+      `with x as (select a.id, a.g from delta_arm_a a, delta_arm_b b where a.id = b.id and a.v > 30 and b.active) select id, g from x where g < 3 union all select id, g from x where g >= 3`,
     ])
       await held(text, rerun);
-    assert.equal(n, 9);
+    assert.equal(n, 14);
 
     // A UNION, by its rows' values: only a row no arm returns any more goes.
-    const set = "select g, v from (select g, v from delta_arm_a where v > 30) s union select g, id from (select g, id from delta_arm_b where active) s";
-    const distinct = await sql.watch<Record<string, unknown>>(set, []);
-    await costs(distinct, () => sql.query("insert into delta_arm_a values (5001, 3, 42)"), delta, "a UNION: a row both arms return");
-    await sameAsRun(distinct.data, sql, set, "a UNION: a row both arms return");
-    await costs(distinct, () => sql.query("delete from delta_arm_a where id = 5001"), delta, "a UNION: the other arm's row stays");
-    await sameAsRun(distinct.data, sql, set, "a UNION: the other arm's row stays");
-    await distinct.close();
+    for (const set of [
+      "select g, v from (select g, v from delta_arm_a where v > 30) s union select g, id from (select g, id from delta_arm_b where active) s",
+      "with x as (select g, v from delta_arm_a where v > 30), y as (select g, id from delta_arm_b where active) select g, v from x union select g, id from y",
+    ]) {
+      const distinct = await sql.watch<Record<string, unknown>>(set, []);
+      await costs(distinct, () => sql.query("insert into delta_arm_a values (5001, 3, 42)"), delta, `a row both arms return: ${set}`);
+      await sameAsRun(distinct.data, sql, set, `a row both arms return: ${set}`);
+      await costs(distinct, () => sql.query("delete from delta_arm_a where id = 5001"), delta, `the other arm's row stays: ${set}`);
+      await sameAsRun(distinct.data, sql, set, `the other arm's row stays: ${set}`);
+      await distinct.close();
+    }
 
     // The view under an arm written anew: the condition the probes hold is the new one.
     const text = `select id, g from delta_arm_av union all ${b}`;

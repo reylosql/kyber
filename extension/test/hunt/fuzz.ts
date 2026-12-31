@@ -221,6 +221,7 @@ const query = (r: Rng, p: string): string => {
     () => `select id from ${p}_a a${where()} union select id from ${p}_b where w = ${r.int(11)} order by 1${limit()}`,
     () => `select id from ${p}_a a${where()} union all select a_id from ${p}_b where w = ${r.int(11)} order by 1 nulls first${limit()}`,
     () => `select s.id, s.g from (select a.id, a.g from ${p}_a a${where()}) s union all select s.id, s.w from (select id, w from ${p}_b where w <> ${r.int(11)}) s order by 1, 2 nulls first${limit()}`,
+    () => `with s as (select a.id, a.g from ${p}_a a${where()}), t as (select id, w from ${p}_b where w <> ${r.int(11)}) select id, g from s union all select id, w from t order by 1, 2 nulls first${limit()}`,
     () => `select id from ${p}_a a${where()} intersect select a_id from ${p}_b order by 1${limit()}`,
     () => `select id from ${p}_a a${where()} except select a_id from ${p}_b where a_id is not null order by 1${limit()}`,
     () => `select x, y from ${p}_c where x = ${r.int(22)} order by 1, 2`,

@@ -4010,6 +4010,8 @@ classified_form(Query *q)
 		flatten_from(q);
 	else if (q->setOperations != NULL && union_arms(q->setOperations, &arms, &all))
 	{
+		/* A WITH that leads the statement is the statement's own, and an arm reads it from there. */
+		inline_ctes(q);
 		foreach(lc, arms)
 		{
 			RangeTblEntry *arm = rt_fetch(lfirst_int(lc), q->rtable);
@@ -4123,7 +4125,7 @@ kyber_delta_classify(SPIPlanPtr spi, MemoryContext parent, bool ring, bool remem
 		return NULL;
 	q = linitial_node(Query, ps->query_list);
 	/* A call alone has no ORDER BY of its own until it takes its body's (call_order). */
-	if (!probe_shape(q, false) && !distinct_is_grouping(q) && !(grouped_shape(q) && q->cteList != NIL) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
+	if (!probe_shape(q, false) && !distinct_is_grouping(q) && !((grouped_shape(q) || q->setOperations != NULL) && q->cteList != NIL) && !(q->sortClause == NIL && q->jointree != NULL && list_length(q->jointree->fromlist) == 1 && IsA(linitial(q->jointree->fromlist), RangeTblRef) &&
 									rt_fetch(linitial_node(RangeTblRef, q->jointree->fromlist)->rtindex, q->rtable)->rtekind == RTE_FUNCTION))
 		return NULL;
 	/* Under the context it was called in until it is whole: an error takes it along. */
