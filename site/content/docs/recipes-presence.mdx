@@ -1,63 +1,57 @@
 ---
 title: Presence & live cursors
-description: Build 60 Hz multiplayer cursors and presence on Postgres using tracked unlogged tables, batched jsonb upserts, and adaptive playback.
+description: Build 60 Hz multiplayer cursors on Postgres with one tracked unlogged row per app server and adaptive playback.
 ---
 
 
-This recipe shows the earlier approach to live cursors and presence in Postgres: one rolling row per visitor, with no separate pub/sub store.
+Live cursors and presence in plain Postgres, with no separate pub/sub store. Each app server keeps one row with its visitors' newest positions, and one live query brings every server's row to all of them.
 
-- **Draw:** [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) started with this pattern. The current [Draw server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts) updates one `draw_frames` row per server instead. It waits for its live query to return each frame before replacing it.
-- **Minimal presence:** [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence) is a socket-bound starter using `kyber.track()` and `kyber.connections`.
+- **Draw:** [draw.kybersql.com](https://draw.kybersql.com) ([`examples/draw`](https://github.com/reylosql/kyber/tree/main/examples/draw)) is a shared canvas that writes its frames this way. Its [server](https://github.com/reylosql/kyber/blob/main/examples/draw/server.ts) adds ink, replay, and crowd limits.
+- **Minimal presence:** [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence) shows who is online. It is a socket-bound starter using `kyber.track()` and `kyber.connections`.
 
-## Unlogged cursor table
+## Unlogged frame table
 
-Keep disposable cursors in a tracked `UNLOGGED` table and finished strokes in a logged table:
+Keep positions in a tracked `UNLOGGED` table with one row per app server:
 
 ```sql
-CREATE UNLOGGED TABLE cursors (
-  client text PRIMARY KEY,
-  x int NOT NULL,
-  y int NOT NULL,
-  t double precision,
-  color text NOT NULL,
-  width int NOT NULL,
-  no bigint NOT NULL,
-  stroke jsonb,
-  trail jsonb,
+CREATE UNLOGGED TABLE frames (
+  server text PRIMARY KEY,
+  seq int NOT NULL,
+  moves jsonb NOT NULL,
   at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
-SELECT kyber.track('cursors');
+SELECT kyber.track('frames');
 ```
 
-Watch `cursors` on one subscription per room and fan updates out to connected viewers:
+Each row is a frame: every position a server received since its last one. `moves` holds each visitor's samples as `[x, y, t]`:
+
+```json
+{ "ada": [[236, 178, 1734374400107.1], [240, 180, 1734374400123.4]], "bob": [[52, 90, 1734374400119.8]] }
+```
+
+All servers watch the same query, so they share one run in Postgres. Each gets every frame while it stays connected:
 
 ```sql
-SELECT client, x, y, t, color, width, no, stroke, trail
-FROM cursors
-ORDER BY client;
+SELECT server, seq, moves FROM frames ORDER BY server;
 ```
 
-A Postgres crash empties the table, and browsers stay connected to your server through it. Write each visitor's row again every few seconds, so everyone comes back.
+For separate rooms, make the key `(room, server)` in the table and the upsert. Then watch one query per room, and wait for each room's frames separately.
 
 See [Ephemeral state](/docs/ephemeral-state) for `kyber.track()`, `kyber.loss_window()`, and `kyber.expiry()`.
 
-## Batched server writes
+## One frame at a time
 
-Buffer dirty visitors in a map keyed by `client`, then flush them in one statement on a 30–50 ms timer. The map holds at most one row per visitor, so `ON CONFLICT (client) DO UPDATE` never sees duplicate keys:
+Every 50 ms, write what has arrived since the last frame. First wait up to a second for the live query to return that last frame, so a stall delays positions instead of losing them:
 
 <Tabs groupId="lang" persist items={["SQL", "TypeScript", "Python", "Go", "Rust"]}>
 <Tab value="SQL">
 
 ```sql
-INSERT INTO cursors (client, x, y, t, color, width, no, stroke, trail)
-SELECT client, x, y, t, color, width, no, stroke, trail
-FROM jsonb_to_recordset(
-  '[{"client":"c1","x":240,"y":180,"t":1734374400123.4,"color":"#e11d48","width":3,"no":42,"stroke":null,"trail":[[236,178,1734374400107.1],[240,180,1734374400123.4]]}]'::jsonb
-) AS c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
-ON CONFLICT (client) DO UPDATE SET
-  x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
-  no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp();
+INSERT INTO frames (server, seq, moves)
+VALUES ('server-1', 42, '{"ada": [[236, 178, 1734374400107.1], [240, 180, 1734374400123.4]]}')
+ON CONFLICT (server) DO UPDATE SET
+  seq = excluded.seq, moves = excluded.moves, at = clock_timestamp();
 ```
 
 </Tab>
@@ -66,31 +60,49 @@ ON CONFLICT (client) DO UPDATE SET
 ```ts twoslash
 import { postgres } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!);
-type CursorWrite = {
-  client: string;
-  x: number;
-  y: number;
-  t: number | null;
-  color: string;
-  width: number;
-  no: number;
-  stroke: [number, number, number?][] | null;
-  trail: [number, number, number][];
-};
-declare const dirtyCursors: Map<string, CursorWrite>;
+declare function broadcast(message: string): void;
 // ---cut---
-if (dirtyCursors.size > 0) {
-  const movedCursors = [...dirtyCursors.values()];
-  dirtyCursors.clear();
+type Sample = [x: number, y: number, t: number];
+type Frame = { server: string; seq: number; moves: Record<string, Sample[]> };
+
+const server = crypto.randomUUID();
+let waiting = new Map<string, Sample[]>();
+let seq = 0;
+let sentAt = 0; // 0 once the live query has returned the last frame
+
+export function move(client: string, samples: Sample[]) {
+  waiting.set(client, [...(waiting.get(client) ?? []), ...samples]);
+}
+
+async function flush() {
+  if (Date.now() - sentAt < 1000 || waiting.size === 0) return;
+  const moves = Object.fromEntries(waiting);
+  waiting = new Map();
+  sentAt = Date.now();
   await sql`
-    insert into cursors (client, x, y, t, color, width, no, stroke, trail)
-    select client, x, y, t, color, width, no, stroke, trail
-    from jsonb_to_recordset(${sql.json(movedCursors)})
-      as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
-    on conflict (client) do update set
-      x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
-      no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()
+    insert into frames (server, seq, moves)
+    values (${server}, ${++seq}, ${sql.json(moves)})
+    on conflict (server) do update set
+      seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()
   `;
+}
+
+const frames = await sql<Frame[]>`
+  select server, seq, moves from frames order by server
+`.watch({ key: (row) => row.server });
+
+async function tick() {
+  await flush().catch(console.error);
+  setTimeout(tick, 50);
+}
+tick();
+
+for await (const batch of frames.batches()) {
+  for (const event of batch.events) {
+    if (event.kind === "removed") continue;
+    broadcast(JSON.stringify(event.row.moves)); // to every browser on this server
+    if (event.row.server === server && event.row.seq === seq) sentAt = 0;
+  }
 }
 ```
 
@@ -99,27 +111,46 @@ if (dirtyCursors.size > 0) {
 
 ```python
 import json
-import os
+import threading
+import time
+import uuid
+
 import psycopg
 
-UPSERT_CURSORS = """
-  insert into cursors (client, x, y, t, color, width, no, stroke, trail)
-  select client, x, y, t, color, width, no, stroke, trail
-  from jsonb_to_recordset(%s::jsonb)
-    as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
-  on conflict (client) do update set
-    x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
-    no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()
+WRITE_FRAME = """
+  insert into frames (server, seq, moves) values (%s, %s, %s)
+  on conflict (server) do update set
+    seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()
 """
 
-db = psycopg.connect(os.environ["DATABASE_URL"], autocommit=True)
 
-def flush_cursors(dirty_cursors: dict[str, dict]) -> None:
-    if not dirty_cursors:
-        return
-    moved = list(dirty_cursors.values())
-    dirty_cursors.clear()
-    db.execute(UPSERT_CURSORS, (json.dumps(moved),))
+class Frames:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.server = str(uuid.uuid4())
+        self.waiting: dict[str, list[tuple[float, float, float]]] = {}
+        self.seq = 0
+        self.sent_at: float | None = None  # None once the live query has returned the last frame
+
+    def move(self, client: str, samples: list[tuple[float, float, float]]) -> None:
+        with self.lock:
+            self.waiting.setdefault(client, []).extend(samples)
+
+    def flush(self, db: psycopg.Connection) -> None:  # every 50 ms, with autocommit on
+        with self.lock:
+            ready = self.sent_at is None or time.monotonic() - self.sent_at > 1
+            if not ready or not self.waiting:
+                return
+            moves, self.waiting = self.waiting, {}
+            self.seq += 1
+            seq = self.seq
+            self.sent_at = time.monotonic()
+        db.execute(WRITE_FRAME, (self.server, seq, json.dumps(moves)))
+
+    def returned(self, server: str, seq: int) -> None:  # for each new row from the live query
+        with self.lock:
+            if server == self.server and seq == self.seq:
+                self.sent_at = None
 ```
 
 </Tab>
@@ -130,47 +161,66 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
-type CursorWrite struct {
-	Client string       `json:"client"`
-	X      int          `json:"x"`
-	Y      int          `json:"y"`
-	T      *float64     `json:"t"`
-	Color  string       `json:"color"`
-	Width  int          `json:"width"`
-	No     int64        `json:"no"`
-	Stroke [][3]float64 `json:"stroke"`
-	Trail  [][3]float64 `json:"trail"`
+const writeFrame = `
+	insert into frames (server, seq, moves) values ($1, $2, $3)
+	on conflict (server) do update set
+	  seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()`
+
+type Sample [3]float64 // x, y, t
+
+type Frames struct {
+	mu      sync.Mutex
+	server  string
+	waiting map[string][]Sample
+	seq     int
+	sentAt  time.Time // zero once the live query has returned the last frame
 }
 
-const upsertCursors = `
-	insert into cursors (client, x, y, t, color, width, no, stroke, trail)
-	select client, x, y, t, color, width, no, stroke, trail
-	from jsonb_to_recordset($1::jsonb)
-	  as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
-	on conflict (client) do update set
-	  x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
-	  no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()`
+func NewFrames() *Frames {
+	return &Frames{server: rand.Text(), waiting: map[string][]Sample{}}
+}
 
-func flushCursors(ctx context.Context, db *pgx.Conn, dirty map[string]CursorWrite) error {
-	if len(dirty) == 0 {
+func (f *Frames) Move(client string, samples []Sample) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.waiting[client] = append(f.waiting[client], samples...)
+}
+
+// Flush runs every 50 ms.
+func (f *Frames) Flush(ctx context.Context, db *pgx.Conn) error {
+	f.mu.Lock()
+	if time.Since(f.sentAt) < time.Second || len(f.waiting) == 0 {
+		f.mu.Unlock()
 		return nil
 	}
-	moved := make([]CursorWrite, 0, len(dirty))
-	for k, v := range dirty {
-		moved = append(moved, v)
-		delete(dirty, k)
-	}
-	payload, err := json.Marshal(moved)
+	moves, err := json.Marshal(f.waiting)
+	clear(f.waiting)
+	f.seq++
+	seq := f.seq
+	f.sentAt = time.Now()
+	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	_, err = db.Exec(ctx, upsertCursors, payload)
+	_, err = db.Exec(ctx, writeFrame, f.server, seq, moves)
 	return err
+}
+
+// Returned runs for each new row from the live query.
+func (f *Frames) Returned(server string, seq int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if server == f.server && seq == f.seq {
+		f.sentAt = time.Time{}
+	}
 }
 ```
 
@@ -178,32 +228,70 @@ func flushCursors(ctx context.Context, db *pgx.Conn, dirty map[string]CursorWrit
 <Tab value="Rust">
 
 ```rust
-use tokio_postgres::{Client, Error};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tokio_postgres::Client;
 
-const UPSERT_CURSORS: &str = "
-    insert into cursors (client, x, y, t, color, width, no, stroke, trail)
-    select client, x, y, t, color, width, no, stroke, trail
-    from jsonb_to_recordset($1::jsonb)
-      as c(client text, x int, y int, t float8, color text, width int, no bigint, stroke jsonb, trail jsonb)
-    on conflict (client) do update set
-      x = excluded.x, y = excluded.y, t = excluded.t, color = excluded.color, width = excluded.width,
-      no = excluded.no, stroke = excluded.stroke, trail = excluded.trail, at = clock_timestamp()";
+const WRITE_FRAME: &str = "
+    insert into frames (server, seq, moves) values ($1, $2, $3::text::jsonb)
+    on conflict (server) do update set
+      seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()";
 
-async fn flush_cursors(db: &Client, payload_json: &str) -> Result<(), Error> {
-    db.execute(UPSERT_CURSORS, &[&payload_json]).await?;
-    Ok(())
+type Sample = [f64; 3]; // x, y, t
+
+struct Frames {
+    server: String, // any name no other server uses
+    waiting: HashMap<String, Vec<Sample>>,
+    seq: i32,
+    sent_at: Option<Instant>, // None once the live query has returned the last frame
+}
+
+impl Frames {
+    fn moved(&mut self, client: &str, samples: &[Sample]) {
+        self.waiting.entry(client.to_owned()).or_default().extend_from_slice(samples);
+    }
+
+    /// Runs every 50 ms.
+    async fn flush(&mut self, db: &Client) -> Result<(), Box<dyn std::error::Error>> {
+        let on_its_way = self.sent_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        if on_its_way || self.waiting.is_empty() {
+            return Ok(());
+        }
+        let moves = serde_json::to_string(&std::mem::take(&mut self.waiting))?;
+        self.seq += 1;
+        self.sent_at = Some(Instant::now());
+        db.execute(WRITE_FRAME, &[&self.server, &self.seq, &moves]).await?;
+        Ok(())
+    }
+
+    /// Runs for each new row from the live query.
+    fn returned(&mut self, server: &str, seq: i32) {
+        if server == self.server && seq == self.seq {
+            self.sent_at = None;
+        }
+    }
 }
 ```
 
 </Tab>
 </Tabs>
 
-Batching writes and keeping one upstream socket avoids request-per-frame jitter:
+In Python, Go, and Rust, read the live query with the loop from its [client guide](/docs/clients), on a connection of its own. Broadcast a row only when its `seq` is new.
 
-- **Single-wait 30–50 ms flush:** Batching every dirty visitor caps commits at 20–33/s, whatever the room size. Relaying each commit as it lands avoids a second relay wait. In production, 16 ms measured no visible gain over 30 ms because network jitter dominates below 30 ms. Going from 30 ms to 50 ms cut commits and viewer bandwidth by 40% for ~16 ms more lag.
+One row per server also costs Postgres less than one row per visitor. Measured with 1,000 visitors moving at once, sampled at 60 Hz (`kybersql/bench/cursors.ts`, Postgres 19.0, M1 Max at load averages of 12–30, median of three runs):
+
+| One row per | Rows written/s | Live query output | Postgres CPU | Arrival to live query (median) |
+| --- | --- | --- | --- | --- |
+| Visitor | 19,300 | 6.0 MB/s | 30% of 1 core | 71 ms |
+| App server | 20 | 1.3 MB/s | 7% of 1 core | 32 ms |
+
+- **One-second limit:** A frame that takes longer is replaced, and its positions are lost. So are positions sent while Postgres is down. TypeScript reconnects by itself. In Python, Go, and Rust, open both connections again.
+- **Stopped servers:** Delete rows older than a minute on a timer. A quiet server's next frame adds its row again.
+- **50 ms flush:** Commits stay at 20 a second per server, whatever the crowd. With 100 visitors, flushing every 16 ms cut playback lag by 8 ms and more than doubled Postgres's CPU.
+- **Crowds:** Browsers run out before Postgres does. Those 1,000 visitors make 1.3 MB/s of JSON for every browser, so send each one only the cursors in view.
 - **One upstream WebSocket:** Send pointer batches over one persistent WebSocket, about once per frame (16 ms). Use HTTP POST (`50 ms`) only while disconnected. On either one, add a trailing timer for final stops. Separate POST requests through Cloudflare's tunnel took an uneven 60–230 ms. That capped a page posting one at a time at one batch every ~140 ms.
 
-## Sub-millisecond sampling and trails
+## Sub-millisecond sampling
 
 Stamp every coalesced browser sample on a sub-millisecond clock, and carry `t` end to end:
 
@@ -219,27 +307,53 @@ canvas.addEventListener("pointermove", (e) => {
 });
 ```
 
-To keep recent positions when a live query delivers several commits together:
+Each position reaches a browser once, so a browser that joins late needs a starting point:
 
-- **Rolling trail:** Keep the last ~300 ms of `[x, y, t]` samples per visitor in `cursors.trail`. A pause longer than the trail can still drop earlier positions.
-- **Incremental fan-out:** Forward only unseen samples (`t > lastRelayed`), as relative `dt` offsets from the frame's `t`. Broadcast removed cursors too.
-- **Browser reconnects:** Skip local echoes (`client === myClientId`). On load, serve a cached `/replay`, then stream from `/stream?since=<lastId>`, so reconnecting tabs catch up.
+- **New viewers:** Keep every visitor's last position from the frames in memory. Send those when a browser connects or reconnects.
+- **Still visitors:** Drop cursors unheard from for 5 seconds, on the server and in the browser. To stay visible while still, a browser resends its position every 2 seconds.
+- **Your own cursor:** Draw it from the pointer at once, and skip `myClientId` in incoming frames.
+
+## Finished strokes
+
+To keep what visitors draw, add a logged table:
+
+```sql
+CREATE TABLE strokes (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  client text NOT NULL,
+  points jsonb NOT NULL
+);
+```
+
+Insert finished strokes in the statement that writes the frame, so both arrive in one commit. Flush when either is waiting, and keep a failed write's strokes for the next frame:
+
+```sql
+WITH frame AS (
+  INSERT INTO frames (server, seq, moves) VALUES ($1, $2, $3)
+  ON CONFLICT (server) DO UPDATE SET
+    seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()
+)
+INSERT INTO strokes (client, points)
+SELECT client, points
+FROM jsonb_to_recordset($4) AS s(client text, points jsonb);
+```
+
+A crash empties `frames` and keeps `strokes`.
 
 ## Smooth playback and measured results
 
 Each viewer plays peer cursors on the sender's sampled clock, slightly behind real time. Network bursts then come out as smooth motion:
 
-- **Adaptive delay:** Estimate clock offset from the fastest arrival over the last 5 seconds. Then set playback delay to twice the worst recent arrival lateness plus a 10 ms margin, starting at 120 ms. Skip synthetic rest points inserted after pauses, so idle cursors never inflate the delay. In production, covering twice recent lateness cut stopped frames by 18% under 300 ms–1 s uplink stalls.
+- **Adaptive delay:** Estimate clock offset from the fastest arrival over the last 5 seconds. Then set playback delay to the worst recent arrival lateness, covered once or twice, plus a 10 ms margin. Start at 120 ms. Skip synthetic rest points inserted after pauses, so idle cursors never inflate the delay.
 - **Bounded pace and curve:** Advance playback smoothly behind the sender's clock, at most 12% faster or slower than real time. Snap on the first frame or after a hidden tab, and skip idle rest gaps. Near the newest point, ease instead of stopping. Evaluate positions along a cubic Hermite curve.
 - **Synced ink:** Render each peer's active stroke only up to the playback cursor's time. Use the cursor position as the stroke tip, so drawn ink ends under the cursor.
-- **Ghost cursors:** Sweep peers unseen for a few seconds, so restarts or crashes leave no ghosts behind.
 
-Measured on the earlier version of [Draw](https://draw.kybersql.com), with one row per visitor. It went from HTTP POSTs and simple interpolation to a WebSocket, rolling trails, and adaptive cubic playback:
+Measured on the same positions from 100 visitors, against a cursor that glides to each new position over 100 ms, as a CSS transition does. The network was emulated: 30 ms each way, 5 ms of jitter on average, and one message in 500 held up for another 100 ms:
 
-| Metric | Before | After |
-| --- | --- | --- |
-| End-to-end lag | 333–364 ms | **179–289 ms** |
-| Average distance off true path | 6.3 px | **0.2 px** |
-| Frozen frames per 6 s | 7–15 | **0** |
+| Peer cursors | Lag (median) | Distance off true path (mean) | Stopped frames per 6 s |
+| --- | --- | --- | --- |
+| Glide over 100 ms | 187 ms | 3.1 px | 0.5 |
+| Smooth playback, lateness covered once | 226 ms | 0.3 px | 0.1 |
+| Smooth playback, lateness covered twice | 387 ms | 0.3 px | 0.1 |
 
-Batched per-tick writes scale to about 10,000 active rows at 20 Hz on one Postgres primary ([measured in Scaling & fan-out](/docs/scaling)). Past that ceiling, keep per-frame coordinates in the room process's memory. For scoreboards and lobbies, write periodic checkpoints to Postgres.
+Smooth playback costs some lag. Covering lateness once was enough here. Draw covers it twice: on its production network, that cut stopped frames by 18% when uplinks stalled for 300 ms to 1 s.

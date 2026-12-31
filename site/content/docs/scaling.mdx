@@ -46,4 +46,4 @@ Batched updates, such as player positions or presence, work up to about 10,000 r
 | 10,000 / 500 | 20.0 | 46 ms | 34 ms | 54% of 1 core |
 | 50,000 / 500 | 3.1 | 328 ms | 162 ms | 54% of 1 core |
 
-Past 10,000 rows at 20 Hz, Postgres write throughput saturates before Kyber's worker. For high-frequency cursor and presence tables, use [Ephemeral state](/docs/ephemeral-state). Or keep per-frame state in app memory, and flush checkpoints to Postgres to feed live scoreboards and lobbies.
+Past 10,000 rows at 20 Hz, Postgres write throughput saturates before Kyber's worker. Keep per-frame state in app memory from there, and flush checkpoints to Postgres to feed live scoreboards and lobbies. Cursors need only [one row per app server](/docs/recipes/presence). For presence and other short-lived rows, use [Ephemeral state](/docs/ephemeral-state).

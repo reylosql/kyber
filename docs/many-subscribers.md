@@ -61,6 +61,8 @@ Measured with one transaction per tick moving every player and one live query pe
 | 10,000, 500 | 20.0 | 46 ms | 34 ms | 54% of a core |
 | 50,000, 500 | 3.1 | 328 ms | 162 ms | 54% of a core |
 
+Cursors and other positions that only browsers read need no row each. Keep one row per app server, holding every position it received since its last write. With 1,000 visitors sampled at 60 Hz, that took Postgres 7% of a core in place of 30% (`kybersql/bench/cursors.ts`, median of three runs). The [Presence & live cursors recipe](https://kybersql.com/docs/recipes/presence) has the code.
+
 When to keep high-frequency state outside Postgres:
 
 - **Past ~10,000 players at 20 Hz:** The write saturates Postgres before Kyber does. Keep positions in the room process's memory, broadcast them directly on its tick, and flush checkpoints to Postgres every few seconds (plus on important game events). Live queries then feed scoreboards, lobbies, and dashboards from those checkpoints.
