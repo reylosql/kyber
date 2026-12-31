@@ -3990,6 +3990,125 @@ describe("the delta path", { skip }, () => {
       });
   });
 
+  test("a UNION ALL's or a UNION's arm over a plain subquery, a view or a WITH query is an arm over its table", async () => {
+    await sql.query("create table delta_arm_a (id int primary key, g int not null, v int not null, owner text not null default 'ada') with (autovacuum_enabled = false)");
+    await sql.query("create table delta_arm_b (id int primary key, g int not null, active bool not null, owner text not null default 'ada') with (autovacuum_enabled = false)");
+    await sql.query("insert into delta_arm_a select x, x % 4, x from generate_series(1, 4000) x");
+    await sql.query("insert into delta_arm_b select x, x + 10, x % 2 = 0 from generate_series(1, 4000) x");
+    await sql.query("create index on delta_arm_a (g, v)");
+    await sql.query("create index on delta_arm_b (g)");
+    await sql.query("create view delta_arm_av as select id, g, v, owner from delta_arm_a where v > 30");
+    // A view over a view, and one whose condition comes before any the statement has.
+    await sql.query("create view delta_arm_avv as select id as k, g * 10 as tens from delta_arm_av where g > 0");
+    await sql.query("create view delta_arm_ab with (security_barrier) as select id, g from delta_arm_a where v > 30");
+    await sql.query("analyze delta_arm_a, delta_arm_b");
+    let n = 0;
+    /** An update that stays in the result, a row that leaves it, one that enters it, and one of the other arm under a key both hold. */
+    const writes = [
+      "update delta_arm_a set g = (g + 1) % 4 + 1 where id = 40",
+      "update delta_arm_a set v = 0 where id = 41",
+      "update delta_arm_a set v = 100 where id = 41",
+      "update delta_arm_b set active = not active where id = 40",
+      "delete from delta_arm_b where id = 42",
+      "insert into delta_arm_b values (42, 3, true)",
+    ];
+    const held = async (text: string, cost: { reruns: number; deltas: number }) => {
+      const live = await sql.watch<Record<string, unknown>>(text, []);
+      for (const write of writes) {
+        await costs(live, () => sql.query(write), cost, `${write}: ${text}`);
+        await sameAsRun(live.data, sql, text, `${write}: ${text}`);
+      }
+      assert.equal(live.repairCount, 0, `no repair: ${text}`);
+      await live.close();
+      n++;
+    };
+    const b = "select id, g from delta_arm_b where active";
+    for (const text of [
+      `select s.id, s.g from (select id, g from delta_arm_a where v > 30) s union all select s.id, s.g from (${b}) s`,
+      `select id, g from delta_arm_av union all ${b}`,
+      `select k, tens from delta_arm_avv union all ${b}`,
+      `select id, g + 1 as g, 'a' as src from (select * from delta_arm_av where g < 9) s where g >= 0 union all select id, g, 'b' from delta_arm_b where active order by g, id, src`,
+      `(with x as (select id, g from delta_arm_a where v > 30) select id, g from x) union all ${b}`,
+      // The statement's own WITH: read by one arm, one for each, and one that reads another.
+      `with x as (select id, g from delta_arm_a where v > 30) select id, g from x union all ${b}`,
+      `with x as (select id, g from delta_arm_a where v > 30), y as (${b}) select id, g from x union all select id, g from y order by g, id`,
+      `with x as (select * from delta_arm_a where v > 30), y as (select id, g from x where g >= 0) select id, g from y union all ${b}`,
+    ])
+      await held(text, delta);
+    // Each runs: a barrier view, a subquery with a LIMIT, one that groups, a join, a WITH that is MATERIALIZED, and one both arms read.
+    for (const text of [
+      `select id, g from delta_arm_ab union all ${b}`,
+      `select id, g from (select id, g from delta_arm_a where v > 30 order by id limit 3000) s union all ${b}`,
+      `select id, c::int from (select id, count(*) as c from delta_arm_a where v > 30 group by id) s union all ${b}`,
+      `select s.id, s.g from (select x.id, x.g from delta_arm_a x join delta_arm_a y using (id) where x.v > 30) s union all ${b}`,
+      `with x as materialized (select id, g from delta_arm_a where v > 30) select id, g from x union all ${b}`,
+      `with x as (select a.id, a.g from delta_arm_a a, delta_arm_b b where a.id = b.id and a.v > 30 and b.active) select id, g from x where g < 3 union all select id, g from x where g >= 3`,
+    ])
+      await held(text, rerun);
+    assert.equal(n, 14);
+
+    // A UNION, by its rows' values: only a row no arm returns any more goes.
+    for (const set of [
+      "select g, v from (select g, v from delta_arm_a where v > 30) s union select g, id from (select g, id from delta_arm_b where active) s",
+      "with x as (select g, v from delta_arm_a where v > 30), y as (select g, id from delta_arm_b where active) select g, v from x union select g, id from y",
+    ]) {
+      const distinct = await sql.watch<Record<string, unknown>>(set, []);
+      await costs(distinct, () => sql.query("insert into delta_arm_a values (5001, 3, 42)"), delta, `a row both arms return: ${set}`);
+      await sameAsRun(distinct.data, sql, set, `a row both arms return: ${set}`);
+      await costs(distinct, () => sql.query("delete from delta_arm_a where id = 5001"), delta, `the other arm's row stays: ${set}`);
+      await sameAsRun(distinct.data, sql, set, `the other arm's row stays: ${set}`);
+      await distinct.close();
+    }
+
+    // The view under an arm written anew: the condition the probes hold is the new one.
+    const text = `select id, g from delta_arm_av union all ${b}`;
+    const live = await sql.watch<Record<string, unknown>>(text, []);
+    await sql.query("create or replace view delta_arm_av as select id, g, v, owner from delta_arm_a where v > 1000");
+    await live.sync();
+    await sameAsRun(live.data, sql, text, "after the view's condition changed");
+    await sql.query("update delta_arm_a set v = 999 where id = 2000");
+    await sql.query("update delta_arm_a set v = 1001 where id = 50");
+    await live.sync();
+    await sameAsRun(live.data, sql, text, "rows out of and into the view's new condition");
+    await live.close();
+  });
+
+  test("a UNION ALL's arm over a view keeps the view's permission, and the policies of the table under it", async () => {
+    await sql.query("do $$ begin create role delta_arm_role; exception when duplicate_object then null; end $$");
+    await sql.query("create table delta_armp_a (id int primary key, owner text not null, g int not null) with (autovacuum_enabled = false)");
+    await sql.query("create table delta_armp_b (id int primary key, owner text not null, g int not null) with (autovacuum_enabled = false)");
+    for (const t of ["delta_armp_a", "delta_armp_b"]) {
+      await sql.query(`insert into ${t} select x, case when x % 2 = 0 then 'ada' else 'bob' end, x from generate_series(1, 4000) x`);
+      await sql.query(`alter table ${t} enable row level security`);
+      await sql.query(`create policy mine on ${t} using (owner = current_setting('app.uid', true))`);
+      await sql.query(`grant select on ${t} to delta_arm_role`);
+      await sql.query(`analyze ${t}`);
+    }
+    // The first arm's policies are its reader's, through a subquery; the second's view reads as its owner, past them.
+    await sql.query("create view delta_armp_v as select id, g from delta_armp_b where g > 10");
+    await sql.query("grant select on delta_armp_v to delta_arm_role");
+    const text = "select s.id, s.g from (select id, g from delta_armp_a where g > 10) s union all select id, g from delta_armp_v";
+    const ada = sql.as({ role: "delta_arm_role", settings: { "app.uid": "ada" } });
+    const live = await ada.watch<{ id: number; g: number }>(text, []);
+    assert.equal(live.data.length, 1995 + 3990, "her own rows of the first arm, every row of the second");
+    const step = async (write: string, cost: { reruns: number; deltas: number }, rows: number) => {
+      await costs(live, () => sql.query(write), cost, write);
+      assert.equal(live.data.length, rows, write);
+      assert.equal(live.repairCount, 0, write);
+    };
+    await step("update delta_armp_a set g = g + 1 where id = 100", delta, 5985);
+    await step("update delta_armp_a set owner = 'bob' where id = 100", delta, 5984);
+    await step("update delta_armp_a set owner = 'ada' where id = 101", delta, 5985);
+    await step("update delta_armp_b set g = 0 where id = 101", delta, 5984);
+    const ended = live.sync().then(() => live[Symbol.asyncIterator]().next()).then(() => undefined, (e: { code?: string }) => e.code);
+    await sql.query("revoke select on delta_armp_v from delta_arm_role");
+    await sql.query("update delta_armp_b set g = 0 where id = 103");
+    assert.equal(await ended, "42501", "without the view's permission it ends");
+    await sql.query("drop view delta_armp_v");
+    await sql.query("drop table delta_armp_a, delta_armp_b");
+    await sql.query("drop role delta_arm_role");
+  });
+
   test("a UNION: a change to any arm's row probes the result rows it was and is, by their values, in every arm, and a row stays while any arm has it", async () => {
     await sql.query("create table delta_un_a (id int primary key, g int not null, v int not null) with (autovacuum_enabled = false)");
     await sql.query("create table delta_un_b (g int primary key, active bool not null) with (autovacuum_enabled = false)");
