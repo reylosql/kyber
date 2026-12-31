@@ -16,7 +16,7 @@ Create a Rust project, add dependencies, and export `DATABASE_URL`. For the [Doc
 ```sh
 cargo new --vcs none kyber-rust
 cd kyber-rust
-cargo add tokio@1 --features macros,rt-multi-thread
+cargo add tokio@1 --features macros,rt-multi-thread,signal
 cargo add sqlx@0.8 --features runtime-tokio,postgres
 cargo add rand@0.10 serde_json@1
 cargo add serde@1 --features derive
@@ -29,7 +29,7 @@ export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
 ```sh
 cargo new --vcs none kyber-rust
 cd kyber-rust
-cargo add tokio@1 --features macros,rt-multi-thread
+cargo add tokio@1 --features macros,rt-multi-thread,signal
 cargo add tokio-postgres@0.7 rand@0.10 serde_json@1
 cargo add serde@1 --features derive
 export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres"
@@ -101,7 +101,7 @@ fn apply_delivery(state: &mut Vec<Row>, body: &str) -> Result<(), Box<dyn std::e
 
 ## Watching a query with reconnects
 
-Replace `src/main.rs` with the watcher for your driver. Both examples apply deliveries in memory, and unsubscribe if the loop fails. They resubscribe when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`):
+Replace `src/main.rs` with the watcher for your driver. Both examples apply deliveries in memory, and unsubscribe on Ctrl+C or if the loop fails. They resubscribe when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`):
 
 <Tabs groupId="rust-driver" persist items={["sqlx", "tokio-postgres"]}>
 <Tab value="sqlx">
@@ -188,67 +188,61 @@ async fn subscribe(pool: &PgPool, channel: i64, params: &[&str]) -> Result<(i64,
 async fn main() -> Result<(), BoxError> {
     let url = std::env::var("DATABASE_URL")?;
     let pool = PgPoolOptions::new().max_connections(4).connect(&url).await?;
-    watch(&pool).await
+    let mut sub_id = 0;
+    let result = tokio::select! {
+        result = watch(&pool, &mut sub_id) => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    };
+    let _ = sqlx::query("select kyber.unsubscribe($1)").bind(sub_id).execute(&pool).await;
+    result
 }
 
-async fn watch(pool: &PgPool) -> Result<(), BoxError> {
+async fn watch(pool: &PgPool, sub_id: &mut i64) -> Result<(), BoxError> {
     let channel = rand::random_range(1..=i64::MAX);
     let params = ["ada"];
-    let (mut sub_id, mut epoch, mut told) = subscribe(pool, channel, &params).await?;
+    let (mut epoch, mut told);
+    (*sub_id, epoch, told) = subscribe(pool, channel, &params).await?;
     let mut state: Vec<Row> = Vec::new();
     let mut after = 0_i64;
 
-    let result: Result<(), BoxError> = async {
-        loop {
-            let batch: Vec<(i64, i64, String)> = sqlx::query_as(
-                "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
-            )
-            .bind(channel)
-            .bind(after)
-            .bind(epoch)
-            .fetch_all(pool)
-            .await?;
+    loop {
+        let batch: Vec<(i64, i64, String)> = sqlx::query_as(
+            "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
+        )
+        .bind(channel)
+        .bind(after)
+        .bind(epoch)
+        .fetch_all(pool)
+        .await?;
 
-            for (seq, sub, body) in batch {
-                after = after.max(seq);
-                if sub == 0 {
-                    let notice: Notice = serde_json::from_str(&body)?;
-                    if let Some(failed) = notice.failed {
-                        return Err(failed.into());
-                    }
-                    if notice.expired && notice.epoch == Some(epoch) && notice.told > told {
-                        told = notice.told;
-                        state.clear();
-                        let (new_id, new_epoch, lease) = subscribe(pool, channel, &params).await?;
-                        sub_id = new_id;
-                        epoch = new_epoch;
-                        told = told.max(lease);
-                        break;
-                    }
-                    if notice.waiting.is_none() {
-                        if let Some(new_epoch) = notice.epoch.filter(|&e| e != epoch) {
-                            epoch = new_epoch;
-                            after = 0;
-                            told = 0;
-                            state.clear();
-                            (sub_id, epoch, told) = subscribe(pool, channel, &params).await?;
-                            break;
-                        }
-                    }
-                } else if sub == sub_id {
-                    apply_delivery(&mut state, &body)?;
-                    println!("{state:?}");
+        for (seq, sub, body) in batch {
+            after = after.max(seq);
+            if sub == 0 {
+                let notice: Notice = serde_json::from_str(&body)?;
+                if let Some(failed) = notice.failed {
+                    return Err(failed.into());
                 }
+                if notice.expired && notice.epoch == Some(epoch) && notice.told > told {
+                    told = notice.told;
+                    state.clear();
+                    let (new_id, new_epoch, lease) = subscribe(pool, channel, &params).await?;
+                    *sub_id = new_id;
+                    epoch = new_epoch;
+                    told = told.max(lease);
+                    break;
+                }
+                if notice.waiting.is_none() && notice.epoch.is_some_and(|e| e != epoch) {
+                    after = 0;
+                    state.clear();
+                    (*sub_id, epoch, told) = subscribe(pool, channel, &params).await?;
+                    break;
+                }
+            } else if sub == *sub_id {
+                apply_delivery(&mut state, &body)?;
+                println!("{state:?}");
             }
         }
     }
-    .await;
-
-    let _ = sqlx::query("select kyber.unsubscribe($1)")
-        .bind(sub_id)
-        .execute(pool)
-        .await;
-    result
 }
 ```
 
@@ -332,66 +326,65 @@ async fn subscribe(db: &Client, channel: i64, params: &[&str]) -> Result<(i64, i
 async fn main() -> Result<(), BoxError> {
     let url = std::env::var("DATABASE_URL")?;
     let (db, connection) = tokio_postgres::connect(&url, NoTls).await?;
-    let (result, closed) = tokio::join!(watch(db), connection);
+    let connection = tokio::spawn(connection);
+    let mut sub_id = 0;
+    let result = tokio::select! {
+        result = watch(&db, &mut sub_id) => result,
+        // The connection runs one query at a time: cancel the waiting read, so kyber.unsubscribe() runs now.
+        _ = tokio::signal::ctrl_c() => db.cancel_token().cancel_query(NoTls).await.map_err(BoxError::from),
+    };
+    let _ = db.execute("select kyber.unsubscribe($1)", &[&sub_id]).await;
+    drop(db);
     result?;
-    closed?;
+    connection.await??;
     Ok(())
 }
 
-async fn watch(db: Client) -> Result<(), BoxError> {
+async fn watch(db: &Client, sub_id: &mut i64) -> Result<(), BoxError> {
     let channel = rand::random_range(1..=i64::MAX);
     let params = &["ada"][..];
-    let (mut sub_id, mut epoch, mut told) = subscribe(&db, channel, params).await?;
+    let (mut epoch, mut told);
+    (*sub_id, epoch, told) = subscribe(db, channel, params).await?;
     let mut state: Vec<Row> = Vec::new();
     let mut after = 0_i64;
 
-    let result: Result<(), BoxError> = async {
-        loop {
-            let batch = db
-                .query(
-                    "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
-                    &[&channel, &after, &epoch],
-                )
-                .await?;
-            for row in batch {
-                after = after.max(row.try_get("seq")?);
-                let sub: i64 = row.try_get("sub")?;
-                let body: &str = row.try_get("body")?;
-                if sub == 0 {
-                    let notice: Notice = serde_json::from_str(body)?;
-                    if let Some(failed) = notice.failed {
-                        return Err(failed.into());
-                    }
-                    if notice.expired && notice.epoch == Some(epoch) && notice.told > told {
-                        told = notice.told;
-                        state.clear();
-                        let (new_id, new_epoch, lease) = subscribe(&db, channel, params).await?;
-                        sub_id = new_id;
-                        epoch = new_epoch;
-                        told = told.max(lease);
-                        break;
-                    }
-                    if notice.waiting.is_none() {
-                        if let Some(new_epoch) = notice.epoch.filter(|&e| e != epoch) {
-                            epoch = new_epoch;
-                            after = 0;
-                            told = 0;
-                            state.clear();
-                            (sub_id, epoch, told) = subscribe(&db, channel, params).await?;
-                            break;
-                        }
-                    }
-                } else if sub == sub_id {
-                    apply_delivery(&mut state, body)?;
-                    println!("{state:?}");
+    loop {
+        let batch = db
+            .query(
+                "select seq, sub, body from kyber.next($1, $2, 10000, $3)",
+                &[&channel, &after, &epoch],
+            )
+            .await?;
+        for row in batch {
+            after = after.max(row.try_get("seq")?);
+            let sub: i64 = row.try_get("sub")?;
+            let body: &str = row.try_get("body")?;
+            if sub == 0 {
+                let notice: Notice = serde_json::from_str(body)?;
+                if let Some(failed) = notice.failed {
+                    return Err(failed.into());
                 }
+                if notice.expired && notice.epoch == Some(epoch) && notice.told > told {
+                    told = notice.told;
+                    state.clear();
+                    let (new_id, new_epoch, lease) = subscribe(db, channel, params).await?;
+                    *sub_id = new_id;
+                    epoch = new_epoch;
+                    told = told.max(lease);
+                    break;
+                }
+                if notice.waiting.is_none() && notice.epoch.is_some_and(|e| e != epoch) {
+                    after = 0;
+                    state.clear();
+                    (*sub_id, epoch, told) = subscribe(db, channel, params).await?;
+                    break;
+                }
+            } else if sub == *sub_id {
+                apply_delivery(&mut state, body)?;
+                println!("{state:?}");
             }
         }
     }
-    .await;
-
-    let _ = db.execute("select kyber.unsubscribe($1)", &[&sub_id]).await;
-    result
 }
 ```
 
