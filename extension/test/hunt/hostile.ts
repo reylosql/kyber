@@ -1354,10 +1354,10 @@ test("no replication slot to be had: a refusal with the reason, and it works onc
   must(first("select 1 as again").includes('"rows"'), "after the slots came back");
 });
 test("every background worker slot taken: a refusal with the reason, and it works once one is free", () => {
-  // Preloaded, kyber's launcher holds one more for the server.
-  const launcher = Number(q(`select count(*) from pg_stat_activity where backend_type = 'kyber launcher'`).out);
-  restartServer({ max_worker_processes: String(1 + launcher), max_parallel_workers: "0", max_logical_replication_workers: "0" });
+  // Preloaded, kyber's launcher and a sweeper look at each database as the server starts, and end where none has work. The database made below has the launcher back, which holds the one left.
+  restartServer({ max_worker_processes: preloaded() ? "2" : "1", max_parallel_workers: "0", max_logical_replication_workers: "0" });
   try {
+    for (let i = 0; i < 50 && q(`select 1 from pg_stat_activity where backend_type in ('kyber launcher', 'kyber sweeper') limit 1`, { db: "postgres" }).out !== ""; i++) spawnSync("sleep", ["0.2"]);
     must(first("select 1 as one_worker").includes('"rows"'), "one worker, in one database");
     q(`drop database if exists h_w2 with (force)`, { db: "postgres" });
     q(`create database h_w2`, { db: "postgres" });
