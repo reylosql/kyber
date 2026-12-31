@@ -14,6 +14,7 @@
 // cost Postgres, how many samples never came back, and what the viewer saw: how far behind the hand it
 // was, how far off the hand's path, and how often it stopped while the hand moved.
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { postgres } from "../src/compat.ts";
 
 const url = process.env.KYBER_BENCH_PG ?? "postgres://postgres@127.0.0.1:56410/postgres";
@@ -53,15 +54,18 @@ function hand(rand: () => number) {
   return (t: number): [number, number] => [at(xs, t), at(ys, t)];
 }
 
-/** CPU seconds used so far by every process of the server. */
+/** CPU seconds used so far by every process of the server: from /proc/<pid>/schedstat on Linux, where ps counts whole seconds, and from ps elsewhere. */
 async function serverCpu(): Promise<number> {
   const [backend] = await sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
   const postmaster = execFileSync("ps", ["-o", "ppid=", "-p", String(backend!.pid)]).toString().trim();
-  const rows = execFileSync("ps", ["-A", "-o", "ppid=,time="]).toString().trim().split("\n");
+  const rows = execFileSync("ps", ["-A", "-o", "pid=,ppid=,time="]).toString().trim().split("\n");
   let total = 0;
   for (const row of rows) {
-    const [ppid, time] = row.trim().split(/\s+/) as [string, string];
-    if (ppid === postmaster) total += time.split(":").reduce((sum, part) => sum * 60 + Number(part), 0);
+    const [pid, ppid, time] = row.trim().split(/\s+/) as [string, string, string];
+    if (ppid !== postmaster) continue;
+    const stat = `/proc/${pid}/schedstat`;
+    if (existsSync(stat)) total += Number(readFileSync(stat, "utf8").split(" ")[0]) / 1e9;
+    else total += time.split(":").reduce((sum, part) => sum * 60 + Number(part), 0);
   }
   return total;
 }

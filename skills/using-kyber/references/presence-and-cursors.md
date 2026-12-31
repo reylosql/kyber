@@ -185,9 +185,10 @@ Keep drawings in a logged table, written in the statement that writes the frame,
 
 ```sql
 CREATE TABLE IF NOT EXISTS strokes (
-  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id uuid PRIMARY KEY,       -- chosen by the browser, so a retry can't save a stroke twice
   client text NOT NULL,
-  points jsonb NOT NULL
+  points jsonb NOT NULL,
+  at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
 WITH frame AS (
@@ -195,18 +196,19 @@ WITH frame AS (
   ON CONFLICT (server) DO UPDATE SET
     seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()
 )
-INSERT INTO strokes (client, points)
-SELECT client, points
-FROM jsonb_to_recordset($4) AS s(client text, points jsonb);
+INSERT INTO strokes (id, client, points)
+SELECT id, client, points
+FROM jsonb_to_recordset($4) AS s(id uuid, client text, points jsonb)
+ON CONFLICT (id) DO NOTHING;
 ```
 
-Flush when either moves or strokes are waiting, and put a failed write's strokes back for the next frame. A server that restarts reads `strokes` for the picture so far. To clear a canvas while servers are drawing, Draw gives its frame row a `generation`: the clear increments it and deletes the strokes in one transaction, and a flush writes only `where generation = <the one it last saw>`.
+Flush when either moves or strokes are waiting, and put a failed write's strokes back for the next frame. A server that restarts reads `strokes` in order of `at` for the picture so far. To clear a canvas while servers are drawing, Draw gives its frame row a `generation`: the clear increments it and deletes the strokes in one transaction, and a flush writes only `where generation = <the one it last saw>`.
 
 ## Adaptive smooth playback
 
 Playing received positions immediately causes stop-start jumps whenever network batches bunch together. Play each peer slightly behind their sampled clock instead:
 
-1. **Clock offset:** Reconstruct each sample's timestamp (`t + dt`) and record `arrived - sampleT` over a 5 s rolling window (`DELAY_MEMORY_MS = 5000`), where `arrived = performance.timeOrigin + performance.now()`. The minimum value estimates clock skew plus the fastest one-way trip (`offset`).
+1. **Clock offset:** Record `arrived - t` for each sample over a 5 s rolling window (`DELAY_MEMORY_MS = 5000`), where `arrived = performance.timeOrigin + performance.now()`. The minimum value estimates clock skew plus the fastest one-way trip (`offset`).
 2. **Adaptive delay:** Record `arrived - before.t`, using `path[n - 2]` when `path[n - 2]?.rest` is set and `path[n - 3]` otherwise so a multi-second pause never inflates `delay`. Set `delay = (max(recentNeeds) - offset) * 2 + 10 ms` (`DELAY_SCALE = 2`, starting at `120 ms` before samples arrive). Covering twice the lateness seen lately cut stopped frames by 18% and acceleration jitter by 12% under 300 ms–1 s uplink stalls on production, adding ~90 ms of lag on clean links where zero frames stop either way.
 3. **Bounded pace adjustment:** Inside `requestAnimationFrame((frame) => ...)`, compute `now = performance.timeOrigin + frame` and `target = now - peer.offset - peer.delay`. Snap `peer.s = target` on the first frame or after a hidden tab (`now - peer.at > 250`). Otherwise steer `peer.s` toward `target` by speeding up or slowing down at most 12% (`PACE = 0.12`, ramping within `50 ms`), easing within `40 ms` of the newest sample instead of stopping.
 4. **Cubic Hermite curve:** Evaluate the cursor position at `peer.s` using neighbor velocities `(b - p) / (b.t - p.t)` and `(n - a) / (n.t - a.t)`. Insert a synthetic rest sample `16 ms` before movement resumes after a pause `>= 100 ms` so idle cursors stay still.

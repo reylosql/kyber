@@ -319,13 +319,14 @@ To keep what visitors draw, add a logged table:
 
 ```sql
 CREATE TABLE strokes (
-  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id uuid PRIMARY KEY, -- chosen by the browser
   client text NOT NULL,
-  points jsonb NOT NULL
+  points jsonb NOT NULL,
+  at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 ```
 
-Insert finished strokes in the statement that writes the frame, so both arrive in one commit. Flush when either is waiting, and keep a failed write's strokes for the next frame:
+Insert finished strokes in the statement that writes the frame, so both arrive in one commit. Flush when either is waiting. Keep a failed write's strokes for the next frame, since their ids stop a retry from saving them twice:
 
 ```sql
 WITH frame AS (
@@ -333,9 +334,10 @@ WITH frame AS (
   ON CONFLICT (server) DO UPDATE SET
     seq = excluded.seq, moves = excluded.moves, at = clock_timestamp()
 )
-INSERT INTO strokes (client, points)
-SELECT client, points
-FROM jsonb_to_recordset($4) AS s(client text, points jsonb);
+INSERT INTO strokes (id, client, points)
+SELECT id, client, points
+FROM jsonb_to_recordset($4) AS s(id uuid, client text, points jsonb)
+ON CONFLICT (id) DO NOTHING;
 ```
 
 A crash empties `frames` and keeps `strokes`.
