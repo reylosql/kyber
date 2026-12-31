@@ -896,6 +896,99 @@ describe("serve", { skip }, () => {
     await nothingLeft();
   });
 
+  test("a live query's error is its caller's, whichever way it was asked for", async () => {
+    const text = "select id, titel from todos";
+    const wrong = () => sql`select id, titel from todos`;
+    const standard = { "~standard": { version: 1, vendor: "test", query: { dialect: "postgres", text, ordered: true, cardinality: "many", encode: () => [], decode: (rows) => [...rows] } } } satisfies StandardQueryV1<undefined, unknown[], "postgres">;
+    const orm = () => drizzled(drizzle({ client: sql as never }).select().from(pgTable("todos", { titel: integer("titel") })));
+    const ways: Record<string, () => Promise<unknown>> = {
+      watch: () => wrong().watch(),
+      watchAs: () => sql.as({ role: "kyber_test_serve_user" })`select id, titel from todos`.watch(),
+      sqlWatch: () => sql.watch`select id, titel from todos`,
+      sqlWatchText: () => sql.watch(text),
+      sqlWatchQuery: () => sql.watch(wrong()),
+      sqlWatchStandard: () => sql.watch(standard),
+      sqlWatchOrm: () => sql.watch(orm()),
+      changes: () => wrong().changes()[Symbol.asyncIterator]().next(),
+      sse: () => sse(request(), { todos: todos(), wrong: wrong() }),
+      sseClient: () => sse(request(), sql, orm()),
+      websocket: async () => {
+        let why: unknown;
+        await websocket({ readyState: 1, send() {}, close() {} } as never, wrong(), { onError: (e) => (why = e) });
+        await until(() => !!why, "it is told");
+        throw why;
+      },
+      generator: () => generator(wrong()).next(),
+    };
+    for (const [way, ask] of Object.entries(ways)) {
+      const e = await soon(ask()).then(() => assert.fail(way), (e: Error & { code?: string }) => e);
+      // The first frame is what an app's framework shows.
+      assert.match(e.stack!, new RegExp(`^LiveError: column "?[a-z.]*titel"? does not exist\\n    at .*\\b${way}\\b.*serve\\.test\\.ts`), way);
+      assert.equal(e.code, "42703");
+    }
+    const brief = await sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(Date.now() + 400) })`select id from todos`.watch();
+    await assert.rejects(async () => {
+      for await (const _ of brief);
+    }, (e) => /^LiveError: .* expired at .*\n.*serve\.test\.ts/.test((e as Error).stack!));
+  });
+
+  test("a session that is over by Postgres's clock before the app's is asked for again, until it is renewed", async () => {
+    let session = Date.now() - 1_000;
+    const mine = () => sql.as({ role: "kyber_test_serve_user", expiresAt: new Date(session) })<Todo[]>`select id from todos`;
+    const heard: unknown[] = [];
+    const onError = (e: unknown) => void heard.push(e);
+    const { server, base } = await listen((_, res) => sse(res, mine(), { onError }));
+    new WebSocketServer({ server }).on("connection", (ws) => void websocket(ws, mine(), { onError }));
+    const states: Record<string, LiveState<unknown>> = {};
+    const stops = [base, base.replace("http", "ws")].map((url) => watch(url, () => {}, { onStatus: (s) => (states[url] = s) }));
+    await until(() => heard.length >= 4, "both have been refused, and have asked again");
+    assert.deepEqual([...new Set(heard.map((e) => (e as { code: string }).code))], ["28000"]);
+    assert.deepEqual(Object.values(states).map((s) => s.status), ["connecting", "connecting"]);
+    session += 60_000;
+    await until(() => Object.values(states).every((s) => s.status === "live"), "both are live");
+    for (const stop of stops) stop();
+  });
+
+  test("a page's connections come back together once its server does", async () => {
+    let up = true;
+    const asked: Record<string, number> = {};
+    const { server, base } = await listen((req, res) => {
+      asked[req.url!] = (asked[req.url!] ?? 0) + 1;
+      if (up) void sse(res, todos());
+      else res.writeHead(503).end();
+    });
+    const back: Record<string, number> = {};
+    const urls = ["/a", "/b", "/c", "/d"];
+    const stops = urls.map((url) => watch(base + url, () => {}, { onStatus: ({ status }) => void (status === "live" ? (back[url] = Date.now()) : delete back[url]) }));
+    await until(() => Object.keys(back).length === 4, "all are live");
+    up = false;
+    server.closeAllConnections();
+    // By now each waits a second or more, for a time of its own.
+    await until(() => urls.every((url) => asked[url]! >= 5), "each has asked again");
+    up = true;
+    await until(() => Object.keys(back).length === 4, "all are live again");
+    const at = Object.values(back);
+    assert.ok(Math.max(...at) - Math.min(...at) < 200, `they came back over ${Math.max(...at) - Math.min(...at)} ms`);
+    for (const stop of stops) stop();
+  });
+
+  test("connections a server keeps cutting off wait their own times, whichever of them gets through", async () => {
+    let asked = 0;
+    const { base } = await listen(async (_, res) => {
+      asked++;
+      // As far away as a server is: one is cut off before the other's first event.
+      await sleep(40);
+      res.writeHead(200, { "content-type": "text/event-stream" }).write("event: value\ndata: []\n\n");
+      await sleep(20);
+      res.destroy();
+    });
+    const stops = ["/a", "/b"].map((url) => watch(base + url, () => {}));
+    await sleep(2_500);
+    // Each tries at 0 s, and then about 0.2, 0.6, 1.3 and 2.8 s, and once more where the other came back first.
+    assert.ok(asked <= 12, `asked ${asked} times`);
+    for (const stop of stops) stop();
+  });
+
   test("a generator throws why its query never began, or ended", async () => {
     await assert.rejects(soon(generator(sql`select * from absent`).next()), { code: "42P01" });
     await assert.rejects(soon(generator({ todos: todos(), absent: sql`select * from absent` }).next()), { code: "42P01" });
@@ -912,7 +1005,5 @@ describe("serve", { skip }, () => {
     assert.equal((await frames.next())![0], "value");
     await other.end();
     assert.equal(await frames.next(), undefined);
-    // An ended client's live queries stay in the server until its lease runs out, or its worker does.
-    await restartWorker(admin, name);
   });
 });

@@ -76,6 +76,8 @@ interface Subscriber {
 
 /** What the page is reading, by its key. */
 const sources = new Map<string, Source>();
+/** What makes each connection that was lost again at once, while it waits to be: all that have not hurried so already. */
+const lost = new Set<() => void>();
 
 /** The server writes to a quiet connection every 15 seconds: this long without hearing it, the connection is gone. */
 const SILENT_MS = 40_000;
@@ -98,6 +100,8 @@ class Source {
   /** Who waits for a connection's first event, not asked for yet. */
   #waiting: (() => void)[] = [];
   #attempt = 0;
+  /** Whether it has skipped a wait because another of the page's connections came back, since one of its own last lasted. */
+  #hurried = false;
 
   constructor(url: string, key: string) {
     this.#url = url;
@@ -180,7 +184,7 @@ class Source {
       if (refused || error || this.state.status === "live") this.#set({ status: refused ? "error" : "connecting", data: this.state.data, error } as LiveState<unknown>);
       if (refused) return;
       // One that lasted starts the waits again. A server that restarts loses every browser at once, so each waits its own time.
-      if (since && Date.now() - since > RETRY_MAX_MS) this.#attempt = 0;
+      if (since && Date.now() - since > RETRY_MAX_MS) [this.#attempt, this.#hurried] = [0, false];
       const wait = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** this.#attempt++) * (0.5 + Math.random() / 2);
       const waits = new AbortController();
       const again = () => {
@@ -190,10 +194,17 @@ class Source {
       const cancel = (this.#disconnect = () => {
         clearTimeout(retry);
         waits.abort();
+        lost.delete(hurry);
       });
       const retry = setTimeout(again, wait);
       page.addEventListener?.("online", again, waits);
       onReturn(again, waits);
+      // Once: two that a server keeps cutting off would otherwise wake each other with no wait at all.
+      const hurry = () => {
+        this.#hurried = true;
+        again();
+      };
+      if (!this.#hurried) lost.add(hurry);
     };
 
     /** What arrived together, shown together. */
@@ -217,6 +228,8 @@ class Source {
       if (error) return over(error);
       if (!current) return;
       since ||= Date.now();
+      // The server is back, so the page's others need not wait their turns.
+      if (!this.#answered) for (const hurry of [...lost]) hurry();
       this.#answered = true;
       if (data !== this.state.data || this.state.error !== stale || this.state.status !== (stale ? "connecting" : "live")) this.#set((stale ? { status: "connecting", data, error: stale } : { status: "live", data, error: undefined }) as LiveState<unknown>, changes);
       for (const resolve of waiting.splice(0)) resolve();
@@ -227,7 +240,7 @@ class Source {
     setTimeout(() => onReturn((suspended) => (suspended || Date.now() - heard > MISSED_MS) && over(), abort));
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
-    const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
+    const broke = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
     if (/^wss?:/.test(this.#url)) {
       if (headers) return over(new ServedError("A WebSocket cannot send headers: serve the query with sse(), or name the token in the URL", { status: 400 }));
       const socket = new WebSocket(this.#url);
@@ -240,7 +253,7 @@ class Source {
       socket.onclose = (e) => {
         // 1008 is how a server turns away a socket it had to accept first, as it answers a request with 403.
         if (e.code === 1008) over(new ServedError(`${this.#url} was refused${e.reason && `: ${e.reason}`}`, { status: 403 }));
-        else e.wasClean ? over() : lost();
+        else e.wasClean ? over() : broke();
       };
     } else
       (async () => {
@@ -272,7 +285,7 @@ class Source {
             }),
           );
         }
-      })().catch(lost);
+      })().catch(broke);
   }
 }
 

@@ -430,7 +430,7 @@ export interface Serve<Tos> {
  * `ServerResponse`. `useLive(url)` from `kybersql/react`, or `watch(url)` from `kybersql/browser`, reads it.
  */
 export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Promise<Response | void> => {
-  const [queries, options] = asked<ServeOptions>(args);
+  const [queries, options] = asked<ServeOptions>(sse, args);
   if (isRequest(to)) return respond(to, queries, options);
   if (!isNode(to)) throw new TypeError("sse() takes a fetch Request or a Node ServerResponse, and websocket() a WebSocket");
   if (to.req?.method === "HEAD") return void to.writeHead(200, SSE), void to.end();
@@ -446,7 +446,7 @@ export const sse = (async (to: Request | NodeResponse, ...args: unknown[]): Prom
  * reads it. The socket is this query's: nothing the browser sends is read.
  */
 export const websocket = (async (to: ServerSocket, ...args: unknown[]): Promise<void> => {
-  const [queries, options] = asked<ServeOptions>(args);
+  const [queries, options] = asked<ServeOptions>(websocket, args);
   if (isSocket(to?.raw)) to = to.raw;
   if (!isSocket(to)) throw new TypeError("websocket() takes a WebSocket the server has accepted, and sse() a request");
   await begin(socketViewer(to, options), queries, options, opened(to), undefined, (e) => {
