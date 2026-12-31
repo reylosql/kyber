@@ -185,7 +185,7 @@ Keep drawings in a logged table, written in the statement that writes the frame,
 
 ```sql
 CREATE TABLE IF NOT EXISTS strokes (
-  id uuid PRIMARY KEY,       -- chosen by the browser, so a retry can't save a stroke twice
+  id uuid PRIMARY KEY,       -- crypto.randomUUID() in the app server, as the stroke arrives
   client text NOT NULL,
   points jsonb NOT NULL,
   at timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -202,7 +202,7 @@ FROM jsonb_to_recordset($4) AS s(id uuid, client text, points jsonb)
 ON CONFLICT (id) DO NOTHING;
 ```
 
-Flush when either moves or strokes are waiting, and put a failed write's strokes back for the next frame. A server that restarts reads `strokes` in order of `at` for the picture so far. To clear a canvas while servers are drawing, Draw gives its frame row a `generation`: the clear increments it and deletes the strokes in one transaction, and a flush writes only `where generation = <the one it last saw>`.
+Flush when either moves or strokes are waiting, and put a failed write's strokes back for the next frame: their ids stop the retry from saving one twice. Choose the ids in the app server, since one bad id from a browser would fail every frame it is retried in. A server that restarts reads `strokes` in order of `at` for the picture so far. To clear a canvas while servers are drawing, Draw gives its frame row a `generation`: the clear increments it and deletes the strokes in one transaction, and a flush writes only `where generation = <the one it last saw>`.
 
 ## Adaptive smooth playback
 

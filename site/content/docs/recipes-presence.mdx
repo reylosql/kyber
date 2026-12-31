@@ -319,14 +319,14 @@ To keep what visitors draw, add a logged table:
 
 ```sql
 CREATE TABLE strokes (
-  id uuid PRIMARY KEY, -- chosen by the browser
+  id uuid PRIMARY KEY, -- chosen by the app server
   client text NOT NULL,
   points jsonb NOT NULL,
   at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 ```
 
-Insert finished strokes in the statement that writes the frame, so both arrive in one commit. Flush when either is waiting. Keep a failed write's strokes for the next frame, since their ids stop a retry from saving them twice:
+Insert finished strokes in the statement that writes the frame, so both arrive in one commit. Flush when either is waiting. The app server gives each stroke its `id` on arrival, so a failed write's strokes can go in the next frame without being saved twice:
 
 ```sql
 WITH frame AS (
