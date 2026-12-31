@@ -110,6 +110,8 @@ extern int kyber_standby_pause;
 extern bool kyber_parallel_always;
 /* How long, on a standby, the worker stops before each batch transaction's snapshot and at the first change of each transaction it decodes to catch up with a probe's snapshot, from kyber.decode_pause, so that a test can have a commit replayed before the snapshot and decoded after it, and stand for a long decoding. */
 extern int kyber_decode_pause;
+/* How long the worker holds the spinlock of its slot's condition variable before each release of the slot, from kyber.release_pause, so that a test can have recovery find the slot held and start to wait once it is gone; 0 but in a build for tests. */
+extern int kyber_release_pause;
 /* How long a primary's worker stops before each batch transaction's snapshot, from kyber.snapshot_pause, so that a test can commit after decoding and before the snapshot. */
 extern int kyber_snapshot_pause;
 /* How long a primary's worker stops after a batch's snapshot and before it catches up with it, from kyber.catch_up_pause, so that a test can commit something the snapshot does not show and the batch reads. */

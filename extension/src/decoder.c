@@ -4105,6 +4105,8 @@ kyber_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn, Relation relati
 {
 	State	   *st = ctx->output_plugin_private;
 
+	/* Decoding reads the catalog with a historic snapshot, which holds no xmin. But where it builds a catalog's own cache entry again, Postgres reads pg_class with a snapshot of the present (RelationInitPhysicalAddr), and keeps its xmin until the transaction is decoded: replay on a standby would wait on it, and vacuum on a primary. Nothing reads with it again, so each change lets go of what the ones before it left. */
+	InvalidateCatalogSnapshotConditionally();
 #ifdef KYBER_FAULTS
 	/* A test's stop, at the first change of each transaction decoded while a standby's worker catches up with a probe's snapshot: a long decoding, during which a conflict and a shutdown must reach the worker (standby_caught_up). */
 	if (kyber_decode_pause > 0 && kyber_catching_up && txn != paused_txn)

@@ -38,6 +38,8 @@ FROM cursors
 ORDER BY client;
 ```
 
+A Postgres crash empties the table, and browsers stay connected to your server through it. Write each visitor's row again every few seconds, so everyone comes back.
+
 See [Ephemeral state](/docs/ephemeral-state) for `kyber.track()`, `kyber.loss_window()`, and `kyber.expiry()`.
 
 ## Batched server writes

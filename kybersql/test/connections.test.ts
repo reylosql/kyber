@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import type { PgClient } from "../src/client.ts";
 import { Connections } from "../src/connections.ts";
@@ -73,3 +73,10 @@ for (const lapse of [false, true]) {
     await assert.rejects(client.open(), /The client has ended/);
   });
 }
+
+test("end waits no longer than its timeout for a server that never answers", async () => {
+  const { client, calls } = pending("close_proxy");
+  await client.open();
+  assert.equal(await Promise.race([client.end({ timeout: 0.05 }).then(() => "ended"), sleep(5_000, "still waiting")]), "ended");
+  assert.deepEqual(calls, ["open_proxy", "open_connection", "close_proxy"]);
+});

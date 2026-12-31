@@ -19,8 +19,10 @@ export type Changes = ({ events: Edit[] } | { value: unknown }) & {
 export interface Events {
   /** The whole result: the first event, and again where this browser fell too far behind to be sent each change. */
   value: unknown;
-  /** The result is still the one whose hash the request named (HAVE). */
+  /** The result as this browser holds it follows every commit: the first event, where it is still the one whose hash the request named (HAVE), and what ends a `stale`. */
   ok: {};
+  /** The server has lost Postgres, or is reading the result again, so a commit may be missing from it, whatever else is sent, until an `ok`. */
+  stale: {};
   /**
    * What a commit changed. Where several queries are served as one object, each it changed, `at` its name there: in
    * one event, since what is shown between two is a result the database never held.
@@ -52,13 +54,28 @@ export type Sent<T> = T extends Date | bigint | Uint8Array
 declare const sent: unique symbol;
 
 /** What carries the type of a result a handler serves, for `useLive<typeof handler>` to read. No value has it. */
-type Carries<T> = { readonly [sent]?: T };
+interface Carries<T> {
+  readonly [sent]?: T;
+}
 
-/** A `Response` that streams a live result, whose type `useLive<typeof GET>` reads. */
-export type LiveResponse<T> = Response & Carries<T>;
+/**
+ * A `Response` that streams a live result, whose type `useLive<typeof GET>` reads.
+ *
+ * `type` is `any` so that TypeScript keeps this in a handler's inferred type beside a plain `Response`, such as a 401:
+ * it drops each member of a union that is a subtype of another, and what holds an `any` is assignable, but no subtype.
+ */
+export interface LiveResponse<T> extends Omit<Response, "type">, Carries<T> {
+  readonly type: any;
+}
 
 /** Nothing, from what wrote a live result to a Node response or a WebSocket, whose type `useLive<typeof handler>` reads. */
 export type LiveSent<T> = void & Carries<T>;
 
+/** What a handler's type says it serves, a plain `Response` or nothing beside it left out. */
+type CarriedBy<R> = R extends Carries<infer V> ? (typeof sent extends keyof R ? Exclude<V, undefined> : never) : never;
+
+/** In place of a result, where a handler's type carries none, for the compiler to name at its first use. */
+export type NothingServed = "This handler's type carries no live result: return what sse() or websocket() returns, and leave its return type to be inferred";
+
 /** The result a route handler serves, as the browser reads it: `useLive<typeof GET>`'s, and any other type as it is. */
-export type Served<T> = T extends (...args: any[]) => infer R ? (Awaited<R> extends Carries<infer V> ? Sent<NonNullable<V>> : never) : T;
+export type Served<T> = T extends (...args: any[]) => infer R ? ([CarriedBy<Awaited<R>>] extends [never] ? NothingServed : Sent<CarriedBy<Awaited<R>>>) : T;

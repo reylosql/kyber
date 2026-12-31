@@ -183,11 +183,15 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
 
 Postgres asks whoever holds a replication slot to let go before it invalidates the slot, and waits: the checkpointer of the whole server, or a standby's replay. A process lets go at its next interrupt check. Hold the worker's slot only where every call checks for interrupts, which a subscriber's code does not promise.
 
-- **Taught by:** a rerun called `jsonb @>` over arrays of arrays, quadratic and with no interrupt check, while the worker held its temporary slot. Neither `kyber.rerun_timeout` nor the overrun watchdog could end the call, `max_slot_wal_keep_size` held nothing back, WAL grew for as long as the call ran, and the checkpointer waited on the slot (a security review's F1). The worker now holds its slot only while it decodes (`hold_slot`, `let_slot_go`).
+- **Taught by:**
+  - A rerun called `jsonb @>` over arrays of arrays, quadratic and with no interrupt check, while the worker held its temporary slot. Neither `kyber.rerun_timeout` nor the overrun watchdog could end the call, `max_slot_wal_keep_size` held nothing back, WAL grew for as long as the call ran, and the checkpointer waited on the slot (a security review's F1). The worker now holds its slot only while it decodes (`hold_slot`, `let_slot_go`).
+  - `let_slot_go` cleared the holder under the slot's spinlock alone. Postgres reads the holder under that spinlock, releases it, and only then queues on the slot's condition variable, holding `ReplicationSlotControlLock` across the two. A release in between woke nobody, and replay on a standby of Postgres 17, 18 or 19 stopped for good: it signals the holder once, and a worker that holds no slot goes on. A primary's checkpointer was not left waiting, since its signal ends the worker, whose exit wakes it.
 - **Check:**
   - The slot is held only inside `decode_to`. Nothing a subscriber's statement, setting or function decides runs there but the output plugin's terms, which `TERM_WORK` and `TERM_MS` bound.
   - A slot let go of is ephemeral in memory and temporary on disk, so whoever takes it next drops it, and no start keeps it. Code that takes it back checks that it is still the one let go of (`take_slot_back`), and the worker ends when it is not.
+  - The holder is cleared under `ReplicationSlotControlLock`, held exclusively, as Postgres drops a slot. `ReplicationSlotRelease` clears a persistent slot's under the spinlock alone, so it is no pattern to copy.
   - A wait on a condition variable, latch or lock while the slot is held has an interrupt check that a recovery conflict or a termination reaches.
+  - A process queues on a condition variable (`ConditionVariablePrepareToSleep`) before it looks at what it waits for. One that looks first holds a lock across the two, and whoever wakes it takes that lock.
   - What another process does with the slot is Postgres's code for that version, its minor releases included, so read it in each before changing what the slot looks like to it. A standby on 16 stopped when its startup process invalidated an ephemeral slot: 16 drops the slot's statistics again after its release (`SLOT_LET_GO`).
 
 ## Catalog, invalidations and snapshots
@@ -297,6 +301,13 @@ A statement's portal holds the backend's xmin for as long as the statement runs.
 
 - **Taught by:** a waiting `kyber.next` held its xmin for its whole wait, and on a standby with feedback it held the primary's too (526482f).
 - **Check:** a wait inside a SQL function states which snapshot it holds while it waits.
+
+### The snapshot decoding can leave behind
+
+Decoding reads the catalog with a historic snapshot, which holds no xmin. Building a catalog's own relcache entry is the exception: `RelationInitPhysicalAddr` reads `pg_class` with a snapshot of the present, and Postgres keeps that one, xmin included, until the transaction being decoded ends.
+
+- **Taught by:** a standby's worker decoded a large transaction holding an xmin whenever its caches had been emptied before, so replay could wait on it. The test that says it holds none passed by itself, and failed once the whole file ran before it.
+- **Check:** code that decodes, and says it holds no snapshot, lets go of this one too (`InvalidateCatalogSnapshotConditionally`, in `kyber_change`).
 
 ### A new slot's first snapshots
 

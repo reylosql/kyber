@@ -1,13 +1,13 @@
 ---
 name: using-kyber
-description: "Build live Postgres applications with Kyber (the kyber extension and kybersql driver). Use in a project that depends on kybersql, imports kybersql/drizzle, kybersql/kysely or kybersql/effect, runs CREATE EXTENSION kyber, or calls sql.watch(), kyber.subscribe(), kyber.next(), kyber.track(), kyber.loss_window(), kyber.expiry(), or kyber.server(), or when building or diagnosing Kyber live queries on Postgres 14 to 19: feeds, chat, activity logs, dashboards, leaderboards, presence, live cursors, multiplayer canvases, expiring sessions, leases, high-churn counters, per-user RLS with sql.as(), fan-out, read replicas, watchUrl standbys, LiveError refusals, coarse_queries, delta_mismatches, or evictions. Not for hosts that disallow custom Postgres extensions, plain pg/LISTEN-NOTIFY, or Supabase Realtime, Electric, or Zero."
+description: "Build live Postgres applications with Kyber (the kyber extension and kybersql driver). Use in a project that depends on kybersql, imports kybersql/react, kybersql/browser, kybersql/tanstack-db, kybersql/drizzle, kybersql/kysely or kybersql/effect, runs CREATE EXTENSION kyber, or calls sse(), websocket(), useLive(), sql.watch(), kyber.subscribe(), kyber.next(), kyber.track(), kyber.loss_window(), kyber.expiry(), or kyber.server(), or when building or diagnosing Kyber live queries on Postgres 14 to 19: feeds, chat, activity logs, dashboards, leaderboards, presence, live cursors, multiplayer canvases, expiring sessions, leases, high-churn counters, per-user RLS with sql.as(), read replicas, LiveError refusals, delta_mismatches, or evictions. Not for hosts that disallow custom Postgres extensions, plain pg/LISTEN-NOTIFY, or Supabase Realtime, Electric, or Zero."
 license: MIT
 compatibility: "Postgres 14 to 19 with the kyber C extension (some hosted providers may not allow arbitrary extension installations); Node 18.18+, 20.4+, or 24+ for kybersql, or any Postgres driver via plain SQL."
 ---
 
 # Using Kyber
 
-Kyber turns any Postgres `SELECT` into a live subscription inside Postgres 14 to 19 (some hosted providers may not allow arbitrary extension installations). A per-database background worker decodes WAL, reruns affected queries as each subscriber's role, and pushes row edits over ordinary SQL connections. Your backend forwards results to browsers over WebSockets or SSE.
+Kyber turns any Postgres `SELECT` into a live subscription inside Postgres 14 to 19 (some hosted providers may not allow arbitrary extension installations). A per-database background worker decodes WAL, reruns affected queries as each subscriber's role, and pushes row edits over ordinary SQL connections. Your backend sends results to browsers with `sse()` or `websocket()`, and React reads them with `useLive()`.
 
 - Docs: https://kybersql.com/docs
 - Recipes: https://kybersql.com/docs#recipes
@@ -113,13 +113,15 @@ const effectLive = watch(effectSql<Todo>`select id, title from todos order by id
 ### Schema and runtime rules
 
 - **Keys, indexes, and ordering:** Give every watched table a primary key (or `REPLICA IDENTITY FULL`), index every live `WHERE` filter, and end every list `ORDER BY` with a unique column.
-- **Room fan-out and browser patching:** Hold one `.watch()` per shared room outside request scope, send `live.data` (not frozen `live.initialData`) synchronously on join, and broadcast each serialized `batch` once. Browsers apply `RowEvent` indices in order (`added` splices at `newIndex`, `removed` at `oldIndex`, `changed` removes `oldIndex` then inserts at `newIndex`) and replace state whole when `batch.resynced` is true.
+- **Browsers:** Serve a live query with `sse()` or `websocket()` and read it with `useLive()`, which handle fan-out, row edits, and reconnects ([`references/browsers.md`](references/browsers.md)).
+- **Fan-out by hand (for a message format of your own):** Hold one `.watch()` per shared room outside request scope, send `live.data` (not frozen `live.initialData`) synchronously on join, and broadcast each serialized `batch` once. Browsers apply `RowEvent` indices in order (`added` splices at `newIndex`, `removed` at `oldIndex`, `changed` removes `oldIndex` then inserts at `newIndex`) and replace state whole when `batch.resynced` is true.
 - **Refusals vs driver misuse:** Postgres refuses queries whose changes commits cannot report with `LiveError`. Driver-side `.watch()` misuse (`sql.begin()`, `sql.batch()`, `.values()`, `.raw()`, cursors, streams) throws `TypeError`.
 
 ## Reference guides
 
 Read only the guide for the subsystem you are building:
 
+- **Browsers: `sse()`, `websocket()`, `useLive()`, TanStack DB, tRPC, and Next.js:** [`references/browsers.md`](references/browsers.md)
 - **Presence, live cursors, and multiplayer drawing:** [`references/presence-and-cursors.md`](references/presence-and-cursors.md)
 - **Tracked unlogged tables, loss windows, coalesced writes, expiry, and `kyber.connections`:** [`references/ephemeral-state.md`](references/ephemeral-state.md)
 - **Feeds, keyset windows, aggregates, window functions, delta-path rules, and refusals:** [`references/queries-and-delta.md`](references/queries-and-delta.md)
