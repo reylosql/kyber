@@ -289,7 +289,8 @@ The stream is standard server-sent events, so `EventSource` or any other client 
 | --- | --- |
 | `value` | The whole result |
 | `changes` | `{ events, txids }`, each event with its `kind`, `row`, `oldIndex`, and `newIndex` |
-| `ok` | `{}`: the result the browser already holds is current |
+| `ok` | `{}`: the result the browser holds is current |
+| `stale` | `{}`: the server lost Postgres, so the result may be out of date until the next `ok` |
 | `error` | `{ code }`: the live query ended, with its SQLSTATE |
 
 A result that is a single value arrives as `{ value, txids }`. Under row-level security, `txids` is always empty.

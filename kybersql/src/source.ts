@@ -1,12 +1,13 @@
 // What a page reads of `sse()`'s or `websocket()`'s, by its URL: one connection each, made again by itself, however much
-// of the page reads it. browser.ts and react.ts are what an app imports; this is what they share. It
+// of the page reads it with the same headers. browser.ts and react.ts are what an app imports; this is what they share. It
 // imports nothing of Node's, and nothing else of kybersql's but types and a constant.
 import { type Changes, type Events, HAVE } from "./wire.ts";
 
 /**
- * `live`: `data` follows every commit. `connecting`: no result yet, or the connection was lost and is
- * being made again, with `data` as it last was, and `error` where that or the server failed. `error`: the
- * server refused with a 4xx, or closed a WebSocket with 1008, and is not asked again.
+ * `live`: `data` follows every commit. `connecting`: no result yet, or a connection was lost, this page's
+ * to the server or the server's to Postgres, and is being made again, with `data` as it last was, and
+ * `error` where one of them failed. `error`: the server refused with a 4xx, or closed a WebSocket with
+ * 1008, and is not asked again.
  */
 export type LiveState<T> =
   | { readonly status: "connecting"; readonly data: T | undefined; readonly error: ServedError | undefined }
@@ -14,7 +15,10 @@ export type LiveState<T> =
   | { readonly status: "error"; readonly data: T | undefined; readonly error: ServedError };
 
 export interface ServedOptions {
-  /** Sent with every request, and asked for again at each: `() => ({ authorization: … })` sends a renewed token. A WebSocket cannot send any. */
+  /**
+   * Sent with every request. A function is asked again at each, so `() => ({ authorization: … })` sends a renewed
+   * token on the connection there is, where an object that changed opens another. A WebSocket cannot send any.
+   */
   headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
   /** `include` sends cookies to another origin. */
   credentials?: "include" | "same-origin" | "omit";
@@ -39,16 +43,24 @@ export const CONNECTING: LiveState<any> = { status: "connecting", data: undefine
 /** A connection's changes as they arrive, for what keeps rows of its own: `undefined` where `state.data` is a whole result instead. */
 export type Listener = (state: LiveState<unknown>, changes: readonly Changes[] | undefined) => void;
 
-/** The state of a URL now, for something that is subscribed to it. */
-export const stateOf = (url: string): LiveState<any> => sources.get(url)?.state ?? CONNECTING;
+/**
+ * What names a connection: its URL and what goes with it, so that two people's tokens are two connections, and a
+ * token that changes is another. Headers from a function are asked for at each request, and any two functions are
+ * taken for one.
+ */
+export const keyOf = (url: string, { headers, credentials }: ServedOptions): string => JSON.stringify([url, typeof headers === "function" || headers, credentials]);
 
-/** Resolves once a URL's result is one read after this was asked, which every commit made before it is in. For something that is subscribed to it. */
-export const confirm = (url: string): Promise<void> | undefined => sources.get(url)?.confirm();
+/** The state of a connection now, by its key, for something that is subscribed to it. */
+export const stateOf = (key: string): LiveState<any> => sources.get(key)?.state ?? CONNECTING;
 
-/** Hears a URL's state whenever it changes, connecting where nothing on the page reads that URL yet. */
+/** Resolves once a connection's result is one read after this was asked, which every commit made before it is in. For something that is subscribed to it. */
+export const confirm = (key: string): Promise<void> | undefined => sources.get(key)?.confirm();
+
+/** Hears a URL's state whenever it changes, connecting where nothing on the page reads that URL yet with the same options. */
 export function subscribe(url: string, listener: Listener, options: () => ServedOptions): () => void {
-  let source = sources.get(url);
-  if (!source) sources.set(url, (source = new Source(url)));
+  const key = keyOf(url, options());
+  let source = sources.get(key);
+  if (!source) sources.set(key, (source = new Source(url, key)));
   // One entry a call, so that a function given twice is heard, and dropped, twice.
   const entry: Subscriber = { listener, options };
   source.add(entry);
@@ -62,11 +74,13 @@ interface Subscriber {
   readonly options: () => ServedOptions;
 }
 
-/** What the page is reading, by its URL. */
+/** What the page is reading, by its key. */
 const sources = new Map<string, Source>();
 
 /** The server writes to a quiet connection every 15 seconds: this long without hearing it, the connection is gone. */
 const SILENT_MS = 40_000;
+/** The same for a page shown again, which may have been suspended meanwhile: one beat missed. */
+const MISSED_MS = 20_000;
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 10_000;
 /** Refusals that ask to be asked again. */
@@ -74,6 +88,7 @@ const LATER = [408, 425, 429];
 
 class Source {
   readonly #url: string;
+  readonly #key: string;
   readonly #subscribers = new Set<Subscriber>();
   state: LiveState<any> = CONNECTING;
   /** Ends the connection there is, and stops the wait for the next. */
@@ -84,8 +99,9 @@ class Source {
   #waiting: (() => void)[] = [];
   #attempt = 0;
 
-  constructor(url: string) {
+  constructor(url: string, key: string) {
     this.#url = url;
+    this.#key = key;
   }
 
   add(subscriber: Subscriber): void {
@@ -103,8 +119,8 @@ class Source {
     if (!this.#subscribers.delete(subscriber) || this.#subscribers.size) return;
     // What unmounts and mounts again in one turn, as React does in strict mode, keeps its connection.
     setTimeout(() => {
-      if (this.#subscribers.size || sources.get(this.#url) !== this) return;
-      sources.delete(this.#url);
+      if (this.#subscribers.size || sources.get(this.#key) !== this) return;
+      sources.delete(this.#key);
       this.#disconnect?.();
     });
   }
@@ -140,6 +156,8 @@ class Source {
     const { signal } = abort;
     let heard = Date.now();
     let since = 0;
+    /** Why what arrives may miss a commit, until the server says that it does not. */
+    let stale: ServedError | undefined;
     let waiting = this.#waiting;
     this.#waiting = [];
     this.#answered = false;
@@ -156,22 +174,26 @@ class Source {
     const over = (error?: ServedError) => {
       if (signal.aborted) return;
       stop();
+      // What ended the live query says more than the server's 500 to each request to start it again.
+      if (error?.status! >= 500 && this.state.error?.code) error = new ServedError(error!.message, { status: error!.status!, code: this.state.error.code });
       const refused = error?.status !== undefined && error.status < 500 && !LATER.includes(error.status);
       if (refused || error || this.state.status === "live") this.#set({ status: refused ? "error" : "connecting", data: this.state.data, error } as LiveState<unknown>);
       if (refused) return;
       // One that lasted starts the waits again. A server that restarts loses every browser at once, so each waits its own time.
       if (since && Date.now() - since > RETRY_MAX_MS) this.#attempt = 0;
       const wait = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** this.#attempt++) * (0.5 + Math.random() / 2);
+      const waits = new AbortController();
       const again = () => {
         cancel();
         this.#connect();
       };
       const cancel = (this.#disconnect = () => {
         clearTimeout(retry);
-        page.removeEventListener?.("online", again);
+        waits.abort();
       });
       const retry = setTimeout(again, wait);
-      page.addEventListener?.("online", again);
+      page.addEventListener?.("online", again, waits);
+      onReturn(again, waits);
     };
 
     /** What arrived together, shown together. */
@@ -182,7 +204,9 @@ class Source {
       let current = false;
       for (const [event, body] of frames as { [E in keyof Events]: [E, Events[E]] }[keyof Events][]) {
         if (event === "beat") continue;
-        if (event === "value") [data, changes] = [body, undefined];
+        if (event === "stale") stale = new ServedError(`The server of ${this.#url} lost its connection to Postgres`);
+        else if (event === "ok") stale = undefined;
+        else if (event === "value") [data, changes] = [body, undefined];
         else if (event === "changes") {
           // A list is copied once for all of them, its unchanged rows the same objects.
           data = apply(data, body, data !== this.state.data);
@@ -194,10 +218,13 @@ class Source {
       if (!current) return;
       since ||= Date.now();
       this.#answered = true;
-      if (data !== this.state.data || this.state.status !== "live") this.#set({ status: "live", data, error: undefined }, changes);
+      if (data !== this.state.data || this.state.error !== stale || this.state.status !== (stale ? "connecting" : "live")) this.#set((stale ? { status: "connecting", data, error: stale } : { status: "live", data, error: undefined }) as LiveState<unknown>, changes);
       for (const resolve of waiting.splice(0)) resolve();
       if (this.#waiting.length) this.#reconnect();
     };
+
+    // From the next turn on: a page gone back to hears of it twice in one, and the first may be what made this connection.
+    setTimeout(() => onReturn((suspended) => (suspended || Date.now() - heard > MISSED_MS) && over(), abort));
 
     const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
     const lost = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
@@ -249,8 +276,18 @@ class Source {
   }
 }
 
-/** A page, whose network returning is when to connect again; elsewhere, neither. */
-const page = globalThis as { addEventListener?(event: string, f: () => void): void; removeEventListener?(event: string, f: () => void): void };
+/** A page, whose network returning is when to connect again; elsewhere, none of these. */
+const page = globalThis as {
+  addEventListener?(event: string, f: (e: { persisted?: boolean }) => void, options: { signal: AbortSignal }): void;
+  document?: { readonly visibilityState: string; addEventListener(event: string, f: () => void, options: { signal: AbortSignal }): void };
+};
+
+/** Hears that the page is back, and whether the browser had suspended it: froze it, or kept it to go back to, dropping its connections and telling it nothing of that. */
+function onReturn(f: (suspended: boolean) => void, options: { signal: AbortSignal }): void {
+  page.document?.addEventListener("resume", () => f(true), options);
+  page.addEventListener?.("pageshow", (e) => e.persisted && f(true), options);
+  page.document?.addEventListener("visibilitychange", () => page.document!.visibilityState === "visible" && f(false), options);
+}
 
 /** A result after a commit's changes, and the one before as it was, unless `owned`. */
 function apply(data: any, changes: Events["changes"], owned: boolean): unknown {

@@ -321,6 +321,9 @@ const textColumns = () => null;
 /** Parameters go as the text they are: of postgres.js's types only `json` would write a string again. */
 const asIs = (x: unknown) => x;
 
+/** The seconds before another attempt to connect: postgres.js's, but for its limit of 20. Live queries are out of date until one succeeds, long after a server came back where the last few had failed. */
+const backoff = (retries: number) => (0.5 + Math.random() / 2) * Math.min(3 ** retries / 100, 1);
+
 /**
  * Options for kybersql's own pools beside an instance: the caller's connection, with none of what
  * changes how postgres.js reads a row or hears from the server, since kybersql reads its own rows as
@@ -329,6 +332,7 @@ const asIs = (x: unknown) => x;
 function ownOptions(o: Record<string, unknown>, max: number): Record<string, unknown> {
   return {
     ...o,
+    backoff: o.backoff ?? backoff,
     max,
     transform: undefined,
     types: { json: { to: 114, from: [114, 3802], serialize: asIs, parse: asIs } },
@@ -372,7 +376,7 @@ function linkOf(url: string | undefined, options: Record<string, unknown>, sessi
     session,
     open: (params) => instance(url, { ...options, max: 1, idle_timeout: null, max_lifetime: null, unref_sockets: true, connection: { ...connection, ...params } }) as unknown as PgClient,
     with: (params) => linkOf(url, { ...options, connection: { ...connection, ...params } }, session),
-    end: () => sql.end(),
+    end: (options) => sql.end(options),
   };
 }
 
@@ -429,7 +433,10 @@ export function postgres(a?: string | Options, b?: Options): Sql<{}> {
     parts.ending = true;
     // postgres.js's end first, which refuses every query after it and holds to `timeout`, the lanes' statements included.
     const closing = inner.end(o);
-    await Promise.all([closing, lanes.end(), Promise.all([manager.end(), replicas?.end(), connections.end()]).then(() => Promise.all([watching?.end(), own.end()]))]);
+    // The rest tells the server which live queries and connections are over, and a server that is gone never answers: five seconds of it, or the app's `timeout`, and one at least.
+    const by = Date.now() + 1000 * Math.max(1, o?.timeout ?? 5);
+    const left = () => ({ timeout: Math.max(0, by - Date.now()) / 1000 });
+    await Promise.all([closing, lanes.end(), Promise.all([manager.end(left()), replicas?.end(o), connections.end(left())]).then(() => Promise.all([watching?.end(left()), own.end(left())]))]);
   };
   return client(parts, end, undefined) as unknown as Sql<{}>;
 }

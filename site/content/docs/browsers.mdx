@@ -28,7 +28,7 @@ export function Todos() {
 
 The hook needs React 18 or later and adds 2 kB gzipped. Without React, use [plain JavaScript](#plain-javascript).
 
-Components reading the same URL share one connection. Unchanged rows keep the same object reference, so memoized rows do not render again.
+Components reading the same URL with the same `headers` share one connection. Unchanged rows keep the same object reference, so memoized rows do not render again.
 
 ## Inferred row types
 
@@ -79,13 +79,15 @@ The `status` field reports the connection state:
 
 | `status` | What it means |
 | --- | --- |
-| `"connecting"` | Waiting for the first result, or reconnecting. `data` keeps the last result, and `error` says what went wrong. |
+| `"connecting"` | Waiting for the first result, or reconnecting: the browser to your server, or your server to Postgres. `data` keeps the last result, and `error` says what went wrong. |
 | `"live"` | Following every commit. |
 | `"error"` | The route answered with a `4xx`, or closed a WebSocket with code 1008, which counts as a 403. The hook has stopped trying. |
 
-The hook reconnects on its own. It waits up to 10 seconds between tries, and retries right away when the browser comes back online. Status codes 408, 425, and 429 retry too.
+The hook reconnects on its own:
 
-When Postgres ends the query, `error.code` holds the SQLSTATE, such as `28000` after `expiresAt` passes.
+- **Retries.** It waits up to 10 seconds between tries, and retries right away when the browser comes back online or wakes a sleeping tab. Status codes 408, 425, and 429 retry too.
+- **Silent networks.** A network can drop a connection without closing it. The status then stays `"live"` for up to 45 seconds, until enough of the server's 15-second heartbeats are missed.
+- **Ended queries.** When Postgres ends the query, `error.code` holds the SQLSTATE, such as `28000` after `expiresAt` passes.
 
 ## Conditional queries
 
@@ -101,7 +103,7 @@ const { data: todos } = useLive<Todo[]>(listId && `/api/lists/${listId}`);
 
 ## Auth headers and cookies
 
-Same-origin cookies are sent automatically. For a token, pass `headers`. Use a function when you want each reconnect to pick up a renewed token:
+Same-origin cookies are sent automatically. For a token, pass `headers`. A function is called again at each reconnect, so it can send a renewed token. An object that changes opens a new connection, and its rows start over:
 
 ```ts twoslash
 import { useLive } from "kybersql/react";

@@ -20,10 +20,11 @@ import { SqlClient, SqlError, Statement as SqlStatement } from "effect/sql";
 import { castParameters, type Link, type PgClient, type PgHandle } from "./client.ts";
 import { decoderFor } from "./effect-values.ts";
 import { ConnectionError, PostgresError } from "./errors.ts";
-import { type LiveBatch, LiveError, LiveManager, type LiveQuery, type Statement } from "./live.ts";
+import { type LiveBatch, LiveError, LiveManager, type LiveQuery, overdueMs, type Statement } from "./live.ts";
 import { sessionSettings } from "./options.ts";
 import type { PostgresQuery, StandardQueryV1, StandardTypedV1 } from "./standard.ts";
 import { fromStandard, type Watchable } from "./statement.ts";
+import { unref } from "./timers.ts";
 
 /**
  * A statement's result, then its result again after every commit that changes it, from any process:
@@ -79,21 +80,24 @@ function isStatement(value: unknown): value is SqlStatement.Statement<object> {
   return typeof value === "object" && value !== null && typeof (value as { compile?: unknown }).compile === "function" && Effect.isEffect(value);
 }
 
+/** The statements in flight on a connection, each with what fails it as one whose connection closed. */
+type Running = Map<Fiber.Fiber<unknown, unknown>, () => void>;
+
 /**
  * An effect of Effect's statements, run with none of the caller's context: no transaction, no
  * transformer. Its fiber is in `running` until it ends, for whoever must stop it.
  */
-function run<A>(effect: Effect.Effect<A, SqlError.SqlError, Scope.Scope> | Effect.Effect<A, SqlError.SqlError>, scope?: Scope.Scope, running?: Set<Fiber.Fiber<unknown, unknown>>): Promise<A> {
+function run<A>(effect: Effect.Effect<A, SqlError.SqlError, Scope.Scope> | Effect.Effect<A, SqlError.SqlError>, scope?: Scope.Scope, running?: Running): Promise<A> {
   const provided = scope ? Effect.provideService(effect as Effect.Effect<A, SqlError.SqlError, Scope.Scope>, Scope.Scope, scope) : (effect as Effect.Effect<A, SqlError.SqlError>);
   const fiber = Effect.runFork(provided);
-  running?.add(fiber);
-  return new Promise((resolve, reject) =>
+  return new Promise((resolve, reject) => {
+    running?.set(fiber, () => reject(new ConnectionError("The connection closed", { code: "CONNECTION_CLOSED" })));
     fiber.addObserver((exit) => {
       running?.delete(fiber);
       if (Exit.isSuccess(exit)) resolve(exit.value);
       else reject(toEngine(Cause.squash(exit.cause)));
-    }),
-  );
+    });
+  });
 }
 
 /** Effect's SqlError as the live queries' code reads one: a lost connection, or the server's error by its fields. */
@@ -145,7 +149,7 @@ function release(held: Held): Promise<void> {
 }
 
 /** A handle whose statements run on `held`. */
-function on(held: () => Promise<Held>, failed: (held: Held) => void = () => {}, running?: Set<Fiber.Fiber<unknown, unknown>>): PgHandle {
+function on(held: () => Promise<Held>, failed: (held: Held) => void = () => {}, running?: Running): PgHandle {
   return {
     unsafe: (text, args) =>
       query(
@@ -167,24 +171,33 @@ function on(held: () => Promise<Held>, failed: (held: Held) => void = () => {}, 
  * The listener's client: one connection Effect reserves, held from its first statement until `end`,
  * and reserved again after a statement on it fails, as postgres.js opens a client's one connection
  * again after it is lost. Its `parameters` are its session's zone and DateStyle, which a live query
- * runs under. Ended, it interrupts the kyber.next in flight, which Effect cancels on the server, as
- * postgres.js's client of one connection closes the connection under it, rather than holding the
- * connection through the rest of its wait.
+ * runs under. Ended, it fails the kyber.next in flight, as postgres.js's client of one connection
+ * does, and interrupts it, which Effect cancels on the server: the connection goes back to the pool
+ * without the rest of its wait, or is closed, where it does not answer that either.
  */
 function listener(sql: Pg): PgClient {
   let held: Promise<Held> | undefined;
   let parameters: Record<string, string> = {};
-  const running = new Set<Fiber.Fiber<unknown, unknown>>();
+  const running: Running = new Map();
+  /** Resolves once the connection is idle or closed. */
+  const cut = () => {
+    for (const fail of running.values()) fail();
+    return Effect.runPromise(Effect.forEach([...running.keys()], Fiber.interrupt, { discard: true }));
+  };
   const hold = () =>
     (held ??= (async () => {
       const h = await reserve(sql);
+      // One the pool has had idle may be silent as well, and Effect gives its statements no end.
+      const overdue = unref(setTimeout(() => void cut(), overdueMs()));
       try {
-        const [row] = await run(h.conn.executeValues("select current_setting('TimeZone'), current_setting('DateStyle')", []));
+        const [row] = await run(h.conn.executeValues("select current_setting('TimeZone'), current_setting('DateStyle')", []), undefined, running);
         parameters = { TimeZone: String(row![0]), DateStyle: String(row![1]) };
         return h;
       } catch (e) {
-        await release(h);
+        void cut().then(() => release(h)).catch(() => {});
         throw e;
+      } finally {
+        clearTimeout(overdue);
       }
     })().catch((e) => {
       held = undefined;
@@ -208,7 +221,7 @@ function listener(sql: Pg): PgClient {
     end: async () => {
       const h = held;
       held = undefined;
-      await Effect.runPromise(Effect.forEach([...running], Fiber.interrupt, { discard: true }));
+      await cut();
       if (h) await h.then(release, () => {}).catch(() => {});
     },
     get parameters() {

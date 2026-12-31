@@ -389,12 +389,17 @@ export type WatchOptions<T, L extends boolean = ListOf<T>> = LiveQueryOptions<T,
 /** A changes() loop owns the watch: if the loop falls behind, no other reader can use it. */
 export const closeOnOverflow = Symbol("closeOnOverflow");
 
-/** serve.ts's own hearing of a live query: each delivery as the handle's `data` has it, and its end, in the turn that made them. */
-export const tap = Symbol("tap");
+/**
+ * serve.ts's own hearing of a live query: each delivery as the handle's `data` has it, and its end, in the turn that made them.
+ * Registered, since a process may hold two copies of this module: Next.js bundles one for its pages and one for its route handlers.
+ */
+export const tap: unique symbol = Symbol.for("kybersql.tap");
 export interface LiveTap {
   batch(batch: LiveBatch<unknown>): void;
   /** Follows a `batch` with events, once every live query the same publication reached has had its own. */
   published?(): void;
+  /** Its `status` may have gone from `live` to `connecting` or back: after whatever the same turn delivered. */
+  turned?(): void;
   /** `quietly` for the client's own `end()`. */
   ended(error: unknown, quietly: boolean): void;
 }
@@ -410,6 +415,9 @@ export interface SyncOptions {
 const SYNC_TIMEOUT_MS = 10_000;
 /** The longest one kyber.next waits on a connection of the pool's: a longer wait asks again. */
 const WAIT_MS = 5_000;
+/** How long past its wait a read's answer may take before its connection is held to be gone, though nothing closed it: a route that drops packets says nothing. */
+const OVERDUE_MS = 10_000;
+export const overdueMs = (): number => faults.overdueMs ?? OVERDUE_MS;
 /** How often, and for how long, a client asks the primary to log what a slot on a standby waits for. */
 const NUDGE_EVERY_MS = 500;
 const NUDGE_MS = 60_000;
@@ -696,6 +704,16 @@ class LiveHandle<T> implements LiveQuery<T> {
 
   get opening(): Promise<void> | undefined {
     return this.#out;
+  }
+
+  /** The client may have lost the server, or found it again. */
+  turned(): void {
+    this.#options[tap]?.turned?.();
+  }
+
+  /** Whether it is heard by what opened it: a handle of a kybersql that knows no `tap` says nothing here, where it would otherwise only stay silent. */
+  get [tap](): boolean {
+    return this.#options[tap] !== undefined;
   }
 
   /** What every handle that delivers the same results shares. */
@@ -1104,8 +1122,8 @@ class Subscription<T> {
   /** Whether its first kyber.subscribe or its primary position has been asked for: a handle that comes after must catch up. */
   sent = false;
   state: State<T> | undefined;
-  /** Whether the next result is one made again: delivered as a resync. */
-  resync = false;
+  #resync = false;
+  readonly #turned: () => void;
   runs = 0;
   /** Why it failed. */
   error: unknown;
@@ -1142,7 +1160,8 @@ class Subscription<T> {
   /** Its deadline, in epoch milliseconds: undefined for none. */
   readonly expiresAt: number | undefined;
 
-  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean, throttle: number, expiresAt?: number) {
+  constructor(id: number, statement: Statement<T>, as: Subscribed<T>["as"], key: string | undefined, apart: boolean, throttle: number, expiresAt: number | undefined, turned: () => void) {
+    this.#turned = turned;
     this.id = id;
     this.statement = statement;
     this.role = as?.role;
@@ -1155,6 +1174,15 @@ class Subscription<T> {
     };
     this.settings = Object.keys(own).length ? { ...as?.settings, ...own } : as?.settings;
     this.key = key;
+  }
+
+  /** Whether the next result is one made again: delivered as a resync. */
+  get resync(): boolean {
+    return this.#resync;
+  }
+  set resync(again: boolean) {
+    if (again !== this.#resync) this.#turned();
+    this.#resync = again;
   }
 
   saw(txids: readonly string[]): void {
@@ -1271,6 +1299,20 @@ export class LiveManager {
     }
     for (const notify of notifications) notify();
   }
+
+  #turning = false;
+  /**
+   * What `current` reads has changed: tells every handle once the turn that changed it is over. By then what it
+   * delivered is out, and a server that was reached again has said whether its worker is another.
+   */
+  readonly #turned = (): void => {
+    if (this.#turning) return;
+    this.#turning = true;
+    setImmediate(() => {
+      this.#turning = false;
+      for (const sub of this.#subs.values()) for (const h of sub.handles()) h.turned();
+    });
+  };
 
   readonly #link: Link;
   /** Where live queries go when not where everything else does: a standby. */
@@ -1554,7 +1596,7 @@ export class LiveManager {
       }
       return shared;
     }
-    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false, throttle, expiresAt);
+    const sub = new Subscription(this.#nextId++, statement, options.as, key, options.together === false, throttle, expiresAt, this.#turned);
     sub.waiting.add(handle);
     this.#subs.set(sub.id, sub);
     if (key !== undefined) this.#shared.set(key, sub);
@@ -1685,6 +1727,7 @@ export class LiveManager {
           (sub, run, txids, resynced, read, fast) => this.#receive(sub, run, txids, resynced, read, fast),
           (install) => this.#publish(install),
           () => this.#wake(),
+          this.#turned,
           (sub) => this.#after(sub),
           this.#elsewhere && !this.#onMain ? nudge : undefined,
         );
@@ -2314,7 +2357,8 @@ export class LiveManager {
     if (liveChannel.hasSubscribers) liveChannel.publish({ event: "delivery", query: sub.statement.text, rows: next.rows.length, events: events.length, txids, resynced } satisfies LiveTrace);
   }
 
-  async end(): Promise<void> {
+  /** Takes what the server keeps for this client away, waiting up to `timeout` seconds for its replies, five unless given. */
+  async end(options?: { timeout?: number }): Promise<void> {
     for (const sub of this.#subs.values()) {
       sub.closed = true;
       sub.status = "closed";
@@ -2328,10 +2372,12 @@ export class LiveManager {
     this.#request?.abort();
     await this.#opening?.end({ timeout: 0 });
     await this.#starting?.catch(() => {});
+    // A live query being made has no id to end it by until its reply, and ends itself then, while there is a connection to say so on.
+    await Promise.race([this.#server?.made(), new Promise((r) => void unref(setTimeout(r, 1000 * (options?.timeout ?? 5))))]);
     await this.#server?.stop();
-    await this.#main?.manager.end();
-    await this.#main?.link.end();
-    await this.#routed?.end();
+    await this.#main?.manager.end(options);
+    await this.#main?.link.end(options);
+    await this.#routed?.end(options);
   }
 }
 
@@ -2372,6 +2418,8 @@ export const faults: {
   listen?: (() => Promise<void>) | undefined;
   /** Awaited with the listener's connection just before each kyber.next it sends with none in flight: a test's statement on the listener's own session. */
   listener?: ((conn: PgClient) => Promise<void>) | undefined;
+  /** In place of OVERDUE_MS. */
+  overdueMs?: number | undefined;
   /** In place of READER_MAX_BYTES. */
   readerMaxBytes?: number | undefined;
   /** In place of PROOF_WAIT_MS. */
@@ -2472,6 +2520,7 @@ class Server {
   /** Hands a subscription its result, with the worker's edits as `script` reads them where it came as edits to the last, and `fast` where #take took them. */
   readonly #deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast?: boolean) => void;
   readonly #wake: () => void;
+  readonly #turned: () => void;
   /** This client's channel: a random 63-bit number its results are written under. */
   readonly channel: string;
   #stream: Stream | undefined;
@@ -2507,9 +2556,9 @@ class Server {
   /**
    * The listener's reads in flight, in the order they were sent, each with whether it asked for proofs and returns for
    * one, whether it is the read after an await's nudge (#nudged), the subscriptions its proof places (#unplaced) and the
-   * serial held when it was sent, the worker it read from, when it was sent and what it acknowledges.
+   * serial held when it was sent, the worker it read from, when it was sent, what it acknowledges and how long it waits.
    */
-  #reads: { reply: Promise<Result>; asked: boolean; woken: boolean; nudged: boolean; placing: Subscription<any>[]; serial: bigint; epoch: string; sent: number; after: string }[] = [];
+  #reads: { reply: Promise<Result>; asked: boolean; woken: boolean; nudged: boolean; placing: Subscription<any>[]; serial: bigint; epoch: string; sent: number; after: string; ms: number }[] = [];
   /** What the listener's last read to return acknowledged. */
   #readAfter = "0";
   /** Whether the listener's connection may read ahead (kyber.read_ahead), once asked after a read reached its library. */
@@ -2523,6 +2572,9 @@ class Server {
   /** The publications the listener has brought of late, each weighed by how recently (RATE_TRIPS), and when last counted. */
   #published = 0;
   #publishedAt = 0;
+  /** When the read the listener waits for is overdue, and how long past its wait that is. */
+  #due = Infinity;
+  #patience = overdueMs();
   /** The connection the reads in flight, and what was asked and timed on it, belong to. */
   #readsOn: PgClient | undefined;
   /** Whether the listener's last reply brought results. */
@@ -2559,8 +2611,7 @@ class Server {
   #heard = false;
   /** The newest lease of its channel this client has heard of, from a subscription made under it or a notice that the one before was lost: what it holds is under this one. */
   #told = 0;
-  /** Whether the listener's last read reached the server: until one does again, nothing says a result is current. */
-  reading = true;
+  #reading = true;
   /** What the listener's last read failed with, until one succeeds: the reason a wait that runs out meanwhile names. */
   failed: unknown;
 
@@ -2574,6 +2625,7 @@ class Server {
     deliver: (sub: Subscription<any>, run: Run, txids: string[], resynced: boolean, read: Script | undefined, fast?: boolean) => void,
     publish: (install: () => void) => void,
     wake: () => void,
+    turned: () => void,
     subscribeAfter: (sub: Subscription<any>) => Promise<string>,
     nudge?: () => Promise<unknown>,
   ) {
@@ -2589,6 +2641,16 @@ class Server {
     this.#deliver = deliver;
     this.#publish = publish;
     this.#wake = wake;
+    this.#turned = turned;
+  }
+
+  /** Whether the listener's last read reached the server: until one does again, nothing says a result is current. */
+  get reading(): boolean {
+    return this.#reading;
+  }
+  set reading(reached: boolean) {
+    if (reached !== this.#reading) this.#turned();
+    this.#reading = reached;
   }
 
   /** Whether its live queries may run on a standby: unless its listener's server says it is none, as Postgres does from 14 (`in_hot_standby`). */
@@ -3068,6 +3130,11 @@ class Server {
     }
   }
 
+  /** Once each live query being made is, or is refused. */
+  made(): Promise<unknown> {
+    return Promise.allSettled([...this.#making]);
+  }
+
   /**
    * A worker starting on a standby makes a logical slot, which is ready at the next record of the
    * primary's running transactions, and a quiet primary logs none. A standby cannot ask, so this
@@ -3288,6 +3355,7 @@ class Server {
         void this.subscribe(owner);
       }
     }
+    const overdue = unref(setInterval(() => setImmediate(() => this.#endOverdue()), overdueMs() / 4));
     // Whether the last reply asks for reads sent ahead: they go out at the top of the next turn, as every read does.
     let more = false;
     while (!this.#stopped) {
@@ -3305,15 +3373,17 @@ class Server {
         const pending = first;
         first = undefined;
         if (!pending && this.#reads.length === 0) await faults.listener?.(conn);
-        if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, nudged: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after });
+        if (pending) this.#reads.push({ reply: pending, asked: false, woken: false, nudged: false, placing: [], serial: this.#serial, epoch: this.#epoch, sent: performance.now(), after: this.#after, ms: 5000 });
         // Results came, and while more come than one a round trip, a read must already wait at the server for each: reads are
         // sent ahead, each taking up where the one before it left off. A reply that brings none makes those sent after it
         // return at once.
         else if (more && this.#aheadOn) for (const n = this.#window(); this.#reads.length < n; ) this.#send(conn, this.#reads.length > 0);
         else if (this.#reads.length === 0) this.#send(conn, false);
         more = false;
-        const { reply, asked, nudged, placing, serial, epoch, sent: readSent, after: readAfter } = this.#reads[0]!;
+        const { reply, asked, nudged, placing, serial, epoch, sent: readSent, after: readAfter, ms } = this.#reads[0]!;
+        this.#due = performance.now() + ms + this.#patience;
         const r = await reply;
+        this.#patience = overdueMs();
         this.#reads.shift();
         this.#readAfter = readAfter;
         this.#rtt = Math.min(this.#rtt, performance.now() - readSent);
@@ -3354,6 +3424,7 @@ class Server {
         this.#asked = asked;
         this.#readNudged = nudged;
         await this.#apply(rows, conn, epoch);
+        this.#due = Infinity;
         // A proof this read brought, or one since it was sent, is the worker's latest as of a moment after it took them, so
         // every proof newer than it knows them. A reply with none says nothing: the worker holds one back while it writes its
         // floors.
@@ -3364,6 +3435,7 @@ class Server {
       } catch (e) {
         // Each read still in flight fails, or brings what the next read brings again.
         this.#forget();
+        this.#due = Infinity;
         more = false;
         if (this.#stopped) break;
         if (!retriable(e)) {
@@ -3376,7 +3448,23 @@ class Server {
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }
+    clearInterval(overdue);
     this.#listening = undefined;
+  }
+
+  /**
+   * Ends the listener's connection where the read it waits for is long overdue: the server answers each within its wait, so
+   * a connection that brings nothing by then is gone, and the next read opens another. Each time it does allows the next
+   * read twice as long, until one is answered, so that a result which takes longer than that to arrive does arrive.
+   */
+  #endOverdue(): void {
+    if (performance.now() < this.#due) return;
+    this.#due = Infinity;
+    this.#patience *= 2;
+    const conn = this.#conn;
+    this.#conn = undefined;
+    // Every read in flight on it fails with this, as one whose connection closed.
+    void conn?.end({ timeout: 0 }).catch(() => {});
   }
 
   /**
@@ -3432,7 +3520,7 @@ class Server {
     const reply = execute(conn, "select seq::text, sub::text, body from kyber.next($1, $2, $3, $4, null, $5::int8)", [this.channel, this.#after, String(ahead ? -Math.min(ms, AHEAD_WAIT_MS) : ms), epoch, known], false, true);
     // Read in order by the loop, which may have stopped: a reply never read must not throw unhandled.
     reply.catch(() => {});
-    this.#reads.push({ reply, asked: asks, woken: this.#woken, nudged, placing, serial: this.#serial, epoch, sent: performance.now(), after: this.#after });
+    this.#reads.push({ reply, asked: asks, woken: this.#woken, nudged, placing, serial: this.#serial, epoch, sent: performance.now(), after: this.#after, ms });
   }
 
   /** The listener cannot read, and asking again would not help (its role lost the right, the extension was dropped): every live query it serves would go stale in silence, so each ends, with the reason. */
@@ -3665,6 +3753,8 @@ class Server {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    // What the client's end() leaves, which the server would keep current for the channel's lease with nobody to read it. The link's end waits for this, and nothing here does.
+    for (const sub of [...this.#ids.keys()]) void this.unsubscribe(sub);
     this.#stream?.close();
     // The server has taken the acknowledgement of the read running there, the oldest in flight, and of none queued behind
     // it, which the closed connection drops. What the listener applied since reaches it only with another read: else it

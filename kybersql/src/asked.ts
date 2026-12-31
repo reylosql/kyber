@@ -3,7 +3,7 @@
 // where they are sent, and `generator()` (generator.ts) alone.
 import { type AdaptedQuery, adaptedQuery } from "./adapted.ts";
 import type { PendingQuery } from "./compat.ts";
-import type { LiveQuery, LiveQueryOptions, LiveTap, tap } from "./live.ts";
+import { type LiveQuery, type LiveQueryOptions, type LiveTap, tap } from "./live.ts";
 import { type PostgresQuery, standardQuery, type StandardTypedV1 } from "./standard.ts";
 
 /** One query of the client's own: `` sql`…` ``. */
@@ -41,10 +41,17 @@ const NOT_A_QUERY = "What is served is a query, or an object of queries by name"
 
 /** How a query opens: through its own `watch`, or the client's. */
 function opener(client: ServeClient | undefined, query: unknown, input: unknown[]): Open {
-  if (client) return (options) => client.watch(query, ...input, options);
-  if (isOwn(query)) return (options) => query.watch(options);
+  if (client) return (options) => client.watch(query, ...input, options).then(heard);
+  if (isOwn(query)) return (options) => query.watch(options).then(heard);
   if (adaptedQuery(query) || standardQuery(query)) throw new TypeError("This query names no client: name the one that runs it before it, as in sse(req, sql, query)");
   throw new TypeError(NOT_A_QUERY);
+}
+
+/** A live query that will say what changes: one from another version of kybersql in this process may not know the `tap` it was given, and would give its first result and then nothing. */
+function heard(live: LiveQuery<any, any>): LiveQuery<any, any> {
+  if ((live as { [tap]?: boolean })[tap]) return live;
+  void live.close();
+  throw new TypeError("This query's client is from another version of kybersql than what serves it, so its changes would never arrive: install one version (`npm ls kybersql` lists them)");
 }
 
 /** The queries a call's arguments name, and its options. */
