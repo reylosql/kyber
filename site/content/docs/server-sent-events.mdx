@@ -108,6 +108,8 @@ http.createServer((req, res) => {
 </Tab>
 </Tabs>
 
+On React Router, use version 7.16 or later. Before that, its server can miss a browser leaving, and the live query keeps running.
+
 ## Signed-in users
 
 In the browser, attach the user's access token (the JWT they got at sign-in) to the request:
