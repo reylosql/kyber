@@ -44,7 +44,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     server?.stop();
   });
 
-  const failure = async (db: Postgres, statement: string): Promise<{ message: string; hint?: string }> => {
+  const failure = async (db: Postgres, statement: string): Promise<{ message: string; detail?: string; hint?: string }> => {
     try {
       await db.query(statement);
     } catch (e) {
@@ -169,10 +169,12 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.equal(await expiry(admin, "ex_alter"), "expires");
     await admin.query("insert into ex_alter values (1, now() - interval '1 second')");
     await until("swept by its new name", 2000, async () => (await count(admin, "ex_alter")) === 0);
-    assert.match(await refusal(admin, "alter table ex_alter alter column expires type timestamp"), /the rows of "ex_alter" expire by its column "expires", which would no longer be a timestamptz column/);
-    assert.equal((await failure(admin, "alter table ex_alter alter column expires type timestamp")).hint, "End that first: SELECT kyber.expiry('public.ex_alter', null).");
+    const retyped = await failure(admin, "alter table ex_alter alter column expires type timestamp");
+    assert.equal(retyped.message, 'the rows of "ex_alter" could no longer expire by its column "expires"');
+    assert.equal(retyped.detail, 'After the command, column "expires" is timestamp without time zone, and a row\'s time to expire is a timestamptz.');
+    assert.equal(retyped.hint, "End that first: SELECT kyber.expiry('public.ex_alter', null).");
     // Forced row-level security would put the owner's deletes through its policies, as kyber.expiry says.
-    assert.match(await refusal(admin, "alter table ex_alter force row level security"), /the rows of "ex_alter" expire by its owner's deletes, which forced row-level security would put through its policies/);
+    assert.equal((await failure(admin, "alter table ex_alter force row level security")).detail, 'After the command, "ex_alter" forces row-level security, so its owner\'s deletes would go through its policies.');
     // Other changes pass, row-level security its owner bypasses among them.
     await admin.query("alter table ex_alter enable row level security");
     await admin.query("alter table ex_alter add column note text");
@@ -543,23 +545,6 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("no sweeper left for them", 5000, async () => (await sweepers()).filter((d) => d.startsWith("ex_")).length === 0);
     await sleep(1500);
     assert.doesNotMatch(readFileSync(server.log, "utf8"), /database \d+ does not exist/, "no sweeper started for a database that was dropped");
-  });
-
-  test("two CREATE DATABASE … TEMPLATE of one database that overlap: its sweeper, back after the first, waits for the second as long as it takes", async () => {
-    const db = await database("ex_twice");
-    await db.query("create table t (id int, ends timestamptz)");
-    await db.query("create index on t (ends)");
-    await db.query("select kyber.expiry('t', 'ends')");
-    await db.query("insert into t values (1, now() + interval '1 hour')");
-    await until("its sweeper", 5000, async () => (await sweepers()).includes("ex_twice"));
-    // This test's own session keeps each from its copy: it holds the database's lock for the 5 seconds it waits for the session to leave, then fails.
-    const copy = async (name: string) => assert.match(await refusal(client(server.url, { max: 1 }), `create database ${name} template ex_twice`), /is being accessed by other users/);
-    await Promise.all([copy("ex_twice_a"), sleep(2000).then(() => copy("ex_twice_b"))]);
-    await db.query("update t set ends = now() - interval '1 second'");
-    await until("swept", 5000, async () => (await count(db, "t")) === 0);
-    await db.end();
-    await admin.query("drop database ex_twice");
-    await until("no sweeper left for it", 5000, async () => !(await sweepers()).includes("ex_twice"));
   });
 
   test("ALTER DATABASE … RENAME in a transaction block: its sweeper comes back under the new name once the block commits, and under the old one if it rolls back", async () => {
@@ -1360,25 +1345,5 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     await until("swept after the restart", 8000, async () => (await count(again, "t")) === 1);
     await until("the proxy lapsed", 8000, async () => (await count(again, "kyber.proxies")) === 0);
     assert.deepEqual(await again.query("select kyber.renew_proxy($1) as renewed", [token]), [{ renewed: false }]);
-  });
-
-  test("with every sweeper slot held, a database left waiting is logged by name, and swept once a slot comes free", async () => {
-    server.restart({ ...quick, "kyber.max_databases": "1" });
-    admin = client(server.url, { max: 2 });
-    // ex_restart's row an hour from its time keeps its sweeper, in the one slot.
-    await until("ex_restart's sweeper in the one slot", 15000, async () => (await sweepers()).join() === "ex_restart");
-    const db = await database("ex_waiting");
-    await db.query("create table t (id int, ends timestamptz)");
-    await db.query("create index on t (ends)");
-    await db.query("select kyber.expiry('t', 'ends')");
-    await db.query("insert into t values (1, now() - interval '1 second')");
-    await until("the waiting database logged", 20000, async () =>
-      /databases? (?:"[^"]+", )*"ex_waiting"(?:, "[^"]+")*(?: and \d+ more)? ha(?:s|ve) no kyber sweeper: kyber.max_databases \(1\) databases with expiry or proxies hold every slot/.test(readFileSync(server.log, "utf8")),
-    );
-    assert.equal(await count(db, "t"), 1, "its expired row stays");
-    server.restart(quick);
-    admin = client(server.url, { max: 2 });
-    const again = client(at("ex_waiting"), { max: 1 });
-    await until("swept once there is a slot", 8000, async () => (await count(again, "t")) === 0);
   });
 });

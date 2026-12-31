@@ -626,6 +626,29 @@ A row of kyber's that names a table by OID must go when the table goes. After wr
   - Anything that writes such a row, a restore's `INSERT` included (`kyber.check_owner`), refuses a temporary table and holds the table with a lock until it commits.
   - kyber's own reads and writes of these tables use the latest snapshot (`kyber_write_as_owner`), as foreign keys do.
 
+### A relation of kyber's found by name
+
+A preloaded kyber runs in every database, those without the extension among them. There a schema named `kyber`, and what is in it, can be any role's that may create one.
+
+- **Taught by:** `kyber.loss_windows` and `kyber.expirations` were found by name alone, so in a database without kyber its hooks opened whatever had the name. A view or a partitioned table has no table access method to scan it by, and a table's rows and locks held everyone's commands there.
+- **Check:**
+  - A hook, or anything else that can run where kyber is not created, finds a table of kyber's through `kyber_table`, which returns only the extension's own, before it opens or locks it.
+  - `kybersql/test/ddl-guard.test.ts` gives those names to tables, partitioned tables and views in a database without kyber, and writes and alters tables beside them.
+
+### What a row's table must go on being
+
+A row of `kyber.loss_windows` or `kyber.expirations` goes in only for a table that passes a check, and a restore asks it again. DDL can take away what the check asked for. The database then dumps, and its dump does not restore.
+
+- **Taught by:** `ALTER TABLE … SET UNLOGGED` and `ATTACH PARTITION` were let through on a table with a loss window. So were `ALTER TYPE … CASCADE` and `ALTER VIEW … RENAME COLUMN` on one whose rows expire, since the check after DDL was an event trigger on the tag `ALTER TABLE`, and every command under `session_replication_role = replica`. The restore of each failed at the row.
+- **Check:**
+  - What a row's insert refuses is a `kyber_refuses_…` function, and `check_touched` (`guard.c`) asks it after DDL. A requirement a restore's row cannot meet yet is one of its own, held to only where the command took it away.
+  - What DDL reached comes from `object_access_hook`, never from a list of command tags. Postgres before 17 tells it nothing of `FORCE ROW LEVEL SECURITY`: for a catalog field a new requirement reads, find what changes it in every supported version, and whether it calls the hook.
+  - A command can run others inside it: an event trigger's, or a function's in a `USING`. The end of one settles only what it reached (`level`). Settling all of it took an `ALTER TABLE`'s own table off the list before its change, and on Postgres 14 to 16 `FORCE ROW LEVEL SECURITY` went through beside anyone's `ddl_command_start` trigger that ran a `SET LOCAL`.
+  - What is noted of a table before a command is true only while nothing else can change it. Read before the command's lock, a transaction it waits for can change it, and a savepoint's rollback takes it back. Either way `ALTER TABLE t ADD COLUMN` deleted a live expiry, whose column another by the same name had replaced. So a column's number is read under the lock (`touch`), and a rollback drops what its subtransaction noted (`guard_subxact_callback`). What the check writes belongs to the subtransaction it runs in, so nothing noted waits past a `SAVEPOINT`.
+  - A role can always drop what is its own. `DROP DOMAIN … CASCADE` takes a coalesced table's key with it, and the table can be another role's, which alone can end the row. Only a requirement that a restore checks may refuse a role that does not own the table.
+  - A call that ends a row goes through `kyber_check_ending`, preloaded or not: the refusal's hint says to run it, so it asks nothing of the table but its owner, and refuses kyber's own. Without that last, `kyber.expiry('kyber.proxies', null)` kept every lapsed proxy.
+  - A new requirement, or a new table of kyber's that names one, gets its rows in `kybersql/test/ddl-guard.test.ts`, whose dump restores what every command left.
+
 ### Functions a lock-down grants
 
 The usual lock-down grants `EXECUTE` on every function in the schema, so a function's `REVOKE ... FROM PUBLIC` keeps no role out. A function that makes a replication slot or changes state shared with other roles checks its caller's attributes itself.
@@ -704,9 +727,11 @@ A background process logs in as any session does, as the bootstrap superuser, an
   - A sweep of every setting then found three more. `row_security = off` dropped each coalesced write under a policy. Under `session_replication_role = replica` an expired row went without its cascade or its triggers, and left the rows that referenced it. With `lock_timeout` set for the server, a live worker could not wait for the transactions open as it made its slot, and no live query started.
   - A run applies its role's settings with a `SET`, where a login passes over a value that no longer holds. `temp_tablespaces` is an error in a `SET` and not at a login, so naming one that was gone failed every live query in the database.
   - The sweeper's own `lock_timeout`, a second, was first pinned before its login too, and the login waits for the database's lock. Of two `CREATE DATABASE … TEMPLATE` of one database that overlapped, the first let its sweeper go and the second still held the lock: the sweeper gave up, and no other was started.
+  - With `default_transaction_isolation = serializable`, read-only and deferrable set for the server, a transaction's snapshot waits until no serializable one that writes is open. The launcher took one to ask every database for work, so a long transaction anywhere kept a sweeper from every database.
 - **Check:**
   - A new background process connects through `kyber_connect`, and nothing else calls `BackgroundWorkerInitializeConnection`.
   - A setting its work cannot do without is pinned before that call, with the reason beside it. Any other stays the database's: a user's trigger reads it, `default_transaction_isolation` included.
+  - A process that runs no one else's code pins `default_transaction_isolation` too, as autovacuum does.
   - A limit on what its work may wait for is set after that call, still with `PGC_S_OVERRIDE`. Connecting waits as long as it takes.
   - One pinned in the live worker is one a run may not ask about (`held_by_worker`). A run gets every other from its role and its subscriber.
   - `test/login-settings.test.ts` puts every setting `pg_settings` lists at other values, for a database and for the server. One that takes text needs its values added to that test.
@@ -759,6 +784,32 @@ Limit a role's work by whose it is, the owner of the table it is for, and not by
   - Work a role causes in the sweeper runs in a turn of the owner's (`kyber_turn_begin`), through `kyber_box_run`. One that uses its share up goes after every other (`make_late`).
   - What is tried again waits longer each time, and is tried after what was never tried.
   - A wait for a lock in a shared process is bounded by what the rest of it can wait.
+
+### Every database has its turn at a fixed number of places
+
+Where work can outnumber the processes that do it, a place is lent, and given up while another waits. A process that keeps its place for as long as it has work leaves nothing to whoever came too late for one, for good. What a process knows and the next one needs then outlives it.
+
+- **Taught by:**
+  - A sweeper kept its place while its database had expirations. With 40 databases and 32 places, 8 were never swept: their rows stayed past their time, and their coalesced writes stayed in memory. Too low a `max_worker_processes` did the same below 32. The server logged that a database had no sweeper, and nothing else changed.
+  - A database's queue of coalesced writes was one of `kyber.max_databases` places too, so a commit failed for want of one while as many other databases had writes waiting. The review of the turns found it before they shipped.
+  - A commit asks for a sweeper only when its write is due first in its database's queue, so one request lost kept every later write waiting too. The review lost one two ways: to a launcher refused a worker just then, and to more databases asking at once than there was room to note.
+  - The first turns handed on the last 16 lines logged and nothing of the rest, so 60 tables that refused were logged at every turn, 3 MB in 45 s.
+  - The owners whose rows are slow take turns, and a turn has the time to find one owner's. The first turns handed on nothing of that, and the review saw one owner's go before every other's. Handing on whose was last was not enough: while the row found ran its two turns, the other owner's was found and forgotten, and up to six of one owner's went in a row. The row that waits is handed on too, and the late owner whose turn was last.
+  - `PREPARE TRANSACTION` ends a transaction for its backend, which forgets what it noted for its commit. `COMMIT PREPARED` is another transaction, of any session, and asked for no sweeper, so a first expiry set up that way was never swept.
+  - A sweeper took a commit's request as it woke, and swept only at its next interval. Asked for its place in between, it left without the sweep, and the request was gone: a database's first expiry was swept at its next coalesced write, or never.
+  - A commit's callback runs before the commit tells other processes which catalog rows it changed. The launcher it woke read the old row from its cache, took a database that was a template no more for one still, and forgot it. Read by an index instead, the launcher ended at each start of the server: with no database, it has no index until the shared catalogs' relcache file is written.
+  - The first turns handed on one time before which nothing was logged, in place of a time for each message. A refused row's line then hid that a coalesced write of another table was dropped. The coalesced writes' tests caught it before turns shipped.
+- **Check:**
+  - `kybersql/test/sweepers.test.ts` holds each database's lateness to a bound, with more of them than places, by either limit.
+  - A process asked for its place finishes a whole round first, so a turn always gets something done, and starts from a table no rule picks, so the same ones are not cut each time.
+  - For each static a sweeper keeps from one round to the next, say who has it after a turn: the next sweeper through `SweepNotes` or `LongDelete`, or nobody, as the next finds it again within its turn. Where the notes have room for some of it, say what the next does about the rest.
+  - A request wakes the launcher and carries nothing it cannot read again: which databases have coalesced writes, and when they are due, is read from the queues at each look (`take_in`), and work that only a commit knows of is looked for in every database after an overflow (`rescan`).
+  - What a transaction notes for its commit, `COMMIT PREPARED` looks up again (`database_expires`): after `AcceptInvalidationMessages`, by a snapshot and locks that wait for nothing, as the transaction is committed.
+  - What takes a request does the work before it can end, or leaves the request where the next finds it: a sweeper clears `wanted` as a sweep begins, and nowhere else.
+  - A place a commit claims is one of as many as there can be claimants (`find_queue`), not as there are processes.
+  - What a process woken by a commit's callback reads of the catalogs, it reads by a scan and not from its cache (`database_takes_sweeper`), and by an index only once `criticalSharedRelcachesBuilt`.
+  - What limits a log line names what the line is about (`kyber_sweeper_log_due`).
+  - A process that ends for want of work decides so under the lock a commit asks under (`launcher_done`, `want_sweeper`), so that no request falls between the two.
 
 ### Every kind of waiting query leads a batch in its turn
 

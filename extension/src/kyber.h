@@ -367,6 +367,37 @@ extern bool kyber_any_coalesced(void);
 /* references.c: a foreign key onto kyber's tables takes a column of the type it references */
 extern void kyber_references_init(void);
 
+/*
+ * guard.c: the checks a table passes for a loss window or an expiry, held to as its row goes in and after any DDL that reaches
+ * the table. Each says whether the table is refused, and why, as an error's parts: a new row's error is made of them, and a
+ * command's gives the message as its detail.
+ */
+typedef struct KyberRefusal
+{
+	int			code;
+	const char *message;
+	const char *detail;			/* or NULL */
+	const char *hint;			/* what would let the row in, or NULL */
+} KyberRefusal;
+
+extern bool kyber_refusal(KyberRefusal *why, int code, const char *message, const char *detail, const char *hint);
+extern void kyber_raise_refusal(const KyberRefusal *why);
+extern bool kyber_is_own_relation(Oid relid);
+extern Oid	kyber_table(const char *name);
+extern void kyber_check_table_owner(Oid relid);
+extern void kyber_check_ending(Oid relid);
+extern void kyber_guard_init(void);
+extern void kyber_guard_begin(Node *stmt);
+extern void kyber_guard_check(void);
+/* tick.c's checks, and sweep.c's */
+extern bool kyber_takes_loss_windows(void);
+extern bool kyber_refuses_loss_window(Oid relid, KyberRefusal *why);
+extern bool kyber_refuses_coalescing(Oid relid, KyberRefusal *why);
+extern bool kyber_refuses_expiry(Oid relid, KyberRefusal *why);
+extern bool kyber_refuses_expiry_column(Oid relid, const char *column, KyberRefusal *why);
+extern bool kyber_expiry_indexed(Oid relid, AttrNumber attnum);
+extern void kyber_refuse_unindexed(Oid relid, const char *column);
+
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);
 extern void kyber_sweep_json(StringInfo s);
@@ -402,6 +433,23 @@ extern void kyber_writes_made_late(Oid owner);
 extern void kyber_late_writes_due(Oid owner, TimestampTz due);
 extern void kyber_sweeper_commit(void);
 
+/* What the sweeper logs, each for one table, or one role, at most once a minute. */
+typedef enum KyberSweepLog
+{
+	KYBER_LOG_ROWS,				/* a table's expired rows stay */
+	KYBER_LOG_SLOW_ROW,			/* so does a slow one, whose process failed (LongRow) */
+	KYBER_LOG_NO_PROCESS,		/* or found no worker */
+	KYBER_LOG_EXPIRATIONS,		/* kyber.expirations could not be read */
+	KYBER_LOG_DROPPED,			/* a table's coalesced writes were dropped */
+	KYBER_LOG_KEPT,				/* or wait for the next try */
+	KYBER_LOG_WRITES,			/* a role's could not be written */
+	KYBER_LOG_QUEUE,			/* or the database's could not be read */
+} KyberSweepLog;
+
+#define KYBER_LOG_KINDS (KYBER_LOG_QUEUE + 1)
+
+extern bool kyber_sweeper_log_due(KyberSweepLog what, Oid of);
+
 /*
  * Code of a role in the sweeper, one session every role of its database shares (a coalesced write's triggers, a
  * delete's under expiry): restricted, as that role, its session's user too, at a nest level of its own. Its end puts back every setting
@@ -434,9 +482,17 @@ extern bool kyber_coalesce_apply(KyberApply which, Oid late, TimestampTz until);
 extern bool kyber_in_sweeper;
 extern void kyber_coalesce_init(void);
 extern void kyber_coalesce_json(StringInfo s);
-extern bool kyber_coalesce_ticker(Oid dboid, bool on);
-extern TimestampTz kyber_coalesce_due(void);
-extern bool kyber_coalesce_waiting(void);
+/* A database with coalesced writes, and when the first is due. */
+typedef struct KyberWritesDue
+{
+	Oid			dboid;
+	TimestampTz due;
+} KyberWritesDue;
+
+extern int	kyber_coalesce_queued(KyberWritesDue **found);
+extern TimestampTz kyber_coalesce_due(Oid dboid);
+extern void kyber_coalesce_due_by(Oid dboid, TimestampTz due);
+extern bool kyber_coalesce_waiting(Oid dboid);
 extern uint64 kyber_coalesce_settled(void);
 extern void kyber_coalesce_abandon(bool drop_current);
 extern bool kyber_coalesce_recycle(void);

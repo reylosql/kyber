@@ -667,7 +667,7 @@ describe("coalesced writes", { skip, concurrency: false }, () => {
     }
   });
 
-  test("a table with rules is not coalesced: refused at its declaration and at a write, and a held write that meets one is dropped with the reason", async () => {
+  test("a table with rules is not coalesced: refused at its declaration, as the rule is made, and at a write where an older kyber let one be made, and a held write that meets one is dropped with the reason", async () => {
     await admin.query("create table co_ruled (id int primary key, x int)");
     await admin.query("create rule co_ruled_r as on insert to co_ruled do also notify co_ruled");
     assert.match(await refusal(admin, "select kyber.loss_window('co_ruled', '50 ms', coalesced => true)"), /"co_ruled" has rules, which a coalesced table may not/);
@@ -675,7 +675,13 @@ describe("coalesced writes", { skip, concurrency: false }, () => {
     await admin.query("select kyber.loss_window('co_ruled', '300 ms', coalesced => true)");
     const from = await coalesced();
     await admin.query("insert into co_ruled values (1, 1)");
-    await admin.query("create rule co_ruled_r as on insert to co_ruled do also notify co_ruled");
+    assert.match(await refusal(admin, "create rule co_ruled_r as on insert to co_ruled do also notify co_ruled"), /"co_ruled" could no longer be coalesced/);
+    // The row taken out, the rule made and the row put back, by hand: a restore's row is not asked for what a restore makes after it.
+    await admin.transaction(async (tx) => {
+      await tx.query("delete from kyber.loss_windows where relid = 'co_ruled'::regclass");
+      await tx.query("create rule co_ruled_r as on insert to co_ruled do also notify co_ruled");
+      await tx.query("insert into kyber.loss_windows values ('co_ruled', '300 ms', true)");
+    });
     assert.match(await refusal(admin, "insert into co_ruled values (2, 2)"), /"co_ruled" is coalesced, so it takes no writes while it has rules/);
     await landed(from, 1);
     assert.equal((await coalesced()).dropped - from.dropped, 1);

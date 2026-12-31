@@ -48,6 +48,7 @@ Transactions that only write windowed tables commit with `synchronous_commit = o
 - **Mixed transactions wait as usual:** A transaction that writes any normal table, alters a catalog, or sets `synchronous_commit` waits for a normal synchronous flush.
 - **Live queries stay crash-safe:** Logical decoding reads only flushed WAL. Commits reach subscribers within the window, and delivered states survive a crash.
 - **Failover:** Windowed commits do not wait for synchronous standbys, so failover can lose up to one window.
+- **Schema changes:** `SET UNLOGGED` and `ATTACH PARTITION` are refused until the window ends, so a dump of the database always restores.
 
 ## Coalesced writes
 
@@ -70,13 +71,13 @@ How buffered writes behave:
 - **Shared-memory buffer:** Held writes share `kyber.coalesce_memory` (`64MB` across the server) and up to 8,192 pending transactions. One role in one database may hold up to three quarters of either limit, or half while another role waits. A single transaction has the same memory cap as its role. Exceeding any limit fails the transaction.
 - **Visibility:** Nobody, the writer included, reads a buffered write until the sweeper commits it.
 - **Writers:** A write replaces an earlier buffered write to the same key only when the same role sent both under the same settings. Per-user settings on a shared key prevent coalescing, though every write still lands in order.
-- **Shutdown and crash:** A clean shutdown flushes pending writes for up to 20 s, as long as it makes progress. Writes whose rows stay locked or whose triggers fail are lost. A crash drops the buffer, just like an unflushed loss window.
+- **Shutdown and crash:** A clean shutdown flushes pending writes for up to 20 s, as long as it makes progress. Writes whose rows stay locked or whose triggers fail are lost, as are those of a database [waiting for a sweeper](#more-databases-than-sweepers). A crash drops the buffer, just like an unflushed loss window.
 
 Coalesced tables have their own requirements and take a subset of SQL.
 
 <Details summary="Coalesced table rules and statement limits">
 
-- **Table requirements:** Requires a logged table with a non-deferrable primary key, no inheritance, no rules, and preloaded `kyber`.
+- **Table requirements:** Requires a logged table with a non-deferrable primary key, no inheritance, no rules, and preloaded `kyber`. DDL that would break one of these is refused while the table is coalesced. Another role can still take the key by dropping its own type with `CASCADE`, and writes are then refused until you add one.
 - **Supported statements:** Accepts `INSERT`, including `ON CONFLICT` on the primary key that updates all other columns from `EXCLUDED`. Accepts `DELETE` that matches every primary-key column by equality. Plain `UPDATE`, `MERGE`, `RETURNING`, and broader `DELETE` statements are refused, with the rewrite to use. A transaction that writes a coalesced table can write nothing else.
 - **Deferred landing:** The sweeper executes each buffered write under the original role and session settings (`search_path`, `kyber.connection`, and custom GUCs). Privileges, RLS policies, constraints, and triggers still run.
 - **Retries:** Writes blocked by locks retry about every 0.1 s. After slow triggers (over 1 s), serialization failures, or deadlocks, retries slow from 0.1 s to 1 min. Neither blocks other keys.
@@ -217,3 +218,20 @@ Connection cleanup and privileges:
 - **Foreign keys:** A column that references `kyber.connections` or `kyber.proxies` must be of type `uuid` or a domain over `uuid`. Any other type is refused with SQLSTATE `42804` on `CREATE TABLE`, `ALTER TABLE ADD`, or `ALTER COLUMN TYPE`, regardless of caller, because `kyber`'s tables check each row as their owner.
 - **Privileges:** Referencing `kyber.connections` or `kyber.proxies` requires `REFERENCES (id)`, which the database owner holds with grant option. Grant it only to trusted roles, as referencing foreign keys and triggers run in the session that closes the connection.
 - **Starter:** [`examples/presence`](https://github.com/reylosql/kyber/tree/main/examples/presence) is a runnable app that combines `kyber.track()` and `kyber.connections`.
+
+## More databases than sweepers
+
+Each database with expiry, connections, or coalesced writes has a sweeper, a background worker of its own. Up to `kyber.max_databases` run at once (`32` by default), or as many as `max_worker_processes` leaves. Past that, databases take turns, and Postgres logs it:
+
+```text
+LOG:  kyber's sweepers take turns: 10 databases have expiry, proxies or coalesced writes, and there are places for 2
+```
+
+A database waits about 0.1 s for each other one that waits with it. Its expired rows and coalesced writes land that much later. To give every database its own sweeper, raise both settings and restart:
+
+```sql
+ALTER SYSTEM SET kyber.max_databases = 64;
+ALTER SYSTEM SET max_worker_processes = 80;
+```
+
+A clean shutdown writes the buffered writes of the databases that have a sweeper then. A database waiting for its turn loses its own.

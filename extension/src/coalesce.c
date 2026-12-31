@@ -105,7 +105,7 @@ typedef struct CoalesceTenant
 	Size		bytes;
 } CoalesceTenant;
 
-/* A database's queue: its units in the order they committed. */
+/* A database's queue: its units in the order they committed. It has one only while writes of its wait, and so a tenant for each, which is what bounds them. */
 typedef struct CoalesceQueue
 {
 	Oid			dboid;			/* InvalidOid: free */
@@ -113,7 +113,7 @@ typedef struct CoalesceQueue
 	int			tail;
 	int			reserved;		/* units taken at pre-commit, not yet queued or given back */
 	TimestampTz due;			/* the earliest any queued unit is due; 0 for none */
-	Latch	   *ticker;			/* its sweeper's, while one runs */
+	bool		taken;			/* its sweeper's apply holds units of it, which it puts back or frees */
 } CoalesceQueue;
 
 typedef struct KyberCoalesce
@@ -123,17 +123,17 @@ typedef struct KyberCoalesce
 	int			tranche;
 	bool		area_ready;
 	dsa_handle	area_handle;
-	int			free;
+	int			free;			/* the units given back, -1 for none */
+	int			fresh;			/* how many units were ever taken: from there on they are on no list, and none of their memory was touched */
 	pg_atomic_uint64 bytes;
 	pg_atomic_uint64 applied;
 	pg_atomic_uint64 dropped;
 	CoalesceUnit units[COALESCE_UNITS];
 	int			ntenants;
 	CoalesceTenant tenants[COALESCE_TENANTS];	/* the first ntenants, under the mutex */
-	CoalesceQueue queues[FLEXIBLE_ARRAY_MEMBER];	/* kyber.max_databases of them */
+	int			nqueues;		/* the last taken, plus one */
+	CoalesceQueue queues[COALESCE_TENANTS];
 } KyberCoalesce;
-
-#define KYBER_COALESCE_SIZE() add_size(offsetof(KyberCoalesce, queues), mul_size(kyber_max_databases, sizeof(CoalesceQueue)))
 
 static KyberCoalesce *co = NULL;
 static dsa_area *area = NULL;
@@ -249,7 +249,7 @@ coalesce_shmem_request(void)
 {
 	if (prev_shmem_request)
 		prev_shmem_request();
-	RequestAddinShmemSpace(MAXALIGN(KYBER_COALESCE_SIZE()));
+	RequestAddinShmemSpace(MAXALIGN(sizeof(KyberCoalesce)));
 }
 #endif
 
@@ -257,15 +257,17 @@ static void
 coalesce_shmem_startup(void)
 {
 	bool		found;
-	int			i;
 
 	if (prev_shmem_startup)
 		prev_shmem_startup();
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-	co = ShmemInitStruct("kyber coalesced writes", KYBER_COALESCE_SIZE(), &found);
+	co = ShmemInitStruct("kyber coalesced writes", sizeof(KyberCoalesce), &found);
 	if (!found)
 	{
-		memset(co, 0, KYBER_COALESCE_SIZE());
+		/* Not the units, the tenants or the queues, each written as it is first taken: 0.4 MB that a server with no coalesced table never touches. */
+		memset(co, 0, offsetof(KyberCoalesce, units));
+		co->ntenants = 0;
+		co->nqueues = 0;
 		SpinLockInit(&co->mutex);
 #if PG_VERSION_NUM >= 190000
 		co->tranche = LWLockNewTrancheId("kyber coalesce");
@@ -276,17 +278,7 @@ coalesce_shmem_startup(void)
 		pg_atomic_init_u64(&co->bytes, 0);
 		pg_atomic_init_u64(&co->applied, 0);
 		pg_atomic_init_u64(&co->dropped, 0);
-		for (i = 0; i < COALESCE_UNITS; i++)
-		{
-			co->units[i].next = i + 1 < COALESCE_UNITS ? i + 1 : -1;
-			co->units[i].data = InvalidDsaPointer;
-		}
-		co->free = 0;
-		for (i = 0; i < kyber_max_databases; i++)
-		{
-			co->queues[i].head = -1;
-			co->queues[i].tail = -1;
-		}
+		co->free = -1;
 	}
 #if PG_VERSION_NUM < 190000
 	LWLockRegisterTranche(co->tranche, "kyber coalesce");
@@ -339,31 +331,36 @@ try_allocate(Size size)
 	return kyber_area_allocate(area, size, "the shared memory of coalesced writes");
 }
 
-/* A database's queue, or -1. Under the mutex. */
+/* A database's queue, or -1. Claimed, by a transaction that has its tenant, it is made, and there is always room: every other has one too. Under the mutex. */
 static int
 find_queue(Oid dboid, bool claim)
 {
+	CoalesceQueue *q;
+	int			free = -1;
 	int			i;
 
-	for (i = 0; i < kyber_max_databases; i++)
+	for (i = 0; i < co->nqueues; i++)
+	{
 		if (co->queues[i].dboid == dboid)
 			return i;
+		if (free < 0 && !OidIsValid(co->queues[i].dboid))
+			free = i;
+	}
 	if (!claim)
 		return -1;
-	for (i = 0; i < kyber_max_databases; i++)
-		if (co->queues[i].dboid == InvalidOid)
-		{
-			CoalesceQueue *q = &co->queues[i];
-
-			q->dboid = dboid;
-			q->head = -1;
-			q->tail = -1;
-			q->reserved = 0;
-			q->due = 0;
-			q->ticker = NULL;
-			return i;
-		}
-	return -1;
+	if (free < 0)
+	{
+		Assert(co->nqueues < COALESCE_TENANTS);
+		free = co->nqueues++;
+	}
+	q = &co->queues[free];
+	q->dboid = dboid;
+	q->head = -1;
+	q->tail = -1;
+	q->reserved = 0;
+	q->due = 0;
+	q->taken = false;
+	return free;
 }
 
 /* A database and role's count, or NULL: claimed, it is made where there is room. Under the mutex. */
@@ -440,14 +437,15 @@ uncount_tenants(TenantCount *counts, int n)
 	}
 }
 
-/* Lets a queue go once nothing is in it, on its way to it, or reading it. Under the mutex. */
+/* Lets a queue go once nothing is in it, on its way to it, or taken off it by an apply. Under the mutex. */
 static void
 release_queue(CoalesceQueue *q)
 {
-	if (q->head < 0 && q->reserved == 0 && q->ticker == NULL)
+	if (q->head < 0 && q->reserved == 0 && !q->taken)
 	{
 		q->dboid = InvalidOid;
-		q->due = 0;
+		while (co->nqueues > 0 && !OidIsValid(co->queues[co->nqueues - 1].dboid))
+			co->nqueues--;
 	}
 }
 
@@ -1453,12 +1451,10 @@ take_room(void)
 	CoalesceUnit *u = NULL;
 	HeapTuple	db;
 	bool		template;
-	int			q;
 	int			unit;
-	int			units_waiting = 0;
 	dsa_pointer p;
 	Oid			role = GetUserId();
-	CoalesceTenant *t = NULL;
+	CoalesceTenant *t;
 	bool		crowded = false;
 	int			held_units = 0;
 	Size		held_bytes = 0;
@@ -1487,9 +1483,7 @@ take_room(void)
 				 errmsg("a template database takes no coalesced writes"),
 				 errdetail("CREATE DATABASE copies a template only with no session in it, so no sweeper runs there to write them.")));
 	SpinLockAcquire(&co->mutex);
-	q = find_queue(MyDatabaseId, true);
-	if (q >= 0)
-		t = find_tenant(MyDatabaseId, role, true);
+	t = find_tenant(MyDatabaseId, role, true);
 	if (t != NULL && !tenant_has_room(t, bytes))
 	{
 		crowded = true;
@@ -1498,10 +1492,13 @@ take_room(void)
 	}
 	unit = t != NULL && !crowded ? co->free : -1;
 	if (unit >= 0)
-	{
 		co->free = co->units[unit].next;
-		co->queues[q].reserved++;
-		pending_queue = q;
+	else if (t != NULL && !crowded && co->fresh < COALESCE_UNITS)
+		unit = co->fresh++;
+	if (unit >= 0)
+	{
+		pending_queue = find_queue(MyDatabaseId, true);
+		co->queues[pending_queue].reserved++;
 		pending_unit = unit;
 		u = &co->units[unit];
 		u->next = -1;
@@ -1513,19 +1510,9 @@ take_room(void)
 		t->units++;
 		t->bytes += bytes;
 	}
-	else if (q >= 0)
-	{
-		units_waiting = COALESCE_UNITS;
-		if (t != NULL)
-			release_tenant(t);
-		release_queue(&co->queues[q]);
-	}
+	else if (t != NULL)
+		release_tenant(t);
 	SpinLockRelease(&co->mutex);
-	if (q < 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-				 errmsg("kyber has no room for this database's coalesced writes"),
-				 errdetail("Each database with coalesced writes waiting takes one of kyber.max_databases (%d), and every one is taken.", kyber_max_databases)));
 	if (t == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
@@ -1549,7 +1536,7 @@ take_room(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
 				 errmsg("kyber has no room for another transaction of coalesced writes"),
-				 errdetail("%d transactions of them wait for their window across the server.", units_waiting),
+				 errdetail("%d transactions of them wait for their window across the server.", COALESCE_UNITS),
 				 errhint("Look for a sweeper that cannot keep up in kyber.server().")));
 	if (pg_atomic_add_fetch_u64(&co->bytes, bytes) > memory_limit())
 	{
@@ -1571,14 +1558,13 @@ take_room(void)
 	u->data = p;
 }
 
-/* At commit, which may not fail: the unit joins its queue, and its sweeper is told, or asked for. */
+/* At commit, which may not fail: the unit joins its queue, and where it is the first due there the database's sweeper is told, or asked for. */
 static void
 queue_unit(void)
 {
 	CoalesceUnit *u = &co->units[pending_unit];
 	CoalesceQueue *q = &co->queues[pending_queue];
-	Latch	   *wake = NULL;
-	bool		running;
+	bool		first;
 
 	u->due = GetCurrentTimestamp() + held_window;
 	u->next = -1;
@@ -1589,16 +1575,11 @@ queue_unit(void)
 		q->head = pending_unit;
 	q->tail = pending_unit;
 	q->reserved--;
-	if (q->due == 0 || u->due < q->due)
-	{
+	first = q->due == 0 || u->due < q->due;
+	if (first)
 		q->due = u->due;
-		wake = q->ticker;
-	}
-	running = q->ticker != NULL;
 	SpinLockRelease(&co->mutex);
-	if (wake)
-		SetLatch(wake);
-	if (!running)
+	if (first)
 		kyber_want_sweeper(MyDatabaseId);
 }
 
@@ -1715,7 +1696,7 @@ kyber_coalesce_init(void)
 	prev_shmem_request = shmem_request_hook;
 	shmem_request_hook = coalesce_shmem_request;
 #else
-	RequestAddinShmemSpace(MAXALIGN(KYBER_COALESCE_SIZE()));
+	RequestAddinShmemSpace(MAXALIGN(sizeof(KyberCoalesce)));
 #endif
 	prev_shmem_startup = shmem_startup_hook;
 	shmem_startup_hook = coalesce_shmem_startup;
@@ -1723,60 +1704,73 @@ kyber_coalesce_init(void)
 
 /* ---------- the sweeper's side */
 
-static int	my_queue = -1;
-
-/* The sweeper of a database starts reading its queue, or stops; stopping, whether anything is left for the next. */
-bool
-kyber_coalesce_ticker(Oid dboid, bool on)
+/* When a database's coalesced writes are next due, or 0 for none queued. */
+TimestampTz
+kyber_coalesce_due(Oid dboid)
 {
-	bool		waiting = false;
+	TimestampTz due = 0;
+	int			q;
 
 	if (co == NULL)
-		return false;
-	SpinLockAcquire(&co->mutex);
-	if (on)
-	{
-		my_queue = find_queue(dboid, true);
-		if (my_queue >= 0)
-			co->queues[my_queue].ticker = MyLatch;
-	}
-	else if (my_queue >= 0)
-	{
-		CoalesceQueue *q = &co->queues[my_queue];
-
-		q->ticker = NULL;
-		waiting = q->head >= 0 || q->reserved > 0;
-		release_queue(q);
-		my_queue = -1;
-	}
-	SpinLockRelease(&co->mutex);
-	return waiting;
-}
-
-/* When the sweeper's queue is next due, or 0 for nothing queued. */
-TimestampTz
-kyber_coalesce_due(void)
-{
-	TimestampTz due;
-
-	if (co == NULL || my_queue < 0)
 		return 0;
 	SpinLockAcquire(&co->mutex);
-	due = co->queues[my_queue].head >= 0 ? co->queues[my_queue].due : 0;
+	q = find_queue(dboid, false);
+	if (q >= 0 && co->queues[q].head >= 0)
+		due = co->queues[q].due;
 	SpinLockRelease(&co->mutex);
 	return due;
 }
 
-/* Whether anything is queued for the sweeper's database, or on its way. */
+/* Every database that has coalesced writes queued, and when the first of each is due: how many, and where. */
+int
+kyber_coalesce_queued(KyberWritesDue **found)
+{
+	int			n = 0;
+	int			i;
+
+	*found = NULL;
+	/* Read with no lock, as most looks find none: a commit that queues some meanwhile asks for a look of its own. */
+	if (co == NULL || co->nqueues == 0)
+		return 0;
+	*found = palloc(sizeof(KyberWritesDue) * COALESCE_TENANTS);
+	SpinLockAcquire(&co->mutex);
+	for (i = 0; i < co->nqueues; i++)
+		if (OidIsValid(co->queues[i].dboid) && co->queues[i].head >= 0)
+		{
+			(*found)[n].dboid = co->queues[i].dboid;
+			(*found)[n++].due = co->queues[i].due;
+		}
+	SpinLockRelease(&co->mutex);
+	return n;
+}
+
+/* Has the database's queued writes tried by a time at the latest: a sweeper that ends knew when a late owner's were due, and the next does not. */
+void
+kyber_coalesce_due_by(Oid dboid, TimestampTz due)
+{
+	int			q;
+
+	if (co == NULL)
+		return;
+	SpinLockAcquire(&co->mutex);
+	q = find_queue(dboid, false);
+	if (q >= 0 && co->queues[q].head >= 0 && due < co->queues[q].due)
+		co->queues[q].due = due;
+	SpinLockRelease(&co->mutex);
+}
+
+/* Whether anything is queued for a database's sweeper, or on its way. */
 bool
-kyber_coalesce_waiting(void)
+kyber_coalesce_waiting(Oid dboid)
 {
 	bool		waiting;
+	int			q;
 
-	if (co == NULL || my_queue < 0)
+	if (co == NULL)
 		return false;
 	SpinLockAcquire(&co->mutex);
-	waiting = co->queues[my_queue].head >= 0 || co->queues[my_queue].reserved > 0;
+	q = find_queue(dboid, false);
+	waiting = q >= 0 && (co->queues[q].head >= 0 || co->queues[q].reserved > 0);
 	SpinLockRelease(&co->mutex);
 	return waiting;
 }
@@ -1903,6 +1897,7 @@ static bool last_apply = false;
  * queue, and the write whose code runs: for the sweeper's exit (kyber_coalesce_abandon), which a write's code can bring
  * about inside the apply.
  */
+static CoalesceQueue *taken_queue = NULL;
 static int	taken_head = -1;
 static int	taken_tail = -1;
 static HeldRecord *applying_rec = NULL;
@@ -2778,41 +2773,6 @@ write_all(Applied *writes, int n)
 	}
 }
 
-/* When the sweeper last logged a table's dropped or kept writes: each at most once a minute. */
-typedef struct Logged
-{
-	Oid			relid;
-	bool		kept;
-	TimestampTz at;
-} Logged;
-
-static Logged logged[16];
-
-static bool
-log_due(Oid relid, bool kept)
-{
-	TimestampTz now = GetCurrentTimestamp();
-	int			oldest = 0;
-	int			i;
-
-	for (i = 0; i < lengthof(logged); i++)
-	{
-		if (logged[i].relid == relid && logged[i].kept == kept && logged[i].at != 0)
-		{
-			if (!TimestampDifferenceExceeds(logged[i].at, now, 60 * 1000))
-				return false;
-			logged[i].at = now;
-			return true;
-		}
-		if (logged[i].at < logged[oldest].at)
-			oldest = i;
-	}
-	logged[oldest].relid = relid;
-	logged[oldest].kept = kept;
-	logged[oldest].at = now;
-	return true;
-}
-
 /* Closes the tables an owner's transaction opened; at its error, whose rollback has closed them, only forgets them. */
 static void
 close_tables(bool rolled_back)
@@ -2843,11 +2803,11 @@ end_tables(void)
 	{
 		const char *name = t->name ? t->name : psprintf("the table of OID %u", t->relid);
 
-		if (t->dropped > 0 && log_due(t->relid, false))
+		if (t->dropped > 0 && kyber_sweeper_log_due(KYBER_LOG_DROPPED, t->relid))
 			ereport(LOG,
 					(errmsg("kyber's sweeper dropped " UINT64_FORMAT " coalesced writes to %s: %s", t->dropped, name, t->why ? t->why : "refused"),
 					 errdetail("A coalesced write that its table refuses when it is written is dropped, and counted in kyber.server().")));
-		if (t->kept > 0 && log_due(t->relid, true))
+		if (t->kept > 0 && kyber_sweeper_log_due(KYBER_LOG_KEPT, t->relid))
 			ereport(LOG,
 					(errmsg("kyber's sweeper kept " UINT64_FORMAT " coalesced writes to %s for its next try: %s", t->kept, name, t->kept_why ? t->kept_why : "not yet"),
 					 errdetail("A coalesced write that its table cannot take yet waits, and holds back no other key's.")));
@@ -2905,7 +2865,6 @@ settle_writes(ApplyOwner *o)
 static void
 apply_owner(ApplyOwner *o)
 {
-	static TimestampTz failed_logged = 0;
 	int			interrupts = InterruptHoldoffCount;
 	int			cancels = QueryCancelHoldoffCount;
 
@@ -2946,13 +2905,10 @@ apply_owner(ApplyOwner *o)
 		AbortCurrentTransaction();
 		kyber_role_leftovers();
 		close_tables(true);
-		if (TimestampDifferenceExceeds(failed_logged, GetCurrentTimestamp(), 60 * 1000))
-		{
-			failed_logged = GetCurrentTimestamp();
+		if (kyber_sweeper_log_due(KYBER_LOG_WRITES, o->owner))
 			ereport(LOG,
 					(errmsg("kyber's sweeper could not write the coalesced writes of the role of OID %u's tables: %s", o->owner, e->message),
 					 errdetail("It tries again in %d ms.", RETRY_MS)));
-		}
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(apply_cxt);
@@ -3011,7 +2967,6 @@ owner_due(const ApplyOwner *o, TimestampTz now)
 bool
 kyber_coalesce_apply(KyberApply which, Oid late, TimestampTz until)
 {
-	static TimestampTz failed_logged = 0;
 	TimestampTz now = GetCurrentTimestamp();
 	TimestampTz due = DT_NOEND;
 	CoalesceQueue *q;
@@ -3029,19 +2984,22 @@ kyber_coalesce_apply(KyberApply which, Oid late, TimestampTz until)
 	int			rank;
 	int			i;
 
-	if (co == NULL || my_queue < 0)
+	if (co == NULL)
 		return false;
 	/* Made before the queue is taken, which nothing may then leave out of reach. */
 	if (apply_cxt == NULL)
 		apply_cxt = AllocSetContextCreate(TopMemoryContext, "kyber coalesced apply", ALLOCSET_DEFAULT_SIZES);
 	last_apply = which == KYBER_APPLY_ALL;
-	q = &co->queues[my_queue];
 	SpinLockAcquire(&co->mutex);
-	head = which == KYBER_APPLY_DUE && q->due > now ? -1 : q->head;
+	i = find_queue(MyDatabaseId, false);
+	q = i >= 0 ? &co->queues[i] : NULL;
+	head = q == NULL || (which == KYBER_APPLY_DUE && q->due > now) ? -1 : q->head;
 	if (head >= 0)
 	{
 		taken_head = head;
 		taken_tail = q->tail;
+		taken_queue = q;
+		q->taken = true;
 		q->head = -1;
 		q->tail = -1;
 		q->due = 0;
@@ -3070,13 +3028,10 @@ kyber_coalesce_apply(KyberApply which, Oid late, TimestampTz until)
 		e = CopyErrorData();
 		FlushErrorState();
 		AbortCurrentTransaction();
-		if (TimestampDifferenceExceeds(failed_logged, GetCurrentTimestamp(), 60 * 1000))
-		{
-			failed_logged = GetCurrentTimestamp();
+		if (kyber_sweeper_log_due(KYBER_LOG_QUEUE, InvalidOid))
 			ereport(LOG,
 					(errmsg("kyber's sweeper could not read this database's coalesced writes: %s", e->message),
 					 errdetail("It tries again in %d ms.", RETRY_MS)));
-		}
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(apply_cxt);
@@ -3135,17 +3090,20 @@ kyber_coalesce_apply(KyberApply which, Oid late, TimestampTz until)
 	}
 	/* Nothing from here on raises. */
 	taken_head = -1;
+	SpinLockAcquire(&co->mutex);
+	q->taken = false;
 	if (back_head >= 0)
 	{
-		SpinLockAcquire(&co->mutex);
 		co->units[back_tail].next = q->head;
 		if (q->head < 0)
 			q->tail = back_tail;
 		q->head = back_head;
 		if (q->due == 0 || due < q->due)
 			q->due = due;
-		SpinLockRelease(&co->mutex);
 	}
+	else
+		release_queue(q);
+	SpinLockRelease(&co->mutex);
 	free_units(done_head);
 	return back_head >= 0;
 }
@@ -3169,15 +3127,16 @@ kyber_coalesce_abandon(bool drop_current)
 	CoalesceQueue *q;
 	TimestampTz now = GetCurrentTimestamp();
 
-	if (co == NULL || my_queue < 0 || taken_head < 0)
+	if (co == NULL || taken_head < 0)
 		return;
 	if (drop_current && applying_rec != NULL)
 	{
 		applying_rec->kind = HELD_DONE;
 		pg_atomic_add_fetch_u64(&co->dropped, 1);
 	}
-	q = &co->queues[my_queue];
+	q = taken_queue;
 	SpinLockAcquire(&co->mutex);
+	q->taken = false;
 	co->units[taken_tail].next = q->head;
 	if (q->head < 0)
 		q->tail = taken_tail;

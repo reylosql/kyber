@@ -36,7 +36,7 @@ Postgres's own settings also bound live queries:
 | Postgres setting | Why it matters |
 | --- | --- |
 | `wal_level = logical` | Required on Postgres 14 through 18. Postgres 19 turns logical WAL on automatically at the first live query. |
-| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per active database, plus extra workers if using [ephemeral state](/docs/ephemeral-state). |
+| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per active database, plus extra workers if using [ephemeral state](/docs/ephemeral-state#more-databases-than-sweepers). |
 | `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk. Past the cap, Postgres drops the slot at the next checkpoint, even during a stuck run, and clients resubscribe. The worker releases its slot between decodes, so `pg_replication_slots` shows it inactive most of the time. Monitors that alert on inactive slots will fire. On Postgres 16, the worker holds the slot continuously, so it stays active and the cap waits for a stuck run to end. |
 
 ## Access control and per-role bounds
@@ -153,6 +153,8 @@ Live queries work without preloading. To use [ephemeral state](/docs/ephemeral-s
 - Eliminates cross-database worker wakeups (~12 µs per commit).
 - Lowers commit-to-event wakeup latency on Postgres 14 and 15 from ~9 ms to under 1 ms.
 - Flushes `synchronous_commit = off` commits on the worker's next pass.
+
+A preloaded server that uses no ephemeral state runs no extra process, and takes about 0.6 MB more memory.
 
 ## Upgrades and DROP DATABASE
 

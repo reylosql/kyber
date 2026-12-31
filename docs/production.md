@@ -39,7 +39,7 @@ Postgres's own settings matter too:
 | Setting | Why |
 | --- | --- |
 | `wal_level = logical` | Required before Postgres 19. Postgres 19 turns logical WAL on automatically at the first live query. |
-| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per database with live queries, on top of existing usage. [Loss windows](#loss-windows) add one server-wide worker; [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) add one server-wide launcher, one sweeper per active database, and up to one `kyber delete` worker per database while a slow row is being deleted. |
+| `max_worker_processes`, `max_replication_slots` | Reserve one worker and one slot per database with live queries, on top of existing usage. [Loss windows](#loss-windows) add one server-wide worker; [expiry](#expiry-and-connections) and [coalesced writes](#coalesced-writes) add one server-wide launcher while either is in use, one sweeper per active database (they [take turns](#more-databases-than-sweepers) where there are too few), and up to one `kyber delete` worker per database while a slow row is being deleted. |
 | `max_slot_wal_keep_size` | Caps WAL retained by the worker's slot so a lagging worker cannot fill the disk. Past the limit, Postgres drops the slot at the next checkpoint (even during a stuck run) and live queries resubscribe. Because the worker releases its slot between decodes, `pg_replication_slots` shows the slot inactive most of the time, which triggers monitors that alert on inactive slots. On Postgres 16, the worker holds the slot continuously (showing active), so the cap waits for a stuck run to end. |
 
 ## Access to live queries
@@ -256,11 +256,24 @@ SELECT kyber.expiry('sessions', 'expires_at');
 ```
 
 - **Timing:** expired rows delete within `kyber.sweep_interval` (100 ms) while the sweeper keeps up. Connection-owned rows delete within the proxy lapse plus one sweep after the process dies.
-- **Requirements:** Kyber preloaded, one server-wide launcher worker, one sweeper per active database, and up to one `kyber delete` worker per database while a slow row is being deleted (all counted against `max_worker_processes`). If no worker slot is free, Postgres logs a message and rows wait.
+- **Requirements:** Kyber preloaded, one server-wide launcher worker, one sweeper per active database, and up to one `kyber delete` worker per database while a slow row is being deleted (all counted against `max_worker_processes`). If no worker slot is free, Postgres logs a message and rows wait. A sweeper exits when its database has no expiring or coalesced table and no open proxy, and the launcher when no sweeper runs. The next commit that needs them starts them.
 - **Cost:** one indexed `DELETE` transaction per table per sweep. Live queries observe each delete as an ordinary commit.
 - **Locks, blockers, and time limits:** locked tables skip immediately until the next sweep, locked rows are skipped while others delete, and the sweeper yields on deadlocks. Each row delete (cascades and triggers included) gets 1 second, and tables owned by one role share 0.4 s per sweep (owners using all of it run last for 30 s). A row whose own delete exceeds 1 second moves to a dedicated `kyber delete` worker (1 minute first try, 10 minutes after; failed tries wait 10× their runtime, up to 1 hour) while other rows continue; this is how large lapsed proxies delete. Rows blocked by foreign keys or raising triggers stay and retry, logging at most once a minute per table; `DROP DATABASE` stops the sweeper first.
 - **Database defaults:** expiry and coalesced writes go on in a database with `ALTER DATABASE … SET default_transaction_read_only = on`, which only clients follow. They run at the database's `default_transaction_isolation`; under `serializable`, rows that clients keep updating as they expire can go seconds late.
 - **Standbys:** configure expiry on the primary; deletes replicate normally.
+
+### More databases than sweepers
+
+Sweepers run in up to `kyber.max_databases` databases at once (32 by default), or as many as `max_worker_processes` leaves. Where more databases have expiry, proxies, or coalesced writes, they take turns:
+
+```
+LOG:  kyber's sweepers take turns: 10 databases have expiry, proxies or coalesced writes, and there are places for 2
+DETAIL:  Each waits about 0.8 s for its next turn, and the rows whose time has passed there with it.
+```
+
+- **Delay:** each database waits about 0.1 s for every database that waits with it, so expired rows and coalesced writes land that much later. 40 databases on 32 places wait under a second; 200 wait about 17 s.
+- **Shutdown:** a clean shutdown writes the coalesced writes of the databases that have a sweeper then. Those of a database waiting for its turn are lost, as in a crash.
+- **To give each its own:** raise `kyber.max_databases`, and `max_worker_processes` with it, and restart.
 
 ## Unlogged tables
 
@@ -418,7 +431,7 @@ Key fields to monitor:
 | `batches`, `turns` | Batches processed and transactions used (one per batch on a primary; extra turns on a standby after runs calling user-defined functions). |
 | `conflicts`, `replay_waits`, `replay_misses` | On a standby: recovery-cancelled transactions, turns that waited for WAL replay, and timeouts that fell back to full runs. |
 | `loss_windows` | Preloaded: flushless `commits`, flusher `flushes`, and flusher PID (`flusher`, or `null` when idle). |
-| `expiry` | Preloaded: database sweeper PID (`sweeper`, or `null`) and rows deleted since start (`swept`). |
+| `expiry` | Preloaded: database sweeper PID (`sweeper`, or `null` with no work or [between turns](#more-databases-than-sweepers)) and rows it has deleted since it started (`swept`). |
 | `coalesced` | Preloaded: server-wide buffered bytes (`waiting`) and writes `written` or `dropped` since start. |
 | `tracked` | Preloaded: server-wide unlogged bytes `waiting`, plus transactions matched row-by-row (`queued`) vs. waking whole tables (`whole`). |
 

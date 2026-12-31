@@ -215,5 +215,32 @@ describe("settings every login takes", { skip, concurrency: false }, () => {
         await works(`ls_server_${round}`);
       });
     }
+
+    // Postgres has a snapshot under all three wait until no serializable transaction that writes is open.
+    test("serializable, read-only and deferrable, with a serializable transaction open: a launcher that starts then gives a database its sweeper", async () => {
+      writeFileSync(server.log.replace(/[.]log$/, "/postgresql.auto.conf"), ["isolation = 'serializable'", "read_only = on", "deferrable = on"].map((s) => `default_transaction_${s}\n`).join(""));
+      server.restart(quick);
+      const admin = client("postgres", "postgres", { default_transaction_read_only: "off" });
+      const launcher = async () => (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'kyber launcher'"))[0]?.pid;
+      const until = async (what: string, check: () => Promise<boolean>) => {
+        for (const deadline = Date.now() + 20_000; !(await check()); await sleep(50)) if (Date.now() > deadline) assert.fail(`Not within 20 s: ${what}`);
+      };
+      await until("a launcher", async () => (await launcher()) !== undefined);
+      const first = await launcher();
+      await admin.transaction(async (tx) => {
+        await tx.query("select pg_catalog.pg_current_xact_id()::text");
+        await admin.query("select pg_terminate_backend($1)", [first!]);
+        await admin.query("create database ls_deferrable template ls_template");
+        const db = client("ls_deferrable", "postgres", { default_transaction_read_only: "off" });
+        try {
+          await db.query("insert into public.lease values (1, pg_catalog.now())");
+          await until("the expired row gone", async () => (await db.query("select 1 from public.lease")).length === 0);
+          assert.notEqual(await launcher(), first);
+        } finally {
+          await db.end();
+        }
+      });
+      await admin.end();
+    });
   });
 });
