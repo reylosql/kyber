@@ -160,6 +160,37 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     await idle();
   });
 
+  test("a server that starts looks in every database a second later, and at once in one where a commit asks for a sweeper", async (t) => {
+    const [alone, asked] = (await copies(2)) as [Copy, Copy];
+    const expires = async (c: Copy, after: string) =>
+      (await c.db.query<{ ms: number }>("insert into t values (1, now() + $1::interval) returning extract(epoch from ends)::float8 * 1000 as ms", [after]))[0]!.ms;
+    /** How long after the server's start the one row of t went, by the server's clock. */
+    const went = async (c: Copy, ends: number) => {
+      await until(`${c.name}'s row`, 10_000, async () => (await count(c.db, "t")) === 0);
+      const [{ ms }] = (await c.db.query<{ ms: number }>("select $1::float8 + max(late_ms) - extract(epoch from pg_postmaster_start_time())::float8 * 1000 as ms from gone", [ends])) as [{ ms: number }];
+      await c.db.query("truncate gone");
+      return Math.round(ms);
+    };
+    // A slow machine can take that second to connect, so one start in five has to show the commit's.
+    for (let i = 0; ; i++) {
+      await asked.db.query("select kyber.expiry('t', null)");
+      const before = await expires(asked, "0");
+      const down = await expires(alone, "1.5 seconds");
+      server.crash(quick, () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, down + 100 - Date.now())));
+      admin = client(server.url, { max: 2 });
+      for (const c of [alone, asked]) c.db = client(at(c.name), { max: 1 });
+      await asked.db.query("select kyber.expiry('t', 'ends')");
+      const first = await went(asked, before);
+      const then = await went(alone, down);
+      t.diagnostic(`after the start, the commit's row went at ${first} ms, and the other database's at ${then} ms`);
+      assert.ok(then >= 1000, `${then} ms`);
+      if (first < 1000) break;
+      assert.ok(i < 4, `${first} ms`);
+    }
+    await drop([alone, asked]);
+    await idle();
+  });
+
   test("a first expiry in a prepared transaction starts one at its COMMIT PREPARED, and so does a database one opens", async () => {
     const [{ name, db }] = (await copies(1)) as [Copy];
     await db.query("select kyber.expiry('t', null)");
@@ -230,7 +261,9 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
   test("while every database with work has a place, each keeps its sweeper", async (t) => {
     restart({ "kyber.max_databases": "4" });
     const all = await copies(4);
-    await until("a sweeper in each", 10_000, async () => (await sweepers()).length === 4);
+    // The look a second after the start takes one of the places for a turn, for the database postgres.
+    await until("the launcher's first look", 10_000, async () => (await count(admin, "pg_stat_activity where backend_type = 'kyber launcher' and backend_start < now() - interval '2 seconds'")) === 1);
+    await until("a sweeper in each", 10_000, async () => String((await sweepers()).map((s) => s.datname)) === String(names(all)));
     const first = await sweepers();
     const { late } = await measure(all, 2);
     assert.deepEqual(await sweepers(), first, "the same processes");

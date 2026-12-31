@@ -785,7 +785,7 @@ Where work can outnumber the processes that do it, a place is lent, and given up
   - `kybersql/test/sweepers.test.ts` holds each database's lateness to a bound, with more of them than places, by either limit.
   - A process asked for its place finishes a whole round first, so a turn always gets something done, and starts from a table no rule picks, so the same ones are not cut each time.
   - For each static a sweeper keeps from one round to the next, say who has it after a turn: the next sweeper through `SweepNotes` or `LongDelete`, or nobody, as the next finds it again within its turn. Where the notes have room for some of it, say what the next does about the rest.
-  - A request wakes the launcher and carries nothing it cannot read again: which databases have coalesced writes, and when they are due, is read from the queues at each look (`take_in`), and work that only a commit knows of is looked for in every database after an overflow (`rescan`).
+  - A request wakes the launcher and carries nothing it cannot read again: which databases have coalesced writes, and when they are due, is read from the queues at each look (`take_in`), and work that only a commit knows of is looked for in every database after an overflow (`rescan_at`).
   - What a transaction notes for its commit, `COMMIT PREPARED` looks up again (`database_expires`): after `AcceptInvalidationMessages`, by a snapshot and locks that wait for nothing, as the transaction is committed.
   - What takes a request does the work before it can end, or leaves the request where the next finds it: a sweeper clears `wanted` as a sweep begins, and nowhere else.
   - A place a commit claims is one of as many as there can be claimants (`find_queue`), not as there are processes.
