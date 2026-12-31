@@ -143,13 +143,15 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
   /** Whether the worker waits at a gate held. */
   const waiting = async (at: number) =>
     (await admin.query(`select 1 from pg_locks l join pg_stat_activity a using (pid) where l.locktype = 'advisory' and not l.granted and l.objid = ${at} and a.datname = '${name}' and a.backend_type = 'kyber worker'`)).length > 0;
-  const stopped = async (at: number) => {
-    for (let i = 0; i < 3000; i++) {
-      if (await waiting(at)) return;
+  /** A wait that fails in time for the test to let its gates and locks go: one that outlives its test holds them against the next. */
+  const until = async (what: string, ok: () => boolean | Promise<boolean>) => {
+    const deadline = Date.now() + 15_000;
+    while (!(await ok())) {
+      if (Date.now() > deadline) assert.fail(`not within 15 s: ${what}`);
       await sleep(5);
     }
-    assert.fail(`the worker never came to gate ${at}`);
   };
+  const stopped = (at: number) => until(`the worker comes to gate ${at}`, () => waiting(at));
   /** Stops the worker at a gate on its way to what `start` sets off, commits there, and lets it go. */
   const meanwhile = async <T>(at: number, start: () => Promise<T>, commits: () => Promise<void>): Promise<T> => {
     await hold(at);
@@ -171,7 +173,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     try {
       const started = later(start());
       for (; stops < 20; stops++) {
-        while (!over() && !(await waiting(at))) await sleep(5);
+        await until(`the worker comes to gate ${at}, or it is over`, async () => over() || (await waiting(at)));
         if (over()) break;
         await commits();
         const next = later(hold(at, 1 - by));
@@ -823,17 +825,21 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     try {
       const live = await reader.watch<Row>(all, []);
       const other = await sql.watch<Row>("select n from elsewhere", []);
-      let held: Promise<unknown> = Promise.resolve();
-      // The run comes to nothing, and the migration, queued behind its lock, takes the table as soon as it lets go.
-      await meanwhile(
+      let held: Promise<unknown> | undefined;
+      const locks = async (which: string) => (await sql.query(`select 1 from pg_locks l join pg_stat_activity a using (pid) where a.datname = current_database() and l.relation = 'notes'::regclass and ${which}`)).length > 0;
+      // The run comes to nothing, and the migration, queued behind its lock, takes the table as soon as it lets go. A run of the other query, which anything that reruns every query brings, holds no lock for the migration to queue behind: the worker passes the gate in it.
+      await everyTime(
         gate.started,
         () => sql.query(wake),
         async () => {
+          if (!(await locks("l.granted and a.backend_type = 'kyber worker'"))) return;
           await anyChange();
           held = later(migration.transaction(async (tx) => void (await tx.query("lock table notes in access exclusive mode"), await sleep(3000))));
-          while ((await sql.query("select 1 from pg_locks where relation = 'notes'::regclass and not granted and mode = 'AccessExclusiveLock'")).length === 0) await sleep(5);
+          await until("the migration waits for the table", () => locks("not l.granted and l.mode = 'AccessExclusiveLock'"));
         },
+        () => held !== undefined,
       );
+      assert.ok(held, "the worker stopped in a run of the query");
       // The next batch's lock on the table times out, and the worker holds cancels off again: one that comes while it waits at its next gate waits for a run.
       const worker = async () => (await admin.query<{ pid: number }>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`))[0]?.pid;
       const pid = await worker();

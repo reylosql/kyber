@@ -115,7 +115,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
       try {
         await until("the standby replays", async () => (await standby.query("select 1 where pg_last_wal_replay_lsn() >= $1::pg_lsn", [lsn])).length > 0);
       } catch (e) {
-        // On Postgres 19 replay has stopped here for over 30 s, twice in CI (2026-12-21 and 2026-12-23) and in none of 500 runs made to see why.
+        // What replay waits for: its wait on the worker's slot, seen here in CI alone, was what gave away a release that woke nobody.
         const waits = await standby.query("select backend_type, state, wait_event_type, wait_event from pg_stat_activity where backend_type in ('startup', 'walreceiver', 'kyber worker')");
         const received = await standby.query("select pg_last_wal_receive_lsn()::text as received, pg_last_wal_replay_lsn()::text as replayed");
         const sent = await primary.query("select state, sent_lsn::text, flush_lsn::text, replay_lsn::text, reply_time::text from pg_stat_replication");
@@ -1086,11 +1086,13 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     });
   }
 
-  // A standby decodes only outside a transaction: decoding hands each commit over in a subtransaction, which a recovery conflict must not meet, and holding the conflict off there would hold a shutdown off too, for as long as a large transaction takes to decode. The fault build's pause, at the first change of each transaction decoded to catch up with a probe's snapshot, stands for that decoding. Held decoding fails both checks: a snapshot held throughout, and a termination that waited out the pause.
+  // A standby decodes only outside a transaction: decoding hands each commit over in a subtransaction, which a recovery conflict must not meet, and holding the conflict off there would hold a shutdown off too, for as long as a large transaction takes to decode. The fault build's pause, at the first change of each transaction decoded to catch up with a probe's snapshot, stands for that decoding, and its caches are emptied first, so that decoding builds the catalogs' own entries again and takes the snapshot Postgres reads pg_class with there. Held decoding fails both checks: a snapshot held throughout, and a termination that waited out the pause.
   faultsTest("a large transaction a standby probe must decode first: the worker decodes it holding no snapshot, and a termination ends it at once", { timeout: 180_000 }, async (t) => {
     const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
     // No scrub or check takes a batch of its own, so the batch the test sees stop is the probe's.
-    configure("set kyber.rerun_max_share = 100", "set kyber.delta_scrub_share = 0", "set kyber.delta_check_seconds = 0");
+    // The feedback on again, which the tests before this one turn off: without it, a catalog row pruned on the primary meanwhile invalidates the slot, and the worker ends before it decodes the large transaction.
+    configure("set kyber.rerun_max_share = 100", "set kyber.delta_scrub_share = 0", "set kyber.delta_check_seconds = 0", "reset hot_standby_feedback");
+    await until("the feedback is on", async () => (await primary.query("select 1 from pg_replication_slots where slot_name = 'standby' and xmin is not null")).length > 0);
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     // No autovacuum, whose catalog writes replayed here would send the probe to a run before it catches up.
     await sql.query("create table decode_live (id int primary key, owner int, v int) with (autovacuum_enabled = off)");
@@ -1247,6 +1249,53 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", "-c", "alter system reset hot_standby_feedback", "-c", "alter system reset max_standby_streaming_delay", "-c", "alter system reset kyber.rerun_timeout", "-c", "alter system reset kyber.rerun_max_share", "-c", "select pg_reload_conf()");
     await sleep(300);
   });
+
+  // Recovery reads who holds the slot, and only then starts to wait for it: a worker that let go in between woke nobody, and replay stopped for good. The fault build's pause holds recovery between the two until the slot goes. On 16 the worker never lets go of its slot.
+  if (version >= 17) {
+    faultsTest("a slot let go of just before recovery starts to wait for it: replay goes on, and clients subscribe again", { timeout: 120_000 }, async () => {
+      const configure = (...settings: string[]) => run("psql", "-h", "/tmp", "-p", String(standbyPort), "-U", "postgres", "-d", "postgres", "-c", "load 'kyber'", ...settings.flatMap((s) => ["-c", "alter system " + s]), "-c", "select pg_reload_conf()");
+      const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
+      const watcher = new Postgres(standbyUrl, { max: 1 });
+      const waits = async (type: string) => (await watcher.query<{ wait_event: string | null; query: string }>("select wait_event, query from pg_stat_activity where backend_type = $1", [type]))[0];
+      const pausing = async () => {
+        const worker = await waits("kyber worker");
+        return worker?.query === "kyber.release_pause" && worker.wait_event === "PgSleep";
+      };
+      const text = "select id, title from items where owner = 5 order by id";
+      const live = await sql.watch<{ id: number; title: string }>(text, [], { key: (r) => r.id });
+      try {
+        await live.sync();
+        const { epoch } = await server(standby);
+        // Without the feedback, vacuum on the primary removes catalog rows the slot still needs.
+        configure("set hot_standby_feedback = off", "set kyber.release_pause = 3000");
+        await until("the feedback is off", async () => (await primary.query("select 1 from pg_replication_slots where slot_name = 'standby' and xmin is null")).length > 0);
+        let caught = false;
+        for (let i = 0; i < 10 && !caught; i++) {
+          await sql.query("update items set title = $1 where id = 5", [`round ${i}`]);
+          await until("the worker stops before it lets go of its slot", pausing);
+          await sql.query(`create table churn_gap_${i} (a int)`);
+          await sql.query(`drop table churn_gap_${i}`);
+          await sql.query("vacuum pg_class, pg_attribute, pg_type");
+          while (!caught && (await pausing())) caught = (await waits("startup"))?.wait_event === "SpinDelay";
+        }
+        assert.ok(caught, "recovery stood between its look at the slot and its wait");
+        configure("reset kyber.release_pause");
+        await replayed();
+        await until("the worker gives up the slot, and the next is running", async () => {
+          const now = await server(standby);
+          return now.epoch !== epoch && now.worker !== 0;
+        });
+        await sql.query("update items set title = 'after the gap' where id = 5");
+        await live.sync({ timeout: 30_000 });
+        await sameAsRun(live.data, sql, text, []);
+      } finally {
+        configure("reset kyber.release_pause", "reset hot_standby_feedback");
+        await watcher.end();
+        await live.close();
+        await sql.end();
+      }
+    });
+  }
 
   test("with no live query left, a standby's worker ends and its slot goes, and the next watch starts another", { timeout: 420_000 }, async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
