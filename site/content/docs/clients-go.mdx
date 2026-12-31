@@ -93,7 +93,7 @@ func applyDelivery(rows [][]*string, body string) ([][]*string, error) {
 
 ## Watching a query with context cancellation
 
-Save this watcher as `main.go`. It resubscribes when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`). It drains each `kyber.next()` batch before closing the cursor, so a resubscribe reuses the connection cleanly. On `SIGINT` or `SIGTERM`, it closes the connection:
+Save this watcher as `main.go`. It resubscribes when `sub = 0` reports a worker restart (`epoch`) or lease loss (`expired`). It drains each `kyber.next()` batch before closing the cursor, so a resubscribe reuses the connection cleanly. On `SIGINT` or `SIGTERM`, it cancels the waiting read, unsubscribes, and closes the connection:
 
 ```go title="main.go"
 package main
@@ -101,7 +101,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -112,6 +111,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 )
 
 const todoQuery = "select id, title from kyber_todos where owner = $1 order by id"
@@ -221,7 +222,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	db, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	config, err := pgx.ParseConfig(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		panic(err)
+	}
+	// A canceled context closes a pgx connection by default. Cancel only the query, so kyber.unsubscribe() can run.
+	config.BuildContextWatcherHandler = func(conn *pgconn.PgConn) ctxwatch.Handler {
+		return &pgconn.CancelRequestContextWatcherHandler{Conn: conn, DeadlineDelay: 5 * time.Second}
+	}
+	db, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		panic(err)
 	}
@@ -246,7 +255,7 @@ func main() {
 	var after int64
 	for {
 		batch, err := readBatch(ctx, db, channel, after, epoch)
-		if errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
