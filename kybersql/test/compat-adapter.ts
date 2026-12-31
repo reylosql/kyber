@@ -6,7 +6,7 @@
 // `watch()`, its identities' included, made by `postgres(url, { types: exact })` beside it. Every
 // other statement, the ones a test checks a live query's rows against among them, runs on the class.
 // Its import of node:test gets compat-departures.ts, which runs as a todo each test that expects the
-// class's own reading of a value, where the compatible `sql` reads it otherwise on purpose.
+// class's own reading of a value, or its one pool, where the compatible `sql` differs on purpose.
 import { registerHooks } from "node:module";
 import { exact, type Identity, type LiveQuery, postgres } from "../src/index.ts";
 import { Postgres as Base, type PostgresOptions as Options, type Queryable } from "./reference/index.ts";

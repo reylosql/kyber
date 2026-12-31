@@ -16,7 +16,7 @@ import { live as drizzled } from "../src/drizzle.ts";
 import postgres, { generator, sse, websocket, type Sql, type StandardQueryV1 } from "../src/index.ts";
 import { faults, tap } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, randomFrom, relay, restartWorker, sleep } from "./helpers.ts";
+import { collect, dropWithWorker, liveSkip, randomFrom, relay, restartWorker, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -182,6 +182,19 @@ describe("serve", { skip }, () => {
     await sleep(40);
     several.abort();
     await both;
+  });
+
+  test("a browser that goes is heard, though nothing else keeps its request", async () => {
+    const browser = new AbortController();
+    const frames = framesOf(await sse(request({}, browser.signal), todos()));
+    await frames.next();
+    // As between a handler's return and the browser's going, which can be hours.
+    for (let i = 0; i < 5; i++) {
+      collect();
+      await sleep(5);
+    }
+    browser.abort();
+    assert.equal(await Promise.race([frames.next(), sleep(5000).then(() => "nothing")]), undefined);
   });
 
   test("a query that cannot start is the handler's to answer, and nobody else's to read", async () => {
