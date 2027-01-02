@@ -9,6 +9,7 @@ const server = {
   reruns: 3,
   deltas: 5,
   probes: 2,
+  batches: 9,
   delta_mismatches: 0,
 };
 const a = { ...server, reruns: 2 };
@@ -29,6 +30,10 @@ test("a failure of a count may start a test over", async () => {
   const counts: [string, () => unknown][] = [
     ["a count's difference", () => assert.equal(server.reruns - a.reruns, 0)],
     ["several", () => assert.deepEqual([server.reruns - a.reruns, server.deltas - a.deltas], [0, 1], "one change")],
+    ["runs, worked out from it", () => {
+      const runs = server.reruns - a.reruns;
+      assert.ok(runs <= 0);
+    }],
     ["what a write cost", async () => assert.deepEqual(await cost(), { reruns: 0, deltas: 1 })],
     [
       "on several lines",
@@ -56,6 +61,10 @@ test("a failure of what a live query delivered stands, and so does any other", a
     ["rows, its message naming a count", () => assert.deepEqual(ids(), [1, 2], `after ${server.reruns} reruns`)],
     ["rows that are not a fresh run's", () => sameRows(live.data, [], "select id from t")],
     ["a check that found a result wrong", () => assert.equal(server.delta_mismatches + server.reruns, 0)],
+    ["what came, under a count's name", () => {
+      const batches = [1, 2];
+      assert.equal(batches.length, 1);
+    }],
     ["another worker", () => assert.equal(server.worker, 8)],
     ["no assertion", () => {
       throw new Error("no reruns");

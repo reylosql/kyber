@@ -364,11 +364,11 @@ export function unordered(text: string): string {
 }
 
 /** What tests call what they work out from the worker's counts, beside the counts' own names. */
-const WORKED_OUT = ["cost", "costs", "kept", "seeds", "folded", "lands", "took", "onPath", "reran", "rerunsSince", "rested", "back"];
+const WORKED_OUT = ["cost", "costs", "kept", "seeds", "folded", "lands", "took", "onPath", "reran", "rerunsSince", "runs", "ran", "rested", "back"];
 /** What says of a live query's rows that they were wrong, or holds them. */
 const OF_ROWS = /\b(data|repairCount|digest|delta_mismatches|probation_failures|off_path|off_path_statements)\b/;
-/** Of the numbers in kyber.server(), those that say which worker counted, not what it did. */
-const OF_THE_WORKER = ["worker", "epoch"];
+/** Of the numbers in kyber.server(), those no failure may start over on: which worker counted, and the one whose name tests give to what they were delivered. */
+const NOT_COUNTS = ["worker", "epoch", "batches"];
 
 /** Where a string, a template or a regular expression that starts at `at` ends. */
 function afterLiteral(source: string, at: number): number {
@@ -412,7 +412,7 @@ export function ofCounts(e: unknown, server: object): boolean {
   const at = source.split("\n").slice(0, Number(line) - 1).reduce((n, l) => n + l.length + 1, 0) + Number(column) - 1;
   const { code } = callAt(source, at);
   const names = new Set(code.match(/[A-Za-z_]\w*/g) ?? []);
-  const counts = Object.entries(server).flatMap(([name, n]) => (typeof n === "number" && !OF_THE_WORKER.includes(name) ? [name] : []));
+  const counts = Object.entries(server).flatMap(([name, n]) => (typeof n === "number" && !NOT_COUNTS.includes(name) ? [name] : []));
   if (OF_ROWS.test(code) || ![...counts, ...WORKED_OUT].some((name) => names.has(name))) return false;
   // What it compares may be a name for the rows, or a function that reads them: each name's last definition before it says.
   const above = source.slice(0, at).split("\n").reverse();
