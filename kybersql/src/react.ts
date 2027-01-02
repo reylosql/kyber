@@ -10,14 +10,18 @@ export { type LiveState, ServedError, type ServedOptions } from "./source.ts";
 export interface LiveOptions<T> extends ServedOptions {
   /**
    * The result as the page's server read it, such as a server component's rows, shown until the first one arrives.
-   * It belongs to the `url` and `headers` it first came with, and is never shown for others.
+   * A component takes the first it is given and no other, as `useState()` does, and shows it only for the `url` and
+   * `headers` it came with. One with a new `key` starts over.
    */
-  initialData?: Read<T> | Served<T> | undefined;
+  initialData?: Given<Read<T> | Served<T>> | undefined;
 }
 
+/** A type `T` is not inferred from: what is passed in may hold a `Date`, where `data` has its string. */
+type Given<T> = [T][T extends any ? 0 : never];
+
 /**
- * The live query served at `url`, as `{ data, status, error }`: `data` is undefined until its first
- * result, then follows every commit, a new array with its unchanged rows the same objects. Its type is
+ * The live query served at `url`, as `{ data, status, error }`: `data` is `initialData`, or undefined, until
+ * its first result, then follows every commit, a new array with its unchanged rows the same objects. Its type is
  * the route handler's, `useLive<typeof GET>(…)`, or the result's own, `useLive<Todo[]>(…)`.
  * Components that read one URL with the same `headers` share one connection. No URL, no connection:
  * `useLive(id && …)`.
@@ -26,17 +30,18 @@ export function useLive<T = unknown>(url: string | null | undefined | false | 0 
   const latest = useRef(options);
   useEffect(() => void (latest.current = options));
   const key = url ? keyOf(url, options) : "";
-  const { initialData } = options;
-  const initial = useRef<{ key: string; given: unknown; data?: Served<T> }>({ key, given: initialData });
-  if (initial.current.given !== initialData) initial.current = { key, given: initialData };
+  const initial = useRef<{ key: string; data: Served<T> }>(undefined);
+  // As the browser will be sent it: a `Date` is a string there.
+  if (key && !initial.current && options.initialData !== undefined) initial.current = { key, data: JSON.parse(JSON.stringify(options.initialData, asSent(hexOf))) };
   const state = useSyncExternalStore(
     useCallback((changed) => (url ? subscribe(url, changed, () => latest.current) : () => {}), [key]),
     () => stateOf(key),
     () => CONNECTING,
   );
-  // Once a result has come, what the page began with is out of date, for the same URL read again later as well.
-  if (state.data !== undefined) initial.current.key = "";
-  if (initialData === undefined || !key || initial.current.key !== key) return state;
-  // As the browser will be sent it: a `Date` is a string there.
-  return { ...state, data: (initial.current.data ??= JSON.parse(JSON.stringify(initialData, asSent(hexOf)))) } as LiveState<Served<T>>;
+  const shown = initial.current;
+  if (!key || shown?.key !== key) return state;
+  if (state.data === undefined) return { ...state, data: shown.data } as LiveState<Served<T>>;
+  // Out of date from here on, for this URL read again later as well.
+  shown.key = "";
+  return state;
 }

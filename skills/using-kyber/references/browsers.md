@@ -57,7 +57,7 @@ export function Todos() {
 
 - **Status:** `"connecting"` keeps the last `data` while the browser or its server reconnects. `"error"` is a `4xx` (or a WebSocket closed with 1008), and is final.
 - **Values:** Rows arrive as JSON, so a `Date` or `bigint` column is a string, and the inferred type says so.
-- **First render:** `useLive(url, { initialData: rows })` shows rows a server component already read, in its HTML too, until the first live result. `status` is `"connecting"` meanwhile.
+- **First render:** `useLive(url, { initialData: rows })` shows rows a server component already read, in its HTML too, until the first live result. `status` is `"connecting"` meanwhile. A component takes only the first `initialData` it gets, so give it a new `key` for another URL's rows.
 - **URLs:** A falsy URL connects to nothing: `useLive(id && ...)`. A WebSocket URL must be absolute (`wss://...`).
 - **Without React:** `const stop = watch<Todo[]>("/api/todos", render, { onStatus })` from `kybersql/browser`.
 
@@ -118,7 +118,7 @@ const shared = globalThis as { sql?: Sql };
 export const sql = (shared.sql ??= postgres(process.env.DATABASE_URL!));
 ```
 
-- **Server-rendered rows:** In the page, `await connection()` (from `next/server`), read the rows with the route's query as the same user, and pass them to the client component as `initialData`. `Date` and `bigint` columns need no conversion. Without `connection()` or `cookies()`, Next.js reads the rows once at build time.
+- **Server-rendered rows:** In the page, `await connection()` (from `next/server`), read the rows with the route's query as the same user, and pass them to the client component as `initialData`. `Date` and `bigint` columns need no conversion. Wrap `bytea` in `new Uint8Array()`. Without `connection()` or `cookies()`, Next.js reads the rows once at build time.
 - **WebSockets:** A route cannot accept one. Run `websocket()` from a server of its own.
 - **Shutdown:** `next start` does not exit while a live page is open. Call `await sql.end()`, then `process.exit()`, on `SIGTERM` and `SIGINT` from `instrumentation.ts`.
 

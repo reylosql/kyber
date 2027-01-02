@@ -119,7 +119,7 @@ export function Todos({ rows }: { rows: Todo[] }) {
 }
 ```
 
-Use the route's query, run as the same user. A `Date` or `bigint` column needs no conversion: `data` holds the string the live result has.
+Use the route's query, run as the same user. Dates and bigints need no conversion. Wrap `bytea` values in `new Uint8Array()`, since React sends a `Buffer` as an object.
 
 ## Cookie sessions
 

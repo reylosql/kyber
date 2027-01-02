@@ -101,7 +101,9 @@ declare const rows: Todo[];
 const { data: todos } = useLive<Todo[]>("/api/todos", { initialData: rows });
 ```
 
-The first live result replaces them. Until then, `status` is `"connecting"`. They never show for another URL or other `headers`. The [Next.js recipe](/docs/recipes/nextjs#server-rendered-rows) has a full page.
+The first live result replaces them. Until then, `status` is `"connecting"`. They never show for another URL or other `headers`.
+
+A component takes only the first `initialData` it gets, as with `useState()`. To pass new rows with a new URL, give the component a new `key`. The [Next.js recipe](/docs/recipes/nextjs#server-rendered-rows) has a full page.
 
 ## Conditional queries
 

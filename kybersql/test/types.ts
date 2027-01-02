@@ -330,6 +330,10 @@ export function served(req: Request, node: ServerResponse, incoming: IncomingMes
   void ((id: number | undefined) => useLive<Todo[]>(id && `/api/lists/${id}`));
   // What a page's server read, before JSON or after it.
   void ((rows: Stored[], read: Read, todos: Todo[]) => [
+    // Never taken for the type of `data`, which has strings where these have dates.
+    useLive("/api/todos", { initialData: rows }) satisfies { data: unknown },
+    // @ts-expect-error nothing says what it is
+    useLive("/api/todos", { initialData: rows }).data[0],
     useLive<typeof GET>("/api/todos", { initialData: rows }),
     useLive<typeof GET>("/api/todos", { initialData: read }),
     useLive<Todo[]>("/api/todos", { initialData: todos }),

@@ -129,18 +129,21 @@ test("a page that is back asks again at once, live or waiting to retry", async (
 
 test("the rows a server rendered are shown until the first result, and never for another URL or other headers", async () => {
   type Todo = { id: number; title: string };
-  type Props = { path: string | null; initial: Todo[] | undefined; as?: string };
-  const List = ({ path, initial, as }: Props) => {
-    const { data, status } = useLive<Todo[]>(path && base + path, { initialData: initial, ...(as && { headers: { authorization: as } }) });
+  type Props = { path: string | null; rows?: string; as?: string; key?: string };
+  const seen = new Set<unknown>();
+  const List = ({ path, rows, as }: Props) => {
+    // New objects at each render, as an app that builds them in its component passes.
+    const initialData = rows === undefined ? rows : [{ id: 1, title: rows }];
+    const { data, status } = useLive<Todo[]>(path && base + path, { initialData, ...(as && { headers: { authorization: as } }) });
+    if (status === "connecting" && data) seen.add(data);
     return createElement("p", null, `${status}:${data?.map((t) => t.title).join(",")}`);
   };
-  const [rendered, other] = [[{ id: 1, title: "rendered" }], [{ id: 1, title: "rendered too" }]];
-  const html = renderToString(createElement(List, { path: "/a", initial: rendered }));
+  const html = renderToString(createElement(List, { path: "/a", rows: "rendered" }));
   assert.equal(html, "<p>connecting:rendered</p>");
   const element = window.document.createElement("div");
   element.innerHTML = html;
   const mismatches: unknown[] = [];
-  const root = await act(() => hydrateRoot(element as never, createElement(List, { path: "/a", initial: rendered }), { onRecoverableError: (e) => mismatches.push(e) }));
+  const root = await act(() => hydrateRoot(element as never, createElement(List, { path: "/a", rows: "rendered" }), { onRecoverableError: (e) => mismatches.push(e) }));
   /** What the page shows right after it is given these, before anything can have arrived. */
   const shown = async (props: Props) => {
     await act(() => root.render(createElement(List, props)));
@@ -149,13 +152,20 @@ test("the rows a server rendered are shown until the first result, and never for
   await settle();
   assert.deepEqual(mismatches, []);
   assert.equal(element.textContent, "live:first of /a");
-  assert.equal(await shown({ path: "/b", initial: rendered }), "connecting:undefined", "they are /a's");
-  assert.equal(await shown({ path: "/a", initial: rendered }), "connecting:undefined", "and out of date since /a's own came");
-  assert.equal(await shown({ path: "/mine", initial: other, as: "ada" }), "connecting:rendered too", "the next page's own");
-  assert.equal(await shown({ path: "/mine", initial: other, as: "bob" }), "connecting:undefined", "they are ada's");
+  assert.equal(await shown({ path: "/b", rows: "rendered" }), "connecting:undefined", "they are /a's");
+  assert.equal(await shown({ path: "/a", rows: "rendered" }), "connecting:undefined", "and out of date since /a's own came");
+
+  assert.equal(await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" }), "connecting:ada's first", "another component takes its own");
+  seen.clear();
+  await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" });
+  await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" });
+  assert.ok(seen.size < 2, "one array until the result, for an effect that depends on it");
+  assert.equal(await shown({ path: "/mine", rows: "ada's first", as: "bob", key: "2" }), "connecting:undefined", "never somebody else's");
   await settle();
   assert.equal(element.textContent, "live:bob's");
-  assert.equal(await shown({ path: null, initial: rendered }), "connecting:undefined");
+
+  assert.equal(await shown({ path: null, rows: "later", key: "3" }), "connecting:undefined", "no URL, no rows");
+  assert.equal(await shown({ path: "/c", rows: "later", key: "3" }), "connecting:later", "nor are they lost");
   await act(() => root.unmount());
 });
 
