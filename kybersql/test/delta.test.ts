@@ -2831,6 +2831,64 @@ describe("the delta path", { skip }, () => {
   }
 
   // A check changes nothing and sends nothing, so a commit that lands while it reads a large result goes first: the check stops, and runs whole once the worker is free.
+  faultsTest("a commit that lands as a batch begins takes the path in it, its query there for a check or not there at all, which a build with -DKYBER_FAULTS pauses a batch to show", { timeout: 120_000 }, async () => {
+    const [t, u] = [await table(), await table()];
+    const text = (of: string) => `select id, title, n from ${of} where owner = 5 order by id`;
+    // Each batch stops once its queries are listed, before its snapshot: a commit made then is one the snapshot shows and the batch's catch-up hands over.
+    await admin.query("alter database kyber_test_delta set kyber.snapshot_pause = 1000");
+    await restart();
+    try {
+      const live = await sql.watch(text(t), []);
+      await live.sync({ timeout: 20_000 });
+      const write = (of: string) => sql.query(`update ${of} set n = n + 1 where id = 5`);
+      /** The worker's stop before a batch's snapshot it is in, counted from its start, or 0. */
+      const stop = async () => {
+        const [row] = await admin.query<{ query: string }>("select query from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and wait_event = 'PgSleep'");
+        return Number(/^kyber\.snapshot_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+      };
+      const until = async (stopped: boolean) => {
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(5)) {
+          const n = await stop();
+          if (n > 0 === stopped) return n;
+        }
+        return assert.fail(stopped ? "the worker never stopped before a batch's snapshot" : "the worker never left its stop");
+      };
+      /** Writes to `t` in the stop of the batch `begin` brings, and says what it cost beside what `begin` did. */
+      const late = async (begin: () => Promise<unknown>, sync: () => Promise<unknown>, besides: number, what: string) => {
+        for (let attempt = 1; ; attempt++) {
+          await begin();
+          const at = await until(true);
+          const a = await server();
+          await write(t);
+          const within = (await stop()) === at;
+          await sync();
+          const b = await server();
+          await sameAsRun(live.data, sql, text(t), [], what);
+          // Again where the write came too late for that stop, or an invalidation sent a query to a run.
+          if (attempt < 5 && (!within || b.delta_revalidations > a.delta_revalidations)) continue;
+          return assert.deepEqual({ reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas }, { reruns: 0, deltas: 1 + besides }, what);
+        }
+      };
+      // A change's check comes a second after it, in a batch of its own.
+      await late(async () => {
+        await byPath(() => write(t), () => live.sync({ timeout: 20_000 }), 1, "the change whose check begins a batch");
+        await until(false);
+      }, () => live.sync({ timeout: 20_000 }), 0, "a commit as the batch of its own query's check begins");
+      const other = await sql.watch(text(u), []);
+      const both = () => Promise.all([live.sync({ timeout: 20_000 }), other.sync({ timeout: 20_000 })]);
+      await late(async () => {
+        await both();
+        await until(false);
+        await write(u);
+      }, both, 1, "a commit as the batch of another query's change begins");
+      assert.equal(live.repairCount + other.repairCount, 0);
+      await Promise.all([live.close(), other.close()]);
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.snapshot_pause");
+      await restart();
+    }
+  });
+
   faultsTest("a check gives way to a commit that lands while it runs, and runs whole after it, the scrub's too", { timeout: 90_000 }, async (t) => {
     const [{ preloaded, version }] = (await sql.query<{ preloaded: boolean; version: number }>(
       "select (kyber.server()::json->>'preloaded')::boolean as preloaded, current_setting('server_version_num')::int as version",

@@ -2931,6 +2931,7 @@ typedef struct LiveQuery
 	uint64		last_batch;		/* the batch whose turn it last took */
 	uint64		listed;			/* the batch whose list it was on */
 	uint64		weighed;		/* the batch that weighed its turn: enlisted it for its family's probe or run, or took it in after its catch-up (run_batch) */
+	uint64		to_probe;		/* the batch that put it on its statement's list of queries to probe for (probe_in_batch) */
 	bool		recheck;		/* a role changed: its subscribers are checked again before it runs */
 	char	   *coarse;			/* the tables its last run read whole, by name; NULL for none */
 	List	   *depends;		/* the relations its last run's plans depended on (LiveResult's), for the ring's DDL (ring_ddl_reach) */
@@ -14228,7 +14229,7 @@ room_owed_before(LiveQuery *q, Sub *s)
 static bool delta_usable(LiveQuery *q);
 static bool turn_merges(LiveQuery *q);
 
-/* Whether this batch is to probe for the query's changes at its turn: it is on its statement's list of them (KeptPlan.delta_batch), which the batch fills as it readies each query. One the batch's catch-up reached is on no list, and takes a run. */
+/* Whether this batch is to probe for the query's changes at its turn: it is on its statement's list of them (KeptPlan.delta_batch), which the batch fills as it readies each query (probe_in_batch). */
 static bool
 turn_probes(LiveQuery *q)
 {
@@ -20676,6 +20677,167 @@ and_then(List *list, List *more)
 }
 
 /*
+ * Whether the batch is to work out a query's changes, by what they would cost beside a run: one it is not to takes a run at its turn.
+ */
+static bool
+takes_path(LiveQuery *q)
+{
+	if (q->delta == NULL || q->delta->rerun || !delta_has_changes(q->delta) || q->kept == NULL || q->kept->delta == NULL || q->kept->resting)
+		return false;
+	/* The run the rest rule asked for, on the path as the breaker's are. */
+	if (q->delta->measure)
+	{
+		q->delta->measure = false;
+		q->delta->rerun = true;
+		return false;
+	}
+	if (maps_lacking(q))
+	{
+		q->delta->rerun = true;
+		return false;
+	}
+	/*
+	 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
+	 */
+	/*
+	 * Groups kept over joins, in a turn that is not weighed as moves (below): what reads of groups not held have cost its turns (probe_prepare), once that is a whole fold's cost, make the next turn one. After it every group that has a row is held, and a change that says its row whole is a move.
+	 */
+	if (kyber_delta_executed(q->kept->delta) && q->delta->keeps && !q->delta->whole_over && !q->delta->whole_due && q->delta->run_cost > 0 &&
+		kyber_delta_grouped_keys(q->kept->delta) > 0 &&
+		q->delta->forgone >= (q->delta->whole_cost > 0 ? q->delta->whole_cost : WHOLE_FOLD_RUNS * q->delta->run_cost))
+	{
+		q->delta->whole_due = true;
+		q->delta->forgone = 0;
+	}
+	if (moves_weighed(q))
+	{
+		/*
+		 * A plan that keeps its groups' states, and changes that each say their rows whole: a group whose states are held is moved by its changes alone, for what a move costs, and only a group that is not held is read again. So a commit of thousands of rows is weighed by its moves and by the groups it would read, not by its keys at a probe's price. Until three reads of a group have been measured they are weighed as nothing: the turn reads them, which measures them, and gives up for a run once they have taken FOLD_GIVE_UP_RUNS runs' time, which a table with no index on the grouping columns makes them.
+		 *
+		 * Where reading those groups apart would cost more than a run, it runs, and a run leaves no state: the next such commit meets the same groups unheld, and runs again. What each of those runs cost over the moves it stood in for is counted, and so is what each read of a group not held cost a turn that read it (probe_prepare). Once that is what one read of every group at once costs (a whole fold: the rows a run reads, each handed to its group's states), the turn is that read instead, after which every group that has a row is held and such commits are moves. A commit that comes once pays for a run or its reads; commits that keep coming pay for one whole fold, at most twice what the best choice would have cost them.
+		 */
+		DeltaQuery *d = q->delta;
+		double		moves;
+		double		cost;
+		const AttrNumber *group_atts;
+		const Oid  *group_types;
+		int			nchanges = list_length(d->changes);
+		int			s;
+
+		/* Over joins the changes may be joined tables': a move is then one read of the join rows its row is in. */
+		for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
+			nchanges += list_length(d->sec_changes[s]);
+		moves = nchanges * (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS);
+		cost = moves;
+		if (!d->whole_due && cost <= d->run_cost)
+		{
+			/* Which group a changed row names, where the query's role may not see it, is not weighed, and where the group is an expression is not known: each such row is one group to read, as a joined table's are. */
+			bool		unnamed = kyber_delta_executed(q->kept->delta) && (kyber_delta_guarded(q->kept->delta, -1) || kyber_delta_computed(q->kept->delta));
+			int			unheld = d->changes == NIL ? 0 : !unnamed ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->rows[0], d->groups) :
+				kyber_groups_whole_held(d->groups) ? 0 : list_length(d->changes);
+
+			/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */
+			for (s = 0; unheld >= 0 && !kyber_groups_whole_held(d->groups) && s < kyber_delta_nsec(q->kept->delta); s++)
+				if (d->sec_changes[s] != NIL)
+				{
+					int			theirs = kyber_delta_sec_count_keys(q->kept->delta, s, d->sec_changes[s], d->rows[s + 1]);
+
+					unheld = theirs < 0 ? -1 : unheld + theirs;
+				}
+			if (unheld < 0)
+			{
+				d->rerun = true;
+				return false;
+			}
+			if (d->change_cost > 0 && d->cost_probes >= 3)
+				cost += unheld * d->change_cost;
+			if (unheld > 0 && !d->whole_over && kyber_delta_key(q->kept->delta, &group_atts, &group_types) > 0)
+			{
+				if (cost > d->run_cost && !d->weighed)
+					d->forgone += d->run_cost - moves;
+				if (d->forgone >= (d->whole_cost > 0 ? d->whole_cost : WHOLE_FOLD_RUNS * d->run_cost))
+					d->whole_due = true;
+			}
+		}
+		if (d->whole_due)
+		{
+			d->forgone = 0;
+			cost = 0;
+		}
+		if (cost > d->run_cost && (d->weighed ? d->cost_runs : ++d->cost_runs) % 16 != 0)
+		{
+			d->rerun = true;
+			delta_breaks++;
+			return false;
+		}
+		if (cost <= d->run_cost)
+			d->cost_runs = 0;
+		d->weighed = true;
+	}
+	else if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
+	{
+		int			nkeys = 0;
+		bool		any_sec = false;
+		ListCell   *cc;
+		int			s;
+
+		/* Counting the keys makes each, as a probe does: where the most these changes can name, an old row's and a new row's each, cost no more than the last run, there is no need. A change to a joined table can name any number of keys, so it is always counted. */
+		foreach(cc, q->delta->changes)
+		{
+			KyberChange *c = lfirst(cc);
+
+			nkeys += (c->oldt != NULL) + (c->newt != NULL);
+		}
+		for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
+			any_sec |= q->delta->sec_changes[s] != NIL;
+		if (any_sec || nkeys * q->delta->change_cost > q->delta->run_cost)
+		{
+			nkeys = q->delta->changes != NIL ? kyber_delta_count_keys(q->kept->delta, q->delta->changes, q->delta->rows[0]) : 0;
+			for (s = 0; nkeys >= 0 && s < kyber_delta_nsec(q->kept->delta); s++)
+				if (q->delta->sec_changes[s] != NIL)
+				{
+					int			sn = kyber_delta_sec_count_keys(q->kept->delta, s, q->delta->sec_changes[s], q->delta->rows[s + 1]);
+
+					nkeys = sn < 0 ? -1 : nkeys + sn;
+				}
+		}
+
+		if (nkeys < 0)
+		{
+			q->delta->rerun = true;
+			return false;
+		}
+		/* A turn counts once, however many batches it waits through: one whose commit is not visible yet, or that a cap leaves for the next, is weighed again, and counted again it would move the sixteenth turn on. */
+		if (!q->delta->whole_due && nkeys * q->delta->change_cost > q->delta->run_cost && (q->delta->weighed ? q->delta->cost_runs : ++q->delta->cost_runs) % 16 != 0)
+		{
+			q->delta->rerun = true;
+			delta_breaks++;
+			return false;
+		}
+		if (nkeys * q->delta->change_cost <= q->delta->run_cost)
+			q->delta->cost_runs = 0;
+		q->delta->weighed = true;
+	}
+	return true;
+}
+
+/* Puts a query whose changes the batch is to work out on its statement's list of them, once; the list lasts as long as the batch. Whether it did. */
+static bool
+probe_in_batch(LiveQuery *q, MemoryContext batch)
+{
+	MemoryContext old = MemoryContextSwitchTo(batch);
+	bool		probes = q->to_probe != batch_number && takes_path(q);
+
+	if (probes)
+	{
+		q->kept->delta_batch = lappend(q->kept->delta_batch, q);
+		q->to_probe = batch_number;
+	}
+	MemoryContextSwitchTo(old);
+	return probes;
+}
+
+/*
  * Reruns the dirty queries, oldest first and up to the cap, in one REPEATABLE READ transaction,
  * registers what each read, and queues for each of its subscriptions: the whole result to one that
  * has none yet, else the edits, or only the commits it saw when nothing changed. A query on the delta
@@ -20708,6 +20870,7 @@ run_batch(void)
 	TimestampTz now = GetCurrentTimestamp();
 	FamilyMember *members;
 	bool		will_probe = false;
+	int			nweighed = 0;
 	bool		closing = false;
 	bool		stopped = false;
 	int			runs_before;
@@ -20828,14 +20991,14 @@ run_batch(void)
 	members = MemoryContextAlloc(batch, sizeof(FamilyMember) * KYBER_FAMILY_MAX_QUERIES);
 	{
 		MemoryContext old = MemoryContextSwitchTo(batch);
-		int			n = 0;
 
 		foreach(lc, dirty)
 		{
 			LiveQuery  *q = lfirst(lc);
 
-			if (n++ >= KYBER_BATCH_MAX_QUERIES)
+			if (nweighed >= KYBER_BATCH_MAX_QUERIES)
 				break;
+			nweighed++;
 			q->weighed = batch_number;
 			if (q->kept)
 			{
@@ -20846,144 +21009,7 @@ run_batch(void)
 				}
 				q->kept->family = lappend(q->kept->family, q);
 			}
-			if (q->delta == NULL || q->delta->rerun || !delta_has_changes(q->delta) || q->kept == NULL || q->kept->delta == NULL || q->kept->resting)
-				continue;
-			/* The run the rest rule asked for, on the path as the breaker's are. */
-			if (q->delta->measure)
-			{
-				q->delta->measure = false;
-				q->delta->rerun = true;
-				continue;
-			}
-			if (maps_lacking(q))
-			{
-				q->delta->rerun = true;
-				continue;
-			}
-			/*
-			 * The breaker: a run costs the same however many commits it answers for, and each key a probe runs for costs its own. Where these keys would cost more than the last run did, it runs: a statement whose run is cheaper than one probe stays on runs, a window whose probe returns more rows than it shows among them. Every sixteenth such turn probes all the same, so that what a probe costs is measured again. It weighs a probe only once three have been measured: a statement's first probes pay for caches warming that its later ones do not, and one of them alone would send a statement whose probes cost what its runs do to runs.
-			 */
-			/*
-			 * Groups kept over joins, in a turn that is not weighed as moves (below): what reads of groups not held have cost its turns (probe_prepare), once that is a whole fold's cost, make the next turn one. After it every group that has a row is held, and a change that says its row whole is a move.
-			 */
-			if (kyber_delta_executed(q->kept->delta) && q->delta->keeps && !q->delta->whole_over && !q->delta->whole_due && q->delta->run_cost > 0 &&
-				kyber_delta_grouped_keys(q->kept->delta) > 0 &&
-				q->delta->forgone >= (q->delta->whole_cost > 0 ? q->delta->whole_cost : WHOLE_FOLD_RUNS * q->delta->run_cost))
-			{
-				q->delta->whole_due = true;
-				q->delta->forgone = 0;
-			}
-			if (moves_weighed(q))
-			{
-				/*
-				 * A plan that keeps its groups' states, and changes that each say their rows whole: a group whose states are held is moved by its changes alone, for what a move costs, and only a group that is not held is read again. So a commit of thousands of rows is weighed by its moves and by the groups it would read, not by its keys at a probe's price. Until three reads of a group have been measured they are weighed as nothing: the turn reads them, which measures them, and gives up for a run once they have taken FOLD_GIVE_UP_RUNS runs' time, which a table with no index on the grouping columns makes them.
-				 *
-				 * Where reading those groups apart would cost more than a run, it runs, and a run leaves no state: the next such commit meets the same groups unheld, and runs again. What each of those runs cost over the moves it stood in for is counted, and so is what each read of a group not held cost a turn that read it (probe_prepare). Once that is what one read of every group at once costs (a whole fold: the rows a run reads, each handed to its group's states), the turn is that read instead, after which every group that has a row is held and such commits are moves. A commit that comes once pays for a run or its reads; commits that keep coming pay for one whole fold, at most twice what the best choice would have cost them.
-				 */
-				DeltaQuery *d = q->delta;
-				double		moves;
-				double		cost;
-				const AttrNumber *group_atts;
-				const Oid  *group_types;
-				int			nchanges = list_length(d->changes);
-				int			s;
-
-				/* Over joins the changes may be joined tables': a move is then one read of the join rows its row is in. */
-				for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
-					nchanges += list_length(d->sec_changes[s]);
-				moves = nchanges * (d->move_cost > 0 ? d->move_cost : MOVE_COST_GUESS);
-				cost = moves;
-				if (!d->whole_due && cost <= d->run_cost)
-				{
-					/* Which group a changed row names, where the query's role may not see it, is not weighed, and where the group is an expression is not known: each such row is one group to read, as a joined table's are. */
-					bool		unnamed = kyber_delta_executed(q->kept->delta) && (kyber_delta_guarded(q->kept->delta, -1) || kyber_delta_computed(q->kept->delta));
-					int			unheld = d->changes == NIL ? 0 : !unnamed ? kyber_delta_count_keys_unheld(q->kept->delta, d->changes, d->rows[0], d->groups) :
-						kyber_groups_whole_held(d->groups) ? 0 : list_length(d->changes);
-
-					/* Which groups a joined table's rows are in only the turn finds: where not every group is held, each row is weighed as one group to read. */
-					for (s = 0; unheld >= 0 && !kyber_groups_whole_held(d->groups) && s < kyber_delta_nsec(q->kept->delta); s++)
-						if (d->sec_changes[s] != NIL)
-						{
-							int			theirs = kyber_delta_sec_count_keys(q->kept->delta, s, d->sec_changes[s], d->rows[s + 1]);
-
-							unheld = theirs < 0 ? -1 : unheld + theirs;
-						}
-					if (unheld < 0)
-					{
-						d->rerun = true;
-						continue;
-					}
-					if (d->change_cost > 0 && d->cost_probes >= 3)
-						cost += unheld * d->change_cost;
-					if (unheld > 0 && !d->whole_over && kyber_delta_key(q->kept->delta, &group_atts, &group_types) > 0)
-					{
-						if (cost > d->run_cost && !d->weighed)
-							d->forgone += d->run_cost - moves;
-						if (d->forgone >= (d->whole_cost > 0 ? d->whole_cost : WHOLE_FOLD_RUNS * d->run_cost))
-							d->whole_due = true;
-					}
-				}
-				if (d->whole_due)
-				{
-					d->forgone = 0;
-					cost = 0;
-				}
-				if (cost > d->run_cost && (d->weighed ? d->cost_runs : ++d->cost_runs) % 16 != 0)
-				{
-					d->rerun = true;
-					delta_breaks++;
-					continue;
-				}
-				if (cost <= d->run_cost)
-					d->cost_runs = 0;
-				d->weighed = true;
-			}
-			else if (q->delta->change_cost > 0 && q->delta->run_cost > 0 && q->delta->cost_probes >= 3)
-			{
-				int			nkeys = 0;
-				bool		any_sec = false;
-				ListCell   *cc;
-				int			s;
-
-				/* Counting the keys makes each, as a probe does: where the most these changes can name, an old row's and a new row's each, cost no more than the last run, there is no need. A change to a joined table can name any number of keys, so it is always counted. */
-				foreach(cc, q->delta->changes)
-				{
-					KyberChange *c = lfirst(cc);
-
-					nkeys += (c->oldt != NULL) + (c->newt != NULL);
-				}
-				for (s = 0; s < kyber_delta_nsec(q->kept->delta); s++)
-					any_sec |= q->delta->sec_changes[s] != NIL;
-				if (any_sec || nkeys * q->delta->change_cost > q->delta->run_cost)
-				{
-					nkeys = q->delta->changes != NIL ? kyber_delta_count_keys(q->kept->delta, q->delta->changes, q->delta->rows[0]) : 0;
-					for (s = 0; nkeys >= 0 && s < kyber_delta_nsec(q->kept->delta); s++)
-						if (q->delta->sec_changes[s] != NIL)
-						{
-							int			sn = kyber_delta_sec_count_keys(q->kept->delta, s, q->delta->sec_changes[s], q->delta->rows[s + 1]);
-
-							nkeys = sn < 0 ? -1 : nkeys + sn;
-						}
-				}
-
-				if (nkeys < 0)
-				{
-					q->delta->rerun = true;
-					continue;
-				}
-				/* A turn counts once, however many batches it waits through: one whose commit is not visible yet, or that a cap leaves for the next, is weighed again, and counted again it would move the sixteenth turn on. */
-				if (!q->delta->whole_due && nkeys * q->delta->change_cost > q->delta->run_cost && (q->delta->weighed ? q->delta->cost_runs : ++q->delta->cost_runs) % 16 != 0)
-				{
-					q->delta->rerun = true;
-					delta_breaks++;
-					continue;
-				}
-				if (nkeys * q->delta->change_cost <= q->delta->run_cost)
-					q->delta->cost_runs = 0;
-				q->delta->weighed = true;
-			}
-			q->kept->delta_batch = lappend(q->kept->delta_batch, q);
-			will_probe = true;
+			will_probe |= probe_in_batch(q, batch);
 		}
 		MemoryContextSwitchTo(old);
 	}
@@ -21023,19 +21049,43 @@ run_batch(void)
 			return true;
 		}
 		catch_up_waits = 0;
-		if (!batch_caught_up && will_probe)
+		/* A query of the list it handed its first changes to (one there for a check) is weighed now as it would have been with them. */
+		if (batch_caught_up && advanced)
+			foreach(lc, dirty)
+			{
+				LiveQuery  *q = lfirst(lc);
+
+				if (q->weighed == batch_number)
+					will_probe |= probe_in_batch(q, batch);
+			}
+		/* What it decoded reached queries the list does not hold. The snapshot shows it, so they take their turns in this batch where its caps allow it, on the path as any other. */
+		dlist_foreach(iter, &dirty_queue)
+		{
+			LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
+
+			if (q->dead || q->listed == batch_number || (!check_turn(q) && rerun_deferred(q, now)))
+				continue;
+			q->listed = batch_number;
+			/* Too late for this batch's families: it may join the closing stretch all the same (joins_turn). */
+			q->weighed = batch_number;
+			if (batch_caught_up && nweighed++ < KYBER_BATCH_MAX_QUERIES)
+				will_probe |= probe_in_batch(q, batch);
+			q->turn = turn_kind(q);
+			dirty = lappend(dirty, q);
+		}
+		if (!batch_caught_up)
 			foreach(lc, dirty)
 			{
 				DeltaQuery *d = ((LiveQuery *) lfirst(lc))->delta;
+				bool		changed = d != NULL && delta_has_changes(d);
 
-				if (d == NULL)
-					continue;
 				/* A catalog change on its way through decoding costs each query it sends to a run what an invalidation costs. */
-				if (!d->rerun && delta_has_changes(d))
+				if (changed && !d->rerun)
 					delta_revalidations++;
-				d->rerun = d->lost = true;
+				if (d != NULL && (changed || will_probe))
+					d->rerun = d->lost = true;
 			}
-		else if (batch_caught_up)
+		else
 			batch_caught = snap;
 		if (advanced)
 			ran = true;
@@ -21045,20 +21095,6 @@ run_batch(void)
 	else if (in_recovery && !will_probe && standby_caught_up(batch, &snap))
 		batch_caught = snap;
 #endif
-	/* What that decoded reached queries the list does not hold. The snapshot shows it, so they run in this batch where its caps allow it. */
-	if (!in_recovery)
-		dlist_foreach(iter, &dirty_queue)
-		{
-			LiveQuery  *q = dlist_container(LiveQuery, dirty_node, iter.cur);
-
-			if (q->dead || q->listed == batch_number || (!check_turn(q) && rerun_deferred(q, now)))
-				continue;
-			q->listed = batch_number;
-			q->turn = turn_kind(q);
-			/* Too late for this batch's families: it may join the closing stretch all the same (joins_turn). */
-			q->weighed = batch_number;
-			dirty = lappend(dirty, q);
-		}
 	if (!in_recovery)
 		hold_back(dirty, snap, now);
 
