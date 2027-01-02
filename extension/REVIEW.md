@@ -733,7 +733,7 @@ A background process logs in as any session does, as the bootstrap superuser, an
   - A setting its work cannot do without is pinned before that call, with the reason beside it. Any other stays the database's: a user's trigger reads it, `default_transaction_isolation` included.
   - A process that runs no one else's code pins `default_transaction_isolation` too, as autovacuum does.
   - A limit on what its work may wait for is set after that call, still with `PGC_S_OVERRIDE`. Connecting waits as long as it takes.
-  - One pinned in the live worker is one a run may not ask about (`held_by_worker`). A run gets every other from its role and its subscriber.
+  - One pinned in the live worker is one a run may not ask about (`held_by_worker`), and so is one a run is set to something other than its subscriber's text, as `temp_tablespaces` is without a tablespace that is gone. A run gets every other from its role and its subscriber.
   - `test/login-settings.test.ts` puts every setting `pg_settings` lists at other values, for a database and for the server. One that takes text needs its values added to that test.
 
 ### Role changes

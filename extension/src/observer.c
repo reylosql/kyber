@@ -3793,15 +3793,16 @@ note_aggregate(PlanCalls *c, Oid agg)
 /*
  * The settings the worker's session holds for its runs whatever its subscribers set: its name, its
  * transaction, its own limits and its connection's. current_setting() of one reads the worker's
- * value, not the one the client's own query would. Those docs/design.md gives as the server's
- * (client_encoding, work_mem and the rest) read as it says, and the tests read them so.
+ * value, not the one the client's own query would. temp_tablespaces is one, as a run sets what of it a
+ * login would use, where a login keeps the text (tablespaces_taken). Those docs/design.md gives as the
+ * server's (client_encoding, work_mem and the rest) read as it says, and the tests read them so.
  */
 static bool
 held_by_worker(const char *name)
 {
 	static const char *const held[] = {
 		"application_name", "default_transaction_isolation", "enable_indexonlyscan", "lock_timeout", "max_parallel_workers_per_gather", "tcp_keepalives_count",
-		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_user_timeout", "transaction_isolation", "transaction_read_only", "role", "session_authorization",
+		"tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_user_timeout", "temp_tablespaces", "transaction_isolation", "transaction_read_only", "role", "session_authorization",
 	};
 	int			i;
 

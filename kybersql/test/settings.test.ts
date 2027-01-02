@@ -346,7 +346,11 @@ describe("a live query's settings", { skip }, () => {
   });
 
   test("a client's own temp_tablespaces that is gone, which its login passes over", async () => {
-    await session(undefined, (c) => same(c, "select who from public.t"), { connection: { temp_tablespaces: "kyberset_gone" } });
+    await session(undefined, async (c) => {
+      await same(c, "select who from public.t");
+      // A run is set without it, and a session still reads it back.
+      await assert.rejects(async () => await (await c.watch("select current_setting('temp_tablespaces') as v, who from public.t")).close(), /reads the setting temp_tablespaces/);
+    }, { connection: { temp_tablespaces: "kyberset_gone" } });
   });
 
   test("what startup parameters give a session", () => {

@@ -118,6 +118,7 @@ Some settings cannot safely cross from a client session into the shared worker:
 | `client_encoding` | Ignored | Values are compared in the server's encoding; rows reach a client through `kyber.next`, in that connection's |
 | `transaction_timeout`, `exit_on_error` | Ignored | They end the session, which here is the worker every subscriber in the database shares; `kyber.rerun_timeout` and `statement_timeout` bound each run |
 | `work_mem`, `hash_mem_multiplier` above the server's | The server's | A run's settings can only tighten what the worker holds |
+| A tablespace in `temp_tablespaces` that is gone, or that the role may not create in | Skipped, and a live query that reads the setting is refused | A login skips it as well, but still reads back the whole list, which a run cannot be set to |
 | `session_preload_libraries`, `local_preload_libraries` | Not loaded | A login loads them once; a role's would stay in the worker for every other role |
 | A setting only a login can take (`log_connections`), in `connection` | The live query is refused, with the server's reason | It cannot be changed after a connection starts |
 | An option other than `-c` in `options` | The live query is refused | It has no setting to send |
