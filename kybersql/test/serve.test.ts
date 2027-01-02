@@ -408,10 +408,10 @@ describe("serve", { skip }, () => {
     await websocket(slow, home());
     try {
       queued = 0;
-      const watcher = await todos().watch();
-      // Each commit delivered before the next is made, as the worker may take several made together at once.
-      await writeBoth(3, () => watcher.sync());
-      await watcher.close();
+      const watchers = [await home().todos.watch(), await home().lists.watch()];
+      // Each commit delivered to both before the next is made, as the worker may take several made together at once.
+      await writeBoth(3, () => Promise.all(watchers.map((w) => w.sync())));
+      for (const w of watchers) await w.close();
       assert.equal(data.length, 2, "the result, and the first commit it had room for");
       assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
       queued = 0;

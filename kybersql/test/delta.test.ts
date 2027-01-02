@@ -2548,7 +2548,7 @@ describe("the delta path", { skip }, () => {
       await sql.query(`update ${other} set title = 'c' where id = 33`);
       // Its sync would wait for the blocked one's commit, which comes first.
       await otherReader.next(5000);
-      // Probed or run: the blocked query tries again 200 ms after its commit, as this write comes, and a commit that lands while a batch starts reaches its queries in the batch's catch-up, after the batch chose what it probes, so they run (turn_probes). Either is a fresh run's.
+      // Probed or run: the blocked query tries again 200 ms after its commit, as this write comes, and the worker may take both in one batch or find a run cheaper. Either is a fresh run's.
       await sameAsRun(onOther.data, sql, otherText, "the other table's live query carried on");
       assert.equal(onOther.repairCount, 0);
       assert.equal(reader.drain().length, 0, "the blocked query shows nothing");
