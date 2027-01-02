@@ -493,16 +493,12 @@ class AsyncLive:
                     row = await cur.fetchone()
                     await conn.commit()
                 break
-            except (errors.UndefinedFunction, errors.InvalidSchemaName) as e:
-                installed = await self._installed()
-                q._fail(LiveError(_NOT_INSTALLED if not installed else str(e), e.sqlstate))
-                return
             except psycopg.Error as e:
                 no_room = e.sqlstate == "53200"
                 if (no_room or _transient(e)) and not q.closed and time.monotonic() < deadline:
                     await asyncio.sleep(0.2)
                     continue
-                q._fail(LiveError(str(e).strip(), e.sqlstate))
+                q._fail(await self._explained(e))
                 return
         assert row is not None
         sub_id, epoch, lease = row
@@ -527,6 +523,12 @@ class AsyncLive:
             return
         if self._listening is None or self._listening.done():
             self._listening = asyncio.get_running_loop().create_task(self._listen())
+
+    async def _explained(self, e: psycopg.Error, prefix: str = "") -> LiveError:
+        """Why a live query ended. Where the database has no kyber extension, or no longer has it: what to install, under Postgres's own code for one it does not have, as the TypeScript client gives."""
+        if isinstance(e, (errors.UndefinedFunction, errors.InvalidSchemaName)) and not await self._installed():
+            return LiveError(_NOT_INSTALLED, "42704")
+        return LiveError(f"{prefix}{str(e).strip()}", e.sqlstate)
 
     async def _installed(self) -> bool:
         try:
@@ -629,7 +631,7 @@ class AsyncLive:
                 if self._stopped:
                     break
                 if not _transient(e):
-                    err = LiveError(f"The live query cannot read its results: {str(e).strip()}", e.sqlstate)
+                    err = await self._explained(e, "The live query cannot read its results: ")
                     for q in list(self._by_id.values()):
                         q._fail(err)
                     self._by_id.clear()

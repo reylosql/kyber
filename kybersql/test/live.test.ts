@@ -26,7 +26,10 @@ describe("live queries without kyber", { skip: url ? false : "KYBER_TEST_PG name
     const sql = new Postgres(bare, { max: 2 });
     try {
       assert.deepEqual(await sql.query("select 1::int4 as one"), [{ one: 1 }]);
-      await assert.rejects(sql.watch("select 1::int4 as one"), (e) => e instanceof LiveError && e.code === "42704" && /CREATE EXTENSION kyber/.test(e.message));
+      const missing = (e: unknown): boolean => e instanceof LiveError && e.code === "42704" && /CREATE EXTENSION kyber/.test(e.message);
+      await assert.rejects(sql.watch("select 1::int4 as one"), missing);
+      // A deadline asks the extension's version before it subscribes.
+      await assert.rejects(sql.watch("select 1::int4 as one", [], { expiresAt: new Date(Date.now() + 60_000) }), missing);
     } finally {
       await sql.end();
     }
