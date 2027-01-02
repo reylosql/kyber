@@ -229,12 +229,12 @@ faultsTest("a commit the batch's catch-up brought to some of its queries still r
 // share, for 90 ms at 10 percent, and its turn counted as an expensive one's, which has a batch of its own, at any share.
 for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its runs slow", "on"]] as const)
   for (const share of [10, 100])
-    test(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async () => {
+    test(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async (t) => {
       await withSettings([`kyber.delta_path = ${path}`, `kyber.rerun_max_share = ${share}`], async (db) => {
         // Slow for a negative number, 10 ms or more on any machine. No query of its own, which would take a probe to a run.
         await db.query("create function slowly(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..6000000 loop null; end loop; end if; return n; end'");
         for (const table of ["stall_a", "stall_b"]) {
-          await db.query(`create table ${table}(id integer primary key, n integer)`);
+          await db.query(`create table ${table}(id integer primary key, n integer) with (autovacuum_enabled = false)`);
           // Kyber probes where that costs less than a run does, a tenth of this slow probe's time counted in: so a run here reads thousands of rows.
           await db.query(`insert into ${table} select g, 1 from generate_series(1, ${turns === "runs" ? 1 : 5000}) g`);
         }
@@ -257,8 +257,25 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its ru
           await a.sync();
           return ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'probes')::int as n")) as [{ n: number }])[0].n;
         };
-        // What first turns cost is past.
-        for (let n = 2; n < 20; n++) await both(n);
+        /** What the turns that showed a write took of the worker's time, in milliseconds. */
+        const took = async (n: number) => {
+          const spent = async () => {
+            await Promise.all([a.sync(), b.sync()]);
+            return ((await db.query<{ ms: number }>("select (s->>'run_ms')::float8 + (s->>'probe_ms')::float8 as ms from (select kyber.server()::jsonb) as server (s)")) as [{ ms: number }])[0].ms;
+          };
+          const before = await spent();
+          await both(n);
+          return (await spent()) - before;
+        };
+        // What first turns cost is past, and the last were quick. A stall of the machine's own just before the slow turn here would make two in a row, or be forgiven in its place until nine times what it took has passed, and a probe's cost, averaged over some ten, would send a turn to a run.
+        let n = 2;
+        for (let quick = 0; quick < 18; n++) {
+          const last = await took(n);
+          assert.ok(n < 300, `${quick} quick turns in a row after ${n} writes, the last ${last.toFixed(1)} ms`);
+          quick = last < 7 ? quick + 1 : 0;
+          if (quick === 0) await sleep(9 * last);
+        }
+        t.diagnostic(`quick after ${n - 2} writes`);
         // Two slow runs in a row, as DDL brings, say nothing of its probes.
         if (costly) for (const change of ["add column more integer", "drop column more"]) await write(`alter table stall_a ${change}`, "update stall_a set n = 20 where id = 1");
         const before = await probes();
@@ -266,8 +283,8 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its ru
         // The other query's time has come by then, and the slow one's has not.
         await sleep(20);
         seen.length = 0;
-        await both(40);
-        assert.deepEqual(seen, [[40, 40], [40, 40]], "each handler read both results of the commit");
+        await both(1000);
+        assert.deepEqual(seen, [[1000, 1000], [1000, 1000]], "each handler read both results of the commit");
         assert.equal(await probes() - before, turns === "runs" ? 0 : 3, "the slow turn and the two after it");
         await Promise.all([a.close(), b.close()]);
       });
