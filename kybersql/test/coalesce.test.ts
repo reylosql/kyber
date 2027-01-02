@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { postgres } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, type OwnServer, ownServer, ownServerSkip, Reader, sleep } from "./helpers.ts";
+import { faultsTest, type OwnServer, ownServer, ownServerSkip, Reader, sleep, stopping } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -557,12 +557,11 @@ describe("coalesced writes", { skip, concurrency: false }, () => {
     }
   };
 
-  test("a write held up past its time by the machine is written, by the same sweeper: one the system stops for seconds, and one that waits for the log another session holds", { timeout: 60_000 }, async () => {
+  test("a write held up past its time by the machine is written, by the same sweeper: one the system stops for seconds, while a DROP DATABASE waits for it, and one that waits for the log another session holds", { timeout: 60_000 }, async () => {
+    const stop = await stopping(server.url);
     await outlasts("co_stopped", "perform pg_sleep(0.5);", async (pid) => {
       await until("the sweeper in its trigger", 5000, async () => (await asleep()) === pid);
-      process.kill(pid, "SIGSTOP");
-      await sleep(2500);
-      process.kill(pid, "SIGCONT");
+      await stop([pid], 2500);
     });
     // A commit_delay is spent with the log's lock held: a session that does nothing but commit is stopped holding it, or is let go and stopped again.
     server.restart({ ...quick, wal_buffers: "64kB" });

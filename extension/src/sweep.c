@@ -1778,7 +1778,7 @@ kyber_box_run(const char *name, void (*fn) (void *), void *arg, ErrorData **erro
 	/* A cancel that came before was for nothing it does now; a SIGTERM's, which the turn's end then tells. */
 	box_fired = false;
 	sigterm_cancel = false;
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 	if (kyber_turn_over())
 		return KYBER_BOX_NOT_RUN;
 	box_given = (int) ((end - now) / 1000);
@@ -1830,7 +1830,7 @@ kyber_box_run(const char *name, void (*fn) (void *), void *arg, ErrorData **erro
 				 errmsg("kyber's sweeper ends: code it ran for %s took no notice of its cancel for %d ms", box_name, SWEEP_GRACE_MS)));
 	box_open = false;
 	/* A cancel that nothing met is taken back; a SIGTERM's is in got_sigterm. */
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 	if (*error == NULL)
 		return KYBER_BOX_RAN;
 	if (!sigterm_cancel && !box_fired)
@@ -1864,7 +1864,7 @@ kyber_sweeper_commit(void)
 	{
 		committing = false;
 		disable_timeout(box_timeout, false);
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 	}
 	PG_END_TRY();
 }

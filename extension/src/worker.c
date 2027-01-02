@@ -9177,7 +9177,7 @@ check_look_disarm(void)
 	if (check_can_cancel())
 		disable_timeout(check_look_timeout, false);
 	/* A look after the run held cancels off again (disarm_rerun_limits) leaves one pending, which, like any outside a run, is dropped. */
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 }
 
 /* The invalidations counted once the executor of the run under way had started, its plan made and its tables locked; 0 before. And the relations it read that this transaction held locked by then (locked_by_me), which those locks keep as they are from then to its end. */
@@ -10641,7 +10641,7 @@ leave_if_slot_wanted(void)
 static inline void
 allow_cancel(void)
 {
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 	QueryCancelHoldoffCount = 0;
 }
 
@@ -10649,7 +10649,7 @@ static inline void
 hold_cancel(void)
 {
 	QueryCancelHoldoffCount = 1;
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 }
 
 /* The query running now, and its limit: when it passes it, 0 for no limit, and which setting that is. */
@@ -10734,7 +10734,7 @@ lock_before_snapshot(void)
 		/* The error zeroed both, a cancel it let through among them: outside a run, the worker holds cancels off. */
 		InterruptHoldoffCount = interrupts;
 		QueryCancelHoldoffCount = cancels;
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 		LockTimeout = was;
 		MemoryContextSwitchTo(cxt);
 		e = CopyErrorData();
@@ -11002,7 +11002,7 @@ disarm_rerun_limits(void)
 	}
 	rerun_query = NULL;
 	LockTimeout = 0;
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 }
 
 /* The rerun passed its limit: so it fails, even if it finished, a function having caught the cancel. */
@@ -12226,9 +12226,10 @@ kyber_session_run_end(KyberSessionRun *run)
 		}
 		run->deadline = 0;
 	}
-	/* A cancel sent again and met by nothing since is the run's, not the statement's that called it. */
+	/* A cancel sent again and met by nothing since is the run's, not the statement's that called it. And the run's cancel may have come before what else the session must answer (kyber_drop_cancel). */
 	if (run->resent)
-		QueryCancelPending = false;
+		kyber_drop_cancel();
+	InterruptPending = true;
 	session_rerun = run->was_session_rerun;
 	session_run = run->outer;
 	(void) kyber_settings_may_end_session(run->might_end);
@@ -22406,7 +22407,7 @@ recycle_if_due(void)
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 	}
 	proc_exit(0);
 }
@@ -22941,9 +22942,9 @@ kyber_worker_main(Datum arg)
 		XLogRecPtr	decoded;
 		TimestampTz pass_started = GetCurrentTimestamp();
 
-		CHECK_FOR_INTERRUPTS();
 		/* A cancel with no rerun running does nothing. */
-		QueryCancelPending = false;
+		kyber_drop_cancel();
+		CHECK_FOR_INTERRUPTS();
 		if (ConfigReloadPending)
 		{
 			ConfigReloadPending = false;

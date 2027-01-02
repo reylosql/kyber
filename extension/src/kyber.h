@@ -19,6 +19,7 @@
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "storage/condition_variable.h"
 #include "utils/dsa.h"
@@ -417,6 +418,19 @@ typedef struct KyberGrace
 } KyberGrace;
 
 extern bool kyber_grace_over(KyberGrace *grace);
+
+/*
+ * Drops a cancel nothing met, where cancels end: the only code that clears QueryCancelPending. It has the next look for
+ * interrupts look at the rest too. ProcessInterrupts clears InterruptPending, then raises the cancel before it comes to
+ * what else arrived with it: a process that catches the cancel and goes on never answered a ProcSignalBarrier, and every
+ * DROP DATABASE waited for it.
+ */
+static inline void
+kyber_drop_cancel(void)
+{
+	QueryCancelPending = false;
+	InterruptPending = true;
+}
 
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);

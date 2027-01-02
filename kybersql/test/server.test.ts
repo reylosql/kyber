@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, onRing, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
+import { faultsTest, onRing, type OwnServer, ownServer, ownServerSkip, sleep, stopping } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -548,15 +548,12 @@ describe("on a server of its own", { skip }, () => {
       const worker = await workerOf(db);
       const [{ pid }] = (await session.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
       if (await onRing(session)) await session.query("select kyber.watch_register('server-test')");
+      const stop = await stopping(server.url);
       const over = (e: unknown) => /ran past kyber\.rerun_timeout \(1000 ms\)/.test((e as Error).message);
       const ended = [assert.rejects(db.watch("select pg_sleep(5)::text as s"), over), assert.rejects(session.query("select kyber.watch_exec(8805, 'select pg_sleep(5)::text as s')"), over)];
-      for (const p of [worker, pid]) {
-        while ((await admin.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [p])).length === 0) await sleep(5);
-        process.kill(p, "SIGSTOP");
-      }
+      while ((await admin.query("select 1 from pg_stat_activity where pid in ($1, $2) and wait_event = 'PgSleep'", [worker, pid])).length < 2) await sleep(5);
       // The second of its limit, and the grace's ten.
-      await sleep(11_500);
-      for (const p of [worker, pid]) process.kill(p, "SIGCONT");
+      await stop([worker, pid], 11_500);
       await Promise.all(ended);
       await live.sync();
       assert.equal(await workerOf(db), worker, "the worker ended");

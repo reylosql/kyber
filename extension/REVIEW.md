@@ -174,10 +174,12 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
   - A SIGTERM while waiting on a lock outside any transaction left the worker's PGPROC in the lock's queue (4305dec).
   - The catch around an allocation from a shared memory area swallowed a full device's error without restoring the cancel holdoff that the error had zeroed. A worker whose area could not grow would then have taken a cancel outside a rerun, and ended. A review found it beside the rule above on an area's superblocks.
   - The same in `sql_body_folds`, which reads a SQL function's body to learn whether the planner folds it, again after the run (`keep_types`). A body naming a table since dropped raised there, so a `pg_cancel_backend` on the idle worker ended it, for every live query of the database. The check below found it.
+  - `ProcessInterrupts` clears `InterruptPending`, raises a cancel, and never comes to what else arrived with it. A sweeper held up by a slow disk met its cancel and a `ProcSignalBarrier` together, caught the cancel and went on. From Postgres 15, `DROP DATABASE` waits for every process to answer that barrier, so each one waited for good.
 - **Check:**
   - For each new wait (a latch, a lock, a condition variable, WAL), name what ends it and whether cancels are held there.
   - For each new exit path, note whether it runs outside a transaction.
   - A catch that swallows an error leaves `InterruptHoldoffCount` and `QueryCancelHoldoffCount` as they were before its `PG_TRY`: it puts them back, or, in the worker, holds cancels off again (`hold_cancel`).
+  - Only `kyber_drop_cancel` clears `QueryCancelPending`, where cancels are held off again. It sets `InterruptPending`, so the next look for interrupts finds what the cancel cut off. `git grep 'QueryCancelPending = false' extension/src` names it alone.
 
 ### A slot's holder
 
