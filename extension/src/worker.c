@@ -2861,8 +2861,9 @@ typedef struct LiveQuery
 	int			throttle_ms;	/* kyber.throttle in its settings: one turn a tick of this many milliseconds at most; 0 for none */
 	TimestampTz throttle_due;	/* the next tick after its last turn's, before which it takes no turn (query_due) */
 	bool		throttle_fresh; /* a subscription waits for its first result, which no throttle holds */
-	double		share_charged_ms;	/* for the wait in force, the smaller of what its share charged its last two runs or probe turns, or, held back, the query's it waits with; -1 for a lock's wait */
+	double		share_charged_ms;	/* for the wait in force, the smallest of what its share charged its last two turns and, after a probe turn, the last two of those, or, held back, the query's it waits with; -1 for a lock's wait */
 	double		last_charged_ms;	/* what its share charged its last run or probe turn */
+	double		probe_charged_ms;	/* and its last probe turn, whatever ran since */
 	TimestampTz cheaper_until;	/* when the wait in force would end at that smaller charge */
 	TimestampTz whole_until;	/* and when it would at all that turn took, which charge_rerun and charge_probe cap */
 	TimestampTz forgiven_until;	/* until then no other slow turn of its is forgiven (forgive_slow_turn) */
@@ -14168,6 +14169,15 @@ turn_expensive(LiveQuery *q)
 	return q->last_ms >= EXPENSIVE_RERUN_MS;
 }
 
+/* Whether a query's last two probe turns, or its last two runs, say that another is cheap: one slow one says little (turn_cheap). One not yet run is of no known cost. */
+static bool
+cheap_turns(LiveQuery *q, bool probes)
+{
+	if (probes)
+		return !(q->last_probe_ms >= EXPENSIVE_RERUN_MS && q->prev_probe_ms >= EXPENSIVE_RERUN_MS);
+	return q->last_ms > 0 && !(q->last_ms >= EXPENSIVE_RERUN_MS && q->prev_ms >= EXPENSIVE_RERUN_MS);
+}
+
 /*
  * Whether q goes in this batch so that a commit's results reach each client together: a commit the
  * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
@@ -14185,11 +14195,7 @@ turn_expensive(LiveQuery *q)
 static bool
 turn_cheap(LiveQuery *q)
 {
-	if (turn_merges(q))
-		return true;
-	if (turn_probes(q))
-		return !(q->last_probe_ms >= EXPENSIVE_RERUN_MS && q->prev_probe_ms >= EXPENSIVE_RERUN_MS);
-	return q->last_ms > 0 && !(q->last_ms >= EXPENSIVE_RERUN_MS && q->prev_ms >= EXPENSIVE_RERUN_MS);
+	return turn_merges(q) || cheap_turns(q, turn_probes(q));
 }
 
 static bool
@@ -14302,9 +14308,9 @@ hold_siblings(List *waiting, HTAB *by_channel, Snapshot snap, TimestampTz now)
  * But where the others are all that waits for the worker, a query whose wait would then be waived
  * (share_waived) holds them back however long it is: this batch leaves them, and the next takes them all.
  * Run in this one, they left none waiting, so the next batch ran that query, and the commit was parted for
- * nothing.
+ * nothing. Returns whether it left any so: the next batch is then due at once.
  */
-static void
+static bool
 hold_back(List *dirty, Snapshot snap, TimestampTz now)
 {
 	TimestampTz until = TimestampTzPlusMilliseconds(now, PUT_OFF_MS);
@@ -14320,7 +14326,8 @@ hold_back(List *dirty, Snapshot snap, TimestampTz now)
 	{
 		LiveQuery  *p = dlist_container(LiveQuery, dirty_node, iter.cur);
 
-		if (p->dead || stands_apart(p) || p->outran_bound || p->txids == NIL || p->not_before <= now || !turn_cheap(p) || check_turn(p) || !shows_any(snap, p->txids))
+		/* One put off is on no list of this batch's probes (turn_probes): its turn is to probe where its changes can be applied. */
+		if (p->dead || stands_apart(p) || p->outran_bound || p->txids == NIL || p->not_before <= now || !cheap_turns(p, delta_usable(p)) || check_turn(p) || !shows_any(snap, p->txids))
 			continue;
 		if (p->not_before <= until || (slow_once(p, now) && p->cheaper_until <= until))
 			waiting = lappend(waiting, p);
@@ -14328,7 +14335,7 @@ hold_back(List *dirty, Snapshot snap, TimestampTz now)
 			waivable = lappend(waivable, p);
 	}
 	if (waiting == NIL && waivable == NIL)
-		return;
+		return false;
 	ctl.keysize = sizeof(ChannelOf);
 	ctl.entrysize = sizeof(ChannelQueries);
 	ctl.hcxt = CurrentMemoryContext;
@@ -14361,7 +14368,7 @@ hold_back(List *dirty, Snapshot snap, TimestampTz now)
 	held = hold_siblings(waivable, by_channel, snap, now);
 	hash_destroy(by_channel);
 	if (held == NIL)
-		return;
+		return false;
 	/* Another query waits, so those waits hold: these go now, in place of waiting for nothing. */
 	foreach(lc, dirty)
 	{
@@ -14370,9 +14377,11 @@ hold_back(List *dirty, Snapshot snap, TimestampTz now)
 		if (!q->dead && !q->held && !check_turn(q) && query_due(q) <= now)
 			break;
 	}
-	if (lc != NULL)
-		foreach(lc, held)
-			((LiveQuery *) lfirst(lc))->not_before = 0;
+	if (lc == NULL)
+		return true;
+	foreach(lc, held)
+		((LiveQuery *) lfirst(lc))->not_before = 0;
+	return false;
 }
 
 /*
@@ -14675,13 +14684,14 @@ static void
 charge_probe(LiveQuery *q, double elapsed_ms, double charged_ms)
 {
 	double		charged = Min(charged_ms, 2 * q->last_probe_ms + 10);
-	double		cheapest = Min(charged, q->last_charged_ms);
+	/* A slow run before it says nothing of its probes, so the probe turn before is asked too. */
+	double		cheapest = Min(charged, Min(q->last_charged_ms, q->probe_charged_ms));
 	int			share = query_share(q);
 	TimestampTz now;
 	TimestampTz until;
 
 	throttle_turn(q);
-	q->last_charged_ms = charged;
+	q->last_charged_ms = q->probe_charged_ms = charged;
 	q->prev_probe_ms = q->last_probe_ms;
 	q->last_probe_ms = elapsed_ms;
 	probe_ms += elapsed_ms;
@@ -21068,8 +21078,9 @@ run_batch(void)
 			q->weighed = batch_number;
 			dirty = lappend(dirty, q);
 		}
-	if (!in_recovery)
-		hold_back(dirty, snap, now);
+	/* What it leaves for the next batch is due then, and not at a time the worker could sleep until. */
+	if (!in_recovery && hold_back(dirty, snap, now))
+		ran = true;
 
 #ifdef KYBER_FAULTS
 	fault_gate(GATE_BATCH);

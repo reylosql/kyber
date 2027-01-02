@@ -227,7 +227,7 @@ faultsTest("a commit the batch's catch-up brought to some of its queries still r
 
 // One slow turn says little of a query that was cheap until then: the machine stalled. The next commit met it put off by its
 // share, for 90 ms at 10 percent, and its turn counted as an expensive one's, which has a batch of its own, at any share.
-for (const [turns, path] of [["runs", "off"], ["probes", "on"]] as const)
+for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its runs slow", "on"]] as const)
   for (const share of [10, 100])
     test(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async () => {
       await withSettings([`kyber.delta_path = ${path}`, `kyber.rerun_max_share = ${share}`], async (db) => {
@@ -242,7 +242,9 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"]] as const)
         const read = () => seen.push([a.data[0]!.n, b.data[0]!.n]);
         // The slow one second, so that its turn comes after the other's: a batch ends before an expensive query, not after it.
         const b = await db.watch<{ n: number }>("select id, n from stall_b order by id", [], { onValue: read });
-        const a = await db.watch<{ n: number }>("select id, slowly(n) as n from stall_a order by id", [], { onValue: read });
+        const costly = turns === "probes, its runs slow";
+        // A run hashes 4 kB for each of its rows, 10 ms or more on any machine, and a probe for one.
+        const a = await db.watch<{ n: number }>(`select id, slowly(n) as n from stall_a ${costly ? "where md5(repeat(id::text, 1000)) <> ''" : ""} order by id`, [], { onValue: read });
         const write = async (...updates: string[]) => {
           const x = await db.transaction(async (tx) => {
             for (const each of updates) await tx.query(each);
@@ -257,6 +259,8 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"]] as const)
         };
         // What first turns cost is past.
         for (let n = 2; n < 20; n++) await both(n);
+        // Two slow runs in a row, as DDL brings, say nothing of its probes.
+        if (costly) for (const change of ["add column more integer", "drop column more"]) await write(`alter table stall_a ${change}`, "update stall_a set n = 20 where id = 1");
         const before = await probes();
         await write("update stall_a set n = -1 where id = 1");
         // The other query's time has come by then, and the slow one's has not.
@@ -264,7 +268,7 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"]] as const)
         seen.length = 0;
         await both(40);
         assert.deepEqual(seen, [[40, 40], [40, 40]], "each handler read both results of the commit");
-        assert.equal(await probes() - before, turns === "probes" ? 3 : 0, "the slow turn and the two after it");
+        assert.equal(await probes() - before, turns === "runs" ? 0 : 3, "the slow turn and the two after it");
         await Promise.all([a.close(), b.close()]);
       });
     });

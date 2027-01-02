@@ -60,6 +60,65 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
+  test("a commit decoded before it is visible is shown as soon as it is, with the worker idle, by a query its share put off", async () => {
+    const local = { connection: { synchronous_commit: "local" } };
+    const admin = new Postgres(server.url, { max: 2, ...local });
+    const database = new URL(server.url).pathname.slice(1);
+    await admin.query(`alter database "${database}" set kyber.rerun_max_share = 1`);
+    await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and backend_type = 'kyber worker'`);
+    const db = new Postgres(server.url, { max: 3, ...local });
+    const writer = new Postgres(server.url, { max: 1, connection: { synchronous_commit: "on" } });
+    const stopWaiting = () => admin.query("select pg_cancel_backend(pid) from pg_stat_activity where wait_event = 'SyncRep'");
+    let writing: Promise<unknown> = Promise.resolve();
+    try {
+      await admin.query("create function stalls(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..3000000 loop null; end loop; end if; return n; end'");
+      for (const table of ["put_off_a", "put_off_b"]) await admin.query(`create table ${table} as select 1 as id, 1 as n`);
+      const b = await db.watch<{ n: number }>("select id, n from put_off_b");
+      const a = await db.watch<{ n: number }>("select id, stalls(n) as n from put_off_a");
+      const both = async (n: number) => {
+        const x = await db.transaction(async (tx) => {
+          for (const table of ["put_off_a", "put_off_b"]) await tx.query(`update ${table} set n = ${n}`);
+          return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+        });
+        await Promise.all([a.awaitTxId(x), b.awaitTxId(x)]);
+      };
+      for (let n = 2; n < 20; n++) await both(n);
+      await admin.query("alter system set synchronous_standby_names = 'nobody'");
+      await admin.query("select pg_reload_conf()");
+      await sleep(300);
+      const took: number[] = [];
+      for (const n of [100, 200, 300]) {
+        // The first slow turn is forgiven, and the second puts the query off for a second or so, which only an idle worker waives.
+        await both(-n);
+        await both(n);
+        await both(-n - 1);
+        writing = writer.query(`with w as (update put_off_a set n = ${n + 1}) update put_off_b set n = ${n + 1}`).catch(() => {});
+        for (let i = 0; i < 100 && (await admin.query("select 1 from pg_stat_activity where wait_event = 'SyncRep'")).length === 0; i++) await sleep(20);
+        await sleep(50);
+        assert.deepEqual([a.data[0]!.n, b.data[0]!.n], [-n - 1, -n - 1], "the commit is not visible yet");
+        const from = performance.now();
+        await stopWaiting();
+        while (a.data[0]!.n !== n + 1 || b.data[0]!.n !== n + 1) {
+          assert.ok(performance.now() - from < 20_000, "the commit was not shown");
+          await sleep(1);
+        }
+        took.push(performance.now() - from);
+        await writing;
+      }
+      // The quickest of three, as the machine can be slow once too.
+      assert.ok(Math.min(...took) < 200, `each commit took ${took.map((ms) => Math.round(ms)).join(", ")} ms to be shown`);
+      await Promise.all([a.close(), b.close()]);
+    } finally {
+      await stopWaiting();
+      await writing;
+      await admin.query("alter system reset synchronous_standby_names");
+      await admin.query("select pg_reload_conf()");
+      await admin.query(`alter database "${database}" reset kyber.rerun_max_share`);
+      await admin.query("drop table if exists put_off_a, put_off_b");
+      await Promise.all([writer.end(), db.end(), admin.end()]);
+    }
+  });
+
   // A build with -DKYBER_FAULTS plants a proof that counts a decoded commit before it has left the proc array: the await of a commit a synchronous standby holds is what must catch it.
   faultsTest("a proof that counts a commit before it finishes is caught by the await of one held", {}, async (t) => {
     const local = { connection: { synchronous_commit: "local" } };
