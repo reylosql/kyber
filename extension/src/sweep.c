@@ -1332,9 +1332,10 @@ log_turns(TimestampTz now)
 {
 	static TimestampTz since = 0;
 	static bool logged = false;
-	static int	places = 0;		/* the most taken at once since then */
+	static int	places = 0;		/* the most sweepers at once since then */
 	int			with_work = 0;
 	int			taken = 0;
+	int			running = 0;
 	int			i;
 
 	/* Not one that waits for something else: a statement that has the database to itself, or its next try. */
@@ -1349,9 +1350,18 @@ log_turns(TimestampTz now)
 	}
 	if (since == 0)
 		since = now;
+	/* A sweeper that has ended keeps its slot until the launcher takes it back (take_back), and the worker it had may be another's by then. */
 	for (i = 0; i < kyber_max_databases; i++)
-		taken += OidIsValid(sweep->slots[i].dboid);
-	places = Max(places, taken);
+	{
+		SpinLockAcquire(&sweep->mutex);
+		if (OidIsValid(sweep->slots[i].dboid))
+		{
+			taken++;
+			running += !sweep->slots[i].ended;
+		}
+		SpinLockRelease(&sweep->mutex);
+	}
+	places = Max(places, running);
 	/* With no worker for even one, that is what is logged (give_places). */
 	if (logged || places == 0 || now - since < TURNS_LOG_MS * (TimestampTz) 1000)
 		return;
