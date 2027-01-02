@@ -213,6 +213,7 @@ Connection cleanup and privileges:
 
 - **Lease renewal:** Renew the proxy lease roughly every third of its lapse (10 seconds for the 30-second default). `kybersql` renews it automatically, via `proxyLapse`.
 - **Cleanup:** Closing a socket deletes its rows at once. If an app server crashes without renewing, the sweeper deletes the lapsed proxy. Postgres then cascades the delete to every connection and presence row beneath it.
+- **Read-only databases:** Rows still expire, and coalesced writes still land, in a database with `ALTER DATABASE … SET default_transaction_read_only = on`.
 - **Slow deletes:** A sweeper delete over 1 s moves to a dedicated `kyber delete` worker, which allows 1 minute on the first try and 10 minutes after.
 - **Foreign keys:** A column that references `kyber.connections` or `kyber.proxies` must be of type `uuid` or a domain over `uuid`. Any other type is refused with SQLSTATE `42804` on `CREATE TABLE`, `ALTER TABLE ADD`, or `ALTER COLUMN TYPE`, regardless of caller, because `kyber`'s tables check each row as their owner.
 - **Privileges:** Referencing `kyber.connections` or `kyber.proxies` requires `REFERENCES (id)`, which the database owner holds with grant option. Grant it only to trusted roles, as referencing foreign keys and triggers run in the session that closes the connection.

@@ -122,7 +122,7 @@ type Todo = { id: number; title: string };
 export async function GET(req: Request) {
   return sse(req, sql<Todo[]>`select id, title from todos order by id`);
 }
-// @filename: app/todos.ts
+// @filename: app/todos.tsx
 import { useLive } from "kybersql/react";
 import type { GET } from "./api/todos/route";
 declare function getAccessToken(): Promise<string>;
