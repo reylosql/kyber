@@ -304,8 +304,13 @@ describe("the statements a live query repeats", { skip }, () => {
     test(`kyber.next dropped and made again with another row type${pipelined ? ", with a statement behind the read" : ""}: the live query goes on`, async () => {
       await using w = await watched();
       try {
-        await owner.query(OTHER_ROW);
-        if (pipelined) await onListener(w.live, async (conn) => void setImmediate(() => sendBehind(conn)));
+        // Between two reads, where the next one is to have a statement behind it: a read that ended after the function changed and before the hook was there would be refused alone.
+        if (pipelined)
+          await onListener(w.live, async (conn) => {
+            await owner.query(OTHER_ROW);
+            setImmediate(() => sendBehind(conn));
+          });
+        else await owner.query(OTHER_ROW);
         for (let i = 0; i < 3; i++) await write(w.live);
         assert.equal(w.live.status, "live");
         // Prepared again: under its text where postgres.js reran it, and named afresh, under a text that counts the refusal, where it could not.
