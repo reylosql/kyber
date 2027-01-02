@@ -5,6 +5,7 @@
  * cascade through its connections to the rows that reference them.
  *
  *   kyber.expiry(regclass, name) -> name    names the column; null ends it
+ *   kyber.expiry(regclass, name, boolean)   the same of a table with rows past that time already, which go too
  *   kyber.connection_id() -> uuid           the connection kyber.connection's token names
  *
  * A launcher, one background worker for the server connected to no database, starts a sweeper for
@@ -49,6 +50,7 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
+#include "parser/parse_func.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "postmaster/interrupt.h"
@@ -2498,15 +2500,28 @@ delete_call(void *arg)
 }
 
 /*
- * Begins a read, or goes on with it. The index that leads with the column, which kyber.expiry asks for,
- * gives the newest rows as it goes. Any other plan reads or sorts every expired row before it gives the
- * first, or reads the whole table for a few, as statistics from before a backlog went have it do: past a
- * few million rows either takes longer than a turn, and would at every turn.
+ * Until the nest level ends, a read of expired rows keeps to the index that leads with the column, which
+ * kyber.expiry asks for and which gives the newest as it goes. Any other plan reads or sorts every expired
+ * row before it gives the first, or reads the whole table for a few, as statistics from before a backlog
+ * went have it do.
+ */
+static void
+keep_to_index(void)
+{
+	static const char *const plan[][2] = {{"enable_indexscan", "on"}, {"enable_seqscan", "off"}, {"enable_bitmapscan", "off"}, {"enable_sort", "off"}};
+	int			i;
+
+	for (i = 0; i < lengthof(plan); i++)
+		(void) set_config_option(plan[i][0], plan[i][1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+}
+
+/*
+ * Begins a read, or goes on with it. By another plan than the index's, past a few million rows, it takes
+ * longer than a turn, and would at every turn.
  */
 static void
 read_call(void *arg)
 {
-	static const char *const plan[][2] = {{"enable_indexscan", "on"}, {"enable_seqscan", "off"}, {"enable_bitmapscan", "off"}, {"enable_sort", "off"}};
 	SweepCall  *c = arg;
 	ReadRows   *rows = &c->rows;
 	uint64		i;
@@ -2515,8 +2530,8 @@ read_call(void *arg)
 	{
 		int			nest = NewGUCNestLevel();
 
-		for (i = 0; c->by_index && i < lengthof(plan); i++)
-			(void) set_config_option(plan[i][0], plan[i][1], PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+		if (c->by_index)
+			keep_to_index();
 		c->portal = SPI_cursor_open_with_args(NULL, c->sql, c->nargs, c->types, c->values, NULL, false, CURSOR_OPT_NO_SCROLL);
 		AtEOXact_GUC(true, nest);
 	}
@@ -4368,11 +4383,81 @@ kyber_check_owner(PG_FUNCTION_ARGS)
 	return PointerGetDatum(td->tg_trigtuple);
 }
 
-PG_FUNCTION_INFO_V1(kyber_set_expiry);
+/* How many rows past their time a refusal counts, at most: a count of every one could take minutes. */
+#define PAST_COUNT_MAX 100000
+
+/*
+ * How many rows of a table are past the time in one of its columns, as the sweeper would find them, up to
+ * one more than PAST_COUNT_MAX. Read as the table's owner, as a sweep is, for planning a read can run a
+ * function of the owner's choosing (a CHECK constraint's). By the transaction's own now(), so that a
+ * transaction that deletes them by now() first leaves none; and under the latest snapshot, as a sweep that
+ * follows would see them.
+ */
+static int64
+count_past(Oid relid, const char *column)
+{
+	char	   *sql = psprintf("SELECT pg_catalog.count(*) FROM (SELECT FROM %s AS t WHERE t.%s <= pg_catalog.now() LIMIT %d) AS past",
+							   quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)), quote_identifier(column), PAST_COUNT_MAX + 1);
+	Relation	rel = table_open(relid, NoLock);	/* held since hold_expiring */
+	SPIPlanPtr	plan;
+	Oid			save_user;
+	int			save_sec;
+	int			nest;
+	bool		isnull;
+	int64		n;
+
+	GetUserIdAndSecContext(&save_user, &save_sec);
+	SetUserIdAndSecContext(rel->rd_rel->relowner, save_sec | SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION);
+	nest = kyber_fixed_path_begin();
+	keep_to_index();
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "kyber: SPI_connect failed");
+	plan = SPI_prepare(sql, 0, NULL);
+	if (plan == NULL || SPI_execute_snapshot(plan, NULL, NULL, GetLatestSnapshot(), InvalidSnapshot, false, true, 0) != SPI_OK_SELECT || SPI_processed != 1)
+		elog(ERROR, "kyber: counting the expired rows of \"%s\" failed", RelationGetRelationName(rel));
+	n = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	SPI_finish();
+	kyber_fixed_path_end(nest);
+	SetUserIdAndSecContext(save_user, save_sec);
+	table_close(rel, NoLock);
+	return n;
+}
+
+/*
+ * Refuses a column whose time any row of the table is past already, which the next sweep would delete:
+ * created_at, named by mistake, empties the table, and nothing brings the rows back. Not a column the
+ * table's rows expire by already, whose sweeps delete them whether this refuses or not, so that a
+ * migration can run again.
+ */
+static void
+refuse_past(Oid relid, Name column)
+{
+	Expiring   *tables = NULL;
+	Oid			proxies;
+	bool		expires;
+	int			n = 0;
+	int64		past;
+	const char *name = get_rel_name(relid);
+
+	PushActiveSnapshot(GetLatestSnapshot());
+	expires = scan_expirations(CurrentMemoryContext, &tables, &n, &proxies) && is_expiring(tables, n, relid, column);
+	PopActiveSnapshot();
+	if (expires || (past = count_past(relid, NameStr(*column))) == 0)
+		return;
+	ereport(ERROR,
+			(errcode(ERRCODE_CHECK_VIOLATION),
+			 past > PAST_COUNT_MAX ?
+			 errmsg("more than %d rows of \"%s\" are already past \"%s\" and would be deleted at once", PAST_COUNT_MAX, name, NameStr(*column)) :
+			 errmsg_plural("%d row of \"%s\" is already past \"%s\" and would be deleted at once",
+						   "%d rows of \"%s\" are already past \"%s\" and would be deleted at once", (unsigned long) past, (int) past, name, NameStr(*column)),
+			 errdetail("Kyber deletes each row once the time in its \"%s\" has passed.", NameStr(*column)),
+			 errhint("To delete them: SELECT kyber.expiry(%s, %s, delete_expired => true);",
+					 quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), name)), quote_literal_cstr(NameStr(*column)))));
+}
 
 /* Names the column whose time ends each row of a table, or ends that. The table's owner may, and any member of the owning role. */
-Datum
-kyber_set_expiry(PG_FUNCTION_ARGS)
+static Datum
+set_expiry(FunctionCallInfo fcinfo, bool delete_expired)
 {
 	Oid			relid;
 	Name		column;
@@ -4411,6 +4496,8 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("no index of \"%s\" leads with \"%s\", so each sweep would read the whole table", get_rel_name(relid), NameStr(*column)),
 				 errhint("CREATE INDEX ON %s (%s) first.", quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)), quote_identifier(NameStr(*column)))));
+	if (!delete_expired)
+		refuse_past(relid, column);
 	{
 		Oid			types[] = {OIDOID, NAMEOID};
 		Datum		values[] = {ObjectIdGetDatum(relid), PG_GETARG_DATUM(1)};
@@ -4419,6 +4506,48 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 		(void) kyber_write_as_owner("expirations", "insert into kyber.expirations (relid, attname) values ($1::regclass, $2) on conflict (relid) do update set attname = excluded.attname", 2, types, values);
 	}
 	PG_RETURN_DATUM(PG_GETARG_DATUM(1));
+}
+
+PG_FUNCTION_INFO_V1(kyber_set_expiry);
+
+/*
+ * kyber.expiry(regclass, name) as the releases up to 0.3.0 declare it, which a database keeps until ALTER
+ * EXTENSION kyber UPDATE: rows past their time go without a word, as they did there, for its SQL has no
+ * form that asks for it.
+ */
+Datum
+kyber_set_expiry(PG_FUNCTION_ARGS)
+{
+	return set_expiry(fcinfo, true);
+}
+
+PG_FUNCTION_INFO_V1(kyber_declare_expiry);
+
+/*
+ * kyber.expiry(regclass, name) and kyber.expiry(regclass, name, delete_expired boolean), from 0.4.0. Two
+ * functions and not one with a default, so that the update to 0.4.0 replaces the first in place: dropped and
+ * made again, it would lose its grants and refuse to go from under a view. Whoever may call the first may
+ * call the second, so a lock-down made before the update holds for what the update adds.
+ */
+Datum
+kyber_declare_expiry(PG_FUNCTION_ARGS)
+{
+	bool		delete_expired = PG_NARGS() > 2 && !PG_ARGISNULL(2) && PG_GETARG_BOOL(2);
+
+	if (PG_NARGS() > 2)
+	{
+		Oid			args[2] = {REGCLASSOID, NAMEOID};
+		Oid			fn = LookupFuncName(list_make2(makeString("kyber"), makeString("expiry")), 2, args, true);
+
+		if (OidIsValid(fn) && !kyber_may_execute(GetUserId(), fn))
+			aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FUNCTION, "expiry");
+	}
+	if (delete_expired && PG_ARGISNULL(1))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("delete_expired needs a column"),
+				 errdetail("With none, the table's rows stop expiring, and those past their time stay.")));
+	return set_expiry(fcinfo, delete_expired);
 }
 
 /* ---------- kyber.connection_id */

@@ -18,7 +18,7 @@
 
 PG_MODULE_MAGIC;
 
-#define PGKYBER_VERSION "0.3.0"
+#define PGKYBER_VERSION "0.4.0"
 
 void		_PG_init(void);
 

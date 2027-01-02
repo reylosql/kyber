@@ -944,6 +944,7 @@ A C function may read only the arguments its SQL declaration passes. So the inst
 - **Check:**
   - A diff to `sql/kyber--*.sql` that changes a signature of a released version adds a version.
   - `PG_NARGS()` guards any optional trailing argument.
+  - An update script drops no function a released version declared, for a drop takes its grants, and so undoes a lock-down, and fails where a view calls it. `CREATE OR REPLACE` adds no argument, so a new one is a function of its own beside the old, which asks for `EXECUTE` on the old (`kyber_declare_expiry`): a new function starts with `EXECUTE` for every role. `lockdown.test.ts` updates from every release's script and compares each function's grants.
   - A function that returns a row builds it from the declared row type (`get_call_result_type`), so a library newer than a database's declaration returns the columns that declaration names.
 
 ### The server patch's functions and the library
