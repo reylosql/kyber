@@ -20068,6 +20068,7 @@ probe_reserve:
 
 						m->delta->change_cost = m->delta->change_cost > 0 && each > m->delta->change_cost && m->delta->cost_probes >= 3 ? 0.9 * m->delta->change_cost + 0.1 * each : each;
 						m->delta->cost_probes += (int) (folds - folds_before);
+						delta_breaks++;
 						answered = false;
 						break;
 					}
