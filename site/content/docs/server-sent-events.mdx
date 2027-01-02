@@ -195,11 +195,12 @@ export async function GET(req: Request) {
 const { data } = useLive<typeof GET>("/api/home");
 ```
 
-A commit that changes several of them updates `data` once, so a new todo never shows without its list. Quick queries wait up to 50 ms for each other.
+A commit that changes several of them updates `data` once, so a new todo doesn't show without its list. Quick queries wait up to 50 ms for each other.
 
 A query can still update on its own when it:
 
 - Takes 10 ms or longer.
+- Shares a commit with queries that take over 50 ms in all.
 - Has a [`throttle`](#throttling-expiry-and-errors).
 - Runs [on a standby](/docs/replicas#live-queries-on-a-standby).
 

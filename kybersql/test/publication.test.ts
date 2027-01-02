@@ -142,15 +142,14 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
-/** A batch ends after one run, so the other queries reach the client with it only by joining. */
-async function withBatchLimit(settings: string[], run: (db: Postgres) => Promise<void>): Promise<void> {
+/** On a database of its own, with these settings. */
+async function withSettings(settings: string[], run: (db: Postgres) => Promise<void>): Promise<void> {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_together";
   try {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
-    // At the default share a slow first run can put one query off by more than 50 ms, past the time the others wait for it.
-    for (const each of ["kyber.batch_faults = 1", "kyber.rerun_max_share = 100", ...settings]) await admin.query(`alter database ${name} set ${each}`);
+    for (const each of settings) await admin.query(`alter database ${name} set ${each}`);
     const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
     try {
       await db.query("create extension kyber");
@@ -165,7 +164,8 @@ async function withBatchLimit(settings: string[], run: (db: Postgres) => Promise
 }
 
 faultsTest("a batch that ends between a commit's queries still brings them to their client together", { skip }, async () => {
-  await withBatchLimit([], async (db) => {
+  // A batch ends after one run, so the other queries reach the client with it only by joining.
+  await withSettings(["kyber.batch_faults = 1"], async (db) => {
     const tables = ["pub_a", "pub_b", "pub_c"];
     for (const table of tables) {
       await db.query(`create table ${table}(id integer primary key, n integer)`);
@@ -191,7 +191,7 @@ faultsTest("a batch that ends between a commit's queries still brings them to th
 
 faultsTest("a commit the batch's catch-up brought to some of its queries still reaches their client together", { skip, timeout: 120_000 }, async () => {
   // Each batch stops before its snapshot, so a commit made then reaches its queries through the batch's catch-up, after the batch made its list.
-  await withBatchLimit(["kyber.snapshot_pause = 1000", "kyber.delta_path = off"], async (db) => {
+  await withSettings(["kyber.batch_faults = 1", "kyber.snapshot_pause = 1000", "kyber.delta_path = off"], async (db) => {
     const tables = ["tg_x", "tg_a", "tg_b", "tg_c"];
     for (const table of tables) {
       await db.query(`create table ${table} (id int primary key, n int not null)`);
@@ -224,6 +224,50 @@ faultsTest("a commit the batch's catch-up brought to some of its queries still r
     await Promise.all(handles.map((h) => h.close()));
   });
 });
+
+// One slow turn says little of a query that was cheap until then: the machine stalled. The next commit met it put off by its
+// share, for 90 ms at 10 percent, and its turn counted as an expensive one's, which has a batch of its own, at any share.
+for (const [turns, path] of [["runs", "off"], ["probes", "on"]] as const)
+  for (const share of [10, 100])
+    test(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async () => {
+      await withSettings([`kyber.delta_path = ${path}`, `kyber.rerun_max_share = ${share}`], async (db) => {
+        // Slow for a negative number, 10 ms or more on any machine. No query of its own, which would take a probe to a run.
+        await db.query("create function slowly(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..6000000 loop null; end loop; end if; return n; end'");
+        for (const table of ["stall_a", "stall_b"]) {
+          await db.query(`create table ${table}(id integer primary key, n integer)`);
+          // Kyber probes where that costs less than a run does, a tenth of this slow probe's time counted in: so a run here reads thousands of rows.
+          await db.query(`insert into ${table} select g, 1 from generate_series(1, ${turns === "runs" ? 1 : 5000}) g`);
+        }
+        const seen: [number, number][] = [];
+        const read = () => seen.push([a.data[0]!.n, b.data[0]!.n]);
+        // The slow one second, so that its turn comes after the other's: a batch ends before an expensive query, not after it.
+        const b = await db.watch<{ n: number }>("select id, n from stall_b order by id", [], { onValue: read });
+        const a = await db.watch<{ n: number }>("select id, slowly(n) as n from stall_a order by id", [], { onValue: read });
+        const write = async (...updates: string[]) => {
+          const x = await db.transaction(async (tx) => {
+            for (const each of updates) await tx.query(each);
+            return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+          });
+          await Promise.all([a.awaitTxId(x), b.awaitTxId(x)]);
+        };
+        const both = (n: number) => write(`update stall_a set n = ${n} where id = 1`, `update stall_b set n = ${n} where id = 1`);
+        const probes = async () => {
+          await a.sync();
+          return ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'probes')::int as n")) as [{ n: number }])[0].n;
+        };
+        // What first turns cost is past.
+        for (let n = 2; n < 20; n++) await both(n);
+        const before = await probes();
+        await write("update stall_a set n = -1 where id = 1");
+        // The other query's time has come by then, and the slow one's has not.
+        await sleep(20);
+        seen.length = 0;
+        await both(40);
+        assert.deepEqual(seen, [[40, 40], [40, 40]], "each handler read both results of the commit");
+        assert.equal(await probes() - before, turns === "probes" ? 3 : 0, "the slow turn and the two after it");
+        await Promise.all([a.close(), b.close()]);
+      });
+    });
 
 test("a live query with together: false delivers a commit without waiting for a slower one, and shares with none that waits", { skip }, async () => {
   const db = new Postgres(url!, { max: 4 });

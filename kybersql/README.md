@@ -393,7 +393,7 @@ How `data` and coordinated delivery work:
 
 - **Values vs. lists:** Single-row, `null`, or scalar results replace `live.data` on change. `onValue` receives a fresh array each time, and `initialData` stays frozen. On a full `resynced` batch, the array reference stays the same but every row is a new object.
 - **Startup and ordering:** `.watch()` rejects if the query fails or is refused. The first result never fires change events. Changes deliver strictly in order to handlers, `live.data`, and async iterators — always after the handle resolves (with `Promise.all`, one handle's callbacks can fire before sibling promises finish). Each first result has its own snapshot, so queries opened together can differ by a commit until the next delivery. `sse()`, `websocket()`, and `generator()` line several up first.
-- **Atomic cross-query delivery:** Live queries on the same client touched by one commit deliver together, waiting up to 50 ms for slower sibling queries. Queries that take ≥10 ms, have a `throttle`, or run on a standby can deliver on their own (see [design.md](../docs/design.md#delivery)). Opt a single query out with `together: false`:
+- **Atomic cross-query delivery:** Live queries on the same client touched by one commit deliver together, waiting up to 50 ms for slower sibling queries. Queries that take ≥10 ms, share a commit with queries that take over 50 ms in all, have a `throttle`, or run on a standby can deliver on their own (see [design.md](../docs/design.md#delivery)). Opt a single query out with `together: false`:
 
 ```ts
 await using unread = await sql`select count(*)::int as n from messages where to_id = ${me} and not read`.watch({ together: false });

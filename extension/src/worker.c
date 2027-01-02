@@ -2863,10 +2863,14 @@ typedef struct LiveQuery
 	bool		throttle_fresh; /* a subscription waits for its first result, which no throttle holds */
 	double		share_charged_ms;	/* for the wait in force, the smaller of what its share charged its last two runs or probe turns, or, held back, the query's it waits with; -1 for a lock's wait */
 	double		last_charged_ms;	/* what its share charged its last run or probe turn */
+	TimestampTz cheaper_until;	/* when the wait in force would end at that smaller charge */
+	TimestampTz whole_until;	/* and when it would at all that turn took, which charge_rerun and charge_probe cap */
+	TimestampTz forgiven_until;	/* until then no other slow turn of its is forgiven (forgive_slow_turn) */
 	char		share_wait;		/* which count that wait went into: 'r' run_wait_ms, 'p' probe_wait_ms, 0 neither */
 	double		last_ms;		/* how long its last rerun took */
 	double		prev_ms;		/* how long the one before took */
 	double		last_probe_ms;	/* how long its last probe turn took, which says nothing of its runs */
+	double		prev_probe_ms;	/* how long the one before took */
 	int			lock_waits;		/* the reruns in a row that met a lock they would have to wait for */
 	int			outrun;			/* the runs that came to nothing, the catalog having moved since their batch's snapshot, with fewer than OUTRUN_MAX in a row between them that met nothing (calm, run_outrun) */
 	Oid		   *outrun_rels;	/* the relations the last of them held locked, in its memory, which the next batch locks before its snapshot (lock_before_snapshot) */
@@ -14169,8 +14173,8 @@ turn_expensive(LiveQuery *q)
  * batch's snapshot shows reached q and a query whose result this batch queued to one of q's
  * channels, which shows it beside q's held result, which does not. Cheap queries only: an
  * expensive one, one not yet run and one put off keep their own turn. Expensive is two runs in a
- * row: one says little of a query that was cheap until then (the machine stalled). A turn that
- * merges or probes is judged as turn_expensive judges it. And only one
+ * row, or two probe turns where the batch probes for it: one says little of a query that was cheap
+ * until then (the machine stalled). A turn that only merges is cheap. And only one
  * the batch weighed, the first KYBER_BATCH_MAX_QUERIES on its list: one past them was put in no
  * family, so it would run alone where its turn was one of its family's probe or run. A commit that
  * reached 10,000 queries of one statement on one client then ran some 3,000 of them one by one, a
@@ -14181,8 +14185,10 @@ turn_expensive(LiveQuery *q)
 static bool
 turn_cheap(LiveQuery *q)
 {
-	if (turn_merges(q) || turn_probes(q))
-		return !turn_expensive(q);
+	if (turn_merges(q))
+		return true;
+	if (turn_probes(q))
+		return !(q->last_probe_ms >= EXPENSIVE_RERUN_MS && q->prev_probe_ms >= EXPENSIVE_RERUN_MS);
 	return q->last_ms > 0 && !(q->last_ms >= EXPENSIVE_RERUN_MS && q->prev_ms >= EXPENSIVE_RERUN_MS);
 }
 
@@ -14208,33 +14214,120 @@ share_shown_commit(LiveQuery *p, LiveQuery *q, Snapshot snap)
 	return xids_meet_shown(q->txids, p->txids, snap);
 }
 
+/* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
+static TimestampTz next_due = 0;
+
+static TimestampTz query_due(LiveQuery *q);
+static bool share_waivable(LiveQuery *q);
+static void end_share_wait(LiveQuery *q, TimestampTz until);
+
+/*
+ * Whether one slow run or probe turn put a query off, which the cheaper of its last two would have let run sooner: the machine stalled, and the query is as cheap as it was. Once, until the wait that turn owes at all it took has passed: a query slow every other turn would otherwise be forgiven each, and take half the worker's time. So what is forgiven comes to no more than the query's share again.
+ */
+static bool
+slow_once(LiveQuery *q, TimestampTz now)
+{
+	return q->share_charged_ms >= 0 && q->not_before > now && q->cheaper_until < q->not_before && q->forgiven_until <= now;
+}
+
+/* Brings such a query's time forward to when that turn would have let it run, which is this batch's end at the soonest. */
+static void
+forgive_slow_turn(LiveQuery *q, TimestampTz now)
+{
+	TimestampTz until = Max(q->cheaper_until, now + 1);
+
+	q->forgiven_until = q->whole_until;
+	end_share_wait(q, until);
+	if (next_due == 0 || until < next_due)
+		next_due = until;
+}
+
+/*
+ * Holds back, until its time and for PUT_OFF_MS at most, the queries that a commit the snapshot shows reached with each
+ * of `waiting` on one of its clients. Each one held back holds back others the same way. Returns them.
+ */
+static List *
+hold_siblings(List *waiting, HTAB *by_channel, Snapshot snap, TimestampTz now)
+{
+	TimestampTz until = TimestampTzPlusMilliseconds(now, PUT_OFF_MS);
+	int			given = list_length(waiting);
+	int			i;
+
+	for (i = 0; i < list_length(waiting); i++)
+	{
+		LiveQuery  *p = list_nth(waiting, i);
+		ListCell   *mc;
+
+		foreach(mc, p->members)
+		{
+			Sub		   *sub = lfirst(mc);
+			ChannelOf	key;
+			ChannelQueries *e;
+			ListCell   *qc;
+
+			memset(&key, 0, sizeof(key));
+			key.channel = sub->channel;
+			key.owner = sub->owner;
+			e = hash_search(by_channel, &key, HASH_FIND, NULL);
+			if (e == NULL)
+				continue;
+			foreach(qc, e->queries)
+			{
+				LiveQuery  *q = lfirst(qc);
+
+				/* One put off already, by its share or by another here, waits as it is. */
+				if (q == p || q->not_before > now || !share_shown_commit(p, q, snap))
+					continue;
+				if (slow_once(p, now))
+					forgive_slow_turn(p, now);
+				q->not_before = q->cheaper_until = Min(p->not_before, until);
+				q->share_charged_ms = p->share_charged_ms;
+				q->share_wait = 0;
+				waiting = lappend(waiting, q);
+			}
+		}
+	}
+	return list_copy_tail(waiting, given);
+}
+
 /*
  * A cheap query put off by its share for no longer than PUT_OFF_MS holds back, until its time, the
  * queries that a commit the snapshot shows reached with it on one of its clients: run now, they
- * would show that commit beside its result that does not. Each one held back holds back others the
- * same way. Put off for longer, or expensive, a query has its own turn, as has one put back past its
- * bound, which holds back its own subscriptions alone (query_put_off): its next run can come to nothing
- * again for as long as what it depends on keeps changing.
+ * would show that commit beside its result that does not. Put off by one slow turn, it is forgiven
+ * first (forgive_slow_turn), or the others would wait for nothing. Put off for longer, or expensive, a
+ * query has its own turn, as has one put back past its bound, which holds back its own subscriptions
+ * alone (query_put_off): its next run can come to nothing again for as long as what it depends on keeps
+ * changing.
+ *
+ * But where the others are all that waits for the worker, a query whose wait would then be waived
+ * (share_waived) holds them back however long it is: this batch leaves them, and the next takes them all.
+ * Run in this one, they left none waiting, so the next batch ran that query, and the commit was parted for
+ * nothing.
  */
 static void
 hold_back(List *dirty, Snapshot snap, TimestampTz now)
 {
 	TimestampTz until = TimestampTzPlusMilliseconds(now, PUT_OFF_MS);
 	List	   *waiting = NIL;
+	List	   *waivable = NIL;	/* those put off for longer, whose wait is waived while no other query waits */
+	List	   *held;
 	HTAB	   *by_channel;
 	HASHCTL		ctl;
 	dlist_iter	iter;
 	ListCell   *lc;
-	int			i;
 
 	dlist_foreach(iter, &dirty_queue)
 	{
 		LiveQuery  *p = dlist_container(LiveQuery, dirty_node, iter.cur);
 
-		if (!p->dead && !stands_apart(p) && !p->outran_bound && p->txids != NIL && p->not_before > now && p->not_before <= until && turn_cheap(p) && !check_turn(p) && shows_any(snap, p->txids))
+		if (p->dead || stands_apart(p) || p->outran_bound || p->txids == NIL || p->not_before <= now || !turn_cheap(p) || check_turn(p) || !shows_any(snap, p->txids))
+			continue;
+		if (p->not_before <= until || (slow_once(p, now) && p->cheaper_until <= until))
 			waiting = lappend(waiting, p);
+		else if (share_waivable(p))
+			waivable = lappend(waivable, p);
 	}
-	if (waiting == NIL)
+	if (waiting == NIL && waivable == NIL)
 		return;
 	ctl.keysize = sizeof(ChannelOf);
 	ctl.entrysize = sizeof(ChannelQueries);
@@ -14263,40 +14356,23 @@ hold_back(List *dirty, Snapshot snap, TimestampTz now)
 			e->queries = lappend(e->queries, q);
 		}
 	}
-	for (i = 0; i < list_length(waiting); i++)
-	{
-		LiveQuery  *p = list_nth(waiting, i);
-		ListCell   *mc;
-
-		foreach(mc, p->members)
-		{
-			Sub		   *sub = lfirst(mc);
-			ChannelOf	key;
-			ChannelQueries *e;
-			ListCell   *qc;
-
-			memset(&key, 0, sizeof(key));
-			key.channel = sub->channel;
-			key.owner = sub->owner;
-			e = hash_search(by_channel, &key, HASH_FIND, NULL);
-			if (e == NULL)
-				continue;
-			foreach(qc, e->queries)
-			{
-				LiveQuery  *q = lfirst(qc);
-
-				/* One put off already, by its share or by another here, waits as it is. */
-				if (q == p || q->not_before > now || !share_shown_commit(p, q, snap))
-					continue;
-				q->not_before = p->not_before;
-				q->share_charged_ms = p->share_charged_ms;
-				q->share_wait = 0;
-				waiting = lappend(waiting, q);
-			}
-		}
-	}
+	/* First, so that one held back for a query due soon stays so, whatever else waits. */
+	(void) hold_siblings(waiting, by_channel, snap, now);
+	held = hold_siblings(waivable, by_channel, snap, now);
 	hash_destroy(by_channel);
-	list_free(waiting);
+	if (held == NIL)
+		return;
+	/* Another query waits, so those waits hold: these go now, in place of waiting for nothing. */
+	foreach(lc, dirty)
+	{
+		LiveQuery  *q = lfirst(lc);
+
+		if (!q->dead && !q->held && !check_turn(q) && query_due(q) <= now)
+			break;
+	}
+	if (lc != NULL)
+		foreach(lc, held)
+			((LiveQuery *) lfirst(lc))->not_before = 0;
 }
 
 /*
@@ -14441,9 +14517,6 @@ name_late(void)
 		wake_clients();
 }
 
-/* The soonest a query put off is due, 0 for none: the worker's wait ends then. */
-static TimestampTz next_due = 0;
-
 /* When the worker's wait ends by itself: the soonest a query put off is due, or a subscription's deadline comes (expiry_next); 0 for neither. */
 static TimestampTz
 wake_due(void)
@@ -14547,6 +14620,13 @@ rerun_deferred(LiveQuery *q, TimestampTz now)
 static bool probation_run = false;
 #endif
 
+/* How long a turn of `ms` puts its query off, in microseconds, for it to take `share` percent of the worker's time. */
+static TimestampTz
+share_wait_us(double ms, int share)
+{
+	return (TimestampTz) (ms * 1000 * (100 - share) / share);
+}
+
 /*
  * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are. It is charged `charged_ms`, what the run took less the time the machine kept the worker from the CPU (undelayed_us), and `elapsed_ms` stays its measure for everything else. A cheap one waits only while another query waits for the worker (share_waived).
  */
@@ -14557,6 +14637,7 @@ charge_rerun(LiveQuery *q, double elapsed_ms, double charged_ms)
 	double		charged = Min(charged_ms, 2 * q->last_ms + 10);
 	double		cheapest = Min(charged, q->last_charged_ms);
 	int			share = query_share(q);
+	TimestampTz now;
 	TimestampTz wait;
 
 	throttle_turn(q);
@@ -14577,8 +14658,11 @@ charge_rerun(LiveQuery *q, double elapsed_ms, double charged_ms)
 	if (probation_run)
 		return;
 #endif
-	wait = (TimestampTz) (charged * 1000 * (100 - share) / share);
-	q->not_before = GetCurrentTimestamp() + wait;
+	now = GetCurrentTimestamp();
+	wait = share_wait_us(charged, share);
+	q->not_before = now + wait;
+	q->cheaper_until = now + share_wait_us(cheapest, share);
+	q->whole_until = now + share_wait_us(charged_ms, share);
 	q->share_charged_ms = cheapest;
 	q->share_wait = 'r';
 	run_wait_ms += wait / 1000.0;
@@ -14598,19 +14682,40 @@ charge_probe(LiveQuery *q, double elapsed_ms, double charged_ms)
 
 	throttle_turn(q);
 	q->last_charged_ms = charged;
+	q->prev_probe_ms = q->last_probe_ms;
 	q->last_probe_ms = elapsed_ms;
 	probe_ms += elapsed_ms;
 	if (share >= 100)
 		return;
 	now = GetCurrentTimestamp();
-	until = now + (TimestampTz) (charged * 1000 * (100 - share) / share);
+	until = now + share_wait_us(charged, share);
 	if (until > q->not_before)
 	{
 		q->not_before = until;
+		q->cheaper_until = now + share_wait_us(cheapest, share);
+		q->whole_until = now + share_wait_us(charged_ms, share);
 		q->share_charged_ms = cheapest;
 		q->share_wait = 'p';
 		probe_wait_ms += (until - now) / 1000.0;
 	}
+}
+
+/* The wait a query's share put it off for, ended at `until` instead: what it does not take comes back out of its count. */
+static void
+end_share_wait(LiveQuery *q, TimestampTz until)
+{
+	if (q->share_wait == 'r')
+		run_wait_ms -= (q->not_before - until) / 1000.0;
+	else if (q->share_wait == 'p')
+		probe_wait_ms -= (q->not_before - until) / 1000.0;
+	q->not_before = until;
+}
+
+/* Whether the wait a query's share put it off for is one that is waived while no other query waits for the worker (share_waived). */
+static bool
+share_waivable(LiveQuery *q)
+{
+	return q->share_charged_ms >= 0 && q->share_charged_ms < SHARE_IDLE_MS;
 }
 
 /*
@@ -14619,12 +14724,9 @@ charge_probe(LiveQuery *q, double elapsed_ms, double charged_ms)
 static bool
 share_waived(LiveQuery *q, TimestampTz now)
 {
-	if (q->not_before <= now || q->share_charged_ms < 0 || q->share_charged_ms >= SHARE_IDLE_MS)
+	if (q->not_before <= now || !share_waivable(q))
 		return false;
-	if (q->share_wait == 'r')
-		run_wait_ms -= (q->not_before - now) / 1000.0;
-	else if (q->share_wait == 'p')
-		probe_wait_ms -= (q->not_before - now) / 1000.0;
+	end_share_wait(q, now);
 	q->not_before = 0;
 	q->share_wait = 0;
 	return true;
