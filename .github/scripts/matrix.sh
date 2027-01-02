@@ -20,6 +20,8 @@ cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
 bin="${KYBER_CI_BIN:-/usr/lib/postgresql/$major/bin}"
 preload="${KYBER_CI_PRELOAD:-1}"
+# No server here waits for the disk, those the tests start among them (scripts/cluster.sh): on a runner with eight of them a flush can take longer than the 50 ms a live query's run waits for a lock.
+export KYBER_FSYNC=off
 # Below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: a server binding a port there can find it in use. The tests' own servers take their server's port + 40 and on.
 ports=()
 for ((i = 0; i < ${KYBER_CI_SERVERS:-8}; i++)); do ports+=($((15300 + major + 300 * i))); done
