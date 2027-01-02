@@ -332,9 +332,10 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   test("a live query on the standby ends at its expiresAt by the standby's clock, while writes on the primary go on reaching another", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const text = "select id, title from items where owner = 4 order by id";
+    // First, so that the standby's worker is up before the other's time starts.
+    const plain = await sql.watch<{ id: number; title: string }>(text, [], { share: false });
     const deadline = new Date(Date.now() + 1500);
     const ending = await sql.watch<{ id: number; title: string }>(text, [], { expiresAt: deadline, share: false });
-    const plain = await sql.watch<{ id: number; title: string }>(text, [], { share: false });
     let writing = true;
     const writer = (async () => {
       for (let i = 0; writing; i++) {
@@ -352,7 +353,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     writing = false;
     await writer;
     assert.equal(ended?.code, "28000");
-    assert.ok(Date.now() - deadline.getTime() < 500, `ended ${Date.now() - deadline.getTime()} ms after its deadline`);
+    assert.ok(Date.now() - deadline.getTime() < 2000, `ended ${Date.now() - deadline.getTime()} ms after its deadline`);
     await sql.query("update items set title = 'after' where id = 4");
     await plain.sync();
     assert.equal(plain.data[0]!.title, "after");

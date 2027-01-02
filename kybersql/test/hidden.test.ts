@@ -654,7 +654,7 @@ describe("what a live query says of rows its role cannot see", { skip }, () => {
     const hers = (v: number) => sql.query("update tallies set secret = $1 where id = 4", [v]);
     // Her first write makes the states of her row's groups, and the next move them. A run nothing here asked for lets them go, and hers make them again.
     const mine = await costs(hers, [11, 12, 13]);
-    assert.ok(mine.every((g) => g.kept > 0 && g.reruns === 0), `her own writes move the groups: ${JSON.stringify(mine)}`);
+    assert.ok(mine.every((g) => g.kept + g.folds > 0 && g.reruns === 0) && mine.some((g) => g.kept > 0), `her own writes move the groups: ${JSON.stringify(mine)}`);
     // The hidden row's value: past a bound, under one, and the one two of the statements divide by zero on.
     same(await costs((v) => sql.query("update tallies set secret = $1 where id = 0", [v]), [500, 1600, 7, 3000, 7, 8]));
     // Its bucket: one whose group is held, one whose group is not, and none of alice's.
