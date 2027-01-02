@@ -257,28 +257,37 @@ await head.close();
 head = wider;
 ```
 
-To watch an older page independently, anchor on the last row of the previous page with a tuple comparison (`(sent_at, id) < ($2::timestamptz, $3)`):
+Widening sends every loaded row again. In a long list, split a full page at its last row instead. The rows down to it become a range, and the next page starts below:
 
 ```ts twoslash
 import { postgres, exact } from "kybersql";
 const sql = postgres(process.env.DATABASE_URL!, { types: { timestamptz: exact.timestamptz } });
 type Message = { id: string; author: string; body: string; sent_at: string };
-declare const head: { data: Message[] };
+declare const head: { data: Message[]; close(): Promise<void> };
 // ---cut---
-const last = head.data.at(-1);
-const older = last
-  ? await sql<Message[]>`
-      select id, author, body, sent_at
-      from messages
-      where room = ${"general"} and (sent_at, id) < (${last.sent_at}::timestamptz, ${last.id})
-      order by sent_at desc, id desc
-      limit 50
-    `.watch({ key: (m) => m.id })
-  : null;
+const last = head.data.at(-1)!; // a full page always has one
+const above = await sql<Message[]>`
+  select id, author, body, sent_at
+  from messages
+  where room = ${"general"} and (sent_at, id) >= (${last.sent_at}::timestamptz, ${last.id})
+  order by sent_at desc, id desc
+`.watch({ key: (m) => m.id });
+const older = await sql<Message[]>`
+  select id, author, body, sent_at
+  from messages
+  where room = ${"general"} and (sent_at, id) < (${last.sent_at}::timestamptz, ${last.id})
+  order by sent_at desc, id desc
+  limit 50
+`.watch({ key: (m) => m.id });
+await head.close();
 ```
 
-Keep two query limits in mind when paging:
+Before loading a third page, give the second both bounds: `<` the first split and `>=` its own last row.
 
+Keep these limits in mind when paging:
+
+- **Keep `LIMIT` on the last page only:** On a page above it, a new row pushes the last one off, and no page shows it.
+- **Shrink a feed left open:** The top range grows with every new message. Go back to `LIMIT 50` when the reader returns to the top.
 - **Skip `OFFSET`:** `OFFSET` disables the delta path and reruns the query whole on every matching commit.
 - **Cap append-only logs:** Keep a sliding tail (`ORDER BY id DESC LIMIT 100`) instead of selecting an unbounded table past `kyber.max_result_rows` (`100,000` by default).
 

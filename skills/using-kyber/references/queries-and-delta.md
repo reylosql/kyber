@@ -66,22 +66,27 @@ await head.close();
 head = wider;
 ```
 
-To watch an older page independently, anchor on the last row of the previous page with a row-value comparison:
+Widening sends every loaded row again. In a long list, split a full page at its last row instead. Reopen the rows down to it as a range, and start the next page below:
 
 ```ts
-function watchOlder(room: string, last: Message) {
-  return sql<Message[]>`
-    select id, author, body, sent_at
-    from messages
-    where room = ${room} and (sent_at, id) < (${last.sent_at}::timestamptz, ${last.id})
-    order by sent_at desc, id desc
-    limit 50
-  `.watch({ key: (m) => m.id });
-}
-
-const last = head.data.at(-1);
-const older = last ? await watchOlder("general", last) : null;
+const last = head.data.at(-1)!; // a full page always has one
+const above = await sql<Message[]>`
+  select id, author, body, sent_at
+  from messages
+  where room = ${"general"} and (sent_at, id) >= (${last.sent_at}::timestamptz, ${last.id})
+  order by sent_at desc, id desc
+`.watch({ key: (m) => m.id });
+const older = await sql<Message[]>`
+  select id, author, body, sent_at
+  from messages
+  where room = ${"general"} and (sent_at, id) < (${last.sent_at}::timestamptz, ${last.id})
+  order by sent_at desc, id desc
+  limit 50
+`.watch({ key: (m) => m.id });
+await head.close();
 ```
+
+Only the last page keeps `LIMIT`. A live `LIMIT` page with another page below it loses a row from both whenever an insert pushes its last row off, and shows a row twice whenever a delete pulls one up. Before loading a third page, reopen the second with both bounds. The top range grows with every new row, so go back to `LIMIT` when the reader returns to the top.
 
 Avoid `OFFSET` in live feeds, because `OFFSET` disables the delta path and forces a full rerun on every matching commit.
 
