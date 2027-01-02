@@ -1,6 +1,6 @@
 ---
 title: Next.js
-description: Live Postgres queries in the Next.js App Router, with one shared client, cookie sessions, safe sign-outs, and clean shutdowns.
+description: Live Postgres queries in the Next.js App Router, with one shared client, server-rendered rows, cookie sessions, safe sign-outs, and clean shutdowns.
 ---
 
 
@@ -61,6 +61,65 @@ export function Todos() {
   return <ul>{todos?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
 }
 ```
+
+## Server-rendered rows
+
+Read the rows in the page too, so the first HTML already holds them:
+
+```tsx twoslash title="app/page.tsx"
+// @filename: next-server.d.ts
+declare module "next/server" {
+  export function connection(): Promise<void>;
+}
+// @filename: lib/sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: app/todos.tsx
+export declare function Todos(props: { rows: Todo[] }): React.ReactNode;
+type Todo = { id: number; title: string };
+// @filename: app/page.tsx
+type Todo = { id: number; title: string };
+// ---cut---
+import { connection } from "next/server";
+import { sql } from "@/lib/sql";
+import { Todos } from "./todos";
+
+export default async function Page() {
+  await connection(); // on each request, not once at build time
+  const rows = await sql<Todo[]>`select id, title from todos order by id`;
+  return <Todos rows={rows} />;
+}
+```
+
+Pass them to `useLive()` as [`initialData`](/docs/browsers#initial-data):
+
+```tsx twoslash title="app/todos.tsx"
+// @filename: lib/sql.ts
+import { postgres } from "kybersql";
+export const sql = postgres(process.env.DATABASE_URL!);
+// @filename: app/api/todos/route.ts
+import { sse } from "kybersql";
+import { sql } from "@/lib/sql";
+type Todo = { id: number; title: string };
+export async function GET(req: Request) {
+  return sse(req, sql<Todo[]>`select id, title from todos order by id`);
+}
+// @filename: app/todos.tsx
+type Todo = { id: number; title: string };
+// ---cut---
+"use client";
+import { useLive } from "kybersql/react";
+import type { GET } from "./api/todos/route";
+
+export function Todos({ rows }: { rows: Todo[] }) {
+  const { data: todos } = useLive<typeof GET>("/api/todos", {
+    initialData: rows,
+  });
+  return <ul>{todos?.map((t) => <li key={t.id}>{t.title}</li>)}</ul>;
+}
+```
+
+Use the route's query, run as the same user. A `Date` or `bigint` column needs no conversion: `data` holds the string the live result has.
 
 ## Cookie sessions
 

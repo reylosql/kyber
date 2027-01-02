@@ -26,7 +26,7 @@ export function Todos() {
 }
 ```
 
-The hook needs React 18 or later and adds 2.5 kB gzipped. Without React, use [plain JavaScript](#plain-javascript).
+The hook needs React 18 or later and adds 2.7 kB gzipped. Without React, use [plain JavaScript](#plain-javascript).
 
 Components reading the same URL with the same `headers` share one connection. Unchanged rows keep the same object reference, so memoized rows do not render again.
 
@@ -88,6 +88,20 @@ The hook reconnects on its own:
 - **Retries.** It waits up to 10 seconds between tries, and retries right away when the browser comes back online or wakes a sleeping tab. Once one connection on a page gets through, the others try at once. Status codes 408, 425, and 429 retry too.
 - **Silent networks.** A network can drop a connection without closing it. The status then stays `"live"` for up to 45 seconds, until enough of the server's 15-second heartbeats are missed.
 - **Ended queries.** When Postgres ends the query, `error.code` holds the SQLSTATE, such as `28000` after `expiresAt` passes.
+
+## Initial data
+
+Pass rows your server has already read as `initialData`. They show right away, and in server-rendered HTML:
+
+```ts twoslash
+import { useLive } from "kybersql/react";
+type Todo = { id: number; title: string };
+declare const rows: Todo[];
+// ---cut---
+const { data: todos } = useLive<Todo[]>("/api/todos", { initialData: rows });
+```
+
+The first live result replaces them. Until then, `status` is `"connecting"`. They never show for another URL or other `headers`. The [Next.js recipe](/docs/recipes/nextjs#server-rendered-rows) has a full page.
 
 ## Conditional queries
 

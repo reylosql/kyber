@@ -328,6 +328,14 @@ export function served(req: Request, node: ServerResponse, incoming: IncomingMes
   same<ReturnType<typeof useLive<typeof GET>>["data"], Read>(true);
   same<ReturnType<typeof useLive<Todo[]>>["data"], Todo[] | undefined>(true);
   void ((id: number | undefined) => useLive<Todo[]>(id && `/api/lists/${id}`));
+  // What a page's server read, before JSON or after it.
+  void ((rows: Stored[], read: Read, todos: Todo[]) => [
+    useLive<typeof GET>("/api/todos", { initialData: rows }),
+    useLive<typeof GET>("/api/todos", { initialData: read }),
+    useLive<Todo[]>("/api/todos", { initialData: todos }),
+    // @ts-expect-error another query's
+    useLive<typeof GET>("/api/todos", { initialData: todos }),
+  ]);
   // Nothing is returned where it writes to what it was given, and its handler's type is read as well.
   const written = (_: IncomingMessage, res: ServerResponse) => sse(res, pg<Stored[]>`select 1`);
   same<ReturnType<typeof useLive<typeof written>>["data"], Read>(true);

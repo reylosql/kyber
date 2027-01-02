@@ -79,3 +79,19 @@ export type NothingServed = "This handler's type carries no live result: return 
 
 /** The result a route handler serves, as the browser reads it: `useLive<typeof GET>`'s, and any other type as it is. */
 export type Served<T> = T extends (...args: any[]) => infer R ? ([CarriedBy<Awaited<R>>] extends [never] ? NothingServed : Sent<CarriedBy<Awaited<R>>>) : T;
+
+/** The same result as its handler reads it, before it is sent, and any other type as it is. */
+export type Read<T> = T extends (...args: any[]) => infer R ? CarriedBy<Awaited<R>> : T;
+
+/** What `JSON.stringify` has no form for, a bigint, bytes or a number that is not finite, as Postgres's JSON writes it. `hex` writes the bytes. */
+export function asSent(hex: (bytes: ArrayBufferView) => string) {
+  return function (this: any, key: string, value: unknown): unknown {
+    // The value itself, where `value` is what a `Buffer`'s own toJSON() made of it.
+    const own: unknown = this[key];
+    if (typeof own === "bigint" || (typeof own === "number" && !Number.isFinite(own))) return String(own);
+    return ArrayBuffer.isView(own) ? `\\x${hex(own)}` : value;
+  };
+}
+
+/** Bytes in hex, where there is no `Buffer`. */
+export const hexOf = (b: ArrayBufferView): string => Array.from(new Uint8Array(b.buffer, b.byteOffset, b.byteLength), (n) => n.toString(16).padStart(2, "0")).join("");
