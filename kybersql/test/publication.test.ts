@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, sameAsRun, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -142,15 +142,14 @@ test("a transaction that writes two tables reaches both queries' handles before 
   }
 });
 
-/** A batch ends after one run, so the other queries reach the client with it only by joining. */
-async function withBatchLimit(settings: string[], run: (db: Postgres) => Promise<void>): Promise<void> {
+/** On a database of its own, with these settings. */
+async function withSettings(settings: string[], run: (db: Postgres) => Promise<void>): Promise<void> {
   const admin = new Postgres(url!, { max: 1 });
   const name = "kyber_test_together";
   try {
     await dropWithWorker(admin, name);
     await admin.query(`create database ${name} template template0`);
-    // At the default share a slow first run can put one query off by more than 50 ms, past the time the others wait for it.
-    for (const each of ["kyber.batch_faults = 1", "kyber.rerun_max_share = 100", ...settings]) await admin.query(`alter database ${name} set ${each}`);
+    for (const each of settings) await admin.query(`alter database ${name} set ${each}`);
     const db = new Postgres(Object.assign(new URL(url!), { pathname: `/${name}` }).href, { max: 4 });
     try {
       await db.query("create extension kyber");
@@ -165,7 +164,8 @@ async function withBatchLimit(settings: string[], run: (db: Postgres) => Promise
 }
 
 faultsTest("a batch that ends between a commit's queries still brings them to their client together", { skip }, async () => {
-  await withBatchLimit([], async (db) => {
+  // A batch ends after one run, so the other queries reach the client with it only by joining.
+  await withSettings(["kyber.batch_faults = 1"], async (db) => {
     const tables = ["pub_a", "pub_b", "pub_c"];
     for (const table of tables) {
       await db.query(`create table ${table}(id integer primary key, n integer)`);
@@ -191,7 +191,7 @@ faultsTest("a batch that ends between a commit's queries still brings them to th
 
 faultsTest("a commit the batch's catch-up brought to some of its queries still reaches their client together", { skip, timeout: 120_000 }, async () => {
   // Each batch stops before its snapshot, so a commit made then reaches its queries through the batch's catch-up, after the batch made its list.
-  await withBatchLimit(["kyber.snapshot_pause = 1000", "kyber.delta_path = off"], async (db) => {
+  await withSettings(["kyber.batch_faults = 1", "kyber.snapshot_pause = 1000", "kyber.delta_path = off"], async (db) => {
     const tables = ["tg_x", "tg_a", "tg_b", "tg_c"];
     for (const table of tables) {
       await db.query(`create table ${table} (id int primary key, n int not null)`);
@@ -224,6 +224,82 @@ faultsTest("a commit the batch's catch-up brought to some of its queries still r
     await Promise.all(handles.map((h) => h.close()));
   });
 });
+
+// One slow turn says little of a query that was cheap until then: the machine stalled. The next commit met it put off by its
+// share, for 90 ms at 10 percent, and its turn counted as an expensive one's, which has a batch of its own, at any share.
+for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its runs slow", "on"]] as const)
+  for (const share of [10, 100])
+    timedTest(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async (t) => {
+      await withSettings([`kyber.delta_path = ${path}`, `kyber.rerun_max_share = ${share}`], async (db) => {
+        // Slow for a negative number, by some 15 ms on this machine: 10 make a turn slow, and many more, as a fixed loop takes on a build with sanitizers, would have the next turn run its query in full, for longer than a batch may take. No query of its own, which would take a probe to a run.
+        const slowly = (loops: number) => db.query(`create or replace function slowly(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..${Math.round(loops)} loop null; end loop; end if; return n; end'`);
+        await slowly(500_000);
+        let fastest = Infinity;
+        for (let i = 0; i < 5; i++) {
+          const started = performance.now();
+          // Another argument each time: a plan made for the same one keeps its value, and calls nothing.
+          await db.query(`select slowly(${-1 - i})`);
+          fastest = Math.min(fastest, performance.now() - started);
+        }
+        await slowly((500_000 * 15) / fastest);
+        for (const table of ["stall_a", "stall_b"]) {
+          await db.query(`create table ${table}(id integer primary key, n integer) with (autovacuum_enabled = false)`);
+          // Kyber probes where that costs less than a run does, a tenth of this slow probe's time counted in: so a run here reads thousands of rows.
+          await db.query(`insert into ${table} select g, 1 from generate_series(1, ${turns === "runs" ? 1 : 5000}) g`);
+        }
+        const seen: [number, number][] = [];
+        const read = () => seen.push([a.data[0]!.n, b.data[0]!.n]);
+        // The slow one second, so that its turn comes after the other's: a batch ends before an expensive query, not after it.
+        const b = await db.watch<{ n: number }>("select id, n from stall_b order by id", [], { onValue: read });
+        const costly = turns === "probes, its runs slow";
+        // A run hashes 4 kB for each of its rows, 10 ms or more on any machine, and a probe for one.
+        const a = await db.watch<{ n: number }>(`select id, slowly(n) as n from stall_a ${costly ? "where md5(repeat(id::text, 1000)) <> ''" : ""} order by id`, [], { onValue: read });
+        const write = async (...updates: string[]) => {
+          const x = await db.transaction(async (tx) => {
+            for (const each of updates) await tx.query(each);
+            return (await tx.query<{ x: string }>("select pg_current_xact_id()::text as x"))[0]!.x;
+          });
+          await Promise.all([a.awaitTxId(x), b.awaitTxId(x)]);
+        };
+        const both = (n: number) => write(`update stall_a set n = ${n} where id = 1`, `update stall_b set n = ${n} where id = 1`);
+        const probes = async () => {
+          await a.sync();
+          return ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'probes')::int as n")) as [{ n: number }])[0].n;
+        };
+        /** What the turns that showed a write took of the worker's time, in milliseconds. */
+        const took = async (n: number) => {
+          const spent = async () => {
+            await Promise.all([a.sync(), b.sync()]);
+            return ((await db.query<{ ms: number }>("select (s->>'run_ms')::float8 + (s->>'probe_ms')::float8 as ms from (select kyber.server()::jsonb) as server (s)")) as [{ ms: number }])[0].ms;
+          };
+          const before = await spent();
+          await both(n);
+          return (await spent()) - before;
+        };
+        // What first turns cost is past, and the last were quick. A stall of the machine's own just before the slow turn here would make two in a row, or be forgiven in its place until nine times what it took has passed, and a probe's cost, averaged over some ten, would send a turn to a run.
+        let n = 2;
+        let paid = 0;
+        for (let quick = 0; quick < 18; n++) {
+          const last = await took(n);
+          assert.ok(n < 300, `${quick} quick turns in a row after ${n} writes, the last ${last.toFixed(1)} ms`);
+          quick = last < 7 ? quick + 1 : 0;
+          if (quick === 0) paid = performance.now() + 9 * last;
+        }
+        await sleep(Math.max(0, paid - performance.now()));
+        t.diagnostic(`quick after ${n - 2} writes`);
+        // Two slow runs in a row, as DDL brings, say nothing of its probes.
+        if (costly) for (const change of ["add column more integer", "drop column more"]) await write(`alter table stall_a ${change}`, "update stall_a set n = 20 where id = 1");
+        const before = await probes();
+        await write("update stall_a set n = -1 where id = 1");
+        // The other query's time has come by then, and the slow one's has not.
+        await sleep(20);
+        seen.length = 0;
+        await both(1000);
+        assert.deepEqual(seen, [[1000, 1000], [1000, 1000]], "each handler read both results of the commit");
+        assert.equal(await probes() - before, turns === "runs" ? 0 : 3, "the slow turn and the two after it");
+        await Promise.all([a.close(), b.close()]);
+      });
+    });
 
 test("a live query with together: false delivers a commit without waiting for a slower one, and shares with none that waits", { skip }, async () => {
   const db = new Postgres(url!, { max: 4 });

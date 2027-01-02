@@ -96,7 +96,7 @@ describe("the delta path", { skip }, () => {
     assert.deepEqual(got, cost, what);
   };
   /**
-   * Makes a write until the path takes its change for each of `n` queries, for a test whose subject comes after: a query enters the scrub's rounds by a change it takes on the path, and a run an invalidation cost, which the worker counts and costs() lets stand for a change, takes none. A write the path did not take for every query ran the rest, each run counted as an invalidation's; `settle` waits out what follows for the queries that took it (their checks), so that the next write's count starts after. A run besides, counted as an invalidation's (a check one met), takes nothing from the write. Returns the worker's figures from before the write the path took.
+   * Makes a write until the path takes its change for each of `n` queries, for a test whose subject comes after: a query enters the scrub's rounds by a change it takes on the path, and a run an invalidation cost, which the worker counts and costs() lets stand for a change, takes none. A write the path did not take for every query ran the rest, each run counted as an invalidation's; `settle`, for a caller that counts checks, waits out those of the queries that took it, so that the next write's count starts after. A run besides, counted as an invalidation's (a check one met), takes nothing from the write. Returns the worker's figures from before the write the path took.
    */
   const byPath = async (write: (attempt: number) => PromiseLike<unknown>, sync: () => Promise<unknown>, n: number, what: string, settle?: (took: number, after: Server) => Promise<void>): Promise<Server> => {
     for (let i = 0; ; i++) {
@@ -107,8 +107,8 @@ describe("the delta path", { skip }, () => {
       const b = await server();
       const [took, ran, counted] = [b.deltas - a.deltas, b.reruns - a.reruns, b.delta_revalidations - a.delta_revalidations];
       if (took === n && ran <= counted) return a;
-      assert.ok(i < 4 && took + ran >= n && ran > 0 && ran <= counted && (took === 0 || settle !== undefined), `${what}: ${took} of ${n} changes taken on the path, ${ran} runs, ${counted} counted as an invalidation's`);
-      if (took > 0) await settle!(took, b);
+      assert.ok(i < 4 && took + ran >= n && ran > 0 && ran <= counted, `${what}: ${took} of ${n} changes taken on the path, ${ran} runs, ${counted} counted as an invalidation's`);
+      if (took > 0) await settle?.(took, b);
     }
   };
   /** The same for a write through writer(), one query's probe turn: what follows reads that turn's own figures, which a run between turns leaves as they were. `seen` is the worker's figures before the write. */

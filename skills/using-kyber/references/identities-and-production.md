@@ -208,7 +208,7 @@ function applyBatch<R>(rows: R[], msg: WireMsg<R>): R[] {
 }
 ```
 
-By default (`together: true`), live queries on one client touched by the same commit deliver together on a primary, waiting up to 50 ms for fast sibling queries. On a standby, each rerun takes its own snapshot, so two watches can reflect different commits in one batch. Pass `{ together: false }` on a latency-sensitive watch to deliver immediately:
+By default (`together: true`), live queries on one client touched by the same commit deliver together on a primary, waiting up to 50 ms for fast sibling queries. Queries that take 10 ms or longer, or a commit whose queries take over 50 ms in all, can deliver in parts. On a standby, each rerun takes its own snapshot, so two watches can reflect different commits in one batch. Pass `{ together: false }` on a latency-sensitive watch to deliver immediately:
 
 ```ts
 const unread = await sql<{ n: number }[]>`
