@@ -18,7 +18,7 @@ describe("a rerun's limits", { skip: server }, () => {
 
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
   type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
-  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { preloaded: boolean; worker: number; epoch: number; reruns: number; deltas: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
+  const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { preloaded: boolean; worker: number; epoch: number; reruns: number; deltas: number; family_queries: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
 
   // One subscription, read through kyber.next.
   class Live {
@@ -817,6 +817,46 @@ describe("a rerun's limits", { skip: server }, () => {
       await live.close();
     } finally {
       await admin.query(`alter database ${name} reset kyber.preempt_pause`);
+      await restart();
+    }
+  });
+
+  faultsTest("kyber.rerun_max_share charges a run or a probe the CPU it took, however much run delay the kernel counts, which kyber.delay_faults adds to", { timeout: 60_000 }, async () => {
+    // A second more at each reading: less that, every turn here would be charged nothing, and its query's next run or probe come at once.
+    await limits({ "kyber.rerun_max_share": "10", "kyber.delay_faults": "1000" });
+    try {
+      // A target that takes a millisecond or two of CPU for each row, and has no subquery, which would keep a statement's queries from running as a family.
+      const text = "select id, v, length(md5(repeat('x', 1000000 + 0 * v))) as n from a where id";
+      // OFFSET keeps these off the delta path: each change is a run, alone, or as one of a family where a commit reaches two of one statement.
+      const alone = await new Live().subscribe(`${text} = 3 offset 0`);
+      const family = [await new Live().subscribe(`${text} = $1 offset 0`, { params: ["4"] }), await new Live().subscribe(`${text} = $1 offset 0`, { params: ["5"] })];
+      // On the path, where one row of five costs less than a run.
+      const probed = await new Live().subscribe(`${text} > 5`);
+      for (const live of [alone, ...family, probed]) assert.ok((await live.next())?.rows);
+      const charged = async (ids: string, lives: Live[], turned: "reruns" | "family_queries" | "deltas") => {
+        // Until two writes were answered by the turns this is to see: a family runs once its statement's plan is generic, which takes a few.
+        for (let writes = 0, seen = 0; seen < 2; writes++) {
+          assert.ok(writes < 40, `${writes} writes, and ${seen} answered by ${turned}`);
+          // Past the last turns' waits, as in the test above.
+          await sleep(200);
+          const before = await state();
+          await sql.query(`update a set v = v + 1 where id in (${ids})`);
+          for (const live of lives) assert.ok((await live.next(20_000))?.edits);
+          const after = await state();
+          if (after[turned] > before[turned]) seen++;
+          const turns = after.reruns + after.deltas - before.reruns - before.deltas;
+          const took = after.run_ms + after.probe_ms - before.run_ms - before.probe_ms;
+          const wait = after.run_wait_ms + after.probe_wait_ms - before.run_wait_ms - before.probe_wait_ms;
+          // Nine times the CPU each took, which is a third of a millisecond at the very least.
+          assert.ok(wait >= 3 * turns, `${turns} turns that took ${took} ms put their queries off for ${wait} ms`);
+        }
+      };
+      await charged("3", [alone], "reruns");
+      await charged("4, 5", family, "family_queries");
+      await charged("6", [probed], "deltas");
+      for (const live of [alone, ...family, probed]) await live.close();
+    } finally {
+      await admin.query(`alter database ${name} reset kyber.delay_faults`);
       await restart();
     }
   });

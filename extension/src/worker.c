@@ -14644,7 +14644,7 @@ static bool probation_run = false;
 #endif
 
 /*
- * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are. It is charged `charged_ms`, what the run took less the time the machine kept the worker from the CPU (undelayed_us), and `elapsed_ms` stays its measure for everything else. A cheap one waits only while another query waits for the worker (share_waived).
+ * A query's reruns take at most kyber.rerun_max_share of the worker's time: after one, it waits until the share holds. The commits that reach it meanwhile make it dirty once, so one expensive query under constant writes runs at most this often, however many there are. It is charged `charged_ms`, what the run took less the time the machine kept the worker from the CPU (delayed_us), and `elapsed_ms` stays its measure for everything else. A cheap one waits only while another query waits for the worker (share_waived).
  */
 static void
 charge_rerun(LiveQuery *q, double elapsed_ms, double charged_ms)
@@ -15312,8 +15312,8 @@ worker_cpu_us(void)
 }
 
 #ifdef KYBER_FAULTS
-/* The time kyber.preempt_pause has stood for the machine keeping the worker from the CPU (run_delay_us). */
-static double preempt_paused_us = 0;
+/* The run delay that kyber.preempt_pause and kyber.delay_faults stand for (run_delay_us). */
+static double faulted_delay_us = 0;
 #endif
 
 /*
@@ -15348,21 +15348,22 @@ run_delay_us(void)
 	}
 #endif
 #ifdef KYBER_FAULTS
-	delay = Max(delay, 0) + preempt_paused_us;
+	/* More at each reading: a turn finds that much counted since it began, as on a virtual machine whose kernel counts too much. */
+	faulted_delay_us += kyber_delay_faults * 1000.0;
+	delay = Max(delay, 0) + faulted_delay_us;
 #endif
 	return delay;
 }
 
-/* What a run or a probe that took `elapsed_us` is charged, the run delay having been `delay_started` as it began (run_delay_us): the time less the delay since, and the whole time where there is no telling. */
+/*
+ * Of a turn that took `elapsed_us`, `cpu_us` of them on a CPU, how long the machine kept the worker from one, the run delay having been `delay_started` as it began (run_delay_us): nothing where there is no telling. Never more than the turn spent off a CPU: a virtual machine's kernel can add more run delay than time passed, as one in some two thousand turns on GitHub's runners had it, and a turn of 7 ms of work would be charged nothing, its query then not put off at all (share_waived).
+ */
 static double
-undelayed_us(double elapsed_us, double delay_started)
+delayed_us(double elapsed_us, double cpu_us, double delay_started)
 {
-	double		delayed;
-
 	if (delay_started < 0)
-		return elapsed_us;
-	delayed = run_delay_us() - delay_started;
-	return Max(elapsed_us - Max(delayed, 0), 0);
+		return 0;
+	return Min(Max(run_delay_us() - delay_started, 0), Max(elapsed_us - cpu_us, 0));
 }
 
 typedef struct DeltaOutcome
@@ -16795,7 +16796,7 @@ give_back_turn(LiveQuery *q, RunTurn *turn)
 }
 
 /*
- * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, `charged_us` that less the time the machine kept the worker from the CPU (undelayed_us), and `cpu_us` the CPU it used.
+ * What a query's run ended in, in a batch's transaction that reads as `snap`: on a failure its subscribers get the reason; else what it read is registered, and each of its subscriptions gets the whole result if it has none yet, else the edits, or only the commits it saw when nothing changed. `elapsed_us` is what the run itself took, `charged_us` that less the time the machine kept the worker from the CPU (delayed_us), and `cpu_us` the CPU it used.
  */
 static void
 finish_run(LiveQuery *q, RunTurn turn, LiveResult *result, ErrorData *error, StringInfo readset, TimestampTz run_started, double elapsed_us, double charged_us, double cpu_us, Snapshot snap, bool *wrote)
@@ -17128,6 +17129,8 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 	instr_time	run_ended;
 	double		cpu_started = worker_cpu_us();
 	double		delay_started;
+	double		elapsed_us;
+	double		charged_us;
 
 	initStringInfo(&readset);
 	run_started = GetCurrentTimestamp();
@@ -17148,14 +17151,17 @@ run_alone(LiveQuery *q, MemoryContext run, Snapshot *snap, bool *wrote)
 		fault_pause(kyber_preempt_pause, "kyber.preempt_pause");
 		INSTR_TIME_SET_CURRENT(resumed);
 		INSTR_TIME_SUBTRACT(resumed, paused);
-		preempt_paused_us += INSTR_TIME_GET_MICROSEC(resumed);
+		faulted_delay_us += INSTR_TIME_GET_MICROSEC(resumed);
 	}
 #endif
 	INSTR_TIME_SET_CURRENT(run_ended);
 	INSTR_TIME_SUBTRACT(run_ended, run_time);
+	elapsed_us = INSTR_TIME_GET_MICROSEC(run_ended);
+	/* Before its parallel workers' time counts, which is none of this process's. */
+	charged_us = elapsed_us - delayed_us(elapsed_us, worker_cpu_us() - cpu_started, delay_started);
 	if (result != NULL)
-		parallel_us += INSTR_TIME_GET_MICROSEC(run_ended) * result->workers;
-	finish_run(q, turn, result, error, &readset, run_started, INSTR_TIME_GET_MICROSEC(run_ended), undelayed_us(INSTR_TIME_GET_MICROSEC(run_ended), delay_started), worker_cpu_us() - cpu_started, *snap, wrote);
+		parallel_us += elapsed_us * result->workers;
+	finish_run(q, turn, result, error, &readset, run_started, elapsed_us, charged_us, worker_cpu_us() - cpu_started, *snap, wrote);
 	return result;
 }
 
@@ -20373,15 +20379,14 @@ probe_reserve:
 			instr_time	prepare_ended;
 			double		shared;
 			double		pass_us;
-			double		delayed = 0;
+			double		delayed;
 
 			INSTR_TIME_SET_CURRENT(prepare_ended);
 			INSTR_TIME_SUBTRACT(prepare_ended, prepare_started);
 			pass_us = INSTR_TIME_GET_MICROSEC(prepare_ended);
 			shared = Max(pass_us - members_elapsed, 0) / nturns;
 			/* The time the machine kept the worker from the CPU, each turn's part of it by what it took. */
-			if (delay_started >= 0)
-				delayed = Max(run_delay_us() - delay_started, 0);
+			delayed = delayed_us(pass_us, worker_cpu_us() - batch_cpu, delay_started);
 			for (i = 0; i < nturns; i++)
 			{
 				DeltaOutcome *turn_out = turns[i].q->delta->outcome;
@@ -21381,8 +21386,9 @@ again:
 
 			double		family_cpu = worker_cpu_us();
 			double		delay_started = run_delay_us();
-			double		delayed = 0;
+			double		delayed;
 			double		members_elapsed = 0;
+			double		members_cpu = 0;
 			uint64		offs = one_offs;
 
 			SetCurrentStatementStartTimestamp();
@@ -21392,18 +21398,18 @@ again:
 			/* The one that came to nothing has had this batch's turn: run again at the same snapshot, it would meet the same messages, and come to its bound with no batch between. */
 			if (end == FAMILY_OUTRUN && done < n)
 				members[done].q->last_batch = batch_number;
-			/* The time the machine kept the worker from the CPU, each run's part of it by what it took. */
-			if (delay_started >= 0)
-				delayed = Max(run_delay_us() - delay_started, 0);
 			for (i = 0; i < done; i++)
+			{
 				members_elapsed += members[i].elapsed_us;
+				members_cpu += members[i].cpu_us;
+			}
+			/* The time the machine kept the worker from the CPU, each run's part of it by what it took. */
+			delayed = delayed_us(members_elapsed, members_cpu, delay_started);
 			/* Each run's cost takes its share of what the family's runs share, as a probe's does. */
 			if (done > 0)
 			{
-				double		shared = worker_cpu_us() - family_cpu;
+				double		shared = worker_cpu_us() - family_cpu - members_cpu;
 
-				for (i = 0; i < done; i++)
-					shared -= members[i].cpu_us;
 				for (i = 0; i < done; i++)
 				{
 					members[i].cpu_us += Max(shared, 0) / done;
