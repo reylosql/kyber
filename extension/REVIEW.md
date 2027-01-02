@@ -765,10 +765,11 @@ A cancel is an error, and PL/pgSQL catches it (`exception when query_canceled`).
 - **Taught by:**
   - The sweeper's SIGTERM handler sent itself a cancel, to finish its coalesced writes first. A trigger that caught it in a loop kept the sweeper for good: `pg_terminate_backend` and `DROP DATABASE … WITH (FORCE)` failed, a fast shutdown timed out, and the next sweeper met the same row after a restart.
   - A trigger that set `exit_on_error` and raised ended the sweeper, with no note for the next one. Expiry stopped for every role of the database, and one such coalesced write ended a new sweeper every 5 ms.
+  - The timer behind the cancel ran from a fixed time, and took a stalled disk for code that ignored its cancel. Postgres takes no interrupt during a read or a write, or while it waits for a lightweight lock. With the file system frozen for 4 s, the sweeper ended, dropped the coalesced write it was on, and left its owner's others waiting for a minute, then two.
 - **Check:**
   - A process that runs roles' code fixes both settings for its life (`kyber_settings_may_end_session`), and a run in a client's session fixes them while it lasts. A setting a later Postgres adds that ends a session goes in that list.
   - The cancel that ends such code is sent again at each of its subtransactions' rollbacks (`resend_cancel`, `resend_limits_cancel`), as a handler looks for one before its first statement.
-  - Behind the cancel is a timer that sets `ProcDiePending`, for code that looks for no interrupt, or that catches each without a handler of PL/pgSQL's.
+  - Behind the cancel is a timer that ends the process, for code that looks for no interrupt, or that catches each without a handler of PL/pgSQL's. Its handler asks `kyber_grace_over` first, which counts from the cancel's arrival and starts again while Postgres itself takes no interrupt.
   - What ends the process inside a role's code is counted against that role: the sweeper rests the table's owner (`rest_owner`), and the worker refuses the query (`note_session_ended`).
   - What such a process had taken out of shared memory goes back at its exit (`kyber_coalesce_abandon`).
   - A test of what comes after such an end turns the first two off, in a build with `-DKYBER_FAULTS` (`kyber.end_faults`).

@@ -22,6 +22,7 @@
 #include "storage/condition_variable.h"
 #include "utils/dsa.h"
 #include "utils/resowner.h"
+#include "utils/timeout.h"
 #include "utils/tuplestore.h"
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -398,6 +399,21 @@ extern bool kyber_refuses_expiry(Oid relid, KyberRefusal *why);
 extern bool kyber_refuses_expiry_column(Oid relid, const char *column, KyberRefusal *why);
 extern bool kyber_expiry_indexed(Oid relid, AttrNumber attnum);
 extern void kyber_refuse_unindexed(Oid relid, const char *column);
+
+/*
+ * The time code has, after the cancel a limit sent it, before its process ends: code in C can take no notice of a cancel,
+ * and code that catches each goes on. The timeout is armed for when the cancel is sent, with `begun` false, and its
+ * handler ends the process once kyber_grace_over says so.
+ */
+typedef struct KyberGrace
+{
+	TimeoutId	timeout;
+	int			ms;
+	volatile sig_atomic_t begun;
+	int64		cpu_us;			/* this process's CPU time as it last began */
+} KyberGrace;
+
+extern bool kyber_grace_over(KyberGrace *grace);
 
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);

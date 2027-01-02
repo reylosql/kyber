@@ -535,6 +535,73 @@ describe("coalesced writes", { skip, concurrency: false }, () => {
 
   const catchesAll = "loop begin perform pg_sleep(1000); exception when query_canceled then null; end; end loop;";
 
+  /** A coalesced write whose first try runs `first` and is held up past its time by `held`: the sweeper goes on, the write is there, and its owner's next is as prompt as any. */
+  const outlasts = async (table: string, first: string, held: (pid: number) => Promise<void>) => {
+    const owner = await owned(table, `if nextval('public.${table}_tries') = 1 then ${first} end if;`);
+    await owner.query(`create sequence ${table}_tries`);
+    try {
+      await until("its sweeper", 5000, async () => (await sweeper()) !== 0);
+      const pid = await sweeper();
+      const from = await coalesced();
+      await owner.query(`insert into ${table} values (1, 1)`);
+      await held(pid);
+      await landed(from, 1, 10_000);
+      assert.deepEqual(await rows(admin, `select * from ${table}`), [{ id: 1, x: 1 }], "the write was dropped");
+      assert.ok(Number((await rows(admin, `select last_value as n from ${table}_tries`))[0]!.n) > 1, "its first try took too little time to be canceled");
+      await owner.query(`insert into ${table} values (2, 2)`);
+      await until("its owner's next write", 2500, async () => (await count(table)) === 2);
+      assert.equal(await sweeper(), pid, "the sweeper ended");
+    } finally {
+      await owner.query(`drop table ${table}, ${table}_on`);
+      await owner.query(`drop sequence ${table}_tries`);
+    }
+  };
+
+  test("a write held up past its time by the machine is written, by the same sweeper: one the system stops for seconds, and one that waits for the log another session holds", { timeout: 60_000 }, async () => {
+    await outlasts("co_stopped", "perform pg_sleep(0.5);", async (pid) => {
+      await until("the sweeper in its trigger", 5000, async () => (await asleep()) === pid);
+      process.kill(pid, "SIGSTOP");
+      await sleep(2500);
+      process.kill(pid, "SIGCONT");
+    });
+    // A commit_delay is spent with the log's lock held: a session that does nothing but commit is stopped holding it, or is let go and stopped again.
+    server.restart({ ...quick, wal_buffers: "64kB" });
+    admin = client(server.url, { max: 2 });
+    const busy = client(server.url, { max: 1 });
+    await busy.query("set commit_delay = 100000");
+    await busy.query("set commit_siblings = 0");
+    const [{ pid: committer }] = (await busy.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+    const commits = assert.rejects(busy.query("do $$ begin loop perform pg_logical_emit_message(true, 'co_logged', 'x'); commit; end loop; end $$"), /canceling statement/);
+    const waitsForLog = async (pid: number) => (await rows(admin, `select 1 from pg_stat_activity where pid = ${pid} and wait_event = 'WALWrite' and wait_event_type = 'LWLock'`)).length > 0;
+    try {
+      await outlasts("co_logged", "perform pg_logical_emit_message(false, 'co_logged', repeat('x', 1000000));", async (pid) => {
+        await until("the sweeper waiting for the log", 10_000, async () => {
+          process.kill(committer, "SIGSTOP");
+          for (let i = 0; i < 10; i++) {
+            await sleep(20);
+            if (await waitsForLog(pid)) return true;
+          }
+          process.kill(committer, "SIGCONT");
+          return false;
+        });
+        await sleep(2500);
+        assert.ok(await waitsForLog(pid));
+        process.kill(committer, "SIGCONT");
+      });
+    } finally {
+      process.kill(committer, "SIGCONT");
+      await admin.query("select pg_cancel_backend($1)", [committer]);
+      await commits;
+      await busy.end();
+      server.restart(quick);
+      admin = client(server.url, { max: 2 });
+    }
+  });
+
+  faultsTest("a write that waits past its time for the disk is written, by the same sweeper", { timeout: 60_000 }, () =>
+    outlasts("co_stalled", "perform set_config('kyber.read_stall', '2500', true);", async () => {}),
+  );
+
   test("a write whose trigger catches every cancel is kept, ends no sweeper, and holds no other role's back", async () => {
     const owner = await owned("co_stubborn", catchesAll);
     await admin.query("create table co_quick (id int primary key, x int)");

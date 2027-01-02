@@ -535,6 +535,40 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
+  test("a run the system stops for longer than its limit and the grace after it ends its live query alone: its worker goes on, as does a session running kyber.watch_exec", { timeout: 60_000 }, async () => {
+    const admin = new Postgres(server.url, { max: 2 });
+    await admin.query("create database sv_stopped");
+    await admin.query("alter database sv_stopped set kyber.rerun_timeout = '1s'");
+    const at = Object.assign(new URL(server.url), { pathname: "/sv_stopped" }).href;
+    const db = new Postgres(at, { max: 2 });
+    const session = new Postgres(at, { max: 1 });
+    try {
+      await db.query("create extension kyber");
+      const live = await db.watch<{ x: number }>("select 1 as x");
+      const worker = await workerOf(db);
+      const [{ pid }] = (await session.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      const over = (e: unknown) => /ran past kyber\.rerun_timeout \(1000 ms\)/.test((e as Error).message);
+      const ended = [assert.rejects(db.watch("select pg_sleep(5)::text as s"), over), assert.rejects(session.query("select kyber.watch_exec(8805, 'select pg_sleep(5)::text as s')"), over)];
+      for (const p of [worker, pid]) {
+        while ((await admin.query("select 1 from pg_stat_activity where pid = $1 and wait_event = 'PgSleep'", [p])).length === 0) await sleep(5);
+        process.kill(p, "SIGSTOP");
+      }
+      // The second of its limit, and the grace's ten.
+      await sleep(11_500);
+      for (const p of [worker, pid]) process.kill(p, "SIGCONT");
+      await Promise.all(ended);
+      await live.sync();
+      assert.equal(await workerOf(db), worker, "the worker ended");
+      assert.deepEqual(await session.query("select pg_backend_pid() as pid"), [{ pid }]);
+      await live.close();
+    } finally {
+      await session.end();
+      await db.end();
+      await admin.query("drop database sv_stopped with (force)");
+      await admin.end();
+    }
+  });
+
   test("a result most of kyber.delivery_memory long arrives after small results filled shared memory and were read, and nobody is evicted", { timeout: 180_000 }, async () => {
     // A new area, made by the first subscription after the restart.
     server.restart({ "kyber.delivery_memory": "8MB" });

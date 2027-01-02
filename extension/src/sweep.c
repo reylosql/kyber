@@ -152,7 +152,7 @@
  *   next sweeper then runs none of that owner's for OWNER_REST_MIN seconds, and for twice as long each
  *   time it happens again.
  */
-/* How long after its cancel code that has not ended is ended with the sweeper: code in C can take no notice of one. */
+/* How long after its cancel code that has not ended is ended with the sweeper (kyber_grace_over): code in C can take no notice of one. */
 #define SWEEP_GRACE_MS 1000
 /* The least a statement is given: a turn with less left ends. */
 #define SWEEP_BOX_MIN_MS 10
@@ -1644,7 +1644,7 @@ sweeper_sigterm(SIGNAL_ARGS)
 /* ---------- what one role's code may take (KYBER_BOX_MS) */
 
 static TimeoutId box_timeout = MAX_TIMEOUTS;
-static TimeoutId grace_timeout = MAX_TIMEOUTS;
+static KyberGrace box_grace = {MAX_TIMEOUTS, SWEEP_GRACE_MS};
 /* The turn under way: whose, until when, and whether it had too little left for what came next, which waits for another. */
 static Oid	turn_owner = InvalidOid;
 static TimestampTz turn_end = 0;
@@ -1668,12 +1668,14 @@ box_cancel(void)
 }
 
 /*
- * In the timeout's handler: the code took no notice of the cancel, so the sweeper ends, as die() ends a process, at a
+ * In the grace's handler: where the code took no notice of the cancel, the sweeper ends, as die() ends a process, at a
  * FATAL no code catches.
  */
 static void
 box_stop(void)
 {
+	if (!kyber_grace_over(&box_grace))
+		return;
 	box_overran = true;
 	if (!proc_exit_inprogress)
 	{
@@ -1784,9 +1786,10 @@ kyber_box_run(const char *name, void (*fn) (void *), void *arg, ErrorData **erro
 	arm[0].id = box_timeout;
 	arm[0].type = TMPARAM_AT;
 	arm[0].fin_time = end;
-	arm[1].id = grace_timeout;
+	arm[1].id = box_grace.timeout;
 	arm[1].type = TMPARAM_AT;
-	arm[1].fin_time = TimestampTzPlusMilliseconds(end, SWEEP_GRACE_MS);
+	arm[1].fin_time = end;
+	box_grace.begun = false;
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(cxt);
 	PG_TRY();
@@ -1817,7 +1820,7 @@ kyber_box_run(const char *name, void (*fn) (void *), void *arg, ErrorData **erro
 	PG_END_TRY();
 	disarm[0].id = box_timeout;
 	disarm[0].keep_indicator = false;
-	disarm[1].id = grace_timeout;
+	disarm[1].id = box_grace.timeout;
 	disarm[1].keep_indicator = false;
 	disable_timeouts(disarm, 2);
 	/* It ran past the grace and then returned before any look for an interrupt: it ends here, before a commit, its box still open. */
@@ -4043,7 +4046,7 @@ kyber_sweeper_main(Datum arg)
 	connected = true;
 	/* statement_timeout, which a background worker's SPI never arms, bounds nothing here: the box does. */
 	box_timeout = RegisterTimeout(USER_TIMEOUT, box_cancel);
-	grace_timeout = RegisterTimeout(USER_TIMEOUT, box_stop);
+	box_grace.timeout = RegisterTimeout(USER_TIMEOUT, box_stop);
 	RegisterSubXactCallback(resend_cancel, NULL);
 	sweep_cxt = AllocSetContextCreate(TopMemoryContext, "kyber sweeper", ALLOCSET_DEFAULT_SIZES);
 	expiring_cxt = AllocSetContextCreate(TopMemoryContext, "kyber sweeper tables", ALLOCSET_SMALL_SIZES);
