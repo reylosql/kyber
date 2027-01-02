@@ -3,9 +3,11 @@
 #
 #   .github/scripts/matrix.sh <major> <part> [oracle rounds]
 #
-# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh), and KYBER_CI_RING=1 says it is built from the core patch, so the worker reads the commit ring. KYBER_CI_PRELOAD=0 starts the shared server without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is. KYBER_CI_BESIDE=1 preloads pgaudit, pg_stat_statements and auto_explain beside kyber on the shared server (scripts/beside.sh).
+# KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh), and KYBER_CI_RING=1 says it is built from the core patch, so the worker reads the commit ring. KYBER_CI_PRELOAD=0 starts the shared servers without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is. KYBER_CI_BESIDE=1 preloads pgaudit, pg_stat_statements and auto_explain beside kyber on the shared servers (scripts/beside.sh). KYBER_CI_SERVERS is how many servers, and so test files, run at once: 4, a runner's CPUs.
 #
-# <part> is `shared`, the tests that use the one server, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each takes about six minutes, and run on one machine they slow each other down: a delta test's choice of a probe or a run follows what each costs, so they run on two machines.
+# <part> is `shared`, the tests that use the server they are given, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each has a machine to itself.
+#
+# Most of the suite's time is waiting, for a lease of a minute or a sweep: one file at a time took a job 17 to 25 minutes in December 2026. So the files run several at once (test-files.mjs), each with a server to itself.
 #
 # Expects Postgres under /usr/lib/postgresql/<major>/bin (install-postgres.sh) and kybersql/node_modules. For a throwaway machine: it installs into that Postgres with sudo and leaves its cluster behind. It runs every stage it can and exits nonzero if any failed; a failed build ends it, since nothing after one would test this code.
 set -uo pipefail
@@ -16,10 +18,9 @@ cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
 bin="${KYBER_CI_BIN:-/usr/lib/postgresql/$major/bin}"
 preload="${KYBER_CI_PRELOAD:-1}"
-# Below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: a server binding a port there can find it in use. The tests' own servers take this port + 40 and on.
-port=$((15300 + major))
-url="postgres://postgres@127.0.0.1:$port/postgres"
-server_log="/tmp/kyber-cluster-$port.log"
+# Below Linux's ephemeral range (32768 on), which a client's own end of a connection can take: a server binding a port there can find it in use. The tests' own servers take their server's port + 40 and on.
+ports=()
+for ((i = 0; i < ${KYBER_CI_SERVERS:-4}; i++)); do ports+=($((15300 + major + 300 * i))); done
 logs="${RUNNER_TEMP:-/tmp}/kyber-matrix"
 mkdir -p "$logs"
 failures=()
@@ -88,20 +89,39 @@ backtraces() {
   done
 }
 
-# That the server on the port is this cluster, started after the build.
-restart() {
-  local stamp row
+# Starts each server, or starts it again: that the one on its port is its cluster, started after the build.
+restart_one() { # <port>
+  local stamp row dir="/tmp/kyber-cluster-$1"
   stamp=$(date +%s)
-  if [ -d "/tmp/kyber-cluster-$port" ]; then
-    LANG=C.UTF-8 "$bin/pg_ctl" -D "/tmp/kyber-cluster-$port" -o "-p $port -k /tmp" -l "$server_log" -w restart > /dev/null
+  if [ -d "$dir" ]; then
+    LANG=C.UTF-8 "$bin/pg_ctl" -D "$dir" -o "-p $1 -k /tmp" -l "$dir.log" -w restart > /dev/null
   else
-    if [ "$preload" = 1 ]; then KYBER_PRELOAD=1 scripts/cluster.sh start "$bin" "$port" > /dev/null; else scripts/cluster.sh start "$bin" "$port" > /dev/null; fi
+    if [ "$preload" = 1 ]; then KYBER_PRELOAD=1 scripts/cluster.sh start "$bin" "$1" > /dev/null; else scripts/cluster.sh start "$bin" "$1" > /dev/null; fi
   fi
-  row="$("$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -AtXc "select extract(epoch from pg_postmaster_start_time())::bigint, current_setting('data_directory')" 2> /dev/null)"
-  [ -n "$row" ] && [ "${row%%|*}" -ge "$stamp" ] && [ "${row#*|}" = "/tmp/kyber-cluster-$port" ]
+  row="$("$bin/psql" -h /tmp -p "$1" -U postgres -d postgres -AtXc "select extract(epoch from pg_postmaster_start_time())::bigint, current_setting('data_directory')" 2> /dev/null)"
+  [ -n "$row" ] && [ "${row%%|*}" -ge "$stamp" ] && [ "${row#*|}" = "$dir" ] && return
+  tail -20 "$dir.log"
+  return 1
+}
+restart() {
+  local port pid pids=() failed=0
+  for port in "${ports[@]}"; do restart_one "$port" & pids+=($!); done
+  for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  return "$failed"
 }
 
-psql_() { "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; }
+# A statement, or several, on every server.
+psql_() {
+  local port
+  for port in "${ports[@]}"; do "$bin/psql" -h /tmp -p "$port" -U postgres -d postgres -qX "$@"; done
+}
+
+beside() {
+  local port
+  for port in "${ports[@]}"; do scripts/beside.sh "$bin" "$port" || return 1; done
+  restart || return 1
+  for port in "${ports[@]}"; do scripts/beside.sh check "$bin" "$port" || return 1; done
+}
 
 # Why a test may skip: a build without planted faults, for a test written with faultsTest (kybersql/test/helpers.ts), whose name says so, a Postgres older than the feature, an openssl command older than ML-DSA (3.5) for a certificate of it, a server without the preload for what only the preload does, or, before Postgres 16, for a timing a commit must wake the worker for, or Gear 2 / Rust proxy tests when their patched server or binary is absent. Any other reason is a test that silently stopped testing. Postgres's test module xid_wraparound came in 17, and from 17 the job installs it.
 allowed_skip='\(KYBER_FAULTS\) \([0-9.]+m?s\) # kyber was built without -DKYBER_FAULTS|needs server_version_num|need Postgres 1[0-9]|before Postgres 1[0-9]|from Postgres 1[0-9]|KYBER_CORE_PG is not set|KYBER_CORE_BIN and KYBER_CORE_PORT are not set|kyber-proxy binary is not built|the openssl command makes no ML-DSA keys before 3.5'
@@ -114,14 +134,14 @@ allowed_skip='\(KYBER_FAULTS\) \([0-9.]+m?s\) # kyber was built without -DKYBER_
 [ "${KYBER_CI_RING:-0}" = 1 ] || allowed_skip="$allowed_skip|the server has no commit ring"
 # The build with faults planted runs every test written with faultsTest, which names it and skips it on a release build. A test that asked for the build itself ran nowhere unless its name happened to say so, as a test of a planted decoding error ran nowhere, broken, until 2026-12-13: a release build's skip of any other kind fails the run.
 
-# Runs test files one at a time, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
+# Runs test files, as many at once as there are servers, into <logs>/<name>.log; prints what failed; says what is wrong with the run, if anything, in <logs>/<name>.verdict, a line each.
 #
 # A file with a failure runs once more, alone, to say which kind of failure it is: one that comes back, or one that fails some of the time. Either fails the job. A test that passes on its second try has a race, in itself or in what it tests, and a job that went green on it said nothing of which: from 2026-11-13 to 2026-11-20, four of seven green runs had passed that way.
-run_tests() { # <output file> <node --test options and files>
+run_tests() { # <output file> <ports, a comma between> <node --test options and files>
   local out="$1"
   shift
-  # KYBER_TEST_PG_LOG is the server's log, which a test can read for what a process said. A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so. The suite took 14 minutes in December 2026, and over 17 on a build with assertions.
-  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_TEST_PORT=$((port + 40)) KYBER_TEST_PG="$url" KYBER_TEST_PG_LOG="$server_log" KYBER_ORACLE="$rounds" timeout --kill-after=20 1800 node --test --test-reporter=spec --test-concurrency=1 --test-timeout=840000 "$@" > "$out" 2>&1)
+  # A test that hangs ends the run with what it had printed, in time to keep the logs: --test-timeout fails the test, and timeout is for a process that will not end even so.
+  (cd kybersql && KYBER_TEST_BIN="$bin" KYBER_ORACLE="$rounds" timeout --kill-after=20 1800 node ../.github/scripts/test-files.mjs "$1" --test-timeout=840000 "${@:2}" > "$out" 2>&1)
   local status=$?
   if [ "$status" = 124 ] || [ "$status" = 137 ]; then
     echo "did not end in 30 minutes; it last printed:"
@@ -133,10 +153,11 @@ tests() { # <name> <node --test options and files>
   local name="$1" status bad options=() failed_files failed_tests
   shift
   for arg in "$@"; do case "$arg" in --*) options+=("$arg") ;; esac; done
-  run_tests "$logs/$name.log" "$@"
+  run_tests "$logs/$name.log" "$(IFS=,; echo "${ports[*]}")" "$@"
   status=$?
   grep -E '^ℹ (tests|pass|fail|cancelled|skipped) ' "$logs/$name.log" | tr '\n' ' '
   echo
+  echo "the longest files: $(sed -nE 's/^(test\/.*) took ([0-9]+) s$/\2 s \1/p' "$logs/$name.log" | sort -rn | head -6 | paste -sd ',' - | sed 's/,/, /g')"
   sed -n '/^✖ failing tests/,$p' "$logs/$name.log" | cut -c1-300 | head -80
   bad="$(grep -E '^ *﹣ ' "$logs/$name.log" | grep -vE "$allowed_skip" | cut -c1-200)"
   [ -z "$bad" ] || { echo "skipped for a reason no build or version explains:"; echo "$bad"; }
@@ -159,7 +180,7 @@ tests() { # <name> <node --test options and files>
   fi
   echo "--- running again, alone: $(echo "$failed_tests" | head -5 | cut -c1-120 | paste -sd ';' -)"
   # shellcheck disable=SC2086
-  if run_tests "$logs/$name-again.log" "${again[@]}" $failed_files && grep -qE '^ℹ pass [1-9]' "$logs/$name-again.log"; then
+  if run_tests "$logs/$name-again.log" "${ports[0]}" "${again[@]}" $failed_files && grep -qE '^ℹ pass [1-9]' "$logs/$name-again.log"; then
     grep -E '^ℹ (tests|pass|fail) ' "$logs/$name-again.log" | tr '\n' ' '
     echo
     while read -r t; do
@@ -202,18 +223,18 @@ if [ "$part" = build ]; then
   exit 0
 fi
 
-begin "Start a cluster"
-if restart; then finish start ""; else tail -20 "$server_log"; finish start "the server did not start"; give_up; fi
+begin "Start ${#ports[@]} servers"
+if restart; then finish start ""; else finish start "a server did not start"; give_up; fi
 psql_ -c "drop extension if exists kyber cascade" -c "create extension kyber" 2>&1 | grep -v NOTICE
 
 if [ "${KYBER_CI_BESIDE:-0}" = 1 ]; then
   begin "pgaudit, pg_stat_statements and auto_explain beside it"
-  if scripts/beside.sh "$bin" "$port" && restart && scripts/beside.sh check "$bin" "$port"; then finish beside ""; else tail -20 "$server_log"; finish beside "the server does not run them beside kyber"; give_up; fi
+  if beside; then finish beside ""; else finish beside "a server does not run them beside kyber"; give_up; fi
 fi
 
 if [ "$part" = shared ]; then
   begin "pg_regress"
-  if make -C extension installcheck PG_CONFIG="$bin/pg_config" PGPORT="$port" PGHOST=/tmp PGUSER=postgres with_llvm=no > "$logs/regress.log" 2>&1; then
+  if make -C extension installcheck PG_CONFIG="$bin/pg_config" PGPORT="${ports[0]}" PGHOST=/tmp PGUSER=postgres with_llvm=no > "$logs/regress.log" 2>&1; then
     tail -2 "$logs/regress.log"
     finish regress ""
   else
@@ -223,12 +244,13 @@ if [ "$part" = shared ]; then
   fi
 fi
 
-own=(test/replica.test.ts test/slot-server.test.ts test/server.test.ts test/registration.test.ts test/wraparound.test.ts test/loss-window.test.ts test/expiry.test.ts test/coalesce.test.ts test/sweepers.test.ts)
-files=()
-for file in kybersql/test/*.test.ts; do
-  file="${file#kybersql/}"
-  case " ${own[*]} " in *" $file "*) [ "$part" = own ] && files+=("$file") ;; *) [ "$part" = shared ] && files+=("$file") ;; esac
-done
+# Files run in the order given, the longest first, so that none has most of its time left when the others end: these by how long each took, the rest by size, which says about as much.
+own=(test/slot-server.test.ts test/expiry-held.test.ts test/replica.test.ts test/expiry.test.ts test/coalesce.test.ts test/server.test.ts test/registration.test.ts test/loss-window.test.ts test/wraparound.test.ts test/sweepers.test.ts)
+if [ "$part" = own ]; then
+  files=("${own[@]}")
+else
+  mapfile -t files < <(cd kybersql && ls -S test/*.test.ts | grep -vxF "$(printf '%s\n' "${own[@]}")")
+fi
 if [ "$part" = own ] && [ "$major" -ge 17 ]; then
   begin "Postgres's test module xid_wraparound"
   if .github/scripts/xid-wraparound.sh "$bin" > "$logs/xid-wraparound.log" 2>&1; then finish xid_wraparound ""; else tail -20 "$logs/xid-wraparound.log"; finish xid_wraparound "the test module does not build or install"; fi
@@ -256,7 +278,7 @@ if [ "$part" != own ]; then
   :
 elif build "-DKYBER_FAULTS" && restart; then
   allowed_skip='KYBER_FAULTS has no skip here'
-  mapfile -t faulted < <(cd kybersql && grep -l 'faultsTest(' test/*.test.ts)
+  mapfile -t faulted < <(cd kybersql && grep -l 'faultsTest(' $(ls -S test/*.test.ts))
   tests faults --test-name-pattern='\(KYBER_FAULTS\)' "${faulted[@]}"
   finish faults "$(verdict faults)"
 else
@@ -264,12 +286,14 @@ else
 fi
 
 # A process that died of a signal (but SIGKILL, which tests send), or an assertion that failed (an assertion build's TRAP, which ends its process with SIGABRT).
-crashes="$( { grep 'TRAP:' "$server_log"; grep 'terminated by signal' "$server_log" | grep -v 'signal 9'; } | sed -E 's/^.* (background worker|server process|client backend|TRAP:)/\1/' | sort | uniq -c | head -5)"
+server_logs=("${ports[@]/#//tmp/kyber-cluster-}")
+server_logs=("${server_logs[@]/%/.log}")
+crashes="$( { grep -h 'TRAP:' "${server_logs[@]}"; grep -h 'terminated by signal' "${server_logs[@]}" | grep -v 'signal 9'; } | sed -E 's/^.* (background worker|server process|client backend|TRAP:)/\1/' | sort | uniq -c | head -5)"
 if [ -n "$crashes" ]; then
   stage_began=$SECONDS
   echo "$crashes"
   backtraces
-  finish crashes "a process of the shared server died of a signal, or an assertion failed: $(echo "$crashes" | head -1 | cut -c1-160)"
+  finish crashes "a process of a shared server died of a signal, or an assertion failed: $(echo "$crashes" | head -1 | cut -c1-160)"
 fi
 
 if [ "${#failures[@]}" -gt 0 ]; then
