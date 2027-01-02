@@ -231,8 +231,17 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its ru
   for (const share of [10, 100])
     test(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async (t) => {
       await withSettings([`kyber.delta_path = ${path}`, `kyber.rerun_max_share = ${share}`], async (db) => {
-        // Slow for a negative number, 10 ms or more on any machine. No query of its own, which would take a probe to a run.
-        await db.query("create function slowly(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..6000000 loop null; end loop; end if; return n; end'");
+        // Slow for a negative number, by some 15 ms on this machine: 10 make a turn slow, and many more, as a fixed loop takes on a build with sanitizers, would have the next turn run its query in full, for longer than a batch may take. No query of its own, which would take a probe to a run.
+        const slowly = (loops: number) => db.query(`create or replace function slowly(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..${Math.round(loops)} loop null; end loop; end if; return n; end'`);
+        await slowly(500_000);
+        let fastest = Infinity;
+        for (let i = 0; i < 5; i++) {
+          const started = performance.now();
+          // Another argument each time: a plan made for the same one keeps its value, and calls nothing.
+          await db.query(`select slowly(${-1 - i})`);
+          fastest = Math.min(fastest, performance.now() - started);
+        }
+        await slowly((500_000 * 15) / fastest);
         for (const table of ["stall_a", "stall_b"]) {
           await db.query(`create table ${table}(id integer primary key, n integer) with (autovacuum_enabled = false)`);
           // Kyber probes where that costs less than a run does, a tenth of this slow probe's time counted in: so a run here reads thousands of rows.
@@ -269,12 +278,14 @@ for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its ru
         };
         // What first turns cost is past, and the last were quick. A stall of the machine's own just before the slow turn here would make two in a row, or be forgiven in its place until nine times what it took has passed, and a probe's cost, averaged over some ten, would send a turn to a run.
         let n = 2;
+        let paid = 0;
         for (let quick = 0; quick < 18; n++) {
           const last = await took(n);
           assert.ok(n < 300, `${quick} quick turns in a row after ${n} writes, the last ${last.toFixed(1)} ms`);
           quick = last < 7 ? quick + 1 : 0;
-          if (quick === 0) await sleep(9 * last);
+          if (quick === 0) paid = performance.now() + 9 * last;
         }
+        await sleep(Math.max(0, paid - performance.now()));
         t.diagnostic(`quick after ${n - 2} writes`);
         // Two slow runs in a row, as DDL brings, say nothing of its probes.
         if (costly) for (const change of ["add column more integer", "drop column more"]) await write(`alter table stall_a ${change}`, "update stall_a set n = 20 where id = 1");
