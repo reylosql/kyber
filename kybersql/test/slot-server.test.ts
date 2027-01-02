@@ -202,19 +202,30 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await admin.query(`drop database ${name}`);
   });
 
-  test("a wait for a slot no client asks after ends within a lease, and leaves nothing", { timeout: 120_000 }, async () => {
-    const { name, sql } = await fresh();
+  // Two waits of a lease, a minute each, at once.
+  test("a worker whose last subscription is gone drops its slot and ends within a minute and a bit, and one waiting for a slot no client asks after within a lease, and each leaves nothing", { timeout: 120_000 }, async () => {
+    // First, since the transaction held open below would keep this one waiting for its slot too.
+    const gone = await fresh();
+    const live = await gone.sql.watch<{ v: number }>("select v from t where id = 4", []);
+    assert.ok(await slot(gone.name), "the database has its slot");
+    const waiting = await fresh();
     const release = await holdOpen();
     try {
-      await sql.query("select * from kyber.subscribe(1, 'select 1')");
-      await until("the worker is waiting", 5000, async () => (await workerPid(name)) !== undefined);
-      await sql.end();
-      await until("the worker gave up", 90_000, async () => (await workerPid(name)) === undefined);
-      assert.equal(await slot(name), undefined);
+      await waiting.sql.query("select * from kyber.subscribe(1, 'select 1')");
+      await until("the worker is waiting", 5000, async () => (await workerPid(waiting.name)) !== undefined);
+      await waiting.sql.end();
+      await live.close();
+      await until("the worker with no subscription ended", 90_000, async () => (await workerPid(gone.name)) === undefined);
+      assert.equal(await slot(gone.name), undefined, "no slot left to hold WAL");
+      await until("the worker gave up", 90_000, async () => (await workerPid(waiting.name)) === undefined);
+      assert.equal(await slot(waiting.name), undefined);
     } finally {
       await release();
     }
-    await admin.query(`drop database ${name} with (force)`);
+    await gone.sql.end();
+    // Plain: nothing of Kyber's is left in it.
+    await admin.query(`drop database ${gone.name}`);
+    await admin.query(`drop database ${waiting.name} with (force)`);
   });
 
   test("a worker that ends takes its slot with it: the next waits on a transaction open now, says so, and misses no commit", async () => {
@@ -378,17 +389,6 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     await live.close();
     await sql.end();
     await admin.query(`drop database ${name} with (force)`);
-  });
-
-  test("the last subscription gone, the worker drops its slot and ends within a minute and a bit, and takes nothing with it", { timeout: 120_000 }, async () => {
-    const { name, sql } = await fresh();
-    const live = await sql.watch<{ v: number }>("select v from t where id = 4", []);
-    assert.ok(await slot(name), "the database has its slot");
-    await live.close();
-    await until("the worker ended", 90_000, async () => (await workerPid(name)) === undefined);
-    assert.equal(await slot(name), undefined, "no slot left to hold WAL");
-    await sql.end();
-    await admin.query(`drop database ${name}`);
   });
 
   test("DROP DATABASE, promptly, with its worker running, with no subscription, and waiting for its slot", async () => {

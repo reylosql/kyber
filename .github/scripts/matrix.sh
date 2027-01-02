@@ -5,14 +5,16 @@
 #
 # KYBER_CI_BIN names another Postgres to test, an assertion build (build-postgres.sh), and KYBER_CI_RING=1 says it is built from the core patch, so the worker reads the commit ring. KYBER_CI_PRELOAD=0 starts the shared servers without kyber in shared_preload_libraries, as a server set up with CREATE EXTENSION alone runs: a tree that has no such mode says so and runs nothing. The tests that start servers of their own preload them whichever it is. KYBER_CI_BESIDE=1 preloads pgaudit, pg_stat_statements and auto_explain beside kyber on the shared servers (scripts/beside.sh). KYBER_CI_SERVERS is how many servers, and so test files, run at once: 8, twice a runner's CPUs, since most files mostly wait.
 #
-# <part> is `shared`, the tests that use the server they are given, after pg_regress; or `own`, the tests that start servers of their own, then the streaming pass and the faults build's tests. Each has a machine to itself.
+# <part> is `shared`, the tests that use the server they are given, after pg_regress; `own`, the tests that start servers of their own, then the streaming pass; or `faults`, a build with faults planted (-DKYBER_FAULTS) and the tests that need one. Each has a machine to itself.
 #
 # Most of the suite's time is waiting, for a lease of a minute or a sweep: one file at a time took a job 17 to 25 minutes in December 2026. So the files run several at once (test-files.mjs), each with a server to itself. The tests that judge a time run after them, alone: kybersql/test/helpers.ts names those in timedTest.
 #
 # Expects Postgres under /usr/lib/postgresql/<major>/bin (install-postgres.sh) and kybersql/node_modules. For a throwaway machine: it installs into that Postgres with sudo and leaves its cluster behind. It runs every stage it can and exits nonzero if any failed; a failed build ends it, since nothing after one would test this code.
 set -uo pipefail
 major="${1:?a Postgres major version}"
-part="${2:?shared, own or build}"
+part="${2:?shared, own, faults or build}"
+flags=""
+[ "$part" = faults ] && flags="-DKYBER_FAULTS"
 rounds="${3:-3}"
 cd "$(dirname "$0")/../.." || exit 2
 root="$PWD"
@@ -204,7 +206,7 @@ if [ "$preload" != 1 ] && ! grep -q 'kyber_delivery_bind' extension/src/delivery
 fi
 
 begin "Build with warnings as errors"
-if build ""; then finish build ""; else finish build "the extension does not build cleanly"; give_up; fi
+if build "$flags"; then finish build ""; else finish build "the extension does not build cleanly"; give_up; fi
 
 begin "Which maps a probe fills, for every set a query can hold"
 if make -s -C extension check-noted PG_CONFIG="$bin/pg_config" with_llvm=no COPT="$warnings"; then finish check-noted ""; else finish check-noted "make check-noted failed"; fi
@@ -245,32 +247,42 @@ if [ "$part" = shared ]; then
   fi
 fi
 
+all="$(IFS=,; echo "${ports[*]}")"
+# What a run found, on one line.
+verdict() { paste -sd '|' "$logs/$1.verdict" | sed 's/|/; /g'; }
+
 # Files run in the order given, the longest first, so that none has most of its time left when the others end: these by how long each took, the rest by size, which says about as much.
 own=(test/slot-server.test.ts test/expiry-held.test.ts test/replica.test.ts test/sweepers.test.ts test/expiry.test.ts test/coalesce.test.ts test/server.test.ts test/loss-window.test.ts test/login-settings.test.ts test/wraparound.test.ts test/registration.test.ts)
-if [ "$part" = own ]; then
-  files=("${own[@]}")
-else
-  files=(test/aggregates-joins.test.ts test/progress-oracle.test.ts test/aggregates-oracle.test.ts test/aggregates-policies.test.ts test/tenants.test.ts test/aggregates.test.ts test/delivery.test.ts test/matcher.test.ts test/delta.test.ts test/limits.test.ts test/stateful.test.ts test/replicas.test.ts)
-  mapfile -t -O "${#files[@]}" files < <(cd kybersql && ls -S test/*.test.ts | grep -vxF "$(printf '%s\n' "${own[@]}" "${files[@]}")")
-fi
+case "$part" in
+  own) files=("${own[@]}") ;;
+  faults) mapfile -t files < <(cd kybersql && ls -S $(grep -l 'faultsTest(' test/*.test.ts)) ;;
+  shared)
+    files=(test/aggregates-joins.test.ts test/progress-oracle.test.ts test/aggregates-oracle.test.ts test/aggregates-policies.test.ts test/tenants.test.ts test/aggregates.test.ts test/delivery.test.ts test/matcher.test.ts test/delta.test.ts test/limits.test.ts test/stateful.test.ts test/replicas.test.ts)
+    mapfile -t -O "${#files[@]}" files < <(cd kybersql && ls -S test/*.test.ts | grep -vxF "$(printf '%s\n' "${own[@]}" "${files[@]}")")
+    ;;
+esac
+
 if [ "$part" = own ] && [ "$major" -ge 17 ]; then
   begin "Postgres's test module xid_wraparound"
   if .github/scripts/xid-wraparound.sh "$bin" > "$logs/xid-wraparound.log" 2>&1; then finish xid_wraparound ""; else tail -20 "$logs/xid-wraparound.log"; finish xid_wraparound "the test module does not build or install"; fi
 fi
 
-# What a run found, on one line.
-verdict() { paste -sd '|' "$logs/$1.verdict" | sed 's/|/; /g'; }
+if [ "$part" = faults ]; then
+  begin "The tests that need a build with faults planted"
+  allowed_skip='KYBER_FAULTS has no skip here'
+  tests faults "$all" --test-name-pattern='\(KYBER_FAULTS\)' "${files[@]}"
+  finish faults "$(verdict faults)"
+else
+  begin "The driver's tests: $part ($rounds rounds of the oracle)"
+  tests "$part" "$all" --test-skip-pattern='\(timed\)' "${files[@]}"
+  finish suite "$(verdict "$part")"
 
-all="$(IFS=,; echo "${ports[*]}")"
-begin "The driver's tests: $part ($rounds rounds of the oracle)"
-tests "$part" "$all" --test-skip-pattern='\(timed\)' "${files[@]}"
-finish suite "$(verdict "$part")"
-
-mapfile -t timed < <(cd kybersql && grep -l 'timedTest(' "${files[@]}")
-if [ "${#timed[@]}" -gt 0 ]; then
-  begin "The tests that judge a time, with the machine to themselves"
-  tests timed "${ports[0]}" --test-name-pattern='\(timed\)' "${timed[@]}"
-  finish timed "$(verdict timed)"
+  mapfile -t timed < <(cd kybersql && grep -l 'timedTest(' "${files[@]}")
+  if [ "${#timed[@]}" -gt 0 ]; then
+    begin "The tests that judge a time, with the machine to themselves"
+    tests timed "${ports[0]}" --test-name-pattern='\(timed\)' "${timed[@]}"
+    finish timed "$(verdict timed)"
+  fi
 fi
 
 if [ "$part" = own ] && [ "$major" -ge 16 ]; then
@@ -281,18 +293,6 @@ if [ "$part" = own ] && [ "$major" -ge 16 ]; then
   tests streaming "$all" test/slot.test.ts test/catalog.test.ts test/unlogged.test.ts
   psql_ -c "alter system reset debug_logical_replication_streaming" -c "select pg_reload_conf()" > /dev/null
   finish streaming "$(verdict streaming)"
-fi
-
-[ "$part" = own ] && begin "A build with faults planted, and the tests that need one"
-if [ "$part" != own ]; then
-  :
-elif build "-DKYBER_FAULTS" && restart; then
-  allowed_skip='KYBER_FAULTS has no skip here'
-  mapfile -t faulted < <(cd kybersql && grep -l 'faultsTest(' $(ls -S test/*.test.ts))
-  tests faults "$all" --test-name-pattern='\(KYBER_FAULTS\)' "${faulted[@]}"
-  finish faults "$(verdict faults)"
-else
-  finish faults "the build with faults planted does not build or start"
 fi
 
 # A process that died of a signal (but SIGKILL, which tests send), or an assertion that failed (an assertion build's TRAP, which ends its process with SIGABRT).
