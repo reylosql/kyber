@@ -407,7 +407,7 @@ typedef struct KyberDb
 	pg_atomic_uint64 unbounded_started;	/* of those, the ones that wrote no table with a loss window, whose flush only the WAL writer would bring */
 	pg_atomic_uint64 unbounded_done;	/* and those of them that have ended */
 	int32		ndelta;			/* queries on the delta path */
-	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more, or a probe met its bound on the commit ring (probe_cap_ms) */
+	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more, or, on the commit ring, a probe met its bound (probe_cap_ms) or a commit came while it read (delta_finish) */
 	uint64		delta_rests;	/* times a statement's queries left the path because its commits kept changing whole results */
 	uint64		delta_rest_holds;	/* turns that changed a whole result and did not count toward a rest, a run costing more than probing (weigh_whole_turn) */
 	uint64		delta_returns;	/* and came back to it */
@@ -15884,11 +15884,16 @@ delta_finish(LiveQuery *q, Snapshot snap)
 		clear_dirty(q);
 #if HAVE_KYBER_CORE
 	if (using_core_ring)
+	{
+		bool		ran = d->rerun;
+
 		ring_seen_after_probe(q, snap);
-#endif
 #if RING_PROBE_WATCHES
-	if (using_core_ring)
 		ring_probe_settle(q, snap);
+#endif
+		if (!ran && d->rerun)
+			delta_breaks++;
+	}
 #endif
 
 	/*

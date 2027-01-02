@@ -3364,7 +3364,8 @@ describe("the delta path", { skip }, () => {
     // The first change ties the classification to the plan; from the second the probes serve.
     // On a non-preloaded server all three inserts can land in one batch, so an invalidation
     // (such as autovacuum) meeting insert 51 or that batch re-runs all members instead of
-    // probing (counted in delta_revalidations); wait it out as byPath() does.
+    // probing (counted in delta_revalidations); wait it out as byPath() does. So does an insert
+    // that comes while a probe of the one before it reads, on the commit ring (delta_breaks).
     await sql.query("insert into delta_msg values (51, 1, 'new')");
     await check("a message");
     let nextId = 52;
@@ -3374,9 +3375,9 @@ describe("the delta path", { skip }, () => {
       await check("three more");
       const b = await server();
       const ran = b.reruns - a.reruns;
-      const counted = b.delta_revalidations - a.delta_revalidations;
+      const counted = b.delta_revalidations - a.delta_revalidations + (b.delta_breaks - a.delta_breaks);
       const took = b.deltas - a.deltas;
-      assert.ok(ran <= counted, `no identity ran but for an invalidation counted: ${ran} runs (${counted} counted)`);
+      assert.ok(ran <= counted, `no identity ran but for an invalidation or a break counted: ${ran} runs (${counted} counted)`);
       if (took >= 10) break;
       assert.ok(tries < 4 && ran > 0 && ran <= counted, `the members' windows took the messages: ${took} deltas (${ran} runs, ${counted} counted)`);
     }
