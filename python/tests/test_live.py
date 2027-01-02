@@ -313,8 +313,9 @@ def test_a_database_without_the_extension_says_what_to_do():
             admin.execute("create database kyber_test_python_bare")
         try:
             async with AsyncConnectionPool(url_of("kyber_test_python_bare"), open=False) as pool, kybersql.AsyncLive(pool) as live:
-                with pytest.raises(LiveError, match="CREATE EXTENSION kyber"):
+                with pytest.raises(LiveError, match="CREATE EXTENSION kyber") as e:
                     await live.watch("select 1")
+                assert e.value.code == "42704"
         finally:
             with psycopg.connect(SERVER, autocommit=True) as admin:
                 drop(admin, "kyber_test_python_bare")

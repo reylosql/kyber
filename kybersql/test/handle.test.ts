@@ -469,7 +469,10 @@ describe("a live query's handle", { skip }, () => {
       try {
         const w = await watched(client);
         await client.query("drop extension kyber cascade");
-        await ended(w, /kyber|next/);
+        await ended(w, /CREATE EXTENSION kyber/);
+        assert.equal((w.errors[0] as { code?: string }).code, "42704");
+        // This client has made a live query here, so it no longer checks for the extension before each one.
+        await assert.rejects(client.watch("select id, v from t"), (e: { code?: string }) => e.code === "42704");
       } finally {
         await done();
       }

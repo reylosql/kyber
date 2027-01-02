@@ -351,6 +351,7 @@ extern bool kyber_worker_running(void);
 extern bool kyber_worker_reads_ring(void);
 extern bool kyber_flushes_async_commits(void);
 extern bool kyber_settings_may_end_session(bool may);
+extern void kyber_connect(Oid dboid);
 
 /* tick.c: loss windows, and the flusher that keeps them */
 extern void kyber_tick_init(void);
