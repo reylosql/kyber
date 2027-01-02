@@ -8,11 +8,17 @@
  */
 #include "postgres.h"
 
+#include <time.h>
+
 #include "miscadmin.h"
 
 #include "fmgr.h"
+#include "pgstat.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/timeout.h"
+#include "utils/timestamp.h"
+#include "utils/wait_event.h"
 
 #include "kyber.h"
 
@@ -82,6 +88,8 @@ int			kyber_delta_faults = 0;
 int			kyber_exit_delay = 0;
 /* Whether the code a worker or a sweeper runs may end it, by its settings or by catching its cancels: a stand-in for what still can, C and PL/Tcl's elog FATAL. */
 bool		kyber_end_faults = false;
+/* How long, in ms, the code that sets it then waits for a read from the disk, as Postgres does, taking no interrupt: a stalled disk, made certain. */
+static int	kyber_read_stall = 0;
 /* The OID of the database whose workers end as they start, before they reach kyber's shared memory, as one that loads another build of kyber does. */
 int			kyber_start_faults = 0;
 /* Which part of a proof of progress the worker leaves out: 1 the wait for a commit to finish, 2 the queries still dirty, 3 the subscriptions put off. */
@@ -132,6 +140,51 @@ static const struct config_enum_entry delta_aggregates_options[] = {
 	{"maintain", KYBER_AGGREGATES_MAINTAIN, false},
 	{NULL, 0, false}
 };
+
+/*
+ * In the handler of a grace's timeout: whether it is over. It begins as the cancel comes, which a process that was not
+ * running takes late, and never ends while Postgres itself waits where it takes no interrupt: for a read or a write,
+ * which a slow disk makes long, or with interrupts held off, as for a lightweight lock that another process holds over
+ * its own. The code is at no fault there, and an end would wait for the same look for an interrupt as the cancel does, so
+ * the grace begins again. A wait takes no CPU: code that catches each cancel in a loop spends it, and is in a rollback,
+ * with interrupts held off, for much of it.
+ */
+bool
+kyber_grace_over(KyberGrace *grace)
+{
+	struct timespec ts = {0};
+	int64		cpu_us;
+	bool		waits;
+	bool		over;
+
+	clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+	cpu_us = (int64) ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+	/* One holdoff is the timeout handler's own. */
+	waits = InterruptHoldoffCount > 1 || CritSectionCount > 0 || (*(volatile uint32 *) my_wait_event_info & 0xFF000000U) == PG_WAIT_IO;
+	over = grace->begun && !(waits && cpu_us - grace->cpu_us < (int64) grace->ms * 1000 / 10);
+	if (!over)
+	{
+		grace->begun = true;
+		grace->cpu_us = cpu_us;
+		enable_timeout_after(grace->timeout, grace->ms);
+	}
+	return over;
+}
+
+#ifdef KYBER_FAULTS
+static void
+stall_read(int ms, void *extra)
+{
+	TimestampTz until = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ms);
+
+	if (ms == 0)
+		return;
+	pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_READ);
+	while (GetCurrentTimestamp() < until)
+		pg_usleep(10 * 1000L);
+	pgstat_report_wait_end();
+}
+#endif
 
 void
 _PG_init(void)
@@ -274,6 +327,10 @@ _PG_init(void)
 							 "A build for tests only: whether the code a worker or a sweeper runs may end it, by what it sets or by catching each cancel.",
 							 "Stands in for code in C, which nothing stops, so that a test sees what the next worker and sweeper do. Read as each starts. Never in a release build.",
 							 &kyber_end_faults, false, PGC_SIGHUP, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.read_stall",
+							"A build for tests only: how long, in ms, the code that sets it then waits for a read from the disk.",
+							"Stands in for a disk that stalls, during which Postgres takes no interrupt, so that a test sees what becomes of a statement past its limit there. Never in a release build.",
+							&kyber_read_stall, 0, 0, PG_INT32_MAX, PGC_USERSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, stall_read, NULL);
 	DefineCustomIntVariable("kyber.start_faults",
 							"A build for tests only: the OID of the database whose workers end as they start, before they reach kyber's shared memory.",
 							"As a worker does that loads another build of kyber than its server's sessions, so that a test sees its live queries refused rather than kept waiting. Never in a release build.",

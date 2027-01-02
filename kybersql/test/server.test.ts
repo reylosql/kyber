@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
+import { faultsTest, onRing, type OwnServer, ownServer, ownServerSkip, sleep, stopping } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -532,6 +532,38 @@ describe("on a server of its own", { skip }, () => {
     } finally {
       await db.end();
       server.restart();
+    }
+  });
+
+  test("a run the system stops for longer than its limit and the grace after it ends its live query alone: its worker goes on, as does a session running kyber.watch_exec", { timeout: 60_000 }, async () => {
+    const admin = new Postgres(server.url, { max: 2 });
+    await admin.query("create database sv_stopped");
+    await admin.query("alter database sv_stopped set kyber.rerun_timeout = '1s'");
+    const at = Object.assign(new URL(server.url), { pathname: "/sv_stopped" }).href;
+    const db = new Postgres(at, { max: 2 });
+    const session = new Postgres(at, { max: 1 });
+    try {
+      await db.query("create extension kyber");
+      const live = await db.watch<{ x: number }>("select 1 as x");
+      const worker = await workerOf(db);
+      const [{ pid }] = (await session.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      if (await onRing(session)) await session.query("select kyber.watch_register('server-test')");
+      const stop = await stopping(server.url);
+      const over = (e: unknown) => /ran past kyber\.rerun_timeout \(1000 ms\)/.test((e as Error).message);
+      const ended = [assert.rejects(db.watch("select pg_sleep(5)::text as s"), over), assert.rejects(session.query("select kyber.watch_exec(8805, 'select pg_sleep(5)::text as s')"), over)];
+      while ((await admin.query("select 1 from pg_stat_activity where pid in ($1, $2) and wait_event = 'PgSleep'", [worker, pid])).length < 2) await sleep(5);
+      // The second of its limit, and the grace's ten.
+      await stop([worker, pid], 11_500);
+      await Promise.all(ended);
+      await live.sync();
+      assert.equal(await workerOf(db), worker, "the worker ended");
+      assert.deepEqual(await session.query("select pg_backend_pid() as pid"), [{ pid }]);
+      await live.close();
+    } finally {
+      await session.end();
+      await db.end();
+      await admin.query("drop database sv_stopped with (force)");
+      await admin.end();
     }
   });
 

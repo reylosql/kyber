@@ -2461,7 +2461,7 @@ term_arm(void)
 	term_overran = false;
 	if (QueryCancelHoldoffCount > 0)
 	{
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 		QueryCancelHoldoffCount = 0;
 	}
 	enable_timeout_after(term_timeout, TERM_MS);
@@ -2479,7 +2479,7 @@ term_stop(void)
 	overran = term_overran;
 	term_overran = false;
 	if (overran)
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 	return overran;
 }
 
@@ -2719,6 +2719,8 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 		FlushErrorState();
 		InterruptHoldoffCount = interrupts;
 		QueryCancelHoldoffCount = cancels;
+		if (cancelled)
+			kyber_drop_cancel();
 		/* A cancel from elsewhere says nothing of the term: this row alone counts as a match. */
 		if (!cancelled || overran)
 		{
@@ -2739,7 +2741,7 @@ in_some_range(DRel *rel, Datum *values, bool *nulls, TupleDesc desc, MemoryConte
 	{
 		(void) term_stop();
 		if (cancels > 0)
-			QueryCancelPending = false;
+			kyber_drop_cancel();
 		QueryCancelHoldoffCount = cancels;
 	}
 	return found;

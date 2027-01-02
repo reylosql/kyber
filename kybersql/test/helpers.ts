@@ -158,6 +158,36 @@ export async function bindir(url: string): Promise<string> {
   }
 }
 
+/**
+ * What stops processes of this machine's server for `ms` and has them go on. Meanwhile a database is dropped, which from
+ * Postgres 15 waits until every process answers a signal: one that took a cancel beside it, and never answers, leaves the
+ * drop waiting for good.
+ */
+export async function stopping(url: string): Promise<(pids: number[], ms: number) => Promise<void>> {
+  const admin = new Postgres(url, { max: 2 });
+  await admin.query("create database kyber_test_stopping");
+  const [{ barrier }] = (await admin.query<{ barrier: boolean }>("select current_setting('server_version_num')::int >= 150000 as barrier")) as [{ barrier: boolean }];
+  const waiting = async () => (await admin.query<{ pid: number }>("select pid from pg_stat_activity where wait_event = 'ProcSignalBarrier'"))[0]?.pid;
+  return async (pids, ms) => {
+    let dropped = false;
+    try {
+      for (const pid of pids) process.kill(pid, "SIGSTOP");
+      const until = Date.now() + ms;
+      const drop = admin.query("drop database kyber_test_stopping").then(() => (dropped = true), () => {});
+      await sleep(until - Date.now());
+      if (barrier) assert.ok(await waiting(), "the drop did not wait for the stopped processes");
+      for (const pid of pids) process.kill(pid, "SIGCONT");
+      await Promise.race([drop, sleep(5000)]);
+      const left = dropped ? undefined : await waiting();
+      if (left) await admin.query("select pg_terminate_backend($1)", [left]);
+      assert.ok(dropped, "a process that was stopped never answered DROP DATABASE");
+    } finally {
+      for (const pid of pids) process.kill(pid, "SIGCONT");
+      await admin.end();
+    }
+  };
+}
+
 /** The first port from `start` nothing listens on. */
 export async function freePort(start: number): Promise<number> {
   for (let port = start; port < start + 30; port++) {

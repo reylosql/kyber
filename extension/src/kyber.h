@@ -11,6 +11,7 @@
 #define PGKYBER_H
 
 #include "postgres.h"
+#include <signal.h>
 #include "access/htup.h"
 #include "access/tupdesc.h"
 #include "access/xlogdefs.h"
@@ -18,10 +19,12 @@
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "storage/condition_variable.h"
 #include "utils/dsa.h"
 #include "utils/resowner.h"
+#include "utils/timeout.h"
 #include "utils/tuplestore.h"
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -400,6 +403,34 @@ extern bool kyber_refuses_expiry(Oid relid, KyberRefusal *why);
 extern bool kyber_refuses_expiry_column(Oid relid, const char *column, KyberRefusal *why);
 extern bool kyber_expiry_indexed(Oid relid, AttrNumber attnum);
 extern void kyber_refuse_unindexed(Oid relid, const char *column);
+
+/*
+ * The time code has, after the cancel a limit sent it, before its process ends: code in C can take no notice of a cancel,
+ * and code that catches each goes on. The timeout is armed for when the cancel is sent, with `begun` false, and its
+ * handler ends the process once kyber_grace_over says so.
+ */
+typedef struct KyberGrace
+{
+	TimeoutId	timeout;
+	int			ms;
+	volatile sig_atomic_t begun;
+	int64		cpu_us;			/* this process's CPU time as it last began */
+} KyberGrace;
+
+extern bool kyber_grace_over(KyberGrace *grace);
+
+/*
+ * Drops a cancel nothing met, where cancels end: the only code that clears QueryCancelPending. It has the next look for
+ * interrupts look at the rest too. ProcessInterrupts clears InterruptPending, then raises the cancel before it comes to
+ * what else arrived with it: a process that catches the cancel and goes on never answered a ProcSignalBarrier, and every
+ * DROP DATABASE waited for it.
+ */
+static inline void
+kyber_drop_cancel(void)
+{
+	QueryCancelPending = false;
+	InterruptPending = true;
+}
 
 /* sweep.c: expiry by time, the launcher and each database's sweeper */
 extern void kyber_sweep_init(void);

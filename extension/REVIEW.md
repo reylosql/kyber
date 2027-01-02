@@ -174,10 +174,12 @@ Decide where the worker accepts a cancel, and hold cancels off everywhere else, 
   - A SIGTERM while waiting on a lock outside any transaction left the worker's PGPROC in the lock's queue (4305dec).
   - The catch around an allocation from a shared memory area swallowed a full device's error without restoring the cancel holdoff that the error had zeroed. A worker whose area could not grow would then have taken a cancel outside a rerun, and ended. A review found it beside the rule above on an area's superblocks.
   - The same in `sql_body_folds`, which reads a SQL function's body to learn whether the planner folds it, again after the run (`keep_types`). A body naming a table since dropped raised there, so a `pg_cancel_backend` on the idle worker ended it, for every live query of the database. The check below found it.
+  - `ProcessInterrupts` clears `InterruptPending`, raises a cancel, and never comes to what else arrived with it. A sweeper held up by a slow disk met its cancel and a `ProcSignalBarrier` together, caught the cancel and went on. From Postgres 15, `DROP DATABASE` waits for every process to answer that barrier, so each one waited for good.
 - **Check:**
   - For each new wait (a latch, a lock, a condition variable, WAL), name what ends it and whether cancels are held there.
   - For each new exit path, note whether it runs outside a transaction.
   - A catch that swallows an error leaves `InterruptHoldoffCount` and `QueryCancelHoldoffCount` as they were before its `PG_TRY`: it puts them back, or, in the worker, holds cancels off again (`hold_cancel`).
+  - Only `kyber_drop_cancel` clears `QueryCancelPending`, where cancels are held off again. It sets `InterruptPending`, so the next look for interrupts finds what the cancel cut off. `git grep 'QueryCancelPending = false' extension/src` names it alone.
 
 ### A slot's holder
 
@@ -765,10 +767,11 @@ A cancel is an error, and PL/pgSQL catches it (`exception when query_canceled`).
 - **Taught by:**
   - The sweeper's SIGTERM handler sent itself a cancel, to finish its coalesced writes first. A trigger that caught it in a loop kept the sweeper for good: `pg_terminate_backend` and `DROP DATABASE … WITH (FORCE)` failed, a fast shutdown timed out, and the next sweeper met the same row after a restart.
   - A trigger that set `exit_on_error` and raised ended the sweeper, with no note for the next one. Expiry stopped for every role of the database, and one such coalesced write ended a new sweeper every 5 ms.
+  - The timer behind the cancel ran from a fixed time, and took a stalled disk for code that ignored its cancel. Postgres takes no interrupt during a read or a write, or while it waits for a lightweight lock. With the file system frozen for 4 s, the sweeper ended, dropped the coalesced write it was on, and left its owner's others waiting for a minute, then two.
 - **Check:**
   - A process that runs roles' code fixes both settings for its life (`kyber_settings_may_end_session`), and a run in a client's session fixes them while it lasts. A setting a later Postgres adds that ends a session goes in that list.
   - The cancel that ends such code is sent again at each of its subtransactions' rollbacks (`resend_cancel`, `resend_limits_cancel`), as a handler looks for one before its first statement.
-  - Behind the cancel is a timer that sets `ProcDiePending`, for code that looks for no interrupt, or that catches each without a handler of PL/pgSQL's.
+  - Behind the cancel is a timer that ends the process, for code that looks for no interrupt, or that catches each without a handler of PL/pgSQL's. Its handler asks `kyber_grace_over` first, which counts from the cancel's arrival and starts again while Postgres itself takes no interrupt.
   - What ends the process inside a role's code is counted against that role: the sweeper rests the table's owner (`rest_owner`), and the worker refuses the query (`note_session_ended`).
   - What such a process had taken out of shared memory goes back at its exit (`kyber_coalesce_abandon`).
   - A test of what comes after such an end turns the first two off, in a build with `-DKYBER_FAULTS` (`kyber.end_faults`).

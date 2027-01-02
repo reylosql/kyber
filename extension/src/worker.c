@@ -232,7 +232,7 @@ typedef struct SubFloor
  * flaps, and for no longer.
  */
 #define IDLE_EXIT_NO_PRELOAD_MS 5000
-/* How long past its limit a rerun that takes no notice of the cancel keeps the worker, before the worker ends. */
+/* How long past its limit's cancel a rerun that takes no notice of it keeps the worker, before the worker ends (kyber_grace_over), at the least: a longer limit, as long again. */
 #define RERUN_GRACE_MS 10000
 /* How soon a rerun that met a lock it would have to wait for tries again. */
 #define LOCK_RETRY_MS 200
@@ -9177,7 +9177,7 @@ check_look_disarm(void)
 	if (check_can_cancel())
 		disable_timeout(check_look_timeout, false);
 	/* A look after the run held cancels off again (disarm_rerun_limits) leaves one pending, which, like any outside a run, is dropped. */
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 }
 
 /* The invalidations counted once the executor of the run under way had started, its plan made and its tables locked; 0 before. And the relations it read that this transaction held locked by then (locked_by_me), which those locks keep as they are from then to its end. */
@@ -10641,7 +10641,7 @@ leave_if_slot_wanted(void)
 static inline void
 allow_cancel(void)
 {
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 	QueryCancelHoldoffCount = 0;
 }
 
@@ -10649,7 +10649,7 @@ static inline void
 hold_cancel(void)
 {
 	QueryCancelHoldoffCount = 1;
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 }
 
 /* The query running now, and its limit: when it passes it, 0 for no limit, and which setting that is. */
@@ -10734,7 +10734,7 @@ lock_before_snapshot(void)
 		/* The error zeroed both, a cancel it let through among them: outside a run, the worker holds cancels off. */
 		InterruptHoldoffCount = interrupts;
 		QueryCancelHoldoffCount = cancels;
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 		LockTimeout = was;
 		MemoryContextSwitchTo(cxt);
 		e = CopyErrorData();
@@ -10838,12 +10838,16 @@ resend_limits_cancel(SubXactEvent event, SubTransactionId mySubid, SubTransactio
 	QueryCancelPending = true;
 }
 
+static KyberGrace rerun_grace = {USER_TIMEOUT, RERUN_GRACE_MS};
+
 /*
  * Code that looks for no interrupt until its cancel is long past (a loop of PL/Perl's that catches each, or C) is stopped by the process's end alone. It is the signal `die` takes, so the error takes effect where any other would.
  */
 static void
 rerun_overran(void)
 {
+	if (!kyber_grace_over(&rerun_grace))
+		return;
 	overran_key = rerun_query ? key_hash(rerun_query->key, rerun_query->keylen) : 0;
 	kill(MyProcPid, SIGTERM);
 }
@@ -10942,7 +10946,9 @@ arm_rerun_limits_within(LiveQuery *q, int cap_ms)
 		timeouts[0].delay_ms = ms;
 		timeouts[1].id = USER_TIMEOUT;
 		timeouts[1].type = TMPARAM_AFTER;
-		timeouts[1].delay_ms = (ms > PG_INT32_MAX - RERUN_GRACE_MS - ms) ? PG_INT32_MAX : ms + Max(ms, RERUN_GRACE_MS);
+		timeouts[1].delay_ms = ms;
+		rerun_grace.ms = Max(ms, RERUN_GRACE_MS);
+		rerun_grace.begun = false;
 		rerun_deadline = TimestampTzPlusMilliseconds(rerun_started, ms);
 		enable_timeouts(timeouts, 2);
 	}
@@ -10996,7 +11002,7 @@ disarm_rerun_limits(void)
 	}
 	rerun_query = NULL;
 	LockTimeout = 0;
-	QueryCancelPending = false;
+	kyber_drop_cancel();
 }
 
 /* The rerun passed its limit: so it fails, even if it finished, a function having caught the cancel. */
@@ -12069,15 +12075,17 @@ apply_settings(Oid role, int nsettings, char **settings)
 		(void) set_config_option("hash_mem_multiplier", psprintf("%.17g", worker_hash_mem), PGC_USERSET, PGC_S_SESSION, GUC_ACTION_LOCAL, true, ERROR, false);
 }
 
-/* A run in an ordinary session that has ignored its limit's cancel for as long again: as the worker ends itself (rerun_overran), the session ends. */
+static KyberGrace session_grace = {MAX_TIMEOUTS, RERUN_GRACE_MS};
+
+/* A run in an ordinary session that took no notice of its limit's cancel for its grace: as the worker ends itself (rerun_overran), the session ends. */
 static void
 session_run_overran(void)
 {
-	kill(MyProcPid, SIGTERM);
+	if (kyber_grace_over(&session_grace))
+		kill(MyProcPid, SIGTERM);
 }
 
 static bool session_overrun_registered = false;
-static TimeoutId session_overrun_timeout;
 
 /*
  * What the worker does around each run, for a run in an ordinary session, kyber.watch_exec's: read-only, in a subtransaction, under the worker's hooks, and entered as the worker enters its own (enter_role, apply_settings, run_timeout): as its role, its session too, with the settings a login of that role to this database takes and then the subscriber's, and held to kyber.rerun_timeout, the session's and the role's, or the subscriber's statement_timeout where that is tighter, and to kyber.rerun_lock_timeout. kyber-proxy runs every subscriber's live queries on a few such sessions, as the worker runs them in its one, so what a run leaves behind would reach the next subscriber's (a cursor held open on its rows, a temporary table, a setting), and a run with no limit would hold a session every other client's runs wait for. Either everything is entered, or nothing is: an error on the way in ends the run before it goes on.
@@ -12100,7 +12108,7 @@ kyber_session_run_begin(KyberSessionRun *run, Oid role, int nsettings, char **se
 	}
 	if (!session_overrun_registered)
 	{
-		session_overrun_timeout = RegisterTimeout(USER_TIMEOUT, session_run_overran);
+		session_grace.timeout = RegisterTimeout(USER_TIMEOUT, session_run_overran);
 		RegisterSubXactCallback(resend_limits_cancel, NULL);
 		session_overrun_registered = true;
 	}
@@ -12154,7 +12162,6 @@ kyber_session_run_begin(KyberSessionRun *run, Oid role, int nsettings, char **se
 		if (ms > 0)
 		{
 			TimestampTz now = GetCurrentTimestamp();
-			int			grace = (ms > PG_INT32_MAX - RERUN_GRACE_MS - ms) ? PG_INT32_MAX : ms + Max(ms, RERUN_GRACE_MS);
 
 			run->limit_ms = ms;
 			run->deadline = TimestampTzPlusMilliseconds(now, ms);
@@ -12166,7 +12173,9 @@ kyber_session_run_begin(KyberSessionRun *run, Oid role, int nsettings, char **se
 				enable_timeout_at(STATEMENT_TIMEOUT, run->deadline);
 				run->statement_armed = true;
 			}
-			enable_timeout_after(session_overrun_timeout, grace);
+			session_grace.ms = Max(ms, RERUN_GRACE_MS);
+			session_grace.begun = false;
+			enable_timeout_at(session_grace.timeout, run->deadline);
 		}
 	}
 	PG_CATCH();
@@ -12208,7 +12217,7 @@ kyber_session_run_end(KyberSessionRun *run)
 {
 	if (run->deadline != 0)
 	{
-		disable_timeout(session_overrun_timeout, false);
+		disable_timeout(session_grace.timeout, false);
 		if (run->statement_armed)
 		{
 			disable_timeout(STATEMENT_TIMEOUT, false);
@@ -12217,9 +12226,10 @@ kyber_session_run_end(KyberSessionRun *run)
 		}
 		run->deadline = 0;
 	}
-	/* A cancel sent again and met by nothing since is the run's, not the statement's that called it. */
+	/* A cancel sent again and met by nothing since is the run's, not the statement's that called it. And the run's cancel may have come before what else the session must answer (kyber_drop_cancel). */
 	if (run->resent)
-		QueryCancelPending = false;
+		kyber_drop_cancel();
+	InterruptPending = true;
 	session_rerun = run->was_session_rerun;
 	session_run = run->outer;
 	(void) kyber_settings_may_end_session(run->might_end);
@@ -22397,7 +22407,7 @@ recycle_if_due(void)
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 20, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 		CHECK_FOR_INTERRUPTS();
-		QueryCancelPending = false;
+		kyber_drop_cancel();
 	}
 	proc_exit(0);
 }
@@ -22932,9 +22942,9 @@ kyber_worker_main(Datum arg)
 		XLogRecPtr	decoded;
 		TimestampTz pass_started = GetCurrentTimestamp();
 
-		CHECK_FOR_INTERRUPTS();
 		/* A cancel with no rerun running does nothing. */
-		QueryCancelPending = false;
+		kyber_drop_cancel();
+		CHECK_FOR_INTERRUPTS();
 		if (ConfigReloadPending)
 		{
 			ConfigReloadPending = false;
