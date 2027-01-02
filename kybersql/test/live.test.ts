@@ -745,8 +745,6 @@ describe("one rerun per shared query", { skip }, () => {
     const lives = await Promise.all([room(1), room(1), room(1), room(2)]);
     const readers = lives.map((l) => new Reader(l));
     for (const r of readers) await r.next();
-    // The worker publishes how many queries it has at the end of a pass, after it has delivered that pass's first results: a sync is answered by a later one.
-    await lives[0]!.sync();
     let state = await server();
     assert.equal(state.subscriptions, 4);
     assert.equal(state.queries, 2);

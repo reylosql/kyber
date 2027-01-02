@@ -14446,7 +14446,7 @@ wake_clients(void)
 	bool		woke;
 
 	alias_flush();
-	/* First, so that whoever has a result finds the run that made it counted in kyber.server(). */
+	/* First, so that whoever has a result finds its query and the run that made it counted in kyber.server(). */
 	SpinLockAcquire(&shared->mutex);
 	put_counts();
 	SpinLockRelease(&shared->mutex);
@@ -21969,10 +21969,19 @@ sync_answered(void)
 /* What the floors published last were made of, exactly: each query put off, where it had gotten, and its subscriptions. */
 static StringInfo floors_made_of = NULL;
 
-/* What the worker has counted so far, as kyber.server() shows it. Under the shared mutex. */
+/* What the worker holds and has counted so far, as kyber.server() shows it. Under the shared mutex. */
 static void
 put_counts(void)
 {
+	my_db->nqueries = (int32) hash_get_num_entries(queries);
+	my_db->nsubs = (int32) hash_get_num_entries(subs);
+	my_db->ncoarse = ncoarse;
+	my_db->memory = budget_used();
+	my_db->max_memory = budget_limit();
+	my_db->decoding = decoding;
+	my_db->nplans = nkept;
+	my_db->ndelta = on_path;
+	my_db->pass_gap_ms = gap_in_force();
 	my_db->reruns = reruns;
 	memcpy(my_db->reruns_of_all, reruns_of_all, sizeof(my_db->reruns_of_all));
 	my_db->parallel_runs = parallel_runs;
@@ -22165,15 +22174,6 @@ publish_progress(XLogRecPtr decoded)
 		my_db->sync_done = answered;
 		advanced = wanted = true;
 	}
-	my_db->nqueries = (int32) hash_get_num_entries(queries);
-	my_db->nsubs = (int32) hash_get_num_entries(subs);
-	my_db->ncoarse = ncoarse;
-	my_db->memory = budget_used();
-	my_db->max_memory = budget_limit();
-	my_db->decoding = decoding;
-	my_db->nplans = nkept;
-	my_db->ndelta = on_path;
-	my_db->pass_gap_ms = gap_in_force();
 	put_counts();
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
