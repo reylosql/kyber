@@ -156,6 +156,9 @@ class Source {
   }
 
   #connect(): void {
+    // Whatever calls this may do so in the turn the last reader went, before its connection ends with it. One that comes before then connects.
+    const reader = [...this.#subscribers].at(-1);
+    if (!reader) return void (this.#disconnect = undefined);
     const abort = new AbortController();
     const { signal } = abort;
     let heard = Date.now();
@@ -239,7 +242,7 @@ class Source {
     // From the next turn on: a page gone back to hears of it twice in one, and the first may be what made this connection.
     setTimeout(() => onReturn((suspended) => (suspended || Date.now() - heard > MISSED_MS) && over(), abort));
 
-    const { headers, credentials } = [...this.#subscribers].at(-1)!.options();
+    const { headers, credentials } = reader.options();
     const broke = (cause?: unknown) => over(new ServedError(`The connection to ${this.#url} failed`, { cause }));
     if (/^wss?:/.test(this.#url)) {
       if (headers) return over(new ServedError("A WebSocket cannot send headers: serve the query with sse(), or name the token in the URL", { status: 400 }));
