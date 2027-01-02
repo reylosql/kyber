@@ -558,17 +558,25 @@ await page.close();
 page = wider;
 ```
 
-For keyset pagination, anchor the next page to the previous page's last row so it also stays incremental:
+Widening sends every loaded row again. In a long list, split at the last row instead. The rows down to it become a range, and the next page starts below:
 
 ```ts
 const last = page.data.at(-1)!;
+const above = await sql<Message[]>`
+  select id, body, sent_at from messages
+  where room = ${room} and (sent_at, id) >= (${last.sent_at}, ${last.id})
+  order by sent_at desc, id desc
+`.watch();
 const older = await sql<Message[]>`
   select id, body, sent_at from messages
   where room = ${room} and (sent_at, id) < (${last.sent_at}, ${last.id})
   order by sent_at desc, id desc
   limit 50
 `.watch();
+await page.close();
 ```
+
+Keep `LIMIT` on the last page only. On a page above it, a new row pushes the last one off, and no page shows it. Before loading a third page, give the second both bounds.
 
 Queries using `OFFSET` work too, but rerun in full on every matching commit. Results cap at 100,000 rows and 8 MB by default; a superuser can raise `kyber.max_result_rows` and `kyber.max_result_bytes` ([settings](../docs/production.md#the-settings-to-know)).
 
