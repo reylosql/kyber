@@ -950,8 +950,10 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("a recovery conflict that meets a live query inside a PL/pgSQL EXCEPTION block ends the worker once: the next workers refuse that query, two such queries cannot take turns, and other live queries go on", { timeout: 180_000 }, async () => {
-    configure("set max_standby_streaming_delay = 0");
+  test("a recovery conflict that meets a live query inside a PL/pgSQL EXCEPTION block ends the worker once: the next workers refuse that query, two such queries cannot take turns, and other live queries go on", { timeout: 180_000 }, async (t) => {
+    configure("set max_standby_streaming_delay = 0", "set hot_standby_feedback = off");
+    // So that a worker that ends here ended by the queries below, and none because replay invalidated its slot.
+    await holdCatalogs(t);
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     try {
       await sql.query("create table caught_own (id int primary key, n int not null)");
