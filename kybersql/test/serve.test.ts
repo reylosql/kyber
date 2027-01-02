@@ -1024,6 +1024,24 @@ describe("serve", { skip }, () => {
     for (const stop of stops) stop();
   });
 
+  test("a wait to connect again that ends as its last reader leaves connects nothing, and a reader that comes then does", async (t) => {
+    let asked = 0;
+    const { base } = await listen((_, res) => (++asked === 1 ? void res.writeHead(503).end() : void sse(res, todos())));
+    let again: (() => void) | undefined;
+    const real = setTimeout;
+    // The wait, which ends when the test says.
+    t.mock.method(globalThis, "setTimeout", ((f: () => void, ms?: number, ...args: []) => (f.name === "again" ? real((again = f), 60_000) : real(f, ms, ...args))) as typeof setTimeout);
+    const stop = watch(base, () => {});
+    await until(() => !!again, "it waits to connect again");
+    stop();
+    again!();
+    let status = "";
+    const next = watch(base, () => {}, { onStatus: (s) => (status = s.status) });
+    await until(() => status === "live", "the next reader connects");
+    assert.equal(asked, 2);
+    next();
+  });
+
   test("a generator throws why its query never began, or ended", async () => {
     await assert.rejects(soon(generator(sql`select * from absent`).next()), { code: "42P01" });
     await assert.rejects(soon(generator({ todos: todos(), absent: sql`select * from absent` }).next()), { code: "42P01" });
