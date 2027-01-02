@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, liveSkip, onRing, restartWorker, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, onRing, restartWorker, sameAsRun, sleep, steadyTests } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -17,6 +17,7 @@ describe("the delta path's hazards", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 4 });
+  const { test: steadyTest } = steadyTests(db);
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as Server;
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
@@ -28,7 +29,7 @@ describe("the delta path's hazards", { skip }, () => {
     await admin.query(`create database ${name} template template0`);
     for (const setting of ["kyber.delta_probation = 0", "kyber.delta_check_seconds = 0", "kyber.delta_scrub_share = 0"]) await admin.query(`alter database ${name} set ${setting}`);
     await sql.query("create extension kyber");
-    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_hazard_user') then create role kyber_hazard_user nologin; end if; end $$");
+    for (const role of ["kyber_hazard_user", "kyber_hazard_floats"]) await sql.query(`do $$ begin if not exists (select from pg_roles where rolname = '${role}') then create role ${role} nologin; end if; end $$`);
   });
   after(async () => {
     try {
@@ -92,7 +93,7 @@ describe("the delta path's hazards", { skip }, () => {
   });
 
   // A run's WatchLocks on rows spread over many pages, a few on each, take its table whole past a number of rows: the table's every change then reaches the query, through its filter.
-  test("a run that reads more rows of a table than its WatchLocks keep, a few on each page, watches the table whole", async () => {
+  steadyTest("a run that reads more rows of a table than its WatchLocks keep, a few on each page, watches the table whole", async () => {
     // Logical decoding takes no WatchLocks: there the same writes reach the query through its read set.
     const ring = await onRing(sql);
     const escalations = async () => (ring ? (JSON.parse(((await sql.query<{ c: string }>("select kyber.core_info() as c")) as [{ c: string }])[0].c).watch_total_escalations as number) : 0);
@@ -109,7 +110,7 @@ describe("the delta path's hazards", { skip }, () => {
   });
 
   // What a probe reads beside its key's rows stays the query's until its next run: on the commit ring as WatchLocks, on logical decoding as its read set's. Probes that each read a partner none of it covers would hold more and more, so once they have added as much as the query's last run read, and a floor (256 WatchLocks, or 8 kB of read set), the query runs.
-  test("probes that keep reading new partners send their query to a run before what they add outgrows what its run read", async () => {
+  steadyTest("probes that keep reading new partners send their query to a run before what they add outgrows what its run read", async () => {
     // Partners of about 530 bytes, 15 to a page, so that a WatchLock on each stays a lock on its row: 16 on a page take the page.
     for (const s of ["create table wa_org (id int primary key, name text)", "create table wa_item (id int primary key, owner int, org int)", "create index on wa_item (owner)", "insert into wa_org select g, 'org ' || g || repeat('x', 500) from generate_series(1, 2000) g", "insert into wa_item select g, g % 50, g from generate_series(1, 500) g", "grant select on wa_org, wa_item to kyber_hazard_user", "analyze wa_org, wa_item"]) await sql.query(s);
     const text = "select i.id, left(o.name, 12) as name from wa_item i join wa_org o on o.id = i.org where i.owner = 1 order by i.id";
@@ -141,7 +142,7 @@ describe("the delta path's hazards", { skip }, () => {
     await live.close();
   });
 
-  test("a new join partner is read, then changes", () =>
+  steadyTest("a new join partner is read, then changes", () =>
     scenario(
       ["create table o1 (id int primary key, name text)", "create table i1 (id int primary key, owner int, org int)", "create index on i1 (owner)", "insert into o1 values (1, 'one'), (2, 'two'), (3, 'three')", "insert into i1 select g, g % 3, 1 from generate_series(1, 30) g", "analyze o1, i1"],
       "select i.id, o.name from i1 i join o1 o on o.id = i.org where i.owner = 1 order by i.id",
@@ -149,7 +150,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a policy's subquery no run has reached yet", () =>
+  steadyTest("a policy's subquery no run has reached yet", () =>
     scenario(
       ["create table m2 (room int, u int, primary key (room, u))", "create table msg2 (id int primary key, room int, body text)", "create index on msg2 (room, id)", "alter table msg2 enable row level security", "create policy p2 on msg2 using (exists (select 1 from m2 where m2.room = msg2.room and m2.u = current_setting('app.user')::int))", "insert into m2 values (1, 7)", "grant select on m2, msg2 to kyber_hazard_user", "analyze m2, msg2"],
       "select id, body from msg2 where room = 1 order by id desc limit 3",
@@ -158,7 +159,7 @@ describe("the delta path's hazards", { skip }, () => {
       { role: "kyber_hazard_user", settings: { "app.user": "7" } },
     ));
 
-  test("a correlated subquery that some rows reach", () =>
+  steadyTest("a correlated subquery that some rows reach", () =>
     scenario(
       ["create table t3 (item int, w int, primary key (item, w))", "create table i3 (id int primary key, owner int, x int)", "create index on i3 (owner)", "insert into i3 select g, g % 3, g % 2 from generate_series(1, 30) g", "analyze t3, i3"],
       "select i.id, i.x from i3 i where i.owner = 1 and i.x > 0 and exists (select 1 from t3 where t3.item = i.id and t3.w > 0) order by i.id",
@@ -168,7 +169,7 @@ describe("the delta path's hazards", { skip }, () => {
 
   // What a probe reads beside the driving table, for a key no run had, is no run's: a partner its filter refused, and a sublink's table under a value no run read, each changed after. Read a row at a time, by an index, so that a run reads only the rows its own driving rows reach.
   const byIndex = { role: "kyber_hazard_user", settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off", enable_material: "off" } };
-  test("a join partner a probe read and its filter refused, then admitted", () =>
+  steadyTest("a join partner a probe read and its filter refused, then admitted", () =>
     scenario(
       ["create table jp (id int primary key, active bool not null)", "create table ji (id int primary key, owner int, p int)", "create index on ji (owner)", "insert into jp select g, g % 2 = 0 from generate_series(1, 50000) g", "insert into ji select g, g % 3, g * 2 from generate_series(1, 30) g", "grant select on jp, ji to kyber_hazard_user", "analyze jp, ji"],
       "select i.id, i.p from ji i join jp on jp.id = i.p where i.owner = 1 and jp.active order by i.id",
@@ -177,7 +178,7 @@ describe("the delta path's hazards", { skip }, () => {
       byIndex,
     ));
 
-  test("a sublink's table under a value no run read, read by a probe, then changed", () =>
+  steadyTest("a sublink's table under a value no run read, read by a probe, then changed", () =>
     scenario(
       ["create table sn (id int primary key, g int not null, v int not null)", "create table si (id int primary key, owner int, g int)", "create index on si (owner)", "create index on sn (g)", "insert into sn select x, x % 500, x from generate_series(1, 50000) x", "insert into si select x, x % 3, x % 5 from generate_series(1, 30) x", "grant select on sn, si to kyber_hazard_user", "analyze sn, si"],
       "select id, g from si where owner = 1 and exists (select 1 from sn where sn.g = si.g and sn.v > 49990) order by id",
@@ -187,7 +188,7 @@ describe("the delta path's hazards", { skip }, () => {
     ));
 
   // A row on a page no run read: its insertion reaches the page's query by the index, a probe refuses it, and an update that touches no index and stays on its page lets it in.
-  test("a row a probe refused on a page no run read, let into a page of three by an update to no indexed column", () =>
+  steadyTest("a row a probe refused on a page no run read, let into a page of three by an update to no indexed column", () =>
     scenario(
       ["create table lp (id int primary key, data jsonb not null, pad text) with (fillfactor = 100, autovacuum_enabled = false)", "insert into lp select g, '{\"on\": true}', repeat('x', 200) from generate_series(1, 2001, 2) g", "analyze lp"],
       "select id from lp where (data->>'on')::bool order by id limit 3",
@@ -195,7 +196,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a row that comes to a position a TID scan found empty", async () => {
+  steadyTest("a row that comes to a position a TID scan found empty", async () => {
     await sql.query("create table tq (id int primary key, v text) with (autovacuum_enabled = false)");
     await sql.query("insert into tq select g, 'v' || g from generate_series(1, 2000) g");
     await sql.query("analyze tq");
@@ -204,7 +205,7 @@ describe("the delta path's hazards", { skip }, () => {
     await scenario([], `select id, v from tq where ctid = '(${page},${row + 5})'`, ["insert into tq select g, 'v' || g from generate_series(2001, 2010) g", "update tq set v = 'changed' where id = 2005", "insert into tq values (2011, 'v2011')"], true);
   });
 
-  test("a row the WHERE refused, updated where no index sees it, then updated into the result", () =>
+  steadyTest("a row the WHERE refused, updated where no index sees it, then updated into the result", () =>
     scenario(
       ["create table hf (id int primary key, owner int not null, n int not null, pad text) with (fillfactor = 50, autovacuum_enabled = false)", "create index on hf (owner)", "insert into hf select g, g % 40, 0, repeat('x', 100) from generate_series(1, 2000) g", "analyze hf"],
       "select id, n from hf where owner = 1 and n >= 2 order by id",
@@ -212,7 +213,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("off the delta path: a row the WHERE refused, updated where no index sees it, then updated into the result", () =>
+  steadyTest("off the delta path: a row the WHERE refused, updated where no index sees it, then updated into the result", () =>
     scenario(
       ["create table hg (id int primary key, owner int not null, n int not null, pad text) with (fillfactor = 50, autovacuum_enabled = false)", "create index on hg (owner)", "insert into hg select g, g % 40, 0, repeat('x', 100) from generate_series(1, 2000) g", "analyze hg"],
       "select id, n from hg where owner = 1 and n >= 2 order by id limit 3 offset 1",
@@ -221,7 +222,7 @@ describe("the delta path's hazards", { skip }, () => {
     ));
 
   // A table read only through an index that found nothing has a WatchLock on the index alone: its write is still one of the tables the run read.
-  test("a write to the table an uncorrelated EXISTS found nothing in, with one to the driving table", () =>
+  steadyTest("a write to the table an uncorrelated EXISTS found nothing in, with one to the driving table", () =>
     scenario(
       ["create table pa1 (id int primary key, v text)", "create table px1 (k int primary key, note text)", "insert into pa1 select g, 'v' || g from generate_series(1, 50) g", "insert into px1 select g, 'n' from generate_series(1, 2000) g", "analyze pa1, px1"],
       "select id, v from pa1 where exists (select 1 from px1 where k = 4242) order by id",
@@ -229,7 +230,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("a write to the table a scalar subquery found nothing in, with one to the driving table", () =>
+  steadyTest("a write to the table a scalar subquery found nothing in, with one to the driving table", () =>
     scenario(
       ["create table pa2 (id int primary key, v text)", "create table px2 (k int primary key, lim int)", "insert into pa2 select g, 'v' || g from generate_series(1, 50) g", "insert into px2 select g, g from generate_series(1, 2000) g", "analyze pa2, px2"],
       "select id, v from pa2 where id < coalesce((select lim from px2 where k = 4242), 10) order by id",
@@ -237,7 +238,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("a left join partner no index entry was found for, written with the driving row", () =>
+  steadyTest("a left join partner no index entry was found for, written with the driving row", () =>
     scenario(
       ["create table pa3 (id int primary key, owner int, ref int)", "create table px3 (k int primary key, name text)", "create index on pa3 (owner)", "insert into pa3 select g, g % 5, 5000 + g from generate_series(1, 50) g", "insert into px3 select g, 'n' || g from generate_series(1, 2000) g", "analyze pa3, px3"],
       "select a.id, x.name from pa3 a left join px3 x on x.k = a.ref where a.owner = 1 order by a.id",
@@ -246,7 +247,7 @@ describe("the delta path's hazards", { skip }, () => {
     ));
 
   // Its writes came before the run's WatchLocks, which see none of them: on a patched Postgres the commit ring's frame of it, read once it commits, is what reaches the query, on the path as any other commit.
-  test("a transaction open across a run, committed after it", async () => {
+  steadyTest("a transaction open across a run, committed after it", async () => {
     await sql.query("create table st1 (id int primary key, owner int not null, v text)");
     await sql.query("create index on st1 (owner)");
     await sql.query("insert into st1 select g, g % 10, 'v' || g from generate_series(1, 2000) g");
@@ -294,7 +295,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("a row written during a run that more than a thousand other transactions outlast", { timeout: 60_000 }, async () => {
+  steadyTest("a row written during a run that more than a thousand other transactions outlast", { timeout: 60_000 }, async () => {
     await sql.query("create table lw1 (id int primary key, v int not null)");
     await sql.query("insert into lw1 values (1, 0)");
     await sql.query("create table lw_nap (s float8 not null)");
@@ -333,7 +334,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("a key given up and taken again in one transaction", () =>
+  steadyTest("a key given up and taken again in one transaction", () =>
     scenario(
       ["create table i4 (id int primary key, owner int, v text)", "create index on i4 (owner)", "insert into i4 select g, g % 3, 'v' || g from generate_series(1, 30) g", "analyze i4"],
       "select id, v from i4 where owner = 1 order by id",
@@ -341,7 +342,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a built-in that reads a table through an executor of its own, table_to_xml of a regclass column: what it reads reaches the query", async (t) => {
+  steadyTest("a built-in that reads a table through an executor of its own, table_to_xml of a regclass column: what it reads reaches the query", async (t) => {
     // A Postgres built without libxml has no XML functions at all.
     if (await admin.query("select '<a/>'::xml").then(() => false, () => true)) return t.skip("this Postgres was built without libxml");
     await scenario(
@@ -352,7 +353,7 @@ describe("the delta path's hazards", { skip }, () => {
     );
   });
 
-  test("a partition whose replica identity does not carry the key, NOTHING or an index of part of it: it runs", async () => {
+  steadyTest("a partition whose replica identity does not carry the key, NOTHING or an index of part of it: it runs", async () => {
     await scenario(
       ["create table a14 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a14_a partition of a14 for values in (1, 2)", "create table a14_b partition of a14 for values in (3, 4)", "insert into a14 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "alter table a14_b replica identity nothing", "analyze a14"],
       "select id, owner, x from a14 where x < 10 order by x, id, owner",
@@ -367,7 +368,7 @@ describe("the delta path's hazards", { skip }, () => {
     );
   });
 
-  test("a partition's replica identity set to NOTHING under a live query on the path", () =>
+  steadyTest("a partition's replica identity set to NOTHING under a live query on the path", () =>
     scenario(
       ["create table a16 (id int not null, owner int not null, x int, primary key (id, owner)) partition by list (owner)", "create table a16_a partition of a16 for values in (1, 2)", "create table a16_b partition of a16 for values in (3, 4)", "insert into a16 select g, 1 + g % 4, g % 100 from generate_series(1, 400) g", "analyze a16"],
       "select id, owner, x from a16 where x < 10 order by x, id, owner",
@@ -376,7 +377,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("keys swapped under a deferrable key, which no replica identity takes rows by: it runs", () =>
+  steadyTest("keys swapped under a deferrable key, which no replica identity takes rows by: it runs", () =>
     scenario(
       ["create table i5 (id int primary key deferrable initially immediate, owner int, x int)", "create index on i5 (owner)", "insert into i5 select g, g % 3, g from generate_series(1, 30) g", "analyze i5"],
       "select id, x from i5 where owner = 1 order by id",
@@ -384,7 +385,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("window peers, offsets and a common partition across different clauses", () =>
+  steadyTest("window peers, offsets and a common partition across different clauses", () =>
     scenario(
       ["create table frames(id int primary key, p int, v int)", "alter table frames replica identity full",
        "insert into frames select g, g % 5, g % 3 from generate_series(1, 100) g"],
@@ -402,7 +403,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window's partitions of NULL, under each replica identity: those changes run", async () => {
+  steadyTest("a window's partitions of NULL, under each replica identity: those changes run", async () => {
     for (const identity of ["default", "full"]) {
       const t = `nulls_${identity}`;
       await scenario(
@@ -416,7 +417,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("a window whose replica identity is an index of its partition column: the log says each old row's partition", () =>
+  steadyTest("a window whose replica identity is an index of its partition column: the log says each old row's partition", () =>
     scenario(
       ["create table wri(id int primary key, p int not null, v int)", "create unique index wri_p on wri(p, id)", "alter table wri replica identity using index wri_p",
        "insert into wri select g, g % 4, g % 9 from generate_series(1, 60) g"],
@@ -426,7 +427,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window under row-level security, as each of two users", async () => {
+  steadyTest("a window under row-level security, as each of two users", async () => {
     for (const user of ["0", "1"]) {
       const t = `wsec_${user}`;
       await scenario([`create table ${t}(id int primary key, team int not null, owner int not null, score int)`, `alter table ${t} enable row level security`,
@@ -439,7 +440,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("a window over a partitioned table, a row moving between its partitions and its window's", () =>
+  steadyTest("a window over a partitioned table, a row moving between its partitions and its window's", () =>
     scenario(
       ["create table wparts(id int primary key, p int not null, v int) partition by range (id)", "create table wparts_1 partition of wparts for values from (0) to (50)",
        "create table wparts_2 partition of wparts for values from (50) to (1000)", "alter table wparts_1 replica identity full", "alter table wparts_2 replica identity full",
@@ -450,7 +451,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("the first rows of each partition by rank, ties among them, through a view", () =>
+  steadyTest("the first rows of each partition by rank, ties among them, through a view", () =>
     scenario(
       ["create table wtop(id int primary key, p int not null, score int not null)", "alter table wtop replica identity full", "create index on wtop(p)",
        "insert into wtop select g, g % 4, g % 5 from generate_series(1, 80) g",
@@ -461,7 +462,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window's rows past the statement's LIMIT: a change brings one into it, or takes one out", () =>
+  steadyTest("a window's rows past the statement's LIMIT: a change brings one into it, or takes one out", () =>
     scenario(
       ["create table wlim(id int primary key, p int not null, v int not null)", "alter table wlim replica identity full", "create index on wlim(p)",
        "insert into wlim select g, g % 6, g from generate_series(1, 120) g"],
@@ -471,7 +472,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window's changes in savepoints, some rolled back", () =>
+  steadyTest("a window's changes in savepoints, some rolled back", () =>
     scenario(
       ["create table wsave(id int primary key, p int not null, v int)", "insert into wsave select g, g % 3, g from generate_series(1, 30) g", "create index on wsave(p)"],
       "select id, p, v, dense_rank() over (partition by p order by v) as r, count(*) over (partition by p) as n from wsave order by p, r, id",
@@ -481,7 +482,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window over a TOASTed column, and a composite identity the worker remembers rows by", () =>
+  steadyTest("a window over a TOASTed column, and a composite identity the worker remembers rows by", () =>
     scenario(
       ["create table wtoast(a int, b int, p text not null, body text, primary key (b, a))", "alter table wtoast alter body set storage external", "create index on wtoast(p)",
        "insert into wtoast select g, g % 2, 'p' || (g % 3), repeat('x', 3000 + g) from generate_series(1, 30) g"],
@@ -491,7 +492,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window whose peers a unique index told apart, once that index is gone: it leaves the path", async () => {
+  steadyTest("a window whose peers a unique index told apart, once that index is gone: it leaves the path", async () => {
     for (const s of ["create table wgone(id int not null, p int not null, v int)", "create unique index wgone_id on wgone(id)", "alter table wgone replica identity full",
       "insert into wgone select g, g % 3, g % 4 from generate_series(1, 30) g", "create index on wgone(p)"]) await sql.query(s);
     const text = "select id, p, v, row_number() over (partition by p order by v, id) as rn from wgone order by p, rn, id";
@@ -519,7 +520,7 @@ describe("the delta path's hazards", { skip }, () => {
     await live.close();
   });
 
-  test("a window whose peers a unique column tells apart, NOT NULL but NOT VALID: it runs until the constraint is validated", async (t) => {
+  steadyTest("a window whose peers a unique column tells apart, NOT NULL but NOT VALID: it runs until the constraint is validated", async (t) => {
     const [{ version }] = (await sql.query<{ version: number }>("select current_setting('server_version_num')::int as version")) as [{ version: number }];
     if (version < 180000) return t.skip("needs server_version_num 180000");
     // From Postgres 18 a NOT NULL added NOT VALID marks the column as holding no NULL over rows nobody checked, and a unique index holds any number of NULLs, each a peer of the others.
@@ -550,7 +551,7 @@ describe("the delta path's hazards", { skip }, () => {
     await live.close();
   });
 
-  test("a window partitioned by text under a collation that is not deterministic stays on runs", async (t) => {
+  steadyTest("a window partitioned by text under a collation that is not deterministic stays on runs", async (t) => {
     // Only ICU makes a collation that is not deterministic, and a Postgres built without it refuses one (0A000).
     const made = await sql.query("create collation if not exists wci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)").then(() => true, (e: { code?: string }) => {
       if (e.code === "0A000") return false;
@@ -561,7 +562,7 @@ describe("the delta path's hazards", { skip }, () => {
       "select id, p, count(*) over (partition by p) as n from wcoll order by id", ["update wcoll set p = 'B' where id = 1", "insert into wcoll values (4, 'b', 4)"], false);
   });
 
-  test("a window over joined rows changes with either table", () =>
+  steadyTest("a window over joined rows changes with either table", () =>
     scenario(
       ["create table wleft(id int primary key, p int not null)", "alter table wleft replica identity full",
        "create table wright(id int primary key, parent int)", "insert into wleft values (1,1),(2,1),(3,2)",
@@ -572,7 +573,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("a rank and a partition's sum over joined rows: the driving table's partitions are probed, the other table's changes run", async () => {
+  steadyTest("a rank and a partition's sum over joined rows: the driving table's partitions are probed, the other table's changes run", async () => {
     for (const s of ["create table wjl(id int primary key, p int not null, v int)", "alter table wjl replica identity full",
                      "create table wjr(id int primary key, parent int, w int)", "create index on wjr (parent)",
                      "insert into wjl select g, g % 4, g % 3 from generate_series(1, 24) g",
@@ -588,7 +589,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("windows without a shared byte-equal column stay on runs", async () => {
+  steadyTest("windows without a shared byte-equal column stay on runs", async () => {
     const setup = ["create table unshared(id int primary key, p int, v numeric)", "alter table unshared replica identity full",
                    "insert into unshared values (1,1,1.0),(2,1,1.00),(3,2,2)"];
     for (const s of setup) await sql.query(s);
@@ -603,7 +604,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("a window partitioned by a numeric of a declared scale: each value held in one form, so its partitions are probed", () =>
+  steadyTest("a window partitioned by a numeric of a declared scale: each value held in one form, so its partitions are probed", () =>
     scenario(
       ["create table wscale(id int primary key, p numeric(12, 2) not null, v int)", "alter table wscale replica identity full",
        "insert into wscale select g, (g % 4) / 2.0, g from generate_series(1, 40) g"],
@@ -612,7 +613,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a window under a join", () =>
+  steadyTest("a window under a join", () =>
     scenario(
       ["create table o6 (id int primary key, rank int)", "create table i6 (id int primary key, org int, n int)", "create index on i6 (org)", "insert into o6 select g, g from generate_series(1, 5) g", "insert into i6 select g, 1 + g % 5, g from generate_series(1, 40) g", "analyze o6, i6"],
       "select i.id, o.rank, i.n from i6 i join o6 o on o.id = i.org order by i.n desc, i.id limit 3",
@@ -620,7 +621,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("rows that tie on the first sort column", () =>
+  steadyTest("rows that tie on the first sort column", () =>
     scenario(
       ["create table i7 (id int primary key, owner int, n int)", "create index on i7 (owner)", "insert into i7 select g, 1, g from generate_series(1, 10) g", "analyze i7"],
       "select id, n from i7 where owner = 1 order by n, id",
@@ -628,7 +629,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("an order that ties once a change comes: the change runs, and the plan says which row is first", () =>
+  steadyTest("an order that ties once a change comes: the change runs, and the plan says which row is first", () =>
     scenario(
       ["create table i12 (id int primary key, owner int, n int)", "create index on i12 (owner)", "insert into i12 select g, 1, g * 10 from generate_series(1, 10) g", "analyze i12"],
       "select id, n from i12 where owner = 1 order by n",
@@ -636,10 +637,9 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("a sort value that moves while its row prints the same: at extra_float_digits 0, 0.3 and 0.30000000000000004 print alike", async () => {
+  steadyTest("a sort value that moves while its row prints the same: at extra_float_digits 0, 0.3 and 0.30000000000000004 print alike", async () => {
     // A client's own connection setting, over the digits the class pins for its decoders: its live queries take it, as its sessions do.
     const lossy = new Postgres(db, { max: 2, connection: { extra_float_digits: "0" } });
-    await sql.query("do $$ begin if not exists (select from pg_roles where rolname = 'kyber_hazard_floats') then create role kyber_hazard_floats nologin; end if; end $$");
     for (const q of ["create table f18 (id int primary key, owner int not null, x float8)", "create index on f18 (owner)", "insert into f18 values (100001, 1, 0.3), (100002, 1, 0.3), (100003, 2, 0.3)", "insert into f18 select g, 3, 1 from generate_series(1, 2000) g", "analyze f18", "grant select on f18 to kyber_hazard_floats"]) await sql.query(q);
     const text = "select id, x from f18 where owner = 1 and x < 1 order by x";
     const fresh = () => lossy.transaction(async (tx) => {
@@ -663,7 +663,7 @@ describe("the delta path's hazards", { skip }, () => {
     }
   });
 
-  test("a sort value that moves while its row prints the same: two overloads of one name as regproc", () =>
+  steadyTest("a sort value that moves while its row prints the same: two overloads of one name as regproc", () =>
     scenario(
       ["create function f19(int) returns int language sql immutable as 'select 1'", "create function f19(text) returns int language sql immutable as 'select 2'", "create table r19 (id int primary key, owner int not null, fn regproc)", "create index on r19 (owner)", "insert into r19 select g, g % 50, (select min(oid) from pg_proc where proname = 'f19') from generate_series(1, 2000) g", "update r19 set fn = (select max(oid) from pg_proc where proname = 'f19') where id = 50", "analyze r19"],
       "select id, fn from r19 where owner = 0 order by fn, id",
@@ -671,7 +671,7 @@ describe("the delta path's hazards", { skip }, () => {
       true,
     ));
 
-  test("one row by a unique column, with no order: it runs", () =>
+  steadyTest("one row by a unique column, with no order: it runs", () =>
     scenario(
       ["create table i8 (id int primary key, email text unique, v text)", "insert into i8 select g, 'e' || g, 'v' from generate_series(1, 30) g", "analyze i8"],
       "select id, v from i8 where email = 'e7'",
@@ -679,7 +679,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("a stable function that reads the driving table: it runs", () =>
+  steadyTest("a stable function that reads the driving table: it runs", () =>
     scenario(
       ["create table i9 (id int primary key, owner int, n int)", "create index on i9 (owner)", "insert into i9 select g, g % 3, g from generate_series(1, 30) g", "create function i9_sum(o int) returns bigint language plpgsql stable as 'begin return (select sum(n) from i9 where owner = o); end'", "analyze i9"],
       "select id, i9_sum(owner) as s from i9 where owner = 1 order by id",
@@ -687,7 +687,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("a self join: it runs", () =>
+  steadyTest("a self join: it runs", () =>
     scenario(
       ["create table i10 (id int primary key, parent int, owner int, v text)", "create index on i10 (owner)", "insert into i10 select g, g - 1, g % 3, 'v' from generate_series(1, 30) g", "analyze i10"],
       "select a.id, b.v from i10 a left join i10 b on b.id = a.parent where a.owner = 1 order by a.id",
@@ -695,7 +695,7 @@ describe("the delta path's hazards", { skip }, () => {
       false,
     ));
 
-  test("a row a policy takes away and gives back", () =>
+  steadyTest("a row a policy takes away and gives back", () =>
     scenario(
       ["create table n11 (id int primary key, owner int, v text)", "create index on n11 (owner)", "alter table n11 enable row level security", "create policy p11 on n11 using (owner = current_setting('app.user')::int)", "grant select on n11 to kyber_hazard_user", "insert into n11 select g, g % 3, 'v' from generate_series(1, 30) g", "analyze n11"],
       "select id, v from n11 order by id",

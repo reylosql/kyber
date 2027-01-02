@@ -312,9 +312,9 @@ describe("serve", { skip }, () => {
   // Each list has one todo, which one transaction writes with it: a result with one and not the other is none that Postgres ever held.
   type Home = { todos: Todo[]; lists: { id: number; name: string }[] };
   const home = () => ({ todos: todos(), lists: sql<Home["lists"]>`select id, name from lists order by id` });
-  const whole = ({ todos, lists }: Home) => assert.deepEqual(todos.map((t) => t.id), lists.map((l) => l.id), "a todo without its list, or a list without its todo");
-  /** Transactions that write both tables: a list and its todo made, renamed and deleted. */
-  const writeBoth = async (rounds: number, each?: (round: number) => unknown) => {
+  /** Transactions that write both tables: a list and its todo made, renamed and deleted. Returns their ids, in order. */
+  const writeBoth = async (rounds: number, each?: (round: number) => unknown): Promise<string[]> => {
+    const txids: string[] = [];
     for (let i = 1; i <= rounds; i++) {
       await sql.begin(async (tx) => {
         await tx`insert into lists values (${i}, ${`list ${i} — ü`})`;
@@ -323,10 +323,14 @@ describe("serve", { skip }, () => {
           await tx`delete from todos where id = ${i - 1}`;
           await tx`delete from lists where id = ${i - 1}`;
         }
+        txids.push((await tx<{ x: string }[]>`select pg_current_xact_id()::text as x`)[0]!.x);
       });
       await each?.(i);
     }
+    return txids;
   };
+  /** The ids each table holds after the first `n` of them. */
+  const held = (n: number) => Array.from({ length: n }, (_, i) => i + 1).filter((id) => id % 3 !== 2 || id === n);
 
   for (const over of ["a WebSocket", "server-sent events, however the network splits them"])
     test(`a browser never holds part of a commit that changed several queries, over ${over}`, async (t) => {
@@ -355,12 +359,26 @@ describe("serve", { skip }, () => {
           return new Response(response.body!.pipeThrough(split), { headers: response.headers });
         });
       }
+      // The commits whose two results the worker published apart, as it does where one takes it past a batch's 50 ms (docs/design.md).
+      const apart = new Set<string>();
+      const publications = new Map<string, number>();
+      let publication = 0;
+      faults.body = (_, body) => {
+        for (const x of (body.txids as string[] | undefined) ?? []) {
+          if ((publications.get(x) ?? publication) !== publication) apart.add(x);
+          publications.set(x, publication);
+        }
+        if (body.continues !== true) publication++;
+        return body;
+      };
+      t.after(() => void (faults.body = undefined));
       const seen: Home[] = [];
       const states: string[] = [];
+      let txids: string[];
       const stop = watch<Home>(at, (home) => seen.push(home), { onStatus: (s) => states.push(s.status) });
       try {
         await until(() => seen.length === 1, "no result");
-        await writeBoth(60, async (i) => {
+        txids = await writeBoth(60, async (i) => {
           // Each of the first by itself, then as they come.
           if (i <= 20) await until(() => seen.at(-1)!.lists.at(-1)?.id === i, "a commit was not shown");
           if (i % 20) return;
@@ -374,7 +392,11 @@ describe("serve", { skip }, () => {
       } finally {
         stop();
       }
-      seen.forEach(whole);
+      for (const { todos, lists } of seen) {
+        const [a, b] = [todos.at(-1)?.id ?? 0, lists.at(-1)?.id ?? 0];
+        assert.deepEqual([todos.map((t) => t.id), lists.map((l) => l.id)], [held(a), held(b)], "each is its table as some commit left it");
+        for (const x of txids.slice(Math.min(a, b), Math.max(a, b))) assert.ok(apart.has(x), "a todo without its list, or a list without its todo, which the worker published together");
+      }
     });
 
   test("viewers of several queries, and of one of them, are each sent their own, its bytes made once", async () => {
@@ -408,10 +430,10 @@ describe("serve", { skip }, () => {
     await websocket(slow, home());
     try {
       queued = 0;
-      const watcher = await todos().watch();
-      // Each commit delivered before the next is made, as the worker may take several made together at once.
-      await writeBoth(3, () => watcher.sync());
-      await watcher.close();
+      const watchers = [await home().todos.watch(), await home().lists.watch()];
+      // Each commit delivered to both before the next is made, as the worker may take several made together at once.
+      await writeBoth(3, () => Promise.all(watchers.map((w) => w.sync())));
+      for (const w of watchers) await w.close();
       assert.equal(data.length, 2, "the result, and the first commit it had room for");
       assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
       queued = 0;
@@ -1000,6 +1022,24 @@ describe("serve", { skip }, () => {
     // Each tries at 0 s, and then about 0.2, 0.6, 1.3 and 2.8 s, and once more where the other came back first.
     assert.ok(asked <= 12, `asked ${asked} times`);
     for (const stop of stops) stop();
+  });
+
+  test("a wait to connect again that ends as its last reader leaves connects nothing, and a reader that comes then does", async (t) => {
+    let asked = 0;
+    const { base } = await listen((_, res) => (++asked === 1 ? void res.writeHead(503).end() : void sse(res, todos())));
+    let again: (() => void) | undefined;
+    const real = setTimeout;
+    // The wait, which ends when the test says.
+    t.mock.method(globalThis, "setTimeout", ((f: () => void, ms?: number, ...args: []) => (f.name === "again" ? real((again = f), 60_000) : real(f, ms, ...args))) as typeof setTimeout);
+    const stop = watch(base, () => {});
+    await until(() => !!again, "it waits to connect again");
+    stop();
+    again!();
+    let status = "";
+    const next = watch(base, () => {}, { onStatus: (s) => (status = s.status) });
+    await until(() => status === "live", "the next reader connects");
+    assert.equal(asked, 2);
+    next();
   });
 
   test("a generator throws why its query never began, or ended", async () => {

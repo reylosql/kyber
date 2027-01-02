@@ -239,9 +239,11 @@ faultsTest("waiting for decoding after DDL costs neither an expensive query nor 
         for (let i = 0; i < 50; i++) {
           const rows = await db.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, slow.epoch]);
           for (const row of rows) {
-            if (row.sub === "-1") continue;
+            const body = JSON.parse(row.body);
+            // A proof, or word that the worker is still making its slot.
+            if (row.sub === "-1" || (row.sub === "0" && body.waiting)) continue;
             after = row.seq;
-            return { sub: row.sub, body: JSON.parse(row.body) };
+            return { sub: row.sub, body };
           }
         }
         assert.fail("no delivery");
@@ -502,7 +504,9 @@ const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => a
       // A nested loop: a run reads org 1 alone, by its key, and a probe of a row whose org moved reads that org for the first time.
       const scan = db.as({ settings: { enable_hashjoin: "off", enable_mergejoin: "off", enable_seqscan: "off" } });
       const text = "select i.id, o.name from item i join org o on o.id = i.org where i.owner = $1 order by i.id";
-      const probes = async () => (JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { probes: number }).probes;
+      const server = async () => JSON.parse((await db.query<{ s: string }>("select kyber.server()::text as s"))[0]!.s) as { probes: number; delta_breaks: number };
+      const probes = async () => (await server()).probes;
+      const ring = await onRing(db);
       // The statement goes on the path, by one owner's changes.
       const first = await scan.watch<{ id: number; name: string }>(text, [0], { key: (r) => r.id });
       await first.sync({ timeout: 30_000 });
@@ -523,6 +527,7 @@ const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => a
         await live.sync({ timeout: 30_000 });
         const org = (missing ? 3000 : 100) + owner;
         const before = await stop();
+        const { delta_breaks: broke } = await server();
         await db.query("update item set org = $1 where id = $2", [org, owner]);
         let at = 0;
         for (let i = 0; i < 2000 && (at = await stop()) <= before; i++) await sleep(10);
@@ -531,6 +536,8 @@ const probedFirst = (pause: "catch_up_pause" | "probe_pause", name: string) => a
         await live.sync({ timeout: 30_000 });
         await sameAsRun(live.data, scan, text, [owner], `owner ${owner}: the org written after the probe's snapshot reached the query`);
         assert.deepEqual(live.data.find((r) => r.id === owner), { id: owner, name: "renamed" });
+        // The ring's worker cannot say that what it held of the commit was all of it, and runs the query, which it counts.
+        if (ring && !missing) assert.ok((await server()).delta_breaks > broke, `owner ${owner}: the run the org's commit took is counted`);
         await live.close();
       }
       await first.close();

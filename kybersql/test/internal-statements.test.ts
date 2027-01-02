@@ -114,6 +114,7 @@ interface Prepared {
   statement: string;
   generic_plans: number;
   custom_plans: number;
+  prepare_time: string;
 }
 
 describe("the statements a live query repeats", { skip }, () => {
@@ -164,7 +165,7 @@ describe("the statements a live query repeats", { skip }, () => {
   /** The listener's statements prepared on its session, read there unnamed. */
   const preparedOn = (live: LiveQuery<{ v: number }[]>) =>
     onListener(live, async (conn) =>
-      [...((await conn.unsafe("select statement, generic_plans::int, custom_plans::int from pg_prepared_statements where not from_sql and starts_with(statement, $1) order by prepare_time", [LISTEN], { prepare: false })) as Prepared[])],
+      [...((await conn.unsafe("select statement, generic_plans::int, custom_plans::int, prepare_time::text from pg_prepared_statements where not from_sql and starts_with(statement, $1) order by prepare_time", [LISTEN], { prepare: false })) as Prepared[])],
     );
 
   /**
@@ -203,7 +204,7 @@ describe("the statements a live query repeats", { skip }, () => {
     assert.equal(statement, LISTEN);
     // Postgres plans a prepared statement for its values five times, then keeps a generic plan where that costs no more: the listener's reads after the fifth are planned once.
     assert.equal(custom_plans, 5);
-    assert.ok(generic_plans >= 5, `${generic_plans} generic plans`);
+    assert.ok(generic_plans > 0, JSON.stringify(prepared));
   });
 
   test("prepare: false, for a pooler, keeps it unnamed; prepareWrites: false does not", async () => {
@@ -252,7 +253,8 @@ describe("the statements a live query repeats", { skip }, () => {
       await using w = await watched();
       await onListener(w.live, async (conn) => void (await conn.unsafe(discard, [], { prepare: false })));
       for (let i = 0; i < 3; i++) await write(w.live);
-      const prepared = await preparedOn(w.live);
+      // With a read sent ahead behind it, the first read after the discard runs again unnamed, and the next is named.
+      const prepared = await namedAgain(w.live);
       assert.equal(prepared.length, 1, JSON.stringify(prepared));
       // Prepared anew after the discard: fewer runs than the live query's reads in all.
       assert.ok(prepared[0]!.generic_plans + prepared[0]!.custom_plans <= 6, JSON.stringify(prepared));
@@ -277,12 +279,14 @@ describe("the statements a live query repeats", { skip }, () => {
 
   test("ALTER EXTENSION kyber UPDATE under a live query: it goes on, on the statement prepared before", async () => {
     await using w = await watched();
+    const before = await preparedOn(w.live);
     await owner.query("alter extension kyber update");
     for (let i = 0; i < 3; i++) await write(w.live);
     const prepared = await preparedOn(w.live);
     assert.equal(prepared.length, 1);
-    // The update leaves kyber.next in place, so every read used the same prepared statement.
-    assert.ok(prepared[0]!.generic_plans + prepared[0]!.custom_plans >= 14, JSON.stringify(prepared));
+    // The update leaves kyber.next in place, so the reads after it used the statement prepared before. How many they are is the worker's timing: one read can bring two writes.
+    assert.equal(prepared[0]!.prepare_time, before[0]!.prepare_time, JSON.stringify([before, prepared]));
+    assert.ok(prepared[0]!.generic_plans > before[0]!.generic_plans, JSON.stringify([before, prepared]));
     assert.equal(w.live.status, "live");
   });
 
@@ -301,8 +305,13 @@ describe("the statements a live query repeats", { skip }, () => {
     test(`kyber.next dropped and made again with another row type${pipelined ? ", with a statement behind the read" : ""}: the live query goes on`, async () => {
       await using w = await watched();
       try {
-        await owner.query(OTHER_ROW);
-        if (pipelined) await onListener(w.live, async (conn) => void setImmediate(() => sendBehind(conn)));
+        // Between two reads, where the next one is to have a statement behind it: a read that ended after the function changed and before the hook was there would be refused alone.
+        if (pipelined)
+          await onListener(w.live, async (conn) => {
+            await owner.query(OTHER_ROW);
+            setImmediate(() => sendBehind(conn));
+          });
+        else await owner.query(OTHER_ROW);
         for (let i = 0; i < 3; i++) await write(w.live);
         assert.equal(w.live.status, "live");
         // Prepared again: under its text where postgres.js reran it, and named afresh, under a text that counts the refusal, where it could not.

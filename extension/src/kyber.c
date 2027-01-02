@@ -127,6 +127,7 @@ int			kyber_family_pause = 0;
 int			kyber_gates = 0;
 /* How long, in ms, the worker stops at the end of each run alone, counted as time the machine kept it from the CPU: a machine short of cores, made certain. */
 int			kyber_preempt_pause = 0;
+int			kyber_delay_faults = 0;
 /* How long, in ms, a statement rests off the delta path before its queries come back to be weighed again, in place of ten minutes; 0 for those. */
 int			kyber_rest_ms = 0;
 /* Which run on the delta path, counted from when the worker starts, is measured as costing a second more of its CPU; 0 for none. */
@@ -398,6 +399,10 @@ _PG_init(void)
 							"A build for tests only: how long, in ms, the worker stops at the end of each run alone, counted as time the machine kept it from the CPU.",
 							"Makes a run as late as one on a machine short of cores, so that a test sees what kyber.rerun_max_share charges it. Never in a release build.",
 							&kyber_preempt_pause, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+	DefineCustomIntVariable("kyber.delay_faults",
+							"A build for tests only: how much more time the machine kept the worker from the CPU, in ms, the worker reads each time than the kernel counted.",
+							"Stands for a virtual machine whose kernel counts more of it than time passed, so that a test sees what kyber.rerun_max_share charges. Never in a release build.",
+							&kyber_delay_faults, 0, 0, PG_INT32_MAX, PGC_SUSET, GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 	DefineCustomIntVariable("kyber.rest_ms",
 							"A build for tests only: how long, in ms, a statement rests off the delta path before its queries come back to be weighed again; 0 for ten minutes.",
 							"Lets a test see a rest end by its age. Never in a release build.",

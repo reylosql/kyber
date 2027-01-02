@@ -18,6 +18,10 @@ sha256sum -c "postgresql-$version.tar.bz2.sha256" >&2
 tar xjf "postgresql-$version.tar.bz2"
 cd "postgresql-$version"
 [ -z "$patch" ] || { patch -p1 -s < "$patch" >&2 && python3 "$hooks" . >&2; }
+# Postgres checks everything a session still holds after each statement it commits, which took two fifths of the suite's time, nearly all in the tests' own sessions. What a write past a chunk's end broke stays broken until the chunk is freed, which checks it too, so each of a session's first 16 statements, and then every 16th, is checked: only what a session broke after its last check, and held as it ended, goes unseen.
+check='MemoryContextCheck(TopMemoryContext);'
+sed -i "s/^\t\t$check\$/\t\t{ static uint32 commits = 0; if (commits < 16 || commits % 16 == 0) $check commits++; }/" src/backend/tcop/postgres.c
+[ "$(grep -c 'commits % 16' src/backend/tcop/postgres.c)" = 1 ] || { echo "the check after each commit is not where it was in postgres.c" >&2; exit 1; }
 ./configure --prefix="$prefix" --enable-cassert --enable-debug --with-icu --with-libxml --without-readline > "$work/configure.log" 2>&1 || { tail -30 "$work/configure.log" >&2; exit 1; }
 make -j"$(nproc)" -s > "$work/make.log" 2>&1 || { tail -30 "$work/make.log" >&2; exit 1; }
 make -j"$(nproc)" -s -C contrib >> "$work/make.log" 2>&1

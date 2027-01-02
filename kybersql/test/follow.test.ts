@@ -58,12 +58,17 @@ describe("events from the worker's edits", { skip }, () => {
     // Losses so far by subscription. The worker can deliver a commit's bodies in one order every time, as the commit ring does, so each loss goes to a subscription that has lost the fewest, not to whichever comes first. A subscription made again after a loss has a number of its own, and takes the count of the one it replaces.
     const lost = new Map<number, number>();
     let replacing: number | undefined;
+    // Those a body came for since the last loss. One made again for another reason leaves a number that no body comes for, whose count would hold back every loss after it.
+    const heard = new Set<number>();
     for (let round = 0; round < 220; round++) {
       const lose = round % 9 === 4;
       if (lose) {
+        for (const sub of lost.keys()) if (!heard.has(sub)) lost.delete(sub);
+        heard.clear();
         // The next body with edits is lost: the delivery numbers catch it, and the subscription is made again.
         let done = false;
         faults.body = (sub, body) => {
+          heard.add(sub);
           if (!lost.has(sub)) {
             lost.set(sub, replacing ?? 0);
             replacing = undefined;
@@ -79,6 +84,7 @@ describe("events from the worker's edits", { skip }, () => {
         };
       } else
         faults.body = (sub, body) => {
+          heard.add(sub);
           if (!lost.has(sub)) {
             lost.set(sub, replacing ?? 0);
             replacing = undefined;

@@ -180,6 +180,18 @@ describe("stateful histories, with no server", () => {
     }
   });
 
+  test("a query's first replay alone, answered by a run as the others are not, is not what its history is made small for", async () => {
+    const { plan, first, last } = subject();
+    let alone = 0;
+    const small = (await reduce(plan, failing(plan), async (p) => {
+      const done = committed(p);
+      if (!done.includes(first) || !done.includes(last)) return undefined;
+      return failing(p, p.queries.length === 1 && alone++ === 0 ? { path: "run", handoff: null } : { path: "probe" });
+    }))!;
+    assert.deepEqual(writes(small.plan.steps), [first, last]);
+    assert.deepEqual([small.failure.path, small.confirmed, small.of], ["probe", 3, 3]);
+  });
+
   test("a pair counts when the path its shape is for answered both, the next match right after the first, and only the second showed", () => {
     const first: Taken = { tx: 2, takes: { query: 0, note: 91, next: 92 }, path: "probe", changed: false };
     const next: Taken = { tx: 3, takes: { query: 0, note: 92, next: null }, path: "probe", changed: true };
