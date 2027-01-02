@@ -11,6 +11,7 @@
 #define PGKYBER_H
 
 #include "postgres.h"
+#include <signal.h>
 #include "access/htup.h"
 #include "access/tupdesc.h"
 #include "access/xlogdefs.h"
