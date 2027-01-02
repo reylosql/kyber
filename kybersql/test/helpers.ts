@@ -6,6 +6,8 @@ import net from "node:net";
 import { test, type TestContext, type TestOptions } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { type LiveBatch, type LiveEvent, type LiveQuery } from "../src/index.ts";
 import { faults, LiveManager, type SyncOptions } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
@@ -281,6 +283,16 @@ export function apply<R>(rows: readonly R[], events: LiveEvent<R[]>[]): R[] {
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+let gc: (() => void) | undefined;
+/** Collects what nothing holds any more. */
+export function collect(): void {
+  if (!gc) {
+    setFlagsFromString("--expose-gc");
+    gc = runInNewContext("gc") as () => void;
+  }
+  gc();
+}
 
 /** The first await can get its status reply before the listener wakes. Count trips only once the listener has brought a proof. */
 export async function warmProofs(live: Pick<LiveQuery<unknown>, "awaitTxId">, write: () => Promise<string>, options?: SyncOptions): Promise<void> {

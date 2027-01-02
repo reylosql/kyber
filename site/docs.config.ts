@@ -1,8 +1,10 @@
 import { defineSite } from 'darjeeling/site';
+import { slugToUrl } from './lib/docs-pages';
 
 export default defineSite({
   name: 'Kyber',
   url: 'https://kybersql.com',
+  pageUrl: (slug) => `https://kybersql.com${slugToUrl(slug)}`,
   repo: 'https://github.com/reylosql/kyber',
   title: 'Kyber — Live queries for Postgres',
   description: 'Live queries for Postgres 14 to 19. A Postgres extension and postgres.js-compatible driver that push typed row events on every commit.',
@@ -14,7 +16,7 @@ export default defineSite({
   ],
   editBase: 'https://github.com/reylosql/kyber/blob/main/site/content/docs',
   variadic: true,
-  footer: '© 2026 Pullfrog, Inc. · MIT',
+  footer: '© 2027 Pullfrog, Inc. · MIT',
   color: '#0e0e0e',
   ogAlt: 'Kyber: live queries for Postgres.',
   pages: [

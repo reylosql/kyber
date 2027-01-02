@@ -88,7 +88,7 @@ const OUTPUT_CONFIG = {
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {
-      src: '^(?:/|/docs/?)$',
+      src: '^/$',
       has: [
         {
           type: 'header',
@@ -97,6 +97,18 @@ const OUTPUT_CONFIG = {
         },
       ],
       dest: '/llms.txt',
+      headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
+    },
+    {
+      src: '^/docs/?$',
+      has: [
+        {
+          type: 'header',
+          key: 'accept',
+          value: '^(?!.*text/html.*text/(?:x-)?markdown).*text/(?:x-)?markdown.*$',
+        },
+      ],
+      dest: '/index.md',
       headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'Accept' },
     },
     {

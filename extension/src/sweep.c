@@ -8,12 +8,16 @@
  *   kyber.connection_id() -> uuid           the connection kyber.connection's token names
  *
  * A launcher, one background worker for the server connected to no database, starts a sweeper for
- * each database with work: at its own start it asks every database that takes connections, and a
- * commit that adds a row to kyber.expirations or kyber.proxies asks for its own. A sweeper deletes
- * as each table's owner, every kyber.sweep_interval, each table in a transaction of its own, and
- * ends once its database has no work. It writes its database's coalesced writes too (coalesce.c). No
- * owner's tables, slow or locked, hold another's up for long. Its deletes are ordinary commits, which
- * live queries see as they see any other.
+ * each database with work: the first launcher after the server's start asks every database that takes
+ * connections, and a commit that adds a row to kyber.expirations or kyber.proxies, or queues coalesced
+ * writes (coalesce.c), asks for its own. It ends once no database has any, and the next commit that
+ * brings some starts another. A sweeper deletes as each table's owner, every kyber.sweep_interval, each
+ * table in a transaction of its own, writes its database's coalesced writes too, and ends once its
+ * database has no work. No owner's tables, slow or locked, hold another's up for long. Its deletes are
+ * ordinary commits, which live queries see as they see any other.
+ *
+ * There are places for kyber.max_databases sweepers, or as many as max_worker_processes leaves. Where
+ * more databases have work, they take turns (give_places).
  */
 #include "postgres.h"
 
@@ -64,6 +68,7 @@
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
@@ -84,8 +89,18 @@
 /* How long a delete of many rows waits for a lock, in ms, and one of a few rows or a read. */
 #define LOCK_WAIT_MS 100
 #define LOCK_LOOK_MS 1
-/* How long a database waits for a slot before the launcher logs it. */
-#define WAITING_LOG_MS 10000
+/* Where databases take turns: how often a sweeper is asked for its place, and how long they do before the launcher logs it. */
+#define HAND_ON_MS 100
+#define TURNS_LOG_MS 10000
+/* How long after a launcher was asked for the next is, had it not come up; and after there was no worker for one. */
+#define LAUNCHER_START_MS 10000
+#define LAUNCHER_AGAIN_MS 1000
+/* How long after a sweeper that ended before it had connected the next starts, at most: the pause doubles from SWEEPER_AGAIN_MS. */
+#define SWEEPER_AGAIN_MAX_MS 60000
+/* How many sweepers in a row end before they connected for a database not known to have work to be let go. */
+#define SWEEPER_TRIES 5
+/* How often the launcher looks again at a database a statement needs to itself. */
+#define HELD_LOOK_MS 100
 /* How long a statement that needs its database empty holds sweepers off, at most, and waits for one to end. */
 #define HOLD_MARK_MS 60000
 #define HOLD_WAIT_MS 10000
@@ -140,7 +155,7 @@
 #define LATE_MAX 64
 #define OWNER_REST_MIN 60
 #define OWNER_REST_MAX 3600
-/* How many owners that rest a database's slot remembers; past it, the one due first gives way. */
+/* How many owners that rest a sweeper tells the next of; past it, the one due first gives way. */
 #define OWNER_RESTS 32
 /*
  * How long the process a slow row gets may take: the row's first LONG_ROW_MS, so that one whose delete
@@ -155,6 +170,19 @@
 #define LONG_WAIT_MAX 3600
 #define LONG_ROW_EVERY_MS 1000
 
+/* How many databases commits may ask for between two looks of the launcher; past them it asks every one. */
+#define ASKED_MAX 128
+/* How many statements at once may hold databases' sweepers off (hold_sweeper). */
+#define HOLDS_MAX 32
+/* How many slow rows the server keeps count of (LongDelete). */
+#define LONG_DELETES 32
+/* How many tables part way through a pass a sweeper tells the next of. */
+#define NOTED_CURSORS 8
+/* And of how many things it logged, the last ones: where there are more, the next logs nothing else of that kind while any of the rest is under a minute old. */
+#define NOTED_LOGS 16
+/* And of how many slow rows that wait for a process of their own, one of each owner. */
+#define NOTED_SLOW 8
+
 /* An owner whose code ended a sweeper: none of it runs until it is due. InvalidOid is kyber.proxies (Expiring.owner). */
 typedef struct OwnerRest
 {
@@ -163,24 +191,133 @@ typedef struct OwnerRest
 	TimestampTz due;
 } OwnerRest;
 
+/* How a table's sweep goes on where a delete of all its expired rows did not do. */
+typedef enum SweepPass
+{
+	PASS_BLOCKS,				/* in blocks, from the newest each time: a row tried is gone, or held */
+	PASS_ORDER,					/* in blocks, from the last tried: more refused than there was room to hold */
+	PASS_LOCKED,				/* a row at a time past those another session holds locked, from the last tried; a delete of them all comes first */
+} SweepPass;
+
+/*
+ * Where a table's deletes go on from at its next sweep: how, and with how many rows at a time; and for
+ * a pass that goes on from the last row tried, that row, by its time, its partition and its place, the
+ * order the rows are tried in. A pass that has reached the oldest is over, and the next sweep deletes
+ * them all again. Kept for the tables part way through, and only while they expire.
+ */
+typedef struct SweepCursor
+{
+	Oid			relid;
+	SweepPass	pass;
+	bool		top;			/* from the newest: no row tried yet */
+	TimestampTz at;
+	Oid			tableoid;
+	ItemPointerData tid;
+	int			block;			/* how many rows it tries together next */
+	int			wary;			/* through how many more rows its blocks do not grow, as one of them may be slow */
+} SweepCursor;
+
+/* What a sweeper logged, of what (KyberSweepLog), and when. */
+typedef struct LoggedOnce
+{
+	KyberSweepLog what;
+	Oid			of;
+	TimestampTz at;
+} LoggedOnce;
+
+/* A row whose delete alone takes longer than the sweeper gives one (LongRow): its table, its partition, its place and its version. */
+typedef struct SlowRow
+{
+	Oid			relid;
+	Oid			tableoid;
+	TransactionId xmin;
+	ItemPointerData tid;
+	uint16		wait;			/* seconds (HeldRow.wait) */
+	TimestampTz due;			/* when it is tried next */
+} SlowRow;
+
+/*
+ * What a sweeper leaves for the next of its database, where it ends with work left: all that it keeps
+ * from one round to the next, but for the rows that refused, which the next finds again, and the owners
+ * that are late, which are late again after a turn.
+ */
+typedef struct SweepNotes
+{
+	OwnerRest	rests[OWNER_RESTS];
+	int			ncursors;
+	SweepCursor cursors[NOTED_CURSORS];
+	int			nlogged;
+	LoggedOnce	logged[NOTED_LOGS]; /* the last it logged */
+	TimestampTz quiet[KYBER_LOG_KINDS]; /* until when it logs only those of a kind, as there were more */
+	uint64		late_last;		/* the owner whose turn as a late one was last: they take turns, */
+	Oid			long_owner;		/* as do those with slow rows, and whose had the last process of its own */
+	int			nslow;
+	SlowRow		slow[NOTED_SLOW];	/* those that wait for one: a turn may have the time to find one owner's and no other's */
+} SweepNotes;
+
+/*
+ * A place for a sweeper, of which there are kyber.max_databases. The launcher alone gives a free one to
+ * a database and takes back one whose sweeper has ended; between the two the sweeper has it.
+ */
 typedef struct SweepSlot
 {
 	Oid			dboid;			/* InvalidOid: free */
-	pid_t		pid;			/* the sweeper's, once it has its database */
-	bool		wanted;			/* a sweeper is to run, or run again */
 	bool		starting;		/* asked of the postmaster, not yet running */
-	bool		long_row_gone;	/* the process of a slow row found it gone, or deleted it */
+	pid_t		pid;			/* the sweeper's, while it runs */
+	Latch	   *latch;
+	bool		wanted;			/* a commit asked for the database's expiring rows or proxies since its sweeper last began a sweep */
+	bool		hand_on;		/* another database is due and has no place: the sweeper gives up this one once it has swept */
+	bool		ended;			/* the sweeper is gone, and the launcher is to take the place back */
+	bool		has_work;		/* its database is known to have some (Waiting) */
+	bool		left;			/* and left work, for a next one: */
+	TimestampTz due;			/* whose turn comes then, */
+	TimestampTz not_before;		/* and which starts no earlier */
 	TimestampTz started_at;
-	TimestampTz held_until;		/* no sweeper starts until then: a statement needs the database empty, or the last ended with work left */
+	int			failed;			/* how many in a row ended before they had connected */
 	uint64		swept;			/* rows its sweeper has deleted since it started */
-	OwnerRest	rests[OWNER_RESTS];	/* left by each sweeper at its end for the next */
+	SweepNotes	notes;
 } SweepSlot;
+
+/* A database a statement needs to itself (hold_sweeper): none of its sweepers starts, and one that runs ends. */
+typedef struct SweepHold
+{
+	Oid			dboid;
+	int			pid;			/* the statement's backend */
+	TimestampTz until;
+} SweepHold;
+
+/*
+ * A slow row whose delete has a process of its own (LongRow), or had one and waits for the next. The
+ * process may outlive the sweeper that asked for it, whose place another database needs, and what
+ * became of it is here for the database's next.
+ */
+typedef struct LongDelete
+{
+	Oid			dboid;			/* InvalidOid: free */
+	SlowRow		row;
+	NameData	attname;		/* the column it expired by */
+	bool		running;		/* a process was asked for, and has not ended */
+	bool		gone;			/* it deleted the row, or found it gone */
+	bool		stopped;		/* it was told to end: the row's table no longer expires by that column, or its database takes no sweeper */
+	pid_t		pid;			/* its process's, while it runs */
+	TimestampTz started_at;
+} LongDelete;
 
 typedef struct KyberSweep
 {
 	slock_t		mutex;
 	Latch	   *launcher;		/* the launcher's, while it runs */
-	bool		rescan;			/* a database that wanted a sweeper found no slot: ask every one again */
+	bool		launcher_due;	/* there may be work, and no launcher runs: the next transaction to commit asks for one (ask_launcher) */
+	TimestampTz launcher_not_before;	/* and not before then: one was just asked for */
+	TimestampTz launcher_refused;	/* when it was last logged that there was no worker for one */
+	bool		rescan;			/* every database is to be asked whether it has work */
+	bool		queued;			/* coalesced writes were queued since the launcher last read their queues */
+	bool		prepared_opens; /* a transaction prepared since the server's start opens a database to sweepers */
+	int			nasked;
+	Oid			asked[ASKED_MAX];	/* databases with no place whose expiring rows or proxies a commit asked for */
+	int			nholds;
+	SweepHold	holds[HOLDS_MAX];
+	LongDelete	longs[LONG_DELETES];
 	SweepSlot	slots[FLEXIBLE_ARRAY_MEMBER];	/* kyber.max_databases of them */
 } KyberSweep;
 
@@ -195,15 +332,8 @@ static char *connection_token = NULL;
 static bool sweep_poke = false;
 /* Databases this transaction made, or opened to connections, which can hold work no commit of theirs asked about: asked at its commit. */
 static List *probe_dbs = NIL;
-
-/* A sweeper this transaction's statements held off: let go at its end, when what the statement did is committed or undone. */
-typedef struct HeldSweeper
-{
-	SweepSlot  *slot;
-	Oid			dboid;
-	bool		again;			/* to run again: one ran, and the statement left its database there */
-} HeldSweeper;
-static List *held_sweepers = NIL;
+/* How many databases this transaction's statements hold (SweepHold): let go at its end, when what they did is committed or undone. */
+static int	holding = 0;
 
 static ProcessUtility_hook_type prev_process_utility = NULL;
 #if PG_VERSION_NUM >= 150000
@@ -228,6 +358,8 @@ sweep_shmem_request(void)
 static void
 sweep_shmem_startup(void)
 {
+	/* The postmaster's, which makes shared memory again after a backend crashes. */
+	static bool made = false;
 	bool		found;
 
 	if (prev_shmem_startup)
@@ -238,51 +370,172 @@ sweep_shmem_startup(void)
 	{
 		memset(sweep, 0, KYBER_SWEEP_SIZE());
 		SpinLockInit(&sweep->mutex);
+		/* Work committed before the server's start, or a promotion, is in its tables, and no commit will ask for it. */
+		sweep->rescan = true;
+		/* At the server's start the postmaster starts the launcher kyber_sweep_init registered. After a crash that one may have ended long since, and the next commit asks for another. */
+		if (made)
+			sweep->launcher_due = true;
+		else
+			sweep->launcher_not_before = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LAUNCHER_START_MS);
+		made = true;
 	}
 	LWLockRelease(AddinShmemInitLock);
 }
 
+/* ---------- asking for a sweeper */
+
+/* A database's place, or NULL. Under the mutex. */
+static SweepSlot *
+find_slot(Oid dboid)
+{
+	int			i;
+
+	for (i = 0; i < kyber_max_databases; i++)
+		if (sweep->slots[i].dboid == dboid)
+			return &sweep->slots[i];
+	return NULL;
+}
+
+static void
+launcher_worker(BackgroundWorker *w)
+{
+	memset(w, 0, sizeof(*w));
+	snprintf(w->bgw_name, BGW_MAXLEN, "kyber launcher");
+	snprintf(w->bgw_type, BGW_MAXLEN, "kyber launcher");
+	w->bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	/* A standby deletes nothing; once promoted, it starts. */
+	w->bgw_start_time = BgWorkerStart_RecoveryFinished;
+	w->bgw_restart_time = 5;
+	snprintf(w->bgw_library_name, BGW_MAXLEN, "kyber");
+	snprintf(w->bgw_function_name, BGW_MAXLEN, "kyber_launcher_main");
+}
+
 /*
- * Marks a database as wanting a sweeper, and wakes the launcher. Called at commit, where nothing may
- * fail: with no slot free, the launcher asks every database again once one is.
+ * Asks the postmaster for the launcher, which ends while no database has work, where one is due. At
+ * each commit on the server, where nothing may fail: with no worker to be had it stays due, and a later
+ * commit asks again. The flag is read with no lock, as nearly every commit finds it unset. One asked for
+ * while another starts finds that one at its own start, and ends (kyber_launcher_main).
  */
 static void
-want_sweeper(Oid dboid)
+ask_launcher(void)
 {
-	SweepSlot  *slot = NULL;
+	TimestampTz now;
+	BackgroundWorker w;
+	bool		ask = false;
+	bool		logs = false;
+
+	/* One asked for on a standby would hold a worker until its promotion. */
+	if (!sweep->launcher_due || !IsUnderPostmaster || RecoveryInProgress())
+		return;
+	now = GetCurrentTimestamp();
+	SpinLockAcquire(&sweep->mutex);
+	if (sweep->launcher != NULL)
+		sweep->launcher_due = false;
+	else if (sweep->launcher_due && now >= sweep->launcher_not_before)
+	{
+		ask = true;
+		sweep->launcher_due = false;
+		sweep->launcher_not_before = TimestampTzPlusMilliseconds(now, LAUNCHER_START_MS);
+	}
+	SpinLockRelease(&sweep->mutex);
+	if (!ask)
+		return;
+	launcher_worker(&w);
+	if (RegisterDynamicBackgroundWorker(&w, NULL))
+		return;
+	SpinLockAcquire(&sweep->mutex);
+	sweep->launcher_due = true;
+	sweep->launcher_not_before = TimestampTzPlusMilliseconds(now, LAUNCHER_AGAIN_MS);
+	if (now - sweep->launcher_refused > 60 * USECS_PER_SEC)
+	{
+		logs = true;
+		sweep->launcher_refused = now;
+	}
+	SpinLockRelease(&sweep->mutex);
+	if (logs)
+		ereport(LOG,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("could not start kyber's launcher: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
+				 errdetail("Rows whose time has passed, proxies that lapsed and coalesced writes wait until it starts."),
+				 errhint("Raise max_worker_processes and restart: the launcher takes one worker, and each database's sweeper another.")));
+}
+
+/*
+ * Has a database's sweeper look at its work, or the launcher start one: at its expiring rows and
+ * proxies, or else at its coalesced writes, whose queue says when they are due. Called at commit, where
+ * nothing may fail: past ASKED_MAX databases that wait for the launcher to look, it asks every one.
+ */
+static void
+want_sweeper(Oid dboid, bool rows)
+{
+	SweepSlot  *slot;
 	Latch	   *latch;
 	int			i;
 
 	SpinLockAcquire(&sweep->mutex);
-	for (i = 0; i < kyber_max_databases && slot == NULL; i++)
-		if (sweep->slots[i].dboid == dboid)
-			slot = &sweep->slots[i];
-	for (i = 0; i < kyber_max_databases && slot == NULL; i++)
-		if (sweep->slots[i].dboid == InvalidOid)
-		{
-			slot = &sweep->slots[i];
-			memset(slot, 0, sizeof(SweepSlot));
-			slot->dboid = dboid;
-		}
-	/* One running reads the tables again at its next sweep, and asks the launcher for another if it ends first. */
-	latch = slot != NULL && (slot->pid != 0 || slot->starting) ? NULL : sweep->launcher;
-	if (slot != NULL)
+	slot = find_slot(dboid);
+	if (slot != NULL && rows)
 		slot->wanted = true;
-	else
-		sweep->rescan = true;
+	latch = slot != NULL ? slot->latch : NULL;
+	/* None runs, though one may be starting, or have just ended: the launcher sees to it. */
+	if (latch == NULL)
+	{
+		if (!rows)
+			sweep->queued = true;
+		else if (slot == NULL)
+		{
+			for (i = 0; i < sweep->nasked && sweep->asked[i] != dboid; i++)
+				;
+			if (i == ASKED_MAX)
+				sweep->rescan = true;
+			else if (i == sweep->nasked)
+				sweep->asked[sweep->nasked++] = dboid;
+		}
+		latch = sweep->launcher;
+		if (latch == NULL)
+			sweep->launcher_due = true;
+	}
 	SpinLockRelease(&sweep->mutex);
 	if (latch)
 		SetLatch(latch);
 }
 
-/* For a commit that queued coalesced writes (coalesce.c), with no sweeper reading its queue. */
+/* For a commit that queued the coalesced writes of its database that are due first (coalesce.c). */
 void
 kyber_want_sweeper(Oid dboid)
 {
-	if (sweep != NULL)
-		want_sweeper(dboid);
+	if (sweep == NULL)
+		return;
+	want_sweeper(dboid, false);
+	ask_launcher();
 }
 
+/* Has the launcher ask every database, for a commit that can have brought any of them work. */
+static void
+want_every_sweeper(void)
+{
+	Latch	   *latch;
+
+	SpinLockAcquire(&sweep->mutex);
+	sweep->rescan = true;
+	latch = sweep->launcher;
+	if (latch == NULL)
+		sweep->launcher_due = true;
+	SpinLockRelease(&sweep->mutex);
+	if (latch)
+		SetLatch(latch);
+}
+
+/* A table whose rows expire. */
+typedef struct Expiring
+{
+	Oid			relid;
+	Oid			owner;			/* whose share its deletes take; InvalidOid for kyber.proxies, whose deletes run the code of every table that references kyber's */
+	NameData	attname;
+} Expiring;
+
+static bool has_rows(Oid relid);
+static bool scan_expirations(MemoryContext cxt, Expiring **found, int *n, Oid *proxies);
 static void let_held_go(void);
 static void check_index_drop(DropStmt *stmt);
 
@@ -296,16 +549,24 @@ sweep_xact_callback(XactEvent event, void *arg)
 				ListCell   *lc;
 
 				if (sweep_poke)
-					want_sweeper(MyDatabaseId);
+					want_sweeper(MyDatabaseId, true);
 				foreach(lc, probe_dbs)
-					want_sweeper(lfirst_oid(lc));
+					want_sweeper(lfirst_oid(lc), true);
 			}
 			let_held_go();
+			ask_launcher();
 			sweep_poke = false;
 			probe_dbs = NIL;
 			break;
 		case XACT_EVENT_ABORT:
 		case XACT_EVENT_PREPARE:
+			/* What it brings its own database, COMMIT PREPARED looks up (database_expires); not which other it opens. */
+			if (event == XACT_EVENT_PREPARE && probe_dbs != NIL)
+			{
+				SpinLockAcquire(&sweep->mutex);
+				sweep->prepared_opens = true;
+				SpinLockRelease(&sweep->mutex);
+			}
 			let_held_go();
 			sweep_poke = false;
 			probe_dbs = NIL;
@@ -347,75 +608,83 @@ kyber_need_sweeper(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/* Whether a statement holds a database's sweeper off. Under the mutex. */
+static bool
+is_held(Oid dboid, TimestampTz now)
+{
+	int			i;
+
+	for (i = 0; i < sweep->nholds; i++)
+		if (sweep->holds[i].dboid == dboid && sweep->holds[i].until > now)
+			return true;
+	return false;
+}
+
 /*
  * Holds a database's sweeper off for a statement that needs the database to itself: DROP DATABASE,
  * CREATE DATABASE … TEMPLATE, ALTER DATABASE … RENAME and … SET TABLESPACE each refuse a database
- * another session is in, and a sweeper is one. Returns the slot held, NULL for none. The hold lapses
- * by itself after HOLD_MARK_MS, so that one whose statement never lets it go (its backend crashed)
- * holds nothing for good; a sweeper that starts after that waits on the statement's lock.
+ * another session is in, and a sweeper is one. False where there is nothing to hold. The hold lapses
+ * by itself after HOLD_MARK_MS: by then the statement has the database's lock, which the launcher looks
+ * for before it starts a sweeper.
  */
-static SweepSlot *
-hold_sweeper(const char *name, Oid *held_db, bool *ran)
+static bool
+hold_sweeper(const char *name, Oid *held_db)
 {
 	Oid			dboid = get_database_oid(name, true);
 	TimestampTz now = GetCurrentTimestamp();
-	SweepSlot  *slot = NULL;
-	int			i;
+	bool		held;
 
-	*ran = false;
 	if (!OidIsValid(dboid))
-		return NULL;
+		return false;
 	/* Only a role the statement could succeed for: no other may stop a database's sweeper. */
 #if PG_VERSION_NUM >= 160000
 	if (!object_ownercheck(DatabaseRelationId, dboid, GetUserId()))
-		return NULL;
+		return false;
 #else
 	if (!pg_database_ownercheck(dboid, GetUserId()))
-		return NULL;
+		return false;
 #endif
 	SpinLockAcquire(&sweep->mutex);
-	for (i = 0; i < kyber_max_databases && slot == NULL; i++)
-		if (sweep->slots[i].dboid == dboid)
-			slot = &sweep->slots[i];
-	for (i = 0; i < kyber_max_databases && slot == NULL; i++)
-		if (sweep->slots[i].dboid == InvalidOid)
-		{
-			slot = &sweep->slots[i];
-			memset(slot, 0, sizeof(SweepSlot));
-			slot->dboid = dboid;
-		}
-	if (slot != NULL)
+	held = sweep->nholds < HOLDS_MAX;
+	if (held)
 	{
-		*ran = slot->pid != 0 || slot->starting || slot->wanted;
-		slot->held_until = TimestampTzPlusMilliseconds(now, HOLD_MARK_MS);
+		SweepHold  *h = &sweep->holds[sweep->nholds++];
+
+		h->dboid = dboid;
+		h->pid = MyProcPid;
+		h->until = TimestampTzPlusMilliseconds(now, HOLD_MARK_MS);
+		holding++;
 	}
 	SpinLockRelease(&sweep->mutex);
 	*held_db = dboid;
-	return slot;
+	return held;
 }
 
-/* Ends a held database's sweeper, and waits up to HOLD_WAIT_MS for it to go. */
+/* Ends a held database's sweeper, and the process of its slow row, and waits up to HOLD_WAIT_MS for them to go. One that only starts finds the hold, and ends by itself. */
 static void
-wait_sweeper(SweepSlot *slot, Oid dboid)
+wait_sweeper(Oid dboid)
 {
 	int			waited = 0;
 
 	while (waited < HOLD_WAIT_MS)
 	{
-		pid_t		pid = 0;
-		bool		starting = false;
+		SweepSlot  *slot;
+		pid_t		pids[2] = {0, 0};
+		int			i;
 
 		SpinLockAcquire(&sweep->mutex);
-		if (slot->dboid == dboid)
-		{
-			pid = slot->pid;
-			starting = slot->starting;
-		}
+		slot = find_slot(dboid);
+		if (slot != NULL)
+			pids[0] = slot->pid;
+		for (i = 0; i < LONG_DELETES; i++)
+			if (sweep->longs[i].dboid == dboid && sweep->longs[i].pid != 0)
+				pids[1] = sweep->longs[i].pid;
 		SpinLockRelease(&sweep->mutex);
-		if (pid == 0 && !starting)
+		if (pids[0] == 0 && pids[1] == 0)
 			break;
-		if (pid != 0)
-			kill(pid, SIGTERM);
+		for (i = 0; i < lengthof(pids); i++)
+			if (pids[i] != 0)
+				kill(pids[i], SIGTERM);
 		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 		waited += 10;
@@ -423,42 +692,48 @@ wait_sweeper(SweepSlot *slot, Oid dboid)
 	}
 }
 
-/* Lets a held database's sweeper go: again, if one ran and its database is still there. */
+/* Lets go one of this backend's holds on a database, or with InvalidOid all it has. The launcher, whose list the database never left, starts its sweeper again if it is still there. */
 static void
-release_sweeper(SweepSlot *slot, Oid dboid, bool again)
+release_holds(Oid dboid)
 {
-	Latch	   *latch = NULL;
+	Latch	   *latch;
+	int			i;
 
 	SpinLockAcquire(&sweep->mutex);
-	/* A hold that lapsed may have let its slot go to another database. */
-	if (slot->dboid == dboid)
-	{
-		slot->held_until = 0;
-		if (again)
-			slot->wanted = true;
-		if (slot->wanted)
-			latch = sweep->launcher;
-		else if (slot->pid == 0 && !slot->starting)
-			slot->dboid = InvalidOid;
-	}
+	for (i = sweep->nholds - 1; i >= 0; i--)
+		if (sweep->holds[i].pid == MyProcPid && (!OidIsValid(dboid) || sweep->holds[i].dboid == dboid))
+		{
+			sweep->holds[i] = sweep->holds[--sweep->nholds];
+			holding--;
+			if (OidIsValid(dboid))
+				break;
+		}
+	latch = sweep->launcher;
 	SpinLockRelease(&sweep->mutex);
 	if (latch)
 		SetLatch(latch);
 }
 
-/* At the end of the transaction that held them: a commit is visible here and the statement's lock still held, so a sweeper started now waits for the lock and finds its database as the commit left it. */
+/* At the end of the transaction that held them, not the statement: a commit is visible here, so a sweeper started now finds its database as the commit left it. */
 static void
 let_held_go(void)
 {
-	ListCell   *lc;
+	if (holding > 0)
+		release_holds(InvalidOid);
+	holding = 0;
+}
 
-	foreach(lc, held_sweepers)
-	{
-		HeldSweeper *h = lfirst(lc);
+/* A database dropped takes its slow rows with it. */
+static void
+forget_long_deletes(Oid dboid)
+{
+	int			i;
 
-		release_sweeper(h->slot, h->dboid, h->again);
-	}
-	held_sweepers = NIL;
+	SpinLockAcquire(&sweep->mutex);
+	for (i = 0; i < LONG_DELETES; i++)
+		if (sweep->longs[i].dboid == dboid && !sweep->longs[i].running)
+			sweep->longs[i].dboid = InvalidOid;
+	SpinLockRelease(&sweep->mutex);
 }
 
 /* The database a statement needs to itself, or NULL. */
@@ -510,22 +785,58 @@ opens_database(Node *stmt)
 	return NULL;
 }
 
+/*
+ * Whether rows expire in this database, or a proxy may lapse: for COMMIT PREPARED, as the transaction it commits forgot at
+ * its PREPARE that it asks for a sweeper. That one is committed, so nothing here waits: for a table that is locked, it
+ * says yes, and the sweeper looks.
+ */
+static bool
+database_expires(void)
+{
+	Oid			ns;
+	Oid			tables[2];
+	Expiring   *found;
+	Oid			proxies;
+	int			n;
+	int			i;
+	bool		expires = false;
+
+	/* It can have made the extension too, which this session's caches have not heard of. */
+	AcceptInvalidationMessages();
+	ns = get_namespace_oid("kyber", true);
+	if (!OidIsValid(ns) || !OidIsValid(get_extension_oid("kyber", true)))
+		return false;
+	tables[0] = get_relname_relid("expirations", ns);
+	tables[1] = get_relname_relid("proxies", ns);
+	for (i = 0; i < lengthof(tables); i++)
+		if (OidIsValid(tables[i]) && !ConditionalLockRelationOid(tables[i], AccessShareLock))
+			return true;
+	/* Not the transaction's, which a serializable one that is deferrable waits for. */
+	PushActiveSnapshot(GetCatalogSnapshot(InvalidOid));
+	if (scan_expirations(CurrentMemoryContext, &found, &n, &proxies))
+	{
+		for (i = 0; i < n; i++)
+			expires = expires || found[i].relid != proxies;
+		expires = expires || (OidIsValid(proxies) && has_rows(proxies));
+	}
+	PopActiveSnapshot();
+	return expires;
+}
+
 static void
 sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, ProcessUtilityContext context, ParamListInfo params, QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
 {
 	Node	   *stmt = pstmt->utilityStmt;
 	const char *name = sweep != NULL ? needs_database_alone(stmt) : NULL;
 	const char *opened = sweep != NULL ? opens_database(stmt) : NULL;
-	SweepSlot  *volatile held = NULL;
-	HeldSweeper *volatile hold = NULL;
+	volatile bool held = false;
 	Oid			held_db = InvalidOid;
 	Oid			dropped = InvalidOid;
-	bool		ran = false;
 
 	if (sweep != NULL && IsA(stmt, DropStmt) && ((DropStmt *) stmt)->removeType == OBJECT_INDEX)
 		check_index_drop((DropStmt *) stmt);
 	if (name != NULL)
-		held = hold_sweeper(name, &held_db, &ran);
+		held = hold_sweeper(name, &held_db);
 	if (sweep != NULL && IsA(stmt, DropdbStmt))
 		dropped = get_database_oid(((DropdbStmt *) stmt)->dbname, true);
 	PG_TRY();
@@ -534,20 +845,9 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 		 * The hold is let go when the transaction ends, not the statement: a sweeper started before
 		 * the commit reads the database as it was, and Postgres 14, which looks the database up
 		 * again by that name once it has the lock, ends one that read a name the rename replaced.
-		 * Listed before the statement runs, so that nothing after it can fail to.
 		 */
-		if (held != NULL)
-		{
-			MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
-
-			hold = palloc(sizeof(HeldSweeper));
-			hold->slot = held;
-			hold->dboid = held_db;
-			hold->again = ran;
-			held_sweepers = lappend(held_sweepers, hold);
-			MemoryContextSwitchTo(old);
-			wait_sweeper(held, held_db);
-		}
+		if (held)
+			wait_sweeper(held_db);
 		if (prev_process_utility)
 			prev_process_utility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
 		else
@@ -556,21 +856,25 @@ sweep_process_utility(PlannedStmt *pstmt, const char *queryString, bool readOnly
 	PG_CATCH();
 	{
 		/* The statement did nothing: its database is as it was, and its sweeper can come back now. */
-		if (held != NULL)
-		{
-			held_sweepers = list_delete_ptr(held_sweepers, hold);
-			release_sweeper(held, held_db, ran);
-		}
+		if (held)
+			release_holds(held_db);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 	/* A database dropped has no sweeper to come back to, its coalesced writes nowhere to go, and its tracked tables' rows no worker to read them. */
-	if (held != NULL && IsA(stmt, DropdbStmt))
-		hold->again = false;
 	if (OidIsValid(dropped) && !OidIsValid(get_database_oid(((DropdbStmt *) stmt)->dbname, true)))
 	{
 		kyber_coalesce_discard(dropped);
 		kyber_track_discard(dropped);
+		forget_long_deletes(dropped);
+	}
+	if (sweep != NULL && IsA(stmt, TransactionStmt) && ((TransactionStmt *) stmt)->kind == TRANS_STMT_COMMIT_PREPARED)
+	{
+		HOLD_INTERRUPTS();
+		sweep_poke = database_expires();
+		RESUME_INTERRUPTS();
+		if (sweep->prepared_opens)
+			want_every_sweeper();
 	}
 	if (opened != NULL)
 	{
@@ -614,15 +918,7 @@ kyber_sweep_init(void)
 	prev_shmem_startup = shmem_startup_hook;
 	shmem_startup_hook = sweep_shmem_startup;
 
-	memset(&w, 0, sizeof(w));
-	snprintf(w.bgw_name, BGW_MAXLEN, "kyber launcher");
-	snprintf(w.bgw_type, BGW_MAXLEN, "kyber launcher");
-	w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-	/* A standby deletes nothing; once promoted, it starts. */
-	w.bgw_start_time = BgWorkerStart_RecoveryFinished;
-	w.bgw_restart_time = 5;
-	snprintf(w.bgw_library_name, BGW_MAXLEN, "kyber");
-	snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_launcher_main");
+	launcher_worker(&w);
 	RegisterBackgroundWorker(&w);
 }
 
@@ -630,11 +926,31 @@ kyber_sweep_init(void)
 
 static MemoryContext launcher_cxt = NULL;
 
+/* A database that waits for a place, or for its turn: the launcher's own, its notes in launcher_cxt. */
+typedef struct Waiting
+{
+	Oid			dboid;
+	TimestampTz due;			/* its turn: of those due, the one due the longest goes first */
+	TimestampTz not_before;		/* no sweeper starts before then: its last ended in an error, or a statement needs the database */
+	int			failed;			/* how many sweepers in a row ended before they had connected */
+	bool		has_work;		/* a commit asked, or its last sweeper left some; others are only to be looked at */
+	SweepNotes *notes;			/* what its last sweeper left for the next, or NULL */
+} Waiting;
+
+static Waiting *waiting = NULL;
+static int	nwaiting = 0;
+static int	waiting_cap = 0;
+
+/* It ends with work left, which the next asks every database for: this one's list goes with it. The postmaster starts it again. */
 static void
 launcher_exit(int code, Datum arg)
 {
 	SpinLockAcquire(&sweep->mutex);
-	sweep->launcher = NULL;
+	if (sweep->launcher == MyLatch)
+	{
+		sweep->launcher = NULL;
+		sweep->rescan = true;
+	}
 	SpinLockRelease(&sweep->mutex);
 }
 
@@ -649,15 +965,81 @@ takes_sweeper(Form_pg_database d)
 	return d->datallowconn && !d->datistemplate;
 }
 
-/* Every database that takes a sweeper, to ask each whether it has work. */
-static List *
-every_database(void)
+/*
+ * The same, by the catalog, in a transaction. By a scan of it and not the cache: a commit asks for a sweeper before it tells
+ * other processes what it changed, so the cache can still hold the row as it was.
+ */
+static bool
+database_takes_sweeper(Oid dboid)
 {
-	List	   *oids = NIL;
+	Relation	rel = table_open(DatabaseRelationId, AccessShareLock);
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		takes;
+
+	ScanKeyInit(&key, Anum_pg_database_oid, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(dboid));
+	/* The launcher has no database, and so no index until some other process has written the shared catalogs' relcache file, which a start of the server removes. */
+	scan = systable_beginscan(rel, DatabaseOidIndexId, criticalSharedRelcachesBuilt, NULL, 1, &key);
+	tuple = systable_getnext(scan);
+	takes = HeapTupleIsValid(tuple) && takes_sweeper((Form_pg_database) GETSTRUCT(tuple));
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return takes;
+}
+
+static Waiting *
+find_waiting(Oid dboid)
+{
+	int			i;
+
+	for (i = 0; i < nwaiting; i++)
+		if (waiting[i].dboid == dboid)
+			return &waiting[i];
+	return NULL;
+}
+
+static Waiting *
+add_waiting(Oid dboid, TimestampTz due)
+{
+	Waiting    *w;
+
+	if (nwaiting == waiting_cap)
+	{
+		waiting_cap = Max(8, waiting_cap * 2);
+		waiting = waiting ? repalloc(waiting, sizeof(Waiting) * waiting_cap) : MemoryContextAlloc(launcher_cxt, sizeof(Waiting) * waiting_cap);
+	}
+	w = &waiting[nwaiting++];
+	memset(w, 0, sizeof(Waiting));
+	w->dboid = dboid;
+	w->due = due;
+	return w;
+}
+
+/* The last takes its place. */
+static void
+forget_waiting(Waiting *w)
+{
+	if (w->notes != NULL)
+		pfree(w->notes);
+	*w = waiting[--nwaiting];
+}
+
+/* A commit asked for a database's expiring rows or proxies: its turn comes within a sweep's interval. */
+static void
+ask_waiting(Waiting *w, TimestampTz now)
+{
+	w->due = Min(w->due, TimestampTzPlusMilliseconds(now, kyber_sweep_interval));
+	w->has_work = true;
+}
+
+/* Has every database that takes a sweeper asked whether it has work: a sweeper started there ends at once where there is none. One that waits may have been asked for, too, by a commit there was no room to note. */
+static void
+ask_every_database(TimestampTz now)
+{
 	Relation	rel;
 	TableScanDesc scan;
 	HeapTuple	tuple;
-	MemoryContext old;
 
 	StartTransactionCommand();
 	(void) GetTransactionSnapshot();
@@ -666,246 +1048,420 @@ every_database(void)
 	while ((tuple = heap_getnext(scan, ForwardScanDirection)) != NULL)
 	{
 		Form_pg_database d = (Form_pg_database) GETSTRUCT(tuple);
+		Waiting    *w = find_waiting(d->oid);
+		bool		placed;
 
-		if (!takes_sweeper(d))
+		if (w != NULL)
+			w->due = Min(w->due, TimestampTzPlusMilliseconds(now, kyber_sweep_interval));
+		if (w != NULL || !takes_sweeper(d))
 			continue;
-		old = MemoryContextSwitchTo(launcher_cxt);
-		oids = lappend_oid(oids, d->oid);
-		MemoryContextSwitchTo(old);
+		SpinLockAcquire(&sweep->mutex);
+		placed = find_slot(d->oid) != NULL;
+		SpinLockRelease(&sweep->mutex);
+		if (!placed)
+			(void) add_waiting(d->oid, now);
 	}
 	table_endscan(scan);
 	table_close(rel, AccessShareLock);
 	CommitTransactionCommand();
-	return oids;
 }
 
-/* Whether a database still takes a sweeper, read as the launcher starts one. */
-static bool
-database_takes_sweeper(Oid dboid)
-{
-	HeapTuple	tuple;
-	bool		takes = false;
-
-	StartTransactionCommand();
-	tuple = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(dboid));
-	if (HeapTupleIsValid(tuple))
-	{
-		takes = takes_sweeper((Form_pg_database) GETSTRUCT(tuple));
-		ReleaseSysCache(tuple);
-	}
-	CommitTransactionCommand();
-	return takes;
-}
-
-/*
- * Logs the databases that have waited WAITING_LOG_MS for a slot, once each begins to, and then once a
- * minute while any still waits: each database with expiry or proxies keeps its sweeper, so with every
- * slot held one may wait for good. Which of them have any is for a sweeper to find, so the log names
- * them all. A database that got a slot is forgotten.
- */
+/* Takes a place back once its sweeper has ended, or never came up; where work was left, its database waits for the next. */
 static void
-log_waiting(List *left, TimestampTz now)
+take_back(SweepSlot *slot, TimestampTz now)
 {
-	typedef struct Waiting
-	{
-		Oid			dboid;
-		TimestampTz since;
-		bool		named;
-	}			Waiting;
-	static Waiting *waiting = NULL;
-	static int	nwaiting = 0;
-	static int	waiting_cap = 0;
-	static TimestampTz logged = 0;
-	MemoryContext cxt = CurrentMemoryContext;
-	StringInfoData names;
-	bool		due = false;
-	int			kept = 0;
-	int			long_waiting = 0;
-	int			i;
-	ListCell   *lc;
-
-	for (i = 0; i < nwaiting; i++)
-		if (list_member_oid(left, waiting[i].dboid))
-			waiting[kept++] = waiting[i];
-	nwaiting = kept;
-	foreach(lc, left)
-	{
-		Oid			dboid = lfirst_oid(lc);
-
-		for (i = 0; i < nwaiting && waiting[i].dboid != dboid; i++)
-			;
-		if (i < nwaiting)
-			continue;
-		if (nwaiting == waiting_cap)
-		{
-			waiting_cap = Max(8, waiting_cap * 2);
-			waiting = waiting ? repalloc(waiting, sizeof(Waiting) * waiting_cap) : MemoryContextAlloc(launcher_cxt, sizeof(Waiting) * waiting_cap);
-		}
-		waiting[nwaiting].dboid = dboid;
-		waiting[nwaiting].since = now;
-		waiting[nwaiting].named = false;
-		nwaiting++;
-	}
-	for (i = 0; i < nwaiting; i++)
-		if (TimestampDifferenceExceeds(waiting[i].since, now, WAITING_LOG_MS) &&
-			(!waiting[i].named || TimestampDifferenceExceeds(logged, now, 60 * 1000)))
-			due = true;
-	if (!due)
-		return;
-	logged = now;
-	StartTransactionCommand();
-	initStringInfo(&names);
-	for (i = 0; i < nwaiting; i++)
-	{
-		char	   *name;
-
-		if (!TimestampDifferenceExceeds(waiting[i].since, now, WAITING_LOG_MS))
-			continue;
-		waiting[i].named = true;
-		if (++long_waiting > 20)
-			continue;
-		name = get_database_name(waiting[i].dboid);
-		appendStringInfo(&names, "%s\"%s\"", long_waiting > 1 ? ", " : "", name ? name : "?");
-	}
-	if (long_waiting > 20)
-		appendStringInfo(&names, " and %d more", long_waiting - 20);
-	ereport(LOG,
-			(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-			 errmsg_plural("database %s has no kyber sweeper: kyber.max_databases (%d) databases with expiry or proxies hold every slot",
-						   "databases %s have no kyber sweeper: kyber.max_databases (%d) databases with expiry or proxies hold every slot",
-						   long_waiting, names.data, kyber_max_databases),
-			 errdetail("Any rows whose time has passed there, and any proxies that lapsed, stay until a slot comes free."),
-			 errhint("Raise kyber.max_databases and restart.")));
-	CommitTransactionCommand();
-	MemoryContextSwitchTo(cxt);
-}
-
-/*
- * Gives each database asked about a slot while there are slots, and starts a sweeper for each slot
- * that wants one. A database left over waits for a slot that comes free.
- */
-static void
-start_sweepers(List **asking)
-{
-	static TimestampTz refused_logged = 0;
-	TimestampTz now = GetCurrentTimestamp();
-	MemoryContext old = MemoryContextSwitchTo(launcher_cxt);
-	Oid		   *start = palloc(sizeof(Oid) * kyber_max_databases);
-	bool	   *placed = palloc0(sizeof(bool) * Max(list_length(*asking), 1));
-	int			nstart = 0;
-	int			i;
-	List	   *left = NIL;
-	ListCell   *lc;
+	Oid			dboid;
+	bool		ended;
+	bool		wanted;
+	bool		left;
+	Waiting    *w = NULL;
 
 	SpinLockAcquire(&sweep->mutex);
-	for (i = 0; i < kyber_max_databases; i++)
+	dboid = slot->dboid;
+	/* One whose process never came up, or ended before it had the place. */
+	if (OidIsValid(dboid) && slot->starting && now - slot->started_at > SWEEPER_START_MS * (TimestampTz) 1000)
 	{
-		SweepSlot  *slot = &sweep->slots[i];
-
-		/* One that never came up: its database went, or refused it. */
-		if (slot->starting && slot->pid == 0 && now - slot->started_at > SWEEPER_START_MS * (TimestampTz) 1000)
-		{
-			slot->starting = false;
-			if (!slot->wanted && slot->held_until <= now)
-				slot->dboid = InvalidOid;
-		}
+		slot->starting = false;
+		slot->ended = true;
+		slot->left = true;
+		slot->due = now;
+		slot->not_before = now;
+		slot->failed++;
 	}
-	foreach(lc, *asking)
+	ended = OidIsValid(dboid) && slot->ended;
+	left = slot->left;
+	SpinLockRelease(&sweep->mutex);
+	if (!ended)
+		return;
+	/* Its sweeper gone, the place is the launcher's; a commit can still set wanted. A database no sweeper can connect to, for want of its locale say, is let go once a few have tried, unless it is known to have work. */
+	if (slot->failed >= SWEEPER_TRIES && !slot->has_work && !kyber_coalesce_waiting(dboid))
+		left = false;
+	if (left)
 	{
-		Oid			dboid = lfirst_oid(lc);
-		SweepSlot  *slot = NULL;
+		w = add_waiting(dboid, slot->due);
+		w->has_work = slot->has_work;
+		w->failed = slot->failed;
+		w->not_before = slot->failed > 0 ? TimestampTzPlusMilliseconds(now, Min(SWEEPER_AGAIN_MS << Min(slot->failed - 1, 6), SWEEPER_AGAIN_MAX_MS)) : slot->not_before;
+		w->notes = MemoryContextAlloc(launcher_cxt, sizeof(SweepNotes));
+		memcpy(w->notes, &slot->notes, sizeof(SweepNotes));
+	}
+	SpinLockAcquire(&sweep->mutex);
+	wanted = slot->wanted;
+	slot->dboid = InvalidOid;
+	SpinLockRelease(&sweep->mutex);
+	if (wanted)
+		ask_waiting(w != NULL ? w : add_waiting(dboid, now), now);
+}
 
-		for (i = 0; i < kyber_max_databases && slot == NULL; i++)
-			if (sweep->slots[i].dboid == dboid)
-				slot = &sweep->slots[i];
-		for (i = 0; i < kyber_max_databases && slot == NULL; i++)
-			if (sweep->slots[i].dboid == InvalidOid)
-			{
-				slot = &sweep->slots[i];
-				memset(slot, 0, sizeof(SweepSlot));
-				slot->dboid = dboid;
-			}
+/* Takes in what happened since the launcher last looked: the sweepers that ended, and the databases commits asked for. */
+static void
+take_in(TimestampTz now)
+{
+	Oid			asked[ASKED_MAX];
+	int			nasked;
+	bool		rescan;
+	KyberWritesDue *queued;
+	int			nqueued;
+	int			i;
+
+	SpinLockAcquire(&sweep->mutex);
+	sweep->queued = false;
+	nasked = sweep->nasked;
+	memcpy(asked, sweep->asked, sizeof(Oid) * nasked);
+	sweep->nasked = 0;
+	rescan = sweep->rescan;
+	sweep->rescan = false;
+	SpinLockRelease(&sweep->mutex);
+	for (i = 0; i < kyber_max_databases; i++)
+		take_back(&sweep->slots[i], now);
+	for (i = 0; i < nasked; i++)
+	{
+		Waiting    *w = find_waiting(asked[i]);
+		SweepSlot  *slot;
+
+		/* It may have been given a place since the commit asked. */
+		SpinLockAcquire(&sweep->mutex);
+		slot = find_slot(asked[i]);
 		if (slot != NULL)
 			slot->wanted = true;
-		placed[foreach_current_index(lc)] = slot != NULL;
+		SpinLockRelease(&sweep->mutex);
+		if (w != NULL || slot == NULL)
+			ask_waiting(w != NULL ? w : add_waiting(asked[i], now), now);
 	}
+	if (rescan)
+		ask_every_database(now);
+	/* Which databases have coalesced writes, and when they are due, is read from their queues each time, so that no commit's word for it can be lost. */
+	nqueued = kyber_coalesce_queued(&queued);
+	for (i = 0; i < nqueued; i++)
+	{
+		Waiting    *w = find_waiting(queued[i].dboid);
+		bool		placed;
+
+		SpinLockAcquire(&sweep->mutex);
+		placed = find_slot(queued[i].dboid) != NULL;
+		SpinLockRelease(&sweep->mutex);
+		if (placed)
+			continue;
+		if (w == NULL)
+			w = add_waiting(queued[i].dboid, queued[i].due);
+		w->due = Min(w->due, queued[i].due);
+		w->has_work = true;
+	}
+	if (queued != NULL)
+		pfree(queued);
+}
+
+/* Ends the process of a slow row that is to stay. The row waits for none of it: a process that ends by itself says how long the next try is off. One that has not come up looks itself (long_row_expires). */
+static void
+stop_long_delete(LongDelete *l, Oid dboid)
+{
+	pid_t		pid = 0;
+
+	SpinLockAcquire(&sweep->mutex);
+	if (l->dboid == dboid && l->running)
+	{
+		pid = l->pid;
+		l->stopped = pid != 0;
+	}
+	SpinLockRelease(&sweep->mutex);
+	if (pid != 0)
+		kill(pid, SIGTERM);
+}
+
+/* Whether a sweeper can start in a database now. */
+typedef enum DatabaseState
+{
+	DATABASE_READY,
+	DATABASE_HELD,				/* a statement needs it to itself, for as long as it copies, moves or drops it */
+	DATABASE_GONE,				/* or it takes no sweeper: a commit there, or one that opens it to connections, asks again */
+} DatabaseState;
+
+static DatabaseState
+look_at_database(Oid dboid, TimestampTz now)
+{
+	DatabaseState state;
+	LOCKTAG		tag;
+	bool		held;
+
+	SpinLockAcquire(&sweep->mutex);
+	held = is_held(dboid, now);
+	SpinLockRelease(&sweep->mutex);
+	if (held)
+		return DATABASE_HELD;
+	StartTransactionCommand();
+	/* What a session's start waits for, which would keep the place from every other database meanwhile. */
+	SET_LOCKTAG_OBJECT(tag, InvalidOid, DatabaseRelationId, dboid, 0);
+	if (!database_takes_sweeper(dboid))
+		state = DATABASE_GONE;
+	else if (LockAcquire(&tag, RowExclusiveLock, false, true) == LOCKACQUIRE_NOT_AVAIL)
+		state = DATABASE_HELD;
+	else
+		state = DATABASE_READY;
+	CommitTransactionCommand();
+	return state;
+}
+
+/* Starts a database's sweeper in a free place. False where the postmaster has no worker for it. */
+static bool
+start_sweeper(Waiting *w, SweepSlot *slot, TimestampTz now)
+{
+	BackgroundWorker b;
+	bool		wanted;
+
+	SpinLockAcquire(&sweep->mutex);
+	memset(slot, 0, sizeof(SweepSlot));
+	if (w->notes != NULL)
+		memcpy(&slot->notes, w->notes, sizeof(SweepNotes));
+	slot->dboid = w->dboid;
+	slot->starting = true;
+	slot->started_at = now;
+	slot->failed = w->failed;
+	slot->has_work = w->has_work;
+	SpinLockRelease(&sweep->mutex);
+	memset(&b, 0, sizeof(b));
+	snprintf(b.bgw_name, BGW_MAXLEN, "kyber sweeper for database %u", w->dboid);
+	snprintf(b.bgw_type, BGW_MAXLEN, "kyber sweeper");
+	b.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+	b.bgw_start_time = BgWorkerStart_RecoveryFinished;
+	/* The launcher starts it again when its database wants it. */
+	b.bgw_restart_time = BGW_NEVER_RESTART;
+	snprintf(b.bgw_library_name, BGW_MAXLEN, "kyber");
+	snprintf(b.bgw_function_name, BGW_MAXLEN, "kyber_sweeper_main");
+	b.bgw_main_arg = ObjectIdGetDatum(w->dboid);
+	/* The postmaster wakes the launcher once the process is gone, and the worker it took free for the next. */
+	b.bgw_notify_pid = MyProcPid;
+	if (RegisterDynamicBackgroundWorker(&b, NULL))
+		return true;
+	SpinLockAcquire(&sweep->mutex);
+	wanted = slot->wanted;
+	slot->dboid = InvalidOid;
+	SpinLockRelease(&sweep->mutex);
+	/* A commit asked meanwhile, and found the place. */
+	if (wanted)
+		ask_waiting(w, now);
+	return false;
+}
+
+/*
+ * Asks for the place a sweeper has had the longest, for a database that is due. One whose database has
+ * coalesced writes waiting keeps its own while another can give one: a clean shutdown writes only those
+ * of the databases that have a sweeper. False where none has.
+ */
+static bool
+ask_for_a_place(void)
+{
+	SweepSlot  *longest = NULL;
+	TimestampTz longest_since = 0;
+	bool		longest_writes = false;
+	bool		any = false;
+	Latch	   *latch = NULL;
+	int			i;
+
 	for (i = 0; i < kyber_max_databases; i++)
 	{
 		SweepSlot  *slot = &sweep->slots[i];
+		Oid			dboid;
+		TimestampTz since;
+		bool		can;
+		bool		writes;
 
-		if (slot->dboid != InvalidOid && slot->wanted && slot->pid == 0 && !slot->starting && slot->held_until <= now)
-		{
-			slot->wanted = false;
-			slot->starting = true;
-			slot->started_at = now;
-			start[nstart++] = slot->dboid;
-		}
-	}
-	SpinLockRelease(&sweep->mutex);
-	foreach(lc, *asking)
-		if (!placed[foreach_current_index(lc)])
-			left = lappend_oid(left, lfirst_oid(lc));
-	list_free(*asking);
-	*asking = left;
-	pfree(placed);
-	log_waiting(left, now);
-
-	for (i = 0; i < nstart; i++)
-	{
-		BackgroundWorker w;
-		bool		takes = database_takes_sweeper(start[i]);
-		bool		started = false;
-		int			j;
-
-		if (takes)
-		{
-			memset(&w, 0, sizeof(w));
-			snprintf(w.bgw_name, BGW_MAXLEN, "kyber sweeper for database %u", start[i]);
-			snprintf(w.bgw_type, BGW_MAXLEN, "kyber sweeper");
-			w.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-			w.bgw_start_time = BgWorkerStart_RecoveryFinished;
-			/* The launcher starts it again when its database wants it. */
-			w.bgw_restart_time = BGW_NEVER_RESTART;
-			snprintf(w.bgw_library_name, BGW_MAXLEN, "kyber");
-			snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_sweeper_main");
-			w.bgw_main_arg = ObjectIdGetDatum(start[i]);
-			started = RegisterDynamicBackgroundWorker(&w, NULL);
-			if (!started && TimestampDifferenceExceeds(refused_logged, now, 60 * 1000))
-			{
-				refused_logged = now;
-				ereport(LOG,
-						(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-						 errmsg("could not start kyber's sweeper: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
-						 errdetail("Rows whose time has passed, and proxies that lapsed, stay until it starts."),
-						 errhint("Raise max_worker_processes and restart: each database with expiry or proxies runs one sweeper.")));
-			}
-		}
-		if (started)
-			continue;
 		SpinLockAcquire(&sweep->mutex);
-		for (j = 0; j < kyber_max_databases; j++)
-		{
-			SweepSlot  *slot = &sweep->slots[j];
-
-			if (slot->dboid != start[i] || !slot->starting || slot->pid != 0)
-				continue;
-			slot->starting = false;
-			/* With no room for it, tried again; a database gone, or refusing connections, is forgotten until a commit there asks. */
-			if (takes)
-				slot->wanted = true;
-			else if (!slot->wanted && slot->held_until <= now)
-				slot->dboid = InvalidOid;
-		}
+		dboid = slot->dboid;
+		since = slot->started_at;
+		can = slot->pid != 0 && !slot->hand_on;
 		SpinLockRelease(&sweep->mutex);
+		any = any || OidIsValid(dboid);
+		if (!OidIsValid(dboid) || !can)
+			continue;
+		writes = kyber_coalesce_waiting(dboid);
+		if (longest == NULL || (longest_writes && !writes) || (longest_writes == writes && since < longest_since))
+		{
+			longest = slot;
+			longest_since = since;
+			longest_writes = writes;
+		}
 	}
-	pfree(start);
-	MemoryContextSwitchTo(old);
+	if (longest == NULL)
+		return any;
+	/* The launcher alone gives a place to another database, so this is still the one looked at. */
+	SpinLockAcquire(&sweep->mutex);
+	longest->hand_on = true;
+	latch = longest->latch;
+	SpinLockRelease(&sweep->mutex);
+	if (latch)
+		SetLatch(latch);
+	return true;
+}
+
+/* Logs that databases take turns, once they have for a while, and once until every one has a place again. */
+static void
+log_turns(TimestampTz now)
+{
+	static TimestampTz since = 0;
+	static bool logged = false;
+	static int	places = 0;		/* the most taken at once since then */
+	int			with_work = 0;
+	int			taken = 0;
+	int			i;
+
+	/* Not one that waits for something else: a statement that has the database to itself, or its next try. */
+	for (i = 0; i < nwaiting; i++)
+		with_work += waiting[i].has_work && waiting[i].not_before <= now;
+	if (with_work == 0)
+	{
+		since = 0;
+		places = 0;
+		logged = false;
+		return;
+	}
+	if (since == 0)
+		since = now;
+	for (i = 0; i < kyber_max_databases; i++)
+		taken += OidIsValid(sweep->slots[i].dboid);
+	places = Max(places, taken);
+	/* With no worker for even one, that is what is logged (give_places). */
+	if (logged || places == 0 || now - since < TURNS_LOG_MS * (TimestampTz) 1000)
+		return;
+	logged = true;
+	ereport(LOG,
+			(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+			 errmsg("kyber's sweepers take turns: %d databases have expiry, proxies or coalesced writes, and there are places for %d", with_work + taken, places),
+			 errdetail("Each waits about %.1f s for its next turn, and the rows whose time has passed there with it.", with_work * HAND_ON_MS / 1000.0),
+			 places < kyber_max_databases ?
+			 errhint("Raise max_worker_processes (%d) and restart: each place takes one.", max_worker_processes) :
+			 errhint("Raise kyber.max_databases (%d), and max_worker_processes (%d) with it, and restart.", kyber_max_databases, max_worker_processes)));
+}
+
+/*
+ * Gives the databases that wait their places. While there is one for each, each gets its own at once,
+ * and keeps it for as long as it has work. Where there are fewer, they take turns, as autovacuum's
+ * databases do: one is due again a sweep's interval after its last, the one due the longest goes first,
+ * and a sweeper is asked for its place every HAND_ON_MS, the one that has had its place the longest.
+ * So a database waits about HAND_ON_MS for each that waits with it, however many places there are, and
+ * the turns cost ten processes a second at most. Returns when to look again, DT_NOEND for once something happens.
+ */
+static TimestampTz
+give_places(TimestampTz now)
+{
+	static TimestampTz next_ask = 0;
+	static TimestampTz refused_logged = 0;
+	TimestampTz look = DT_NOEND;
+	bool		refused = false;	/* the postmaster has no worker for another */
+	bool		wants = false;
+
+	for (;;)
+	{
+		Waiting    *w = NULL;
+		SweepSlot  *free_slot = NULL;
+		int			nfree = 0;
+		int			i;
+
+		for (i = 0; i < kyber_max_databases; i++)
+			if (!OidIsValid(sweep->slots[i].dboid))
+			{
+				free_slot = &sweep->slots[i];
+				nfree++;
+			}
+		for (i = 0; i < nwaiting; i++)
+		{
+			if (waiting[i].not_before > now)
+				look = Min(look, waiting[i].not_before);
+			else if (w == NULL || waiting[i].due < w->due)
+				w = &waiting[i];
+		}
+		if (w == NULL)
+			break;
+		if (w->due > now && (refused || nfree < nwaiting))
+		{
+			look = Min(look, w->due);
+			break;
+		}
+		if (refused || nfree == 0)
+		{
+			wants = true;
+			break;
+		}
+		switch (look_at_database(w->dboid, now))
+		{
+			case DATABASE_READY:
+				if (start_sweeper(w, free_slot, now))
+					forget_waiting(w);
+				else
+					refused = true;
+				break;
+			case DATABASE_HELD:
+				w->not_before = TimestampTzPlusMilliseconds(now, HELD_LOOK_MS);
+				break;
+			case DATABASE_GONE:
+				/* Nor may a process its last sweeper asked for keep a template from its next copy. */
+				for (i = 0; i < LONG_DELETES; i++)
+					stop_long_delete(&sweep->longs[i], w->dboid);
+				forget_waiting(w);
+				break;
+		}
+	}
+	log_turns(now);
+	if (!wants)
+		return look;
+	if (now >= next_ask)
+	{
+		next_ask = TimestampTzPlusMilliseconds(now, HAND_ON_MS);
+		if (!ask_for_a_place() && TimestampDifferenceExceeds(refused_logged, now, 60 * 1000))
+		{
+			refused_logged = now;
+			ereport(LOG,
+					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+					 errmsg("could not start kyber's sweeper: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
+					 errdetail("Rows whose time has passed, and proxies that lapsed, stay until it starts."),
+					 errhint("Raise max_worker_processes and restart: each database with expiry or proxies runs one sweeper.")));
+		}
+	}
+	return Min(look, next_ask);
+}
+
+/* Marks the launcher ended where there is nothing for it to do: looked at and marked under one lock, so that a commit's work either is found here or finds no launcher, and asks for one. */
+static bool
+launcher_done(void)
+{
+	bool		done;
+	int			i;
+
+	if (nwaiting > 0)
+		return false;
+	SpinLockAcquire(&sweep->mutex);
+	done = !sweep->rescan && !sweep->queued && sweep->nasked == 0;
+	for (i = 0; i < kyber_max_databases && done; i++)
+		done = !OidIsValid(sweep->slots[i].dboid);
+	if (done)
+		sweep->launcher = NULL;
+	SpinLockRelease(&sweep->mutex);
+	return done;
 }
 
 void
 kyber_launcher_main(Datum arg)
 {
-	List	   *asking;
+	bool		first;
 
 	pqsignal(SIGTERM, die);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
@@ -914,17 +1470,25 @@ kyber_launcher_main(Datum arg)
 	BackgroundWorkerInitializeConnection(NULL, NULL, 0);
 	launcher_cxt = AllocSetContextCreate(TopMemoryContext, "kyber launcher", ALLOCSET_DEFAULT_SIZES);
 	SpinLockAcquire(&sweep->mutex);
-	sweep->launcher = MyLatch;
-	sweep->rescan = false;
+	/* Two can be asked for: by a commit, and by the postmaster, which starts one that ended in an error again. */
+	first = sweep->launcher == NULL;
+	if (first)
+	{
+		sweep->launcher = MyLatch;
+		sweep->launcher_due = false;
+		sweep->launcher_not_before = 0;
+	}
 	SpinLockRelease(&sweep->mutex);
+	/* With exit code 0, for good: the postmaster forgets it. */
+	if (!first)
+		proc_exit(0);
 	before_shmem_exit(launcher_exit, (Datum) 0);
 	/* A cancel has nothing of the launcher's to stop. */
 	HOLD_CANCEL_INTERRUPTS();
-	/* Every database is asked at the start: work committed before the server's restart, or a promotion, is in its tables, and no commit will ask for it. */
-	asking = every_database();
 	for (;;)
 	{
-		bool		rescan;
+		TimestampTz now = GetCurrentTimestamp();
+		TimestampTz look;
 
 		CHECK_FOR_INTERRUPTS();
 		if (ConfigReloadPending)
@@ -932,64 +1496,20 @@ kyber_launcher_main(Datum arg)
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 		}
-		SpinLockAcquire(&sweep->mutex);
-		rescan = sweep->rescan;
-		sweep->rescan = false;
-		SpinLockRelease(&sweep->mutex);
-		/* Those already waiting keep their place. */
-		if (rescan)
-		{
-			List	   *all = every_database();
-			ListCell   *lc;
-			MemoryContext old = MemoryContextSwitchTo(launcher_cxt);
-
-			foreach(lc, all)
-				if (!list_member_oid(asking, lfirst_oid(lc)))
-					asking = lappend_oid(asking, lfirst_oid(lc));
-			list_free(all);
-			MemoryContextSwitchTo(old);
-		}
-		start_sweepers(&asking);
-		/* Each second as well: a sweeper that never came up is let go, and one with no room is tried again. */
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 1000, PG_WAIT_EXTENSION);
+		take_in(now);
+		look = give_places(now);
+		if (launcher_done())
+			proc_exit(0);
+		/* Each second as well: a sweeper that never came up is let go, and one with no worker is tried again. */
+		look = Min(look, TimestampTzPlusMilliseconds(now, 1000));
+		now = GetCurrentTimestamp();
+		if (look > now)
+			(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, (long) ((look - now + 999) / 1000), PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 	}
 }
 
 /* ---------- a database's sweeper */
-
-typedef struct Expiring
-{
-	Oid			relid;
-	Oid			owner;			/* whose share its deletes take; InvalidOid for kyber.proxies, whose deletes run the code of every table that references kyber's */
-	NameData	attname;
-} Expiring;
-
-/* How a table's sweep goes on where a delete of all its expired rows did not do. */
-typedef enum SweepPass
-{
-	PASS_BLOCKS,				/* in blocks, from the newest each time: a row tried is gone, or held */
-	PASS_ORDER,					/* in blocks, from the last tried: more refused than there was room to hold */
-	PASS_LOCKED,				/* a row at a time past those another session holds locked, from the last tried; a delete of them all comes first */
-} SweepPass;
-
-/*
- * Where a table's deletes go on from at its next sweep: how, and with how many rows at a time; and for
- * a pass that goes on from the last row tried, that row, by its time, its partition and its place, the
- * order the rows are tried in. A pass that has reached the oldest is over, and the next sweep deletes
- * them all again. Kept for the tables part way through, and only while they expire.
- */
-typedef struct SweepCursor
-{
-	Oid			relid;
-	SweepPass	pass;
-	bool		top;			/* from the newest: no row tried yet */
-	TimestampTz at;
-	Oid			tableoid;
-	ItemPointerData tid;
-	int			block;			/* how many rows it tries together next */
-	int			wary;			/* through how many more rows its blocks do not grow, as one of them may be slow */
-} SweepCursor;
 
 static SweepCursor *cursors = NULL;
 static int	ncursors = 0;
@@ -1053,6 +1573,7 @@ static MemoryContext sweep_cxt = NULL;
 /* The tables to sweep, as the last sweep read them: kyber.proxies first, then by owner. In expiring_cxt. */
 static Expiring *expiring = NULL;
 static int	nexpiring = 0;
+static bool expiring_read = false;	/* the last sweep could read them */
 static MemoryContext expiring_cxt = NULL;
 
 /*
@@ -1067,11 +1588,17 @@ static volatile sig_atomic_t applying = false;
 static volatile sig_atomic_t committing = false;
 /* A SIGTERM sent a cancel since the box was last opened: the cancel a statement then meets is that one. */
 static volatile sig_atomic_t sigterm_cancel = false;
-/* Ending to start afresh, its memory grown: the launcher starts the next whatever is left. */
-static bool recycling = false;
+/* Ending with nothing wrong and work left: to start afresh, its memory grown, or for another database, which waits for its place. */
+static bool handing_on = false;
 /* It has its database, and it ends for want of work: any other end leaves some, for the next. */
 static bool connected = false;
 static bool nothing_left = false;
+/* It has rows to expire, or proxies to lapse, by the last sweep. */
+static bool expires = false;
+/* When its next sweep is due. */
+static TimestampTz next_sweep = 0;
+/* Its database takes no sweeper any more. */
+static bool closed = false;
 
 static void
 sweeper_sigterm(SIGNAL_ARGS)
@@ -1323,12 +1850,19 @@ typedef struct Late
 	bool		writes;
 	TimestampTz until;
 	TimestampTz due;			/* when it next has something to do */
-	TimestampTz served;			/* its last turn */
 	Oid			after;			/* the last of its tables a turn went through: the next goes on from there */
 } Late;
 
 static Late lates[LATE_MAX];
 static int	nlates = 0;
+static uint64 late_last = 0;	/* whose turn was last (late_order) */
+
+/* The order late owners take their turns in, round from the last to the first: by OID, and an owner's rows before its writes. */
+static uint64
+late_order(const Late *l)
+{
+	return (uint64) l->owner << 1 | (uint64) l->writes;
+}
 
 static Late *
 find_late(Oid owner, bool writes)
@@ -1410,7 +1944,7 @@ late_due(void)
 	return due;
 }
 
-/* The owners whose code ended a sweeper of this database, as the slot had them when this one began. */
+/* The owners whose code ended a sweeper of this database, as this one's place had them when it began. */
 static OwnerRest rests[OWNER_RESTS];
 
 /* Until when none of an owner's code runs; 0 for an owner that does not rest. */
@@ -1433,14 +1967,14 @@ rest_owner(Oid owner, TimestampTz now)
 	int			i;
 
 	for (i = 0; i < OWNER_RESTS && r == NULL; i++)
-		if (my_slot->rests[i].wait > 0 && my_slot->rests[i].owner == owner)
-			r = &my_slot->rests[i];
+		if (my_slot->notes.rests[i].wait > 0 && my_slot->notes.rests[i].owner == owner)
+			r = &my_slot->notes.rests[i];
 	if (r == NULL || r->due + OWNER_REST_MAX * USECS_PER_SEC < now)
 	{
 		if (r == NULL)
-			for (r = &my_slot->rests[0], i = 0; i < OWNER_RESTS; i++)
-				if (my_slot->rests[i].due < r->due)
-					r = &my_slot->rests[i];
+			for (r = &my_slot->notes.rests[0], i = 0; i < OWNER_RESTS; i++)
+				if (my_slot->notes.rests[i].due < r->due)
+					r = &my_slot->notes.rests[i];
 		r->owner = owner;
 		r->wait = 0;
 	}
@@ -1451,8 +1985,6 @@ rest_owner(Oid owner, TimestampTz now)
 
 
 /* ---------- the sweeper's end */
-
-static BackgroundWorkerHandle *long_handle = NULL;	/* the process of a slow row (LongRow), while one runs */
 
 /*
  * Writes the coalesced writes that are due: every owner's but the late ones', or one late owner's in the turn begun for
@@ -1496,36 +2028,47 @@ write_the_rest(int ms)
 static void
 sweeper_exit(int code, Datum arg)
 {
-	Latch	   *latch = NULL;
+	Oid			dboid = my_slot->dboid;
+	Latch	   *latch;
 	TimestampTz now = GetCurrentTimestamp();
-	bool		waiting;
+	TimestampTz due;
+	bool		left;
 	int			wait = 0;
+	int			i;
 
 	/*
 	 * After the transaction's abort (ShutdownPostgres comes first): coalesced writes taken off the queue go back to it,
 	 * but for one whose code ended this sweeper, which is dropped.
 	 */
 	kyber_coalesce_abandon(box_open);
-	if (long_handle != NULL)
-		TerminateBackgroundWorker(long_handle);
-	/* Coalesced writes that came after its last apply are the next sweeper's. */
-	waiting = kyber_coalesce_ticker(my_slot->dboid, false);
+	/* The queue has no time for a late owner's, which this one kept. */
+	for (i = 0; i < nlates; i++)
+		if (lates[i].writes && lates[i].due != DT_NOEND)
+			kyber_coalesce_due_by(dboid, lates[i].due);
+	/* Work is left unless it ended for want of any: and coalesced writes that came after its last apply are. */
+	left = kyber_coalesce_waiting(dboid) || !nothing_left;
+	due = kyber_coalesce_due(dboid);
+	if (due == 0)
+		due = DT_NOEND;
+	if (expires)
+		due = Min(due, next_sweep);
 
 	SpinLockAcquire(&sweep->mutex);
 	my_slot->pid = 0;
-	my_slot->starting = false;
+	my_slot->latch = NULL;
 	if (box_open)
 		wait = rest_owner(turn_owner, now);
-	/* Work is left, unless it ended for want of any: the launcher starts the next, at once, or after a pause where this one was ended by what it ran or an error. A statement that holds the database says itself what follows. */
-	if (waiting || (connected && !nothing_left && my_slot->held_until <= now))
-		my_slot->wanted = true;
-	if (connected && !nothing_left && !recycling && !got_sigterm)
-		my_slot->held_until = Max(my_slot->held_until, TimestampTzPlusMilliseconds(now, SWEEPER_AGAIN_MS));
-	/* Kept while a commit wants another, which the launcher starts, or a statement holds it, whose end looks at it again. */
-	if (my_slot->wanted)
-		latch = sweep->launcher;
-	else if (my_slot->held_until <= now)
-		my_slot->dboid = InvalidOid;
+	my_slot->ended = true;
+	my_slot->left = left;
+	my_slot->due = now;
+	my_slot->not_before = now;
+	if (handing_on)
+		my_slot->due = due;
+	else if (connected && left && !got_sigterm)
+		my_slot->not_before = TimestampTzPlusMilliseconds(now, SWEEPER_AGAIN_MS);
+	my_slot->failed = connected ? 0 : my_slot->failed + 1;
+	my_slot->has_work = my_slot->has_work || connected;
+	latch = sweep->launcher;
 	SpinLockRelease(&sweep->mutex);
 	if (latch)
 		SetLatch(latch);
@@ -1557,8 +2100,7 @@ has_rows(Oid relid)
 static bool
 scan_expirations(MemoryContext cxt, Expiring **found, int *n, Oid *proxies)
 {
-	Oid			ns = get_namespace_oid("kyber", true);
-	Oid			expirations = OidIsValid(ns) ? get_relname_relid("expirations", ns) : InvalidOid;
+	Oid			expirations = kyber_table("expirations");
 	Relation	rel;
 	TupleDesc	desc;
 	SysScanDesc scan;
@@ -1566,7 +2108,7 @@ scan_expirations(MemoryContext cxt, Expiring **found, int *n, Oid *proxies)
 	int			cap = 8;
 
 	*n = 0;
-	*proxies = OidIsValid(ns) ? get_relname_relid("proxies", ns) : InvalidOid;
+	*proxies = kyber_table("proxies");
 	if (!OidIsValid(expirations))
 		return false;
 	rel = table_open(expirations, AccessShareLock);
@@ -1627,6 +2169,7 @@ read_expirations(void)
 	int			i;
 
 	nexpiring = 0;
+	expires = false;
 	MemoryContextReset(expiring_cxt);
 	if (!OidIsValid(get_extension_oid("kyber", true)) || !scan_expirations(expiring_cxt, &expiring, &n, &proxies))
 		return false;
@@ -1644,50 +2187,49 @@ read_expirations(void)
 	if (n > 1)
 		qsort(expiring, n, sizeof(Expiring), by_owner);
 	nexpiring = n;
-	return others || (OidIsValid(proxies) && has_rows(proxies)) || kyber_any_coalesced();
+	expires = others || (OidIsValid(proxies) && has_rows(proxies));
+	return expires || kyber_any_coalesced();
 }
 
-/* When the sweeper last logged a table's failure, or had the process of a slow row of it log one (LongRow): each is logged at most once a minute. */
-typedef struct Logged
-{
-	Oid			relid;
-	bool		alone;			/* the process's */
-	TimestampTz at;
-} Logged;
-
-static Logged *logged = NULL;
+/* What the sweeper logged in the last minute, the last at the end. */
+static LoggedOnce *logged = NULL;
 static int	nlogged = 0;
 static int	logged_cap = 0;
+/* Until when no more of a kind is logged, as the sweeper before this one logged more of it than it could tell (SweepNotes). */
+static TimestampTz quiet[KYBER_LOG_KINDS];
 
-/* Whether a table's failure is due to be logged, noting that it is; entries older than a minute are let go. */
-static bool
-log_due(Oid relid, bool alone)
+static void
+note_logged(const LoggedOnce *l)
 {
-	TimestampTz now = GetCurrentTimestamp();
+	if (nlogged == logged_cap)
+	{
+		logged_cap = Max(8, logged_cap * 2);
+		logged = logged ? repalloc(logged, sizeof(LoggedOnce) * logged_cap) : MemoryContextAlloc(TopMemoryContext, sizeof(LoggedOnce) * logged_cap);
+	}
+	logged[nlogged++] = *l;
+}
+
+/* Whether something is due to be logged, noting that it is; what was logged more than a minute ago is let go. */
+bool
+kyber_sweeper_log_due(KyberSweepLog what, Oid of)
+{
+	LoggedOnce	l = {what, of, GetCurrentTimestamp()};
 	bool		due = true;
 	int			kept = 0;
 	int			i;
 
 	for (i = 0; i < nlogged; i++)
-		if (!TimestampDifferenceExceeds(logged[i].at, now, 60 * 1000))
+		if (!TimestampDifferenceExceeds(logged[i].at, l.at, 60 * 1000))
 		{
-			if (logged[i].relid == relid && logged[i].alone == alone)
+			if (logged[i].what == what && logged[i].of == of)
 				due = false;
 			logged[kept++] = logged[i];
 		}
 	nlogged = kept;
-	if (!due)
-		return false;
-	if (nlogged == logged_cap)
-	{
-		logged_cap = Max(8, logged_cap * 2);
-		logged = logged ? repalloc(logged, sizeof(Logged) * logged_cap) : MemoryContextAlloc(TopMemoryContext, sizeof(Logged) * logged_cap);
-	}
-	logged[nlogged].relid = relid;
-	logged[nlogged].alone = alone;
-	logged[nlogged].at = now;
-	nlogged++;
-	return true;
+	due = due && l.at >= quiet[what];
+	if (due)
+		note_logged(&l);
+	return due;
 }
 
 /*
@@ -1770,6 +2312,45 @@ hold_row(Oid relid, Oid tableoid, const ItemPointerData *tid, TransactionId xmin
 	r->due = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), slow ? 0 : 1000);
 	held_total++;
 	slow_total += slow;
+}
+
+/* Whether two are one row. Its sweeper and its process each have their own. */
+static bool
+same_row(const SlowRow *a, const SlowRow *b)
+{
+	return a->tableoid == b->tableoid && a->xmin == b->xmin && ItemPointerEquals(unconstify(ItemPointerData *, &a->tid), unconstify(ItemPointerData *, &b->tid));
+}
+
+static bool
+held_is(const HeldRow *held, const SlowRow *row)
+{
+	return held->tableoid == row->tableoid && held->xmin == row->xmin && ItemPointerEquals(unconstify(ItemPointerData *, &held->tid), unconstify(ItemPointerData *, &row->tid));
+}
+
+/* A held row's index, or -1. */
+static int
+find_row(const HeldRows *h, const SlowRow *row)
+{
+	int			i;
+
+	for (i = 0; h != NULL && i < h->n; i++)
+		if (held_is(&h->rows[i], row))
+			return i;
+	return -1;
+}
+
+/* Holds a slow row an earlier sweeper of the database found, as it held it. */
+static void
+hold_slow_row(const SlowRow *row)
+{
+	HeldRows   *h;
+
+	if (!held_room(row->relid) || find_row(find_held(row->relid, false), row) >= 0)
+		return;
+	hold_row(row->relid, row->tableoid, &row->tid, row->xmin, true);
+	h = find_held(row->relid, false);
+	h->rows[h->n - 1].wait = row->wait;
+	h->rows[h->n - 1].due = row->due;
 }
 
 /* Forgets a table's row i, whose place the last takes. */
@@ -2688,7 +3269,7 @@ sweep_table(const Expiring *e)
 	else if (failed && a.from != NULL && from.pass != PASS_LOCKED)
 		set_cursor(e->relid, NULL);
 	gate_table(e->relid, gated, swept, s->more, turn_now);
-	if (s->failure != NULL && !got_sigterm && log_due(e->relid, false))
+	if (s->failure != NULL && !got_sigterm && kyber_sweeper_log_due(KYBER_LOG_ROWS, e->relid))
 	{
 		h = find_held(e->relid, false);
 		if (h != NULL && h->gate_wait > 0)
@@ -2718,14 +3299,12 @@ sweep_table(const Expiring *e)
  * cascades to, in one commit, and holds no other up meanwhile: a lapsed proxy with 300,000 connections,
  * a room with a million messages, or a row whose delete reads a large table for want of an index on the
  * column that references it. One runs at a time for a database, and the owners that have such rows take
- * turns, one row each.
+ * turns, one row each. Sweeper and process share the row's LongDelete.
  */
 typedef struct LongRow
 {
-	Oid			relid;
-	Oid			tableoid;
-	TransactionId xmin;
-	ItemPointerData tid;
+	int			entry;			/* its place in sweep->longs */
+	SlowRow		row;
 	bool		logs;			/* its failure is due to be logged */
 	int			ms;				/* how long it may take */
 	NameData	attname;
@@ -2733,57 +3312,86 @@ typedef struct LongRow
 
 StaticAssertDecl(sizeof(LongRow) <= BGW_EXTRALEN, "kyber: a slow row does not fit a background worker's argument");
 
-static LongRow long_row;			/* the one whose process runs */
+static LongRow long_row;			/* the process's own */
+static int	long_at = -1;			/* in the sweeper, the place in sweep->longs of the row whose process runs */
 static Oid	long_owner = InvalidOid;	/* the owner of it, or of the last */
-static TimestampTz long_started = 0;
 static TimestampTz long_next = 0;	/* no other starts before then */
 
+/* Ends a slow row's process's part, or that of one that never came up: the row, if it is still there, waits (LONG_ROW_REST), twice as long as before at the least. Under the mutex. */
 static void
-tend_long_rows(void)
+end_long_delete(LongDelete *l, TimestampTz now)
 {
-	static TimestampTz refused_logged = 0;
-	TimestampTz now = GetCurrentTimestamp();
-	BackgroundWorker w;
+	l->running = false;
+	l->pid = 0;
+	l->row.wait = Min(Max(l->row.wait * 2, LONG_ROW_REST * (now - l->started_at) / USECS_PER_SEC), LONG_WAIT_MAX);
+	l->row.due = TimestampTzPlusMilliseconds(now, l->row.wait * 1000);
+}
+
+/* Takes up the slow rows of this database that have had a process: each is held, and that of one may still run. */
+static void
+take_long_rows(void)
+{
+	LongDelete	left[LONG_DELETES];
+	int			i;
+
+	SpinLockAcquire(&sweep->mutex);
+	memcpy(left, sweep->longs, sizeof(left));
+	SpinLockRelease(&sweep->mutex);
+	for (i = 0; i < LONG_DELETES; i++)
+	{
+		LongDelete *l = &left[i];
+
+		if (l->dboid != MyDatabaseId || !held_room(l->row.relid))
+			continue;
+		hold_slow_row(&l->row);
+		/* One that ended, its row gone, too: what a process did is read in one place (tend_long_rows). */
+		if (l->running || l->gone)
+			long_at = i;
+	}
+}
+
+/* A place in sweep->longs for a slow row: its own, a free one, or that of the row tried longest ago. -1 where every one's process runs. Under the mutex. */
+static int
+long_delete_for(const SlowRow *row)
+{
+	int			at = -1;
+	int			i;
+
+	for (i = 0; i < LONG_DELETES; i++)
+	{
+		LongDelete *l = &sweep->longs[i];
+
+		if (l->dboid == MyDatabaseId && same_row(&l->row, row))
+			return i;
+		if (l->running)
+			continue;
+		if (at < 0 || (OidIsValid(sweep->longs[at].dboid) && (!OidIsValid(l->dboid) || l->row.due < sweep->longs[at].row.due)))
+			at = i;
+	}
+	return at;
+}
+
+/* Whether a table's rows expire by a column, of the tables read. */
+static bool
+is_expiring(const Expiring *tables, int n, Oid relid, const NameData *attname)
+{
+	int			i;
+
+	for (i = 0; i < n; i++)
+		if (tables[i].relid == relid && strcmp(NameStr(tables[i].attname), NameStr(*attname)) == 0)
+			return true;
+	return false;
+}
+
+/* The slow row a process of its own is due for: of the owner next after one, by OID, round from the highest to the lowest, the row due the longest, but for the one whose process runs. NULL where there is none; else with its table. */
+static const HeldRow *
+next_slow_row(Oid after, TimestampTz now, const SlowRow *running, const Expiring **table)
+{
 	const HeldRow *row = NULL;
-	const Expiring *table = NULL;
-	MemoryContext old;
-	pid_t		pid;
 	int			i;
 	int			j;
 
-	/* What the last did: a row it deleted, or found gone, is forgotten, and any other waits (LONG_ROW_REST), twice as long as before at the least. */
-	if (long_handle != NULL)
-	{
-		HeldRows   *h = find_held(long_row.relid, false);
-		bool		gone;
-
-		if (GetBackgroundWorkerPid(long_handle, &pid) != BGWH_STOPPED)
-			return;
-		pfree(long_handle);
-		long_handle = NULL;
-		SpinLockAcquire(&sweep->mutex);
-		gone = my_slot->long_row_gone;
-		my_slot->long_row_gone = false;
-		SpinLockRelease(&sweep->mutex);
-		for (i = 0; h != NULL && i < h->n; i++)
-		{
-			HeldRow    *r = &h->rows[i];
-
-			if (r->tableoid != long_row.tableoid || r->xmin != long_row.xmin || !ItemPointerEquals(&r->tid, &long_row.tid))
-				continue;
-			if (gone)
-				forget_row(h, i);
-			else
-			{
-				r->wait = Min(Max(r->wait * 2, LONG_ROW_REST * (now - long_started) / USECS_PER_SEC), LONG_WAIT_MAX);
-				r->due = TimestampTzPlusMilliseconds(now, r->wait * 1000);
-			}
-			break;
-		}
-	}
-	if (slow_total == 0 || now < long_next || got_sigterm)
-		return;
-	/* The owner next after the last one's, by OID, round from the highest to the lowest. */
+	*table = NULL;
 	for (i = 0; i < nhelds; i++)
 	{
 		const Expiring *t = NULL;
@@ -2792,26 +3400,105 @@ tend_long_rows(void)
 			if (expiring[j].relid == helds[i]->relid)
 				t = &expiring[j];
 		if (t == NULL || kyber_owner_rests_until(t->owner) != 0 ||
-			(table != NULL && (uint32) (t->owner - long_owner - 1) >= (uint32) (table->owner - long_owner - 1)))
+			(row != NULL && (uint32) (t->owner - after - 1) > (uint32) ((*table)->owner - after - 1)))
 			continue;
 		for (j = 0; j < helds[i]->n; j++)
-			if (helds[i]->rows[j].slow && helds[i]->rows[j].due <= now)
+		{
+			const HeldRow *r = &helds[i]->rows[j];
+
+			if (r->slow && r->due <= now && (running == NULL || !held_is(r, running)) && (row == NULL || t->owner != (*table)->owner || r->due < row->due))
 			{
-				row = &helds[i]->rows[j];
-				table = t;
-				break;
+				row = r;
+				*table = t;
 			}
+		}
 	}
+	return row;
+}
+
+/* A held row, as the next sweeper and its process know it. */
+static void
+describe_slow_row(SlowRow *slow, const HeldRow *row, const Expiring *table)
+{
+	memset(slow, 0, sizeof(SlowRow));
+	slow->relid = table->relid;
+	slow->tableoid = row->tableoid;
+	slow->xmin = row->xmin;
+	ItemPointerCopy(&row->tid, &slow->tid);
+	slow->wait = row->wait;
+	slow->due = row->due;
+}
+
+static void
+tend_long_rows(void)
+{
+	TimestampTz now = GetCurrentTimestamp();
+	BackgroundWorker w;
+	LongRow		next;
+	const HeldRow *row;
+	const Expiring *table;
+
+	/* What the last did: a row it deleted, or found gone, is forgotten, and any other waits. */
+	if (long_at >= 0)
+	{
+		LongDelete *l = &sweep->longs[long_at];
+		LongDelete	was;
+		HeldRows   *h;
+		bool		mine;
+		int			at;
+
+		SpinLockAcquire(&sweep->mutex);
+		/* One that never came up. */
+		if (l->dboid == MyDatabaseId && l->running && l->pid == 0 && now - l->started_at > SWEEPER_START_MS * (TimestampTz) 1000)
+			end_long_delete(l, now);
+		was = *l;
+		mine = l->dboid == MyDatabaseId;
+		if (mine && !l->running && l->gone)
+			l->dboid = InvalidOid;
+		SpinLockRelease(&sweep->mutex);
+		if (mine && was.running)
+		{
+			/* The row stays where its table's expiry has ended, or goes by another column, and its process does not keep a template from its next copy. */
+			if (closed || (expiring_read && !is_expiring(expiring, nexpiring, was.row.relid, &was.attname)))
+				stop_long_delete(l, MyDatabaseId);
+			return;
+		}
+		long_at = -1;
+		/* Once it ended, another database's could take its place: the row is then tried again, and found gone if it is. */
+		h = mine ? find_held(was.row.relid, false) : NULL;
+		at = find_row(h, &was.row);
+		if (at >= 0 && was.gone)
+			forget_row(h, at);
+		else if (at >= 0)
+		{
+			h->rows[at].wait = was.row.wait;
+			h->rows[at].due = was.row.due;
+		}
+	}
+	if (slow_total == 0 || now < long_next || got_sigterm)
+		return;
+	row = next_slow_row(long_owner, now, NULL, &table);
 	if (row == NULL)
 		return;
-	memset(&long_row, 0, sizeof(long_row));
-	long_row.relid = table->relid;
-	long_row.tableoid = row->tableoid;
-	long_row.xmin = row->xmin;
-	ItemPointerCopy(&row->tid, &long_row.tid);
-	long_row.logs = log_due(table->relid, true);
-	long_row.ms = row->wait == 1 ? LONG_ROW_MS : LONG_ROW_MAX_MS;
-	namestrcpy(&long_row.attname, NameStr(table->attname));
+	memset(&next, 0, sizeof(next));
+	describe_slow_row(&next.row, row, table);
+	next.logs = kyber_sweeper_log_due(KYBER_LOG_SLOW_ROW, table->relid);
+	next.ms = row->wait == 1 ? LONG_ROW_MS : LONG_ROW_MAX_MS;
+	namestrcpy(&next.attname, NameStr(table->attname));
+	SpinLockAcquire(&sweep->mutex);
+	next.entry = long_delete_for(&next.row);
+	if (next.entry >= 0)
+	{
+		LongDelete *l = &sweep->longs[next.entry];
+
+		memset(l, 0, sizeof(LongDelete));
+		l->dboid = MyDatabaseId;
+		l->row = next.row;
+		l->attname = next.attname;
+		l->running = true;
+		l->started_at = now;
+	}
+	SpinLockRelease(&sweep->mutex);
 	memset(&w, 0, sizeof(w));
 	snprintf(w.bgw_name, BGW_MAXLEN, "kyber delete for database %u", MyDatabaseId);
 	snprintf(w.bgw_type, BGW_MAXLEN, "kyber delete");
@@ -2821,54 +3508,34 @@ tend_long_rows(void)
 	snprintf(w.bgw_library_name, BGW_MAXLEN, "kyber");
 	snprintf(w.bgw_function_name, BGW_MAXLEN, "kyber_long_row_main");
 	w.bgw_main_arg = ObjectIdGetDatum(MyDatabaseId);
-	memcpy(w.bgw_extra, &long_row, sizeof(long_row));
-	w.bgw_notify_pid = MyProcPid;
-	old = MemoryContextSwitchTo(TopMemoryContext);
-	if (RegisterDynamicBackgroundWorker(&w, &long_handle))
+	memcpy(w.bgw_extra, &next, sizeof(next));
+	if (next.entry >= 0 && RegisterDynamicBackgroundWorker(&w, NULL))
 	{
+		long_at = next.entry;
 		long_owner = table->owner;
-		long_started = now;
 		long_next = TimestampTzPlusMilliseconds(now, LONG_ROW_EVERY_MS);
+		return;
 	}
-	else
+	if (next.entry >= 0)
 	{
-		long_handle = NULL;
-		long_next = TimestampTzPlusMilliseconds(now, 10 * 1000);
-		if (TimestampDifferenceExceeds(refused_logged, now, 60 * 1000))
-		{
-			refused_logged = now;
-			ereport(LOG,
-					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
-					 errmsg("could not start a process to delete a row that takes kyber's sweeper too long: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
-					 errhint("Raise max_worker_processes and restart.")));
-		}
+		SpinLockAcquire(&sweep->mutex);
+		sweep->longs[next.entry].running = false;
+		SpinLockRelease(&sweep->mutex);
 	}
-	MemoryContextSwitchTo(old);
+	long_next = TimestampTzPlusMilliseconds(now, 10 * 1000);
+	/* With no place, LONG_DELETES databases' processes run: the row waits for one of them to end. */
+	if (next.entry >= 0 && kyber_sweeper_log_due(KYBER_LOG_NO_PROCESS, InvalidOid))
+		ereport(LOG,
+				(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+				 errmsg("could not start a process to delete a row that takes kyber's sweeper too long: every worker max_worker_processes (%d) allows is in use", max_worker_processes),
+				 errhint("Raise max_worker_processes and restart.")));
 }
 
 /* When the sweeper has a slow row to see to, or 0: each second while it holds one. The end of its process sets the sweeper's latch. */
 static TimestampTz
 long_rows_due(void)
 {
-	return slow_total == 0 || long_handle != NULL ? 0 : Max(long_next, TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LONG_ROW_EVERY_MS));
-}
-
-/* Waits ms at most for the process of a slow row to go, told to: a statement may need its database empty. */
-static void
-await_long_row(int ms)
-{
-	pid_t		pid;
-
-	for (; long_handle != NULL && ms > 0; ms -= 10)
-	{
-		if (GetBackgroundWorkerPid(long_handle, &pid) == BGWH_STOPPED)
-		{
-			long_handle = NULL;
-			return;
-		}
-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH, 10, PG_WAIT_EXTENSION);
-		ResetLatch(MyLatch);
-	}
+	return slow_total == 0 ? 0 : Max(long_next, TimestampTzPlusMilliseconds(GetCurrentTimestamp(), LONG_ROW_EVERY_MS));
 }
 
 /*
@@ -2895,8 +3562,10 @@ take_sweepers_settings(const char *application_name)
 	(void) kyber_settings_may_end_session(false);
 }
 
-/* Set by the process of a slow row as its time runs out, and the row's table, for the log. */
+/* Set by the process of a slow row as its time runs out; once the row is gone, and with how many others; and the row's table, for the log. */
 static volatile sig_atomic_t long_row_over = false;
+static bool long_row_gone = false;
+static uint64 long_row_deleted = 0;
 static char long_row_name[2 * NAMEDATALEN + 8];
 
 static void
@@ -2909,6 +3578,36 @@ end_long_row(void)
 static void
 long_row_exit(int code, Datum arg)
 {
+	LongDelete *l = &sweep->longs[long_row.entry];
+	TimestampTz now = GetCurrentTimestamp();
+	SweepSlot  *slot;
+	Latch	   *latch = NULL;
+
+	SpinLockAcquire(&sweep->mutex);
+	if (long_row_gone)
+	{
+		l->running = false;
+		l->pid = 0;
+		l->gone = true;
+	}
+	else if (l->stopped || is_held(l->dboid, now))
+	{
+		/* Ended by its sweeper, or for a statement that needs the database to itself, which says nothing of the row. */
+		l->running = false;
+		l->pid = 0;
+		l->row.due = now;
+	}
+	else
+		end_long_delete(l, now);
+	slot = find_slot(l->dboid);
+	if (slot != NULL)
+	{
+		slot->swept += long_row_deleted;
+		latch = slot->latch;
+	}
+	SpinLockRelease(&sweep->mutex);
+	if (latch)
+		SetLatch(latch);
 	if (long_row_over)
 		ereport(LOG,
 				(errcode(ERRCODE_QUERY_CANCELED),
@@ -2921,7 +3620,7 @@ delete_long_row(void *arg)
 {
 	Sweeping   *s = arg;
 	Oid			types[] = {OIDOID, TIDOID, XIDOID};
-	Datum		values[] = {ObjectIdGetDatum(long_row.tableoid), PointerGetDatum(&long_row.tid), TransactionIdGetDatum(long_row.xmin)};
+	Datum		values[] = {ObjectIdGetDatum(long_row.row.tableoid), PointerGetDatum(&long_row.row.tid), TransactionIdGetDatum(long_row.row.xmin)};
 
 	strlcpy(long_row_name, s->name, sizeof(long_row_name));
 	constraints_immediate();
@@ -2931,6 +3630,21 @@ delete_long_row(void *arg)
 	s->deleted = SPI_processed;
 }
 
+/* Whether the row still expires, by what is committed now: its sweeper ends this process once it does not (tend_long_rows), but for one that had not come up. */
+static bool
+long_row_expires(void)
+{
+	Expiring   *found;
+	Oid			proxies;
+	int			n;
+	bool		expires;
+
+	PushActiveSnapshot(GetTransactionSnapshot());
+	expires = scan_expirations(CurrentMemoryContext, &found, &n, &proxies) && is_expiring(found, n, long_row.row.relid, &long_row.attname);
+	PopActiveSnapshot();
+	return expires && database_takes_sweeper(MyDatabaseId);
+}
+
 /* The process of a slow row: one delete, as the sweeper would make it, in one transaction. */
 void
 kyber_long_row_main(Datum arg)
@@ -2938,19 +3652,35 @@ kyber_long_row_main(Datum arg)
 	Oid			dboid = DatumGetObjectId(arg);
 	TimeoutId	over;
 	Sweeping   *s;
-	int			i;
+	LongDelete *l;
+	bool		mine;
 
 	pqsignal(SIGTERM, die);
 	BackgroundWorkerUnblockSignals();
 	memcpy(&long_row, MyBgworkerEntry->bgw_extra, sizeof(long_row));
+	l = &sweep->longs[long_row.entry];
+	SpinLockAcquire(&sweep->mutex);
+	/* Unless it took so long to come up that its sweeper gave it up. */
+	mine = l->dboid == dboid && l->running && l->pid == 0 && same_row(&l->row, &long_row.row);
+	if (mine && is_held(dboid, GetCurrentTimestamp()))
+	{
+		l->running = false;
+		mine = false;
+	}
+	if (mine)
+		l->pid = MyProcPid;
+	SpinLockRelease(&sweep->mutex);
+	if (!mine)
+		proc_exit(0);
+	/* Before the connection, which can refuse this process. */
+	before_shmem_exit(long_row_exit, (Datum) 0);
 	/* As the sweeper's, its deletes from a coalesced table are written at once. */
 	kyber_in_sweeper = true;
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
-	before_shmem_exit(long_row_exit, (Datum) 0);
 	take_sweepers_settings("kyber delete");
 	sweep_cxt = AllocSetContextCreate(TopMemoryContext, "kyber delete", ALLOCSET_DEFAULT_SIZES);
 	s = MemoryContextAllocZero(sweep_cxt, sizeof(Sweeping));
-	s->relid = long_row.relid;
+	s->relid = long_row.row.relid;
 	s->column = MemoryContextStrdup(sweep_cxt, quote_identifier(NameStr(long_row.attname)));
 	over = RegisterTimeout(USER_TIMEOUT, end_long_row);
 	enable_timeout_after(over, long_row.ms);
@@ -2958,8 +3688,11 @@ kyber_long_row_main(Datum arg)
 	StartTransactionCommand();
 	PG_TRY();
 	{
-		LockRelationOid(long_row.relid, RowExclusiveLock);
-		(void) as_tables_owner(long_row.relid, NameStr(long_row.attname), &s->name, &s->failure, delete_long_row, s);
+		if (long_row_expires())
+		{
+			LockRelationOid(long_row.row.relid, RowExclusiveLock);
+			(void) as_tables_owner(long_row.row.relid, NameStr(long_row.attname), &s->name, &s->failure, delete_long_row, s);
+		}
 		CommitTransactionCommand();
 	}
 	PG_CATCH();
@@ -2980,14 +3713,8 @@ kyber_long_row_main(Datum arg)
 	}
 	PG_END_TRY();
 	disable_timeout(over, false);
-	SpinLockAcquire(&sweep->mutex);
-	for (i = 0; i < kyber_max_databases; i++)
-		if (sweep->slots[i].dboid == dboid)
-		{
-			sweep->slots[i].long_row_gone = true;
-			sweep->slots[i].swept += s->deleted;
-		}
-	SpinLockRelease(&sweep->mutex);
+	long_row_gone = true;
+	long_row_deleted = s->deleted;
 	proc_exit(0);
 }
 
@@ -2997,7 +3724,7 @@ kyber_long_row_main(Datum arg)
 static void
 apply_due(void)
 {
-	TimestampTz due = kyber_coalesce_due();
+	TimestampTz due = kyber_coalesce_due(MyDatabaseId);
 
 	if (due != 0 && due <= GetCurrentTimestamp() && !got_sigterm)
 		(void) apply_coalesced(KYBER_APPLY_DUE, InvalidOid, 0);
@@ -3031,7 +3758,7 @@ sweep_owner(int first, int end, Oid after)
 static bool
 sweep_once(void)
 {
-	static TimestampTz failed_logged = 0;
+	static bool first = true;
 	int			interrupts = InterruptHoldoffCount;
 	int			cancels = QueryCancelHoldoffCount;
 	volatile bool work = true;
@@ -3044,7 +3771,9 @@ sweep_once(void)
 		PushActiveSnapshot(GetTransactionSnapshot());
 		work = read_expirations();
 		PopActiveSnapshot();
+		closed = !database_takes_sweeper(MyDatabaseId);
 		CommitTransactionCommand();
+		expiring_read = true;
 	}
 	PG_CATCH();
 	{
@@ -3057,14 +3786,13 @@ sweep_once(void)
 		edata = CopyErrorData();
 		FlushErrorState();
 		AbortCurrentTransaction();
-		if (TimestampDifferenceExceeds(failed_logged, GetCurrentTimestamp(), 60 * 1000))
-		{
-			failed_logged = GetCurrentTimestamp();
+		if (kyber_sweeper_log_due(KYBER_LOG_EXPIRATIONS, InvalidOid))
 			ereport(LOG, (errmsg("kyber's sweeper could not read kyber.expirations: %s", edata->message), errdetail("It tries again at its next sweep.")));
-		}
 		MemoryContextSwitchTo(TopMemoryContext);
 		MemoryContextReset(sweep_cxt);
 		nexpiring = 0;
+		expiring_read = false;
+		expires = true;
 		return true;
 	}
 	PG_END_TRY();
@@ -3082,15 +3810,17 @@ sweep_once(void)
 		if (kyber_owner_rests_until(owner) != 0 || find_late(owner, false) != NULL)
 			continue;
 		kyber_turn_begin(owner, OidIsValid(owner) ? KYBER_OWNER_SHARE_MS : KYBER_BOX_MS);
-		last = sweep_owner(i, end, InvalidOid);
+		/* A sweeper's first goes from any of them: where databases take turns it may be its only one, and the same tables would take the share each time. */
+		last = sweep_owner(i, end, first ? expiring[i + GetCurrentTimestamp() % (end - i)].relid : InvalidOid);
 		if (turn_over && OidIsValid(owner))
 			make_late(owner, false)->after = last;
 		apply_due();
 	}
+	first = false;
 	return work;
 }
 
-/* One turn, of a box, for one of the late owners that have something to do: the one whose last is longest past. */
+/* One turn, of a box, for one of the late owners that have something to do: the one next after the last. */
 static void
 late_turn(void)
 {
@@ -3103,11 +3833,15 @@ late_turn(void)
 		if (lates[i].until <= now)
 			lates[i] = lates[--nlates];
 	for (i = 0; i < nlates; i++)
-		if (lates[i].due <= now && kyber_owner_rests_until(lates[i].owner) == 0 && (l == NULL || lates[i].served < l->served))
-			l = &lates[i];
+	{
+		Late	   *next = &lates[i];
+
+		if (next->due <= now && kyber_owner_rests_until(next->owner) == 0 && (l == NULL || late_order(next) - late_last - 1 < late_order(l) - late_last - 1))
+			l = next;
+	}
 	if (l == NULL || got_sigterm)
 		return;
-	l->served = now;
+	late_last = late_order(l);
 	/* For its writes, the apply says when the next is due (kyber_late_writes_due), if any is left. */
 	l->due = l->writes ? DT_NOEND : TimestampTzPlusMilliseconds(now, kyber_sweep_interval);
 	was = *l;
@@ -3131,44 +3865,127 @@ late_turn(void)
 		l->after = was.after;
 }
 
+/*
+ * Notes the tables part way through a pass, what was logged, and the slow rows whose turn is next, for the next sweeper of the database. The rows that refused
+ * are not noted: the next finds a few of them again as it goes, from the newest row, as this one did.
+ * Where there are more than that would leave time for, it goes on past them, from the last row tried.
+ */
+static void
+leave_notes(void)
+{
+	SweepNotes *notes = &my_slot->notes;
+	TimestampTz now = GetCurrentTimestamp();
+	const Expiring *table = NULL;
+	SlowRow		running;
+	Oid			first = InvalidOid;
+	Oid			after;
+	int			i;
+
+	for (i = 0; i < ncursors && i < NOTED_CURSORS; i++)
+	{
+		const HeldRows *h = find_held(cursors[i].relid, false);
+
+		notes->cursors[i] = cursors[i];
+		if (cursors[i].pass == PASS_BLOCKS && !cursors[i].top && h != NULL && h->n > SWEEP_ROWS / 10)
+			notes->cursors[i].pass = PASS_ORDER;
+	}
+	notes->ncursors = i;
+	notes->nlogged = Min(nlogged, NOTED_LOGS);
+	for (i = 0; i < notes->nlogged; i++)
+		notes->logged[i] = logged[nlogged - notes->nlogged + i];
+	for (i = 0; i < nlogged - notes->nlogged; i++)
+		quiet[logged[i].what] = Max(quiet[logged[i].what], TimestampTzPlusMilliseconds(logged[i].at, 60 * 1000));
+	memcpy(notes->quiet, quiet, sizeof(quiet));
+	notes->late_last = late_last;
+	notes->long_owner = long_owner;
+	/* One whose process runs, or that waits after one, is in sweep->longs. */
+	if (long_at >= 0)
+	{
+		SpinLockAcquire(&sweep->mutex);
+		running = sweep->longs[long_at].row;
+		SpinLockRelease(&sweep->mutex);
+	}
+	for (i = 0, after = long_owner; i < NOTED_SLOW; i++, after = table->owner)
+	{
+		const HeldRow *row = next_slow_row(after, now, long_at >= 0 ? &running : NULL, &table);
+
+		if (row == NULL || (i > 0 && table->owner == first))
+			break;
+		if (i == 0)
+			first = table->owner;
+		describe_slow_row(&notes->slow[i], row, table);
+	}
+	notes->nslow = i;
+}
+
+static void
+take_notes(void)
+{
+	SweepNotes *notes = &my_slot->notes;
+	int			i;
+
+	memcpy(rests, notes->rests, sizeof(rests));
+	for (i = 0; i < notes->ncursors; i++)
+		set_cursor(notes->cursors[i].relid, &notes->cursors[i]);
+	for (i = 0; i < notes->nlogged; i++)
+		note_logged(&notes->logged[i]);
+	memcpy(quiet, notes->quiet, sizeof(quiet));
+	late_last = notes->late_last;
+	long_owner = notes->long_owner;
+	take_long_rows();
+	for (i = 0; i < notes->nslow; i++)
+		hold_slow_row(&notes->slow[i]);
+	/* Kept no longer than this: one that ends in an error leaves the owners that rest alone. */
+	notes->ncursors = 0;
+	notes->nlogged = 0;
+	notes->nslow = 0;
+}
+
 void
 kyber_sweeper_main(Datum arg)
 {
 	Oid			dboid = DatumGetObjectId(arg);
 	TimestampTz now = GetCurrentTimestamp();
-	TimestampTz next_sweep = 0;
 	bool		work = true;
-	bool		mine = false;
+	bool		mine;
+	bool		held = false;
+	Latch	   *launcher = NULL;
 	int			i;
 
 	pqsignal(SIGTERM, sweeper_sigterm);
 	pqsignal(SIGHUP, SignalHandlerForConfigReload);
 	BackgroundWorkerUnblockSignals();
 	SpinLockAcquire(&sweep->mutex);
-	for (i = 0; i < kyber_max_databases && my_slot == NULL; i++)
-		if (sweep->slots[i].dboid == dboid)
-			my_slot = &sweep->slots[i];
-	if (my_slot != NULL && my_slot->pid == 0)
+	my_slot = find_slot(dboid);
+	/* Unless it took so long to come up that the launcher gave it up. */
+	mine = my_slot != NULL && my_slot->starting;
+	if (mine)
 	{
 		my_slot->starting = false;
-		if (my_slot->held_until <= now)
+		held = is_held(dboid, now);
+		if (held)
+		{
+			my_slot->ended = true;
+			my_slot->left = true;
+			my_slot->due = now;
+			my_slot->not_before = TimestampTzPlusMilliseconds(now, HELD_LOOK_MS);
+			launcher = sweep->launcher;
+		}
+		else
 		{
 			my_slot->pid = MyProcPid;
-			my_slot->swept = 0;
-			my_slot->long_row_gone = false;
-			memcpy(rests, my_slot->rests, sizeof(rests));
-			mine = true;
+			my_slot->latch = MyLatch;
 		}
 	}
 	SpinLockRelease(&sweep->mutex);
-	/* Started twice, or held off since it was asked for: one runs, when it may. */
-	if (!mine)
+	if (launcher)
+		SetLatch(launcher);
+	if (!mine || held)
 		proc_exit(0);
-	/* Before the connection, which can refuse this sweeper: its slot must not stay taken. */
+	/* Before the connection, which can refuse this sweeper: its place must not stay taken. */
 	before_shmem_exit(sweeper_exit, (Datum) 0);
 	/* Its upserts and expiry's deletes are written at once, where a coalesced table's would be held. */
 	kyber_in_sweeper = true;
-	(void) kyber_coalesce_ticker(dboid, true);
 	BackgroundWorkerInitializeConnectionByOid(dboid, InvalidOid, 0);
 	connected = true;
 	take_sweepers_settings("kyber sweeper");
@@ -3178,11 +3995,11 @@ kyber_sweeper_main(Datum arg)
 	RegisterSubXactCallback(resend_cancel, NULL);
 	sweep_cxt = AllocSetContextCreate(TopMemoryContext, "kyber sweeper", ALLOCSET_DEFAULT_SIZES);
 	expiring_cxt = AllocSetContextCreate(TopMemoryContext, "kyber sweeper tables", ALLOCSET_SMALL_SIZES);
+	take_notes();
 	/* A cancel ends the statement it meets in its box and nothing else: outside one, it waits. */
 	HOLD_CANCEL_INTERRUPTS();
 	for (;;)
 	{
-		bool		held;
 		TimestampTz wake;
 		TimestampTz dues[3];
 
@@ -3194,20 +4011,20 @@ kyber_sweeper_main(Datum arg)
 		}
 		now = GetCurrentTimestamp();
 		SpinLockAcquire(&sweep->mutex);
-		my_slot->wanted = false;
-		held = my_slot->held_until > now;
+		held = is_held(dboid, now);
 		SpinLockRelease(&sweep->mutex);
 		/* Ending: what it holds is written first, as at a clean shutdown. */
 		if (got_sigterm || held)
 		{
-			if (long_handle != NULL)
-				TerminateBackgroundWorker(long_handle);
 			write_the_rest(held ? LAST_HELD_MS : LAST_TERM_MS);
-			await_long_row(2000);
 			break;
 		}
 		if (now >= next_sweep)
 		{
+			/* What commits asked for is this sweep's from here. Until one begins it stays asked for, and whichever way this process ends, the launcher finds it (take_back). */
+			SpinLockAcquire(&sweep->mutex);
+			my_slot->wanted = false;
+			SpinLockRelease(&sweep->mutex);
 			work = sweep_once();
 			next_sweep = TimestampTzPlusMilliseconds(now, kyber_sweep_interval);
 		}
@@ -3217,18 +4034,40 @@ kyber_sweeper_main(Datum arg)
 		/* Told to end meanwhile, whatever else is so: what it holds is written first. */
 		if (got_sigterm)
 			continue;
-		/* Grown past what it should keep for good, it ends here, and the launcher starts the next. */
-		if (kyber_coalesce_recycle())
+		/* Its database became a template, which its next copy needs to itself, or refuses connections: what it holds is written, and the statement that changes that back asks for the next. */
+		if (closed)
 		{
-			recycling = true;
-			break;
-		}
-		if (!work && !kyber_coalesce_waiting())
-		{
+			write_the_rest(LAST_HELD_MS);
 			nothing_left = true;
 			break;
 		}
-		dues[0] = kyber_coalesce_due();
+		if (!work && !kyber_coalesce_waiting(dboid))
+		{
+			bool		wanted;
+
+			/* Nor does a commit since the last sweep began, which may have brought some. */
+			SpinLockAcquire(&sweep->mutex);
+			wanted = my_slot->wanted;
+			SpinLockRelease(&sweep->mutex);
+			if (wanted)
+			{
+				next_sweep = 0;
+				continue;
+			}
+			nothing_left = true;
+			break;
+		}
+		/* Another database is due and has no place, or it has grown past what it should keep for good: it ends here, after a whole round at the least, and the launcher starts the next in its turn. */
+		SpinLockAcquire(&sweep->mutex);
+		handing_on = my_slot->hand_on;
+		SpinLockRelease(&sweep->mutex);
+		if (handing_on || kyber_coalesce_recycle())
+		{
+			handing_on = true;
+			leave_notes();
+			break;
+		}
+		dues[0] = kyber_coalesce_due(dboid);
 		dues[1] = late_due();
 		dues[2] = long_rows_due();
 		wake = next_sweep;
@@ -3247,37 +4086,42 @@ kyber_sweeper_main(Datum arg)
 
 /* ---------- kyber.expiry */
 
+/* Whether a table cannot expire its rows, and why: asked as its row goes in, and after any DDL that reaches it (guard.c). */
+bool
+kyber_refuses_expiry(Oid relid, KyberRefusal *why)
+{
+	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	FormData_pg_class form;
+	const char *name;
+
+	if (!HeapTupleIsValid(tuple))
+		return kyber_refusal(why, ERRCODE_UNDEFINED_TABLE, psprintf("relation with OID %u does not exist", relid), NULL, NULL);
+	memcpy(&form, GETSTRUCT(tuple), CLASS_TUPLE_SIZE);
+	ReleaseSysCache(tuple);
+	name = pstrdup(NameStr(form.relname));
+	if (IsCatalogRelationOid(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is a system catalog, whose rows do not expire", name), NULL, NULL);
+	if (kyber_is_own_relation(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is kyber's own, whose rows do not expire", name), NULL, NULL);
+	if (form.relkind != RELKIND_RELATION && form.relkind != RELKIND_PARTITIONED_TABLE)
+		return kyber_refusal(why, ERRCODE_WRONG_OBJECT_TYPE, psprintf("\"%s\" is not a table", name), NULL, NULL);
+	if (form.relpersistence == RELPERSISTENCE_TEMP)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is temporary, which the sweeper, a session of its own, cannot see", name), NULL, NULL);
+	if (form.relforcerowsecurity)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" forces row-level security, so its owner's deletes would go through its policies", name), NULL,
+							 psprintf("ALTER TABLE %s NO FORCE ROW LEVEL SECURITY first.", quote_identifier(name)));
+	return false;
+}
+
 /* Refuses a table that cannot expire its rows, or a role that may not say it should. */
 static void
 check_expiring(Oid relid)
 {
-	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	Form_pg_class form;
-	const char *name;
-	Oid			extension = get_extension_oid("kyber", true);
+	KyberRefusal why;
 
-	if (!HeapTupleIsValid(tuple))
-		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE), errmsg("relation with OID %u does not exist", relid)));
-	form = (Form_pg_class) GETSTRUCT(tuple);
-	name = NameStr(form->relname);
-	if (!has_privs_of_role(GetUserId(), form->relowner))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, name);
-	if (IsCatalogRelationOid(relid))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is a system catalog, whose rows do not expire", name)));
-	if (OidIsValid(extension) && getExtensionOfObject(RelationRelationId, relid) == extension)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is kyber's own, whose rows do not expire", name)));
-	if (form->relkind != RELKIND_RELATION && form->relkind != RELKIND_PARTITIONED_TABLE)
-		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("\"%s\" is not a table", name)));
-	if (form->relpersistence == RELPERSISTENCE_TEMP)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" is temporary, which the sweeper, a session of its own, cannot see", name)));
-	if (form->relforcerowsecurity)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" forces row-level security, so its owner's deletes would go through its policies", name),
-				 errhint("ALTER TABLE %s NO FORCE ROW LEVEL SECURITY first.", quote_identifier(name))));
-	ReleaseSysCache(tuple);
+	kyber_check_table_owner(relid);
+	if (kyber_refuses_expiry(relid, &why))
+		kyber_raise_refusal(&why);
 }
 
 /* Whether an index is a valid btree on the whole table that leads with the column. */
@@ -3319,10 +4163,28 @@ leading_index(Oid relid, AttrNumber attnum, List *except)
 	return found;
 }
 
+/* The same, of any index: guard.c's, for a command that took one away. */
+bool
+kyber_expiry_indexed(Oid relid, AttrNumber attnum)
+{
+	return leading_index(relid, attnum, NIL);
+}
+
+void
+kyber_refuse_unindexed(Oid relid, const char *column)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
+			 errmsg("the rows of \"%s\" expire by its column \"%s\", which no index would lead with", get_rel_name(relid), column),
+			 errhint("Create another index on (\"%s\") first, or end its expiry: SELECT kyber.expiry(%s, null).", column,
+					 quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
+}
+
 /*
  * Refuses DROP INDEX of the last index that leads with the column a table's rows expire by, which
  * would leave each sweep reading the whole table; another made first lets it go. Before the
- * statement runs, which DROP INDEX CONCURRENTLY commits as it goes.
+ * statement runs: DROP INDEX CONCURRENTLY waits for every transaction on the table first. Every other
+ * way to lose the index, a constraint's or a column's drop among them, is guard.c's.
  */
 static void
 check_index_drop(DropStmt *stmt)
@@ -3359,11 +4221,7 @@ check_index_drop(DropStmt *stmt)
 			if (IndexGetRelation(lfirst_oid(lc), true) == relid && index_leads(lfirst_oid(lc), attnum))
 				leads = true;
 		if (leads && !leading_index(relid, attnum, indexes))
-			ereport(ERROR,
-					(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
-					 errmsg("the rows of \"%s\" expire by its column \"%s\", which no index would lead with", get_rel_name(relid), NameStr(tables[i].attname)),
-					 errhint("Create another index on (\"%s\") first, or end its expiry: SELECT kyber.expiry(%s, null).", NameStr(tables[i].attname),
-							 quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
+			kyber_refuse_unindexed(relid, NameStr(tables[i].attname));
 	}
 	list_free(indexes);
 }
@@ -3381,26 +4239,33 @@ hold_expiring(Oid relid)
 	check_expiring(relid);
 }
 
-/* The column a table's rows would expire by: one of its own, of a timestamptz. Its number. */
-static AttrNumber
-check_expiry_column(Oid relid, const char *column)
+/* Whether a table's rows cannot expire by a column, and why: it is one of the table's own, of a timestamptz. */
+bool
+kyber_refuses_expiry_column(Oid relid, const char *column, KyberRefusal *why)
 {
 	AttrNumber	attnum = get_attnum(relid, column);
 	Oid			type;
 
 	if (attnum == InvalidAttrNumber)
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_COLUMN),
-				 errmsg("column \"%s\" of relation \"%s\" does not exist", column, get_rel_name(relid))));
+		return kyber_refusal(why, ERRCODE_UNDEFINED_COLUMN, psprintf("column \"%s\" of relation \"%s\" does not exist", column, get_rel_name(relid)), NULL, NULL);
 	if (attnum < 0)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is a system column, which ends no row", column)));
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is a system column, which ends no row", column), NULL, NULL);
 	type = get_atttype(relid, attnum);
 	if (getBaseType(type) != TIMESTAMPTZOID)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("column \"%s\" is %s, and a row's time to expire is a timestamptz", column, format_type_be(type)),
-				 errdetail("A timestamp without a time zone is one moment in one zone and another in the next.")));
-	return attnum;
+		return kyber_refusal(why, ERRCODE_DATATYPE_MISMATCH, psprintf("column \"%s\" is %s, and a row's time to expire is a timestamptz", column, format_type_be(type)),
+							 "A timestamp without a time zone is one moment in one zone and another in the next.", NULL);
+	return false;
+}
+
+/* The column a table's rows would expire by. Its number. */
+static AttrNumber
+check_expiry_column(Oid relid, const char *column)
+{
+	KyberRefusal why;
+
+	if (kyber_refuses_expiry_column(relid, column, &why))
+		kyber_raise_refusal(&why);
+	return get_attnum(relid, column);
 }
 
 PG_FUNCTION_INFO_V1(kyber_check_owner);
@@ -3489,15 +4354,19 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
 	if (RecoveryInProgress())
 		ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("a standby's rows expire as its primary deletes them"), errhint("Name the column on the primary.")));
-	hold_expiring(relid);
 	if (PG_ARGISNULL(1))
 	{
 		Oid			types[] = {OIDOID};
 		Datum		values[] = {ObjectIdGetDatum(relid)};
 
+		/* Held from dropping meanwhile, which deletes the row too. */
+		kyber_check_ending(relid);
+		LockRelationOid(relid, AccessShareLock);
+		kyber_check_ending(relid);
 		(void) kyber_write_as_owner("expirations", "delete from kyber.expirations where relid = $1::regclass", 1, types, values);
 		PG_RETURN_NULL();
 	}
+	hold_expiring(relid);
 	column = PG_GETARG_NAME(1);
 	attnum = check_expiry_column(relid, NameStr(*column));
 	if (!leading_index(relid, attnum, NIL))
@@ -3513,124 +4382,6 @@ kyber_set_expiry(PG_FUNCTION_ARGS)
 		(void) kyber_write_as_owner("expirations", "insert into kyber.expirations (relid, attname) values ($1::regclass, $2) on conflict (relid) do update set attname = excluded.attname", 2, types, values);
 	}
 	PG_RETURN_DATUM(PG_GETARG_DATUM(1));
-}
-
-PG_FUNCTION_INFO_V1(kyber_check_altered);
-
-/* Whether a table forces row-level security, as the statement left it. */
-static bool
-forces_row_security(Oid relid)
-{
-	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	bool		forces = false;
-
-	if (HeapTupleIsValid(tuple))
-	{
-		forces = ((Form_pg_class) GETSTRUCT(tuple))->relforcerowsecurity;
-		ReleaseSysCache(tuple);
-	}
-	return forces;
-}
-
-/*
- * An event trigger at the end of ALTER TABLE. A rename of the column a table's rows expire by is
- * followed, in the table and in the tables that inherit it, which take the same rename. A change that
- * leaves such a table with no timestamptz column of that name is refused, and so is forcing its
- * row-level security, which kyber.expiry refuses too: its rows would stop expiring.
- */
-Datum
-kyber_check_altered(PG_FUNCTION_ARGS)
-{
-	Expiring   *tables = NULL;
-	int			n = 0;
-	Oid			proxies;
-	Oid		   *objids;
-	AttrNumber *subids;
-	int			ncommands;
-	int			c;
-	int			nest;
-	bool		found;
-
-	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
-		ereport(ERROR, (errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED), errmsg("kyber.check_altered is called as an event trigger only")));
-	/* As the statement left it: a column it dropped has taken its row with it (kyber_forget_dropped). */
-	CommandCounterIncrement();
-	PushCopiedSnapshot(ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot());
-	UpdateActiveSnapshotCommandId();
-	found = scan_expirations(CurrentMemoryContext, &tables, &n, &proxies);
-	PopActiveSnapshot();
-	if (!found || n == 0)
-		PG_RETURN_NULL();
-	/*
-	 * In the session of whoever altered a table, as that role: under its search_path, an operator of
-	 * a schema it names (`=` of oid and regclass, which pg_catalog lacks) would run as that role,
-	 * a superuser's among them. So under kyber's own, and every name qualified.
-	 */
-	nest = kyber_fixed_path_begin();
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "kyber: SPI_connect failed");
-	if (SPI_execute("select c.objid, c.objsubid::pg_catalog.int2 from pg_catalog.pg_event_trigger_ddl_commands() c where c.classid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid", true, 0) != SPI_OK_SELECT)
-		elog(ERROR, "kyber: reading the commands of ALTER TABLE failed");
-	ncommands = (int) SPI_processed;
-	objids = SPI_palloc(sizeof(Oid) * Max(ncommands, 1));
-	subids = SPI_palloc(sizeof(AttrNumber) * Max(ncommands, 1));
-	for (c = 0; c < ncommands; c++)
-	{
-		bool		isnull;
-
-		objids[c] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[c], SPI_tuptable->tupdesc, 1, &isnull));
-		subids[c] = DatumGetInt16(SPI_getbinval(SPI_tuptable->vals[c], SPI_tuptable->tupdesc, 2, &isnull));
-	}
-	SPI_finish();
-	kyber_fixed_path_end(nest);
-
-	for (c = 0; c < ncommands; c++)
-	{
-		/* A rename reports the column it renamed; nothing else ALTER TABLE does names a column. */
-		char	   *renamed = subids[c] > 0 ? get_attname(objids[c], subids[c], true) : NULL;
-		List	   *rels = find_all_inheritors(objids[c], NoLock, NULL);
-		ListCell   *lc;
-
-		foreach(lc, rels)
-		{
-			Oid			relid = lfirst_oid(lc);
-			int			i;
-
-			for (i = 0; i < n; i++)
-			{
-				AttrNumber	attnum;
-
-				if (tables[i].relid != relid)
-					continue;
-				attnum = get_attnum(relid, NameStr(tables[i].attname));
-				if (attnum == InvalidAttrNumber && renamed != NULL && get_attnum(relid, renamed) > 0)
-				{
-					NameData	newname;
-					Oid			types[] = {OIDOID, NAMEOID};
-					Datum		values[2];
-
-					namestrcpy(&newname, renamed);
-					values[0] = ObjectIdGetDatum(relid);
-					values[1] = NameGetDatum(&newname);
-					(void) kyber_write_as_owner("expirations", "update kyber.expirations set attname = $2 where relid = $1::regclass", 2, types, values);
-					tables[i].attname = newname;
-					attnum = get_attnum(relid, renamed);
-				}
-				if (attnum <= 0 || getBaseType(get_atttype(relid, attnum)) != TIMESTAMPTZOID)
-					ereport(ERROR,
-							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
-							 errmsg("the rows of \"%s\" expire by its column \"%s\", which would no longer be a timestamptz column", get_rel_name(relid), NameStr(tables[i].attname)),
-							 errhint("End that first: SELECT kyber.expiry(%s, null).", quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
-				/* Its owner's deletes would go through its policies, which may hide every row. */
-				if (forces_row_security(relid))
-					ereport(ERROR,
-							(errcode(ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST),
-							 errmsg("the rows of \"%s\" expire by its owner's deletes, which forced row-level security would put through its policies", get_rel_name(relid)),
-							 errhint("End that first: SELECT kyber.expiry(%s, null).", quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))))));
-			}
-		}
-	}
-	PG_RETURN_NULL();
 }
 
 /* ---------- kyber.connection_id */

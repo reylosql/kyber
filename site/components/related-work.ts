@@ -1,5 +1,5 @@
 // The Related work matrix on /whitepaper: one list for the table the page draws and the Markdown
-// /whitepaper.md and /llms.txt serve in its place.
+// /whitepaper.md and /llms-full.txt serve in its place.
 
 export type RwState = 'yes' | 'partial' | 'no' | 'na';
 export interface RwCell {

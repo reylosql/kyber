@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { randomFrom } from "./helpers.ts";
 import { Commits, Timeline } from "./stateful/oracle.ts";
 import { fast, makePlan, type Plan, planSql, type Shape, shapeOf, shapes, type Step } from "./stateful/plan.ts";
-import { type Failure, isPair, type Taken } from "./stateful/replay.ts";
+import { Bench, type Counts, type Failure, noCounts, type Pair, pairOf, type Taken } from "./stateful/replay.ts";
 import { minimize, reduce } from "./stateful/shrink.ts";
 
 describe("stateful histories, with no server", () => {
@@ -183,24 +183,48 @@ describe("stateful histories, with no server", () => {
   test("a pair counts when the path its shape is for answered both, the next match right after the first, and only the second showed", () => {
     const first: Taken = { tx: 2, takes: { query: 0, note: 91, next: 92 }, path: "probe", changed: false };
     const next: Taken = { tx: 3, takes: { query: 0, note: 92, next: null }, path: "probe", changed: true };
+    const ran = { path: "run", moved: false } as const;
+    const moved = { path: "run", moved: true } as const;
     const exists = shapeOf("exists");
-    assert.ok(isPair(exists, first, next));
-    const not: [why: string, shape: Shape, first: Taken | undefined, next: Taken][] = [
-      ["a run answered the first", exists, { ...first, path: "run" }, next],
-      ["a run answered the second", exists, first, { ...next, path: "run" }],
-      ["nothing answered the first", exists, { ...first, path: "skip" }, next],
-      ["the first showed", exists, { ...first, changed: true }, next],
-      ["the second did not", exists, first, { ...next, changed: false }],
-      ["the first was another write", exists, undefined, next],
-      ["the first gave way to another match", exists, { ...first, takes: { ...first.takes, next: 93 } }, next],
-      ["the first stayed where it was", exists, { ...first, takes: { ...first.takes, note: 92 } }, next],
-      ["the first was another query's", exists, { ...first, takes: { ...first.takes, query: 1 } }, next],
-      ["a probe answered what runs are for", shapeOf("lateral"), first, next],
+    const each: [is: ReturnType<typeof pairOf>, why: string, shape: Shape, first: Taken | undefined, next: Taken][] = [
+      ["met", "a probe answered both", exists, first, next],
+      ["met", "a shape that shows every match shows the first", shapeOf("count"), { ...first, changed: true }, next],
+      ["met", "a group's aggregates are kept, with no probe", shapeOf("groups"), { ...first, path: "unprobed" }, next],
+      ["met", "a LIMIT's window is filled by a run", shapeOf("one"), { ...first, ...ran }, next],
+      ["met", "a run is what the shape is for, whatever made it", shapeOf("lateral"), { ...first, ...moved }, { ...next, ...ran }],
+      ["lost", "a catalog change took the first", exists, { ...first, ...moved }, next],
+      ["lost", "a catalog change took the second", exists, first, { ...next, ...moved }],
+      ["lost", "catalog changes took both", exists, { ...first, ...moved }, { ...next, ...moved }],
+      ["lost", "a catalog change took one, and a group's aggregates are kept", shapeOf("groups"), { ...first, ...moved }, { ...next, path: "unprobed" }],
+      ["missed", "the worker ran the first by itself", exists, { ...first, ...ran }, next],
+      ["missed", "the worker ran the second by itself", exists, first, { ...next, ...ran }],
+      ["missed", "a catalog change took one, and the worker ran the other by itself", exists, { ...first, ...moved }, { ...next, ...ran }],
+      ["missed", "nothing answered the first", exists, { ...first, path: "skip" }, next],
+      ["missed", "a probe answered what runs are for", shapeOf("lateral"), first, next],
+      [undefined, "the first showed", exists, { ...first, changed: true }, next],
+      [undefined, "the second did not", exists, first, { ...next, changed: false }],
+      [undefined, "the first was another write", exists, undefined, next],
+      [undefined, "the first gave way to another match", exists, { ...first, takes: { ...first.takes, next: 93 } }, next],
+      [undefined, "the first stayed where it was", exists, { ...first, takes: { ...first.takes, note: 92 } }, next],
+      [undefined, "the first was another query's", exists, { ...first, takes: { ...first.takes, query: 1 } }, next],
     ];
-    for (const [why, ...pair] of not) assert.ok(!isPair(...pair), why);
-    assert.ok(isPair(shapeOf("count"), { ...first, changed: true }, next), "a shape that shows every match shows the first");
-    assert.ok(isPair(shapeOf("groups"), { ...first, path: "unprobed" }, next), "a group's aggregates are kept, with no probe");
-    assert.ok(isPair(shapeOf("one"), { ...first, path: "run" }, next), "and a LIMIT's window is filled by a run");
+    for (const [is, why, ...pair] of each) assert.equal(pairOf(...pair), is, why);
+  });
+
+  test("a history is replayed once, and only where catalog changes took the pair it opens with and it met no other", async () => {
+    const met = async (...each: { failure?: Failure; opening?: Pair; counts: Partial<Counts> }[]) => {
+      const left = each.map(({ counts, ...rest }) => ({ ...rest, counts: { ...noCounts(), commits: 1, ...counts } }));
+      const { again, counts } = await Bench.prototype.meet.call({ replay: async () => left.shift()! } as unknown as Bench, plans[0]!);
+      return { again, replays: each.length - left.length, pairs: counts.pairs, commits: counts.commits };
+    };
+    const lost = { opening: "lost", counts: { lost: 1 } } as const;
+    const second = { opening: "met", counts: { pairs: 2 } } as const;
+    assert.deepEqual(await met(lost, second), { again: true, replays: 2, pairs: 2, commits: 2 });
+    assert.deepEqual(await met(lost, lost, second), { again: true, replays: 2, pairs: 0, commits: 2 }, "not until it meets one");
+    assert.deepEqual(await met({ counts: {} }, second), { again: false, replays: 1, pairs: 0, commits: 1 }, "it has none");
+    assert.deepEqual(await met({ opening: "missed", counts: { lost: 1 } }, second), { again: false, replays: 1, pairs: 0, commits: 1 }, "they took a later one alone");
+    assert.deepEqual(await met({ opening: "lost", counts: { pairs: 1, lost: 1 } }, second), { again: false, replays: 1, pairs: 1, commits: 1 }, "it met a later one");
+    assert.deepEqual(await met({ ...lost, failure: failing(plans[0]!)! }, second), { again: false, replays: 1, pairs: 0, commits: 1 }, "a wrong result");
   });
 
   test("a plan that fails every time comes down to one that does, not to a smaller one that fails some of the time", async () => {

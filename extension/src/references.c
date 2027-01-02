@@ -145,14 +145,15 @@ kyber_references_init(void)
 PG_FUNCTION_INFO_V1(kyber_check_references);
 
 /*
- * An event trigger on ddl_command_start, which does nothing itself: the call loads kyber into a session that has not loaded it
- * yet, before the command runs, and with it the check above.
+ * An event trigger on ddl_command_start. The call loads kyber into a session that has not loaded it yet, before the command runs,
+ * and with it the check above and what guard.c holds the command to, which looks at the table it names here.
  */
 Datum
 kyber_check_references(PG_FUNCTION_ARGS)
 {
 	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
 		ereport(ERROR, (errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED), errmsg("kyber.check_references is called as an event trigger only")));
+	kyber_guard_begin(((EventTriggerData *) fcinfo->context)->parsetree);
 	PG_RETURN_NULL();
 }
 

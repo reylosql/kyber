@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && node scripts/build-section-cards.mjs && darjeeling-check-links build/client && darjeeling-check-headings build/client && node darjeeling/sync.mjs . --check",
+    "build": "tsc && vite build && node scripts/build-section-cards.mjs && darjeeling-check-links build/client --site https://kybersql.com && darjeeling-check-headings build/client && node darjeeling/sync.mjs . --check",
     "start": "vite preview --outDir build/client --port 3411",
     "sync": "node darjeeling/sync.mjs . --check",
     "test": "node --test \"{components,lib}/**/*.test.ts\""

@@ -1,5 +1,5 @@
 // node:test for kybersql's tests under the compat adapter (compat-adapter.ts). A test that expects the
-// class's own reading of a value, where the postgres.js-compatible `sql` reads it otherwise on purpose,
+// class's own reading of a value, or its one pool, where the postgres.js-compatible `sql` differs on purpose,
 // runs as a todo with the reason; test/compat.test.ts checks what the compatible `sql` does there.
 import * as nodeTest from "node:test";
 
@@ -8,6 +8,7 @@ export { after, afterEach, before, beforeEach, describe, mock, suite } from "nod
 /** Each awaited query the same as its live one, on the compatible `sql`: postgres.js loads a database's types once. */
 const LOADED_ONCE = "postgres.js loads a database's types once, so a type created after that is text, awaited and live alike";
 const STYLES = "the exact types refuse a date, a time or an interval in another DateStyle or IntervalStyle, where the class gives its text";
+const OWN_CLIENT = "a live query of the compatible `sql` reads through a client of its own, so a full application pool holds up no sync(), which test/compat.test.ts checks";
 
 /** The class's tests the compatible `sql` departs from, by name, and why. */
 const DEPARTURES: Record<string, string> = {
@@ -18,6 +19,8 @@ const DEPARTURES: Record<string, string> = {
   "a client's connection option: DateStyle = German": STYLES,
   "a client's connection option: DateStyle = SQL, DMY": STYLES,
   "a client's connection option: IntervalStyle = iso_8601": STYLES,
+  "sync() and awaitTxId() count the wait for a connection in their timeout, and take none after it, on one server": OWN_CLIENT,
+  "sync() and awaitTxId() count the wait for a connection in their timeout, and take none after it, on a live route of its own": OWN_CLIENT,
   "a role's DateStyle under the one a client pins, and a role's text settings": STYLES,
 };
 

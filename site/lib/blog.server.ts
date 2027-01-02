@@ -46,7 +46,7 @@ export function blogIndexMarkdown(list: readonly Post[]): string {
   return `${lines.join('\n')}\n`;
 }
 
-/** Render a single blog post as CommonMark for `/blog/<slug>.md` and `/llms.txt`. */
+/** Render a single blog post as CommonMark for `/blog/<slug>.md` and `/llms-full.txt`. */
 export async function blogMarkdownOf(post: Post): Promise<string> {
   const raw = await readFile(`content/blog/${post.path}`, 'utf8');
   return pageMarkdown([transformDocSource(raw, post.slug)], {

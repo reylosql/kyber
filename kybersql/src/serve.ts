@@ -264,6 +264,8 @@ interface Outlet {
   write(frame: Frame): void;
   beat(): void;
   end(): void;
+  /** Its viewer has left: called once. */
+  left?(): void;
 }
 
 type Joined = [seat: Seat, feed: Feed];
@@ -377,6 +379,7 @@ class Viewer {
     this.#done = true;
     clearTimeout(this.#retry);
     clearInterval(this.#beating);
+    this.#outlet.left?.();
     this.#unseat();
   }
 
@@ -502,6 +505,8 @@ async function respond(request: Request, queries: Queries, options: ServeOptions
       write: (frame) => controller.enqueue(frame.sse),
       beat: () => controller.enqueue(SSE_BEAT),
       end: () => controller.close(),
+      // This holds the request until its viewer has left. In Node a collected request's signal never fires, and a handler that has returned holds none, so the browser's going would be missed and its live query left running.
+      left: () => request.signal.removeEventListener("abort", abort),
     },
     options,
   );

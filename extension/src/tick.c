@@ -149,7 +149,6 @@ static int64
 read_window(Oid relid, bool *coalesced)
 {
 	char		persistence = get_rel_persistence(relid);
-	Oid			ns;
 	Relation	rel;
 	ScanKeyData key;
 	SysScanDesc scan;
@@ -160,10 +159,7 @@ read_window(Oid relid, bool *coalesced)
 	*coalesced = false;
 	if (persistence == RELPERSISTENCE_TEMP || persistence == RELPERSISTENCE_UNLOGGED)
 		return NEEDS_NO_FLUSH;
-	ns = get_namespace_oid("kyber", true);
-	if (!OidIsValid(ns))
-		return 0;
-	loss_windows_relid = get_relname_relid("loss_windows", ns);
+	loss_windows_relid = kyber_table("loss_windows");
 	if (!OidIsValid(loss_windows_relid))
 		return 0;
 	rel = table_open(loss_windows_relid, AccessShareLock);
@@ -261,8 +257,7 @@ kyber_tick_wait_for_flush(void)
 bool
 kyber_any_coalesced(void)
 {
-	Oid			ns = get_namespace_oid("kyber", true);
-	Oid			relid = OidIsValid(ns) ? get_relname_relid("loss_windows", ns) : InvalidOid;
+	Oid			relid = kyber_table("loss_windows");
 	Relation	rel;
 	SysScanDesc scan;
 	HeapTuple	tuple;
@@ -702,39 +697,51 @@ kyber_tick_json(StringInfo s)
 		appendStringInfoString(s, "null}");
 }
 
+/* Whether this server takes a window: with kyber preloaded, whose flusher keeps it. */
+bool
+kyber_takes_loss_windows(void)
+{
+	return ticks != NULL;
+}
+
+/* Whether a table cannot take a window, and why: asked as its row goes in, and after any DDL that reaches it (guard.c). */
+bool
+kyber_refuses_loss_window(Oid relid, KyberRefusal *why)
+{
+	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	FormData_pg_class form;
+	const char *name;
+
+	if (!HeapTupleIsValid(tuple))
+		return kyber_refusal(why, ERRCODE_UNDEFINED_TABLE, psprintf("relation with OID %u does not exist", relid), NULL, NULL);
+	memcpy(&form, GETSTRUCT(tuple), CLASS_TUPLE_SIZE);
+	ReleaseSysCache(tuple);
+	name = pstrdup(NameStr(form.relname));
+	if (IsCatalogRelationOid(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is a system catalog, which takes no loss window", name), NULL, NULL);
+	if (kyber_is_own_relation(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is kyber's own, which takes no loss window", name), NULL, NULL);
+	if (form.relkind == RELKIND_PARTITIONED_TABLE || form.relispartition)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is partitioned or a partition, which takes no loss window", name), NULL, NULL);
+	if (form.relkind != RELKIND_RELATION)
+		return kyber_refusal(why, ERRCODE_WRONG_OBJECT_TYPE, psprintf("\"%s\" is not a table", name), NULL, NULL);
+	if (form.relpersistence == RELPERSISTENCE_UNLOGGED)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is unlogged, so a crash takes back all of it", name), NULL,
+							 psprintf("A loss window is for a logged table: ALTER TABLE %s SET LOGGED first.", quote_identifier(name)));
+	if (form.relpersistence == RELPERSISTENCE_TEMP)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" is temporary, which takes no loss window", name), NULL, NULL);
+	return false;
+}
+
 /* Refuses a table that cannot take a window, or a role that may not set it. */
 static void
 check_table(Oid relid)
 {
-	HeapTuple	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	Form_pg_class form;
-	const char *name;
-	Oid			extension = get_extension_oid("kyber", true);
+	KyberRefusal why;
 
-	if (!HeapTupleIsValid(tuple))
-		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE), errmsg("relation with OID %u does not exist", relid)));
-	form = (Form_pg_class) GETSTRUCT(tuple);
-	name = NameStr(form->relname);
-	if (!has_privs_of_role(GetUserId(), form->relowner))
-		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, name);
-	if (IsCatalogRelationOid(relid))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is a system catalog, which takes no loss window", name)));
-	if (OidIsValid(extension) && getExtensionOfObject(RelationRelationId, relid) == extension)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is kyber's own, which takes no loss window", name)));
-	if (form->relkind == RELKIND_PARTITIONED_TABLE || form->relispartition)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" is partitioned or a partition, which takes no loss window", name)));
-	if (form->relkind != RELKIND_RELATION)
-		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE), errmsg("\"%s\" is not a table", name)));
-	if (form->relpersistence == RELPERSISTENCE_UNLOGGED)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" is unlogged, so a crash takes back all of it", name),
-				 errhint("A loss window is for a logged table: ALTER TABLE %s SET LOGGED first.", quote_identifier(name))));
-	if (form->relpersistence == RELPERSISTENCE_TEMP)
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("\"%s\" is temporary, which takes no loss window", name)));
-	ReleaseSysCache(tuple);
+	kyber_check_table_owner(relid);
+	if (kyber_refuses_loss_window(relid, &why))
+		kyber_raise_refusal(&why);
 }
 
 /*
@@ -751,18 +758,22 @@ kyber_hold_loss_window_table(Oid relid)
 }
 
 /*
- * Refuses a table that cannot be coalesced: its rows are kept by its primary key, which ON CONFLICT
- * takes as its arbiter, and a statement on it writes it alone.
+ * Whether a table cannot be coalesced, and why: its rows are kept by its primary key, which ON
+ * CONFLICT takes as its arbiter, and a statement on it writes it alone. A restore's row is not asked,
+ * as it goes in before the table's primary key.
  */
-static void
-check_coalescing(Oid relid)
+bool
+kyber_refuses_coalescing(Oid relid, KyberRefusal *why)
 {
 	Relation	rel = table_open(relid, AccessShareLock);
-	const char *name = RelationGetRelationName(rel);
+	const char *name = pstrdup(RelationGetRelationName(rel));
 	List	   *indexes = RelationGetIndexList(rel);
 	ListCell   *lc;
+	bool		keyed = OidIsValid(rel->rd_pkindex);
+	bool		ruled = rel->rd_rules != NULL;
 	bool		deferrable = false;
 
+	table_close(rel, AccessShareLock);
 	/* From the indexes themselves: before Postgres 18, rd_pkindex leaves a deferrable primary key out. */
 	foreach(lc, indexes)
 	{
@@ -777,26 +788,19 @@ check_coalescing(Oid relid)
 	}
 	list_free(indexes);
 	if (deferrable)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\"'s primary key is deferrable, which ON CONFLICT cannot take as its arbiter", name),
-				 errdetail("Kyber writes a coalesced table's rows with INSERT … ON CONFLICT on its primary key.")));
-	if (!OidIsValid(rel->rd_pkindex))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" has no primary key, which a coalesced table keeps its rows by", name),
-				 errhint("Add one first: ALTER TABLE %s ADD PRIMARY KEY (…).", quote_identifier(name))));
-	if (has_subclass(relid) || has_superclass(relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" inherits or is inherited from, which a coalesced table may not", name),
-				 errdetail("A statement on a table in an inheritance tree can write its other tables too.")));
-	if (rel->rd_rules != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("\"%s\" has rules, which a coalesced table may not", name),
-				 errdetail("Kyber writes a coalesced table's rows with INSERT … ON CONFLICT, which a table with rules does not take.")));
-	table_close(rel, AccessShareLock);
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\"'s primary key is deferrable, which ON CONFLICT cannot take as its arbiter", name),
+							 "Kyber writes a coalesced table's rows with INSERT … ON CONFLICT on its primary key.", NULL);
+	if (!keyed)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" has no primary key, which a coalesced table keeps its rows by", name), NULL,
+							 psprintf("Add one first: ALTER TABLE %s ADD PRIMARY KEY (…).", quote_identifier(name)));
+	/* The children it has: has_subclass is still true of a table whose last one was dropped, until it is analyzed. */
+	if (find_inheritance_children(relid, NoLock) != NIL || has_superclass(relid))
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" inherits or is inherited from, which a coalesced table may not", name),
+							 "A statement on a table in an inheritance tree can write its other tables too.", NULL);
+	if (ruled)
+		return kyber_refusal(why, ERRCODE_FEATURE_NOT_SUPPORTED, psprintf("\"%s\" has rules, which a coalesced table may not", name),
+							 "Kyber writes a coalesced table's rows with INSERT … ON CONFLICT, which a table with rules does not take.", NULL);
+	return false;
 }
 
 /*
@@ -841,8 +845,7 @@ kyber_fixed_path_end(int nest)
 bool
 kyber_write_as_owner(const char *table, const char *sql, int nargs, Oid *types, Datum *values)
 {
-	Oid			ns = get_namespace_oid("kyber", true);
-	Oid			relid = OidIsValid(ns) ? get_relname_relid(table, ns) : InvalidOid;
+	Oid			relid = kyber_table(table);
 	Relation	rel;
 	Oid			save_userid;
 	int			save_sec_context;
@@ -886,11 +889,6 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0))
 		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("kyber.loss_window needs a table")));
 	relid = PG_GETARG_OID(0);
-	if (ticks == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("a loss window needs kyber in shared_preload_libraries"),
-				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
 	if (RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
@@ -907,18 +905,37 @@ kyber_set_loss_window(PG_FUNCTION_ARGS)
 					 errmsg("a loss window is from 1 ms to 1 minute, or 0 for none"),
 					 errdetail("The WAL writer flushes on its own within three times wal_writer_delay, so a longer window would never be reached.")));
 	}
+	/* Ending it needs no flusher. */
+	if (!kyber_takes_loss_windows() && window > 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("a loss window needs kyber in shared_preload_libraries"),
+				 errhint("Add kyber to shared_preload_libraries and restart the server.")));
 	if (coalesced && window == 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("a coalesced table needs a loss window"),
 				 errdetail("Its writes are held and written once per window.")));
-	/* Checked before the lock, so that no other role can queue one on the table, and again once it is held, against a change in between. */
-	check_table(relid);
+	/*
+	 * Checked before the lock, so that no other role can queue one on the table, and again once it is held, against a change in
+	 * between.
+	 */
+	if (window > 0)
+		check_table(relid);
+	else
+		kyber_check_ending(relid);
 	/* Conflicts with every writer: once this commits, every commit to the table is under the new window. */
 	LockRelationOid(relid, ShareRowExclusiveLock);
-	check_table(relid);
-	if (coalesced)
-		check_coalescing(relid);
+	if (window > 0)
+	{
+		KyberRefusal why;
+
+		check_table(relid);
+		if (coalesced && kyber_refuses_coalescing(relid, &why))
+			kyber_raise_refusal(&why);
+	}
+	else
+		kyber_check_ending(relid);
 	if (window > 0)
 	{
 		Oid			types[] = {OIDOID, INTERVALOID, BOOLOID};
