@@ -287,7 +287,7 @@ index 0000000..0665bad
 + * kyber_ring.c
 + *	  Commit-time in-memory change ring for live queries (primary + standby).
 + *
-+ * Portions Copyright (c) 2026, Kyber Contributors
++ * Portions Copyright (c) 2027, Kyber Contributors
 + *
 + * IDENTIFICATION
 + *	  src/backend/access/heap/kyber_ring.c
@@ -2096,7 +2096,7 @@ index 0000000..c2170c6
 + * index/heap page, heap TID) without creating a SERIALIZABLEXACT or
 + * pinning xmin.
 + *
-+ * Portions Copyright (c) 2026, Kyber Contributors
++ * Portions Copyright (c) 2027, Kyber Contributors
 + *
 + * IDENTIFICATION
 + *	  src/backend/storage/lmgr/kyber_watch.c
@@ -4235,7 +4235,7 @@ index 0000000..30020bd
 + * AtEOXact_Inval(), and lock release — eliminating wal_level = logical,
 + * replication slots, SnapBuild, and WAL-vs-visibility races.
 + *
-+ * Portions Copyright (c) 2026, Kyber Contributors
++ * Portions Copyright (c) 2027, Kyber Contributors
 + *
 + * src/include/access/kyber_ring.h
 + *
@@ -4400,7 +4400,7 @@ index 0000000..4f0817b
 + * kyber_watch.h
 + *	  Persistent, xmin-free SSI-style physical watch locks for live queries.
 + *
-+ * Portions Copyright (c) 2026, Kyber Contributors
++ * Portions Copyright (c) 2027, Kyber Contributors
 + *
 + * src/include/storage/kyber_watch.h
 + *

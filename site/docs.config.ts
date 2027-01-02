@@ -14,7 +14,7 @@ export default defineSite({
   ],
   editBase: 'https://github.com/reylosql/kyber/blob/main/site/content/docs',
   variadic: true,
-  footer: '© 2026 Pullfrog, Inc. · MIT',
+  footer: '© 2027 Pullfrog, Inc. · MIT',
   color: '#0e0e0e',
   ogAlt: 'Kyber: live queries for Postgres.',
   pages: [
