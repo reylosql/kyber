@@ -153,6 +153,8 @@ test("the rows a server rendered are shown until the first result, and never for
   assert.deepEqual(mismatches, []);
   assert.equal(element.textContent, "live:first of /a");
   assert.equal(await shown({ path: "/b", rows: "rendered" }), "connecting:undefined", "they are /a's");
+  // Until /a's own connection is dropped, a turn after its last reader left, its live result is still there to show.
+  await settle();
   assert.equal(await shown({ path: "/a", rows: "rendered" }), "connecting:undefined", "and out of date since /a's own came");
 
   assert.equal(await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" }), "connecting:ada's first", "another component takes its own");
