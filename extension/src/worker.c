@@ -243,7 +243,7 @@ typedef struct SubFloor
 #define EXPENSIVE_RERUN_MS 10
 /* A query put off for longer than this holds back only its own channels and subscriptions (publish_progress), and has its own turn (hold_back): a shorter wait is no longer than a batch's. */
 #define PUT_OFF_MS 50
-/* A query its share charged less than this for either of its last two runs or probe turns is not put off while no other query waits for the worker (share_waived). */
+/* A query its share charged less than this for either of its last two turns, runs or probes, or, after a probe turn, for the probe turn before, is not put off while no other query waits for the worker (share_waived). */
 #define SHARE_IDLE_MS 1.0
 /*
  * The most queries one family runs, and the longest, before their rows are turned into edits and go out: a family holds its results, and what it delivers waits for its end. Of these rows, a batch holds no more than this many bytes.
@@ -14228,7 +14228,7 @@ static bool share_waivable(LiveQuery *q);
 static void end_share_wait(LiveQuery *q, TimestampTz until);
 
 /*
- * Whether one slow run or probe turn put a query off, which the cheaper of its last two would have let run sooner: the machine stalled, and the query is as cheap as it was. Once, until the wait that turn owes at all it took has passed: a query slow every other turn would otherwise be forgiven each, and take half the worker's time. So what is forgiven comes to no more than the query's share again.
+ * Whether one slow run or probe turn put a query off, which the cheapest of those its charge looks back at (charge_rerun, charge_probe) would have let run sooner: the machine stalled, and the query is as cheap as it was. Once, until the wait that turn owes at all it took has passed: a query slow every other turn would otherwise be forgiven each, and take half the worker's time. So what is forgiven comes to no more than the query's share again.
  */
 static bool
 slow_once(LiveQuery *q, TimestampTz now)
@@ -14729,7 +14729,7 @@ share_waivable(LiveQuery *q)
 }
 
 /*
- * Whether a dirty query its share put off runs now after all: one its share charged less than SHARE_IDLE_MS for either of its last two runs or probe turns, while no other dirty query waits for the worker (run_batch). One slow run says little of a query that was cheap until then, as for turn_cheap: a cold first run of 9 ms, at a share of 1 percent, held a 0.1 ms query's results back for 900 ms. A first counts as cheap, so a query that is not is waived once. The share keeps one query's reruns from crowding out the others'. With nothing else to run it would only leave the worker idle and the query's result behind its commits: a query whose run takes 0.1 ms, under commits a millisecond apart, would fold two of them into one result whenever a run took a little longer. A lock's wait is never waived, and neither is a query whose runs cost more, which the share still holds to its part of the server's time. The wait it does not take comes back out of its count.
+ * Whether a dirty query its share put off runs now after all: one its share charged less than SHARE_IDLE_MS for either of its last two turns, runs or probes, or, after a probe turn, for the probe turn before (charge_probe), while no other dirty query waits for the worker (run_batch). One slow run says little of a query that was cheap until then, as for turn_cheap: a cold first run of 9 ms, at a share of 1 percent, held a 0.1 ms query's results back for 900 ms. A first counts as cheap, so a query that is not is waived once. The share keeps one query's reruns from crowding out the others'. With nothing else to run it would only leave the worker idle and the query's result behind its commits: a query whose run takes 0.1 ms, under commits a millisecond apart, would fold two of them into one result whenever a run took a little longer. A lock's wait is never waived, and neither is a query whose runs cost more, which the share still holds to its part of the server's time. The wait it does not take comes back out of its count.
  */
 static bool
 share_waived(LiveQuery *q, TimestampTz now)

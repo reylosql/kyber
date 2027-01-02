@@ -166,7 +166,7 @@ Timeouts, cancels, and visibility follow Postgres's own mechanisms:
 The CPU share limit prevents one query from starving others, but enforcing it when nothing else is waiting would leave the worker idle and unnecessarily batch commits. A query whose reruns take under 1 ms therefore skips its share cooldown unless another query needs the worker:
 
 - **When cooldown still applies:** skipped only when no other query is due and no non-yielding check is waiting. Lock backoffs are never skipped, and a query grouped with a slower query on the same client still waits for that slower query.
-- **Measuring under 1 ms:** uses the minimum of the last two reruns or probe turns so a single slow spike cannot penalize a cheap query (a cold 9 ms first rerun at 1% share previously delayed a 0.1 ms query by 900 ms). A first rerun counts as cheap, letting an expensive query run a second time immediately when alone.
+- **Measuring under 1 ms:** uses the cheapest of the last two turns, reruns or probes, and after a probe turn the probe turn before it too, whatever reran between, so a single slow spike cannot penalize a cheap query (a cold 9 ms first rerun at 1% share previously delayed a 0.1 ms query by 900 ms). A first rerun counts as cheap, letting an expensive query run a second time immediately when alone.
 - **Wait accounting:** skipped cooldown time is deducted from `run_wait_ms` and `probe_wait_ms`.
 - **Stall protection and CPU scheduling:** each rerun or probe turn is charged at most twice its previous duration plus 10 ms so one stall cannot impose a 9× penalty. On Linux, kernel CPU run-queue delay from `/proc/self/schedstat` is excluded so a 0.1 ms rerun delayed 10 ms on a busy host is not deferred for 90 ms; I/O, lock, and sleep wait times remain charged.
 
