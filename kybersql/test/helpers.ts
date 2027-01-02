@@ -363,13 +363,24 @@ export function unordered(text: string): string {
   return at < 0 ? text : text.slice(0, at).trimEnd();
 }
 
+/** The failures that say a live query's rows are not a fresh run's, which no load explains: `startingOver` lets each stand. */
+const wrongResults = new WeakSet<Error>();
+
 /**
  * Holds rows a live query delivered to a fresh run of its statement: in order where the statement
  * orders its result, and otherwise as a multiset, which is all SQL says of a result it does not
  * order. A run in parallel, or on another plan, returns the same rows in another order.
  */
 export function sameRows(actual: unknown, fresh: unknown, text: string, message?: string): void {
-  const equal = (a: unknown, b: unknown) => (message === undefined ? assert.deepEqual(a, b) : assert.deepEqual(a, b, message));
+  const equal = (a: unknown, b: unknown) => {
+    try {
+      if (message === undefined) assert.deepEqual(a, b);
+      else assert.deepEqual(a, b, message);
+    } catch (e) {
+      wrongResults.add(e as Error);
+      throw e;
+    }
+  };
   if (ordered(text) || !Array.isArray(actual) || !Array.isArray(fresh)) return equal(actual, fresh);
   const key = (row: unknown) => inspect(row, { depth: Infinity, sorted: true, breakLength: Infinity, maxArrayLength: Infinity, maxStringLength: Infinity });
   const bag = (rows: readonly unknown[]) => rows.map((row) => [key(row), row] as const).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, row]) => row);
@@ -449,23 +460,36 @@ export function faultsTest(name: string, options: TestOptions, fn: (t: TestConte
   });
 }
 
+/**
+ * A test of how long something takes, or of what part of the clock the worker had, which other work on the machine changes.
+ * Its name ends in "(timed)", by which CI, whose files run several at once, keeps it out of that run and runs it after, with
+ * the machine to itself ([matrix.sh](../../.github/scripts/matrix.sh)).
+ */
+export function timedTest(name: string, options: TestOptions, fn: (t: TestContext) => Promise<void>): void {
+  test(`${name} (timed)`, options, fn);
+}
+
 type Body = (t: TestContext) => void | Promise<void>;
 
-type Outside = Record<"settings" | "roles" | "missed", number>;
+/** Runs a test did not ask for, by what made the worker run: see `outsideReruns`. */
+type Outside = Record<"settings" | "roles" | "missed" | "cost" | "invalidations", number>;
 
 /** What the workers restartWorker() ended had counted, by database: a test that ends one in its last step would leave no trace of what failed it. */
 const counted = new Map<string, Outside>();
 
 /**
- * What the workers of the database at `url` have counted: its queries now, and how many times something no commit's rows say sent every one of them to a run, by what did, of what another session on the server can cause. A change of the schema is the test's own. So is one of its database's settings, which counts as a reload does: `loaded`, when the server last read its configuration, tells the two apart. A new session has that from the postmaster, where one already open has when it came to it itself.
+ * What the workers of the database at `url` have counted: its queries now, and how many runs came of something no commit's rows say. `settings`, `roles` and `missed` each sent every query to a run, which another session on the server can cause. A change of the schema is the test's own. So is one of its database's settings, which counts as a reload does: `loaded`, when the server last read its configuration, tells the two apart. A new session has that from the postmaster, where one already open has when it came to it itself.
+ *
+ * `cost` is the runs the worker made because it had timed a run as cheaper than a probe, which a busy machine tips, and `invalidations` those a cache invalidation cost, which comes when it will. `mismatches` is the checks that found a result wrong.
  */
-async function outsideReruns(url: string): Promise<{ queries: number; loaded: string; all: Outside }> {
+async function outsideReruns(url: string): Promise<{ queries: number; loaded: string; all: Outside; mismatches: number; counts: Record<string, unknown> }> {
   const sql = new Postgres(url, { max: 1 });
   try {
     const [{ db, loaded, s }] = (await sql.query<{ db: string; loaded: string; s: string }>("select current_database() as db, pg_conf_load_time()::text as loaded, kyber.server() as s")) as [{ db: string; loaded: string; s: string }];
-    const { queries, reruns_of_all: now } = JSON.parse(s) as { queries: number; reruns_of_all: Outside };
-    const was = counted.get(db) ?? { settings: 0, roles: 0, missed: 0 };
-    return { queries, loaded, all: { settings: was.settings + now.settings, roles: was.roles + now.roles, missed: was.missed + now.missed } };
+    const counts = JSON.parse(s) as { queries: number; reruns_of_all: Pick<Outside, "settings" | "roles" | "missed">; delta_breaks: number; delta_revalidations: number; delta_mismatches: number };
+    const now: Outside = { ...counts.reruns_of_all, cost: counts.delta_breaks, invalidations: counts.delta_revalidations };
+    const all = counted.get(db) ?? { settings: 0, roles: 0, missed: 0, cost: 0, invalidations: 0 };
+    return { queries: counts.queries, loaded, all: Object.fromEntries(Object.entries(all).map(([why, was]) => [why, was + now[why as keyof Outside]])) as Outside, mismatches: counts.delta_mismatches, counts };
   } finally {
     await sql.end();
   }
@@ -481,7 +505,7 @@ LiveManager.prototype.subscribe = function (...of) {
 };
 
 /**
- * A test's body that counts what a database's worker does, from its start again where the count was not of its own doing. A role changed or the settings reloaded, by any session on the server, runs every live query again and lets go of what the worker keeps for each, in the middle of whatever the body counts. The worker of the database at `url` counts those too, so a body that fails while that moved is run again, three times at most, after `clear`, and the test's log says what moved. One that fails while it stood still fails. Not for a body that changes a role or reloads the settings itself, which would move the count each time, and hide a failure that is its own.
+ * A test's body that counts what a database's worker does, from its start again where the count was not of its own doing. A role changed or the settings reloaded, by any session on the server, runs every live query again and lets go of what the worker keeps for each, in the middle of whatever the body counts; and on a busy machine the worker times a run as cheaper than the probe the body counts on. The worker of the database at `url` counts those too, so a body that fails while that moved is run again, three times at most, after `clear`, and the test's log says what moved. One that fails while it stood still fails, and so does one whose live query's rows were wrong, whatever moved: what comes every time, such as a probe that costs more than it did, fails every attempt. Not for a body that changes a role or reloads the settings itself, which would move the count each time, and hide a failure that is its own.
  */
 export function startingOver(url: string, fn: Body, clear: () => Promise<() => Promise<unknown>>): (t: TestContext) => Promise<void> {
   return async (t) => {
@@ -495,9 +519,13 @@ export function startingOver(url: string, fn: Body, clear: () => Promise<() => P
         // Those it left open, which may read a table that stays: whatever counts next would count their runs too.
         await Promise.race([Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {}))), sleep(5000)]);
         const moved = (Object.keys(now.all) as (keyof Outside)[]).filter((why) => now.all[why] > before.all[why] && (why !== "settings" || now.loaded !== before.loaded));
+        const wrong = wrongResults.has(e as Error) || now.mismatches > before.mismatches;
+        // What else the worker counted, for a failure on a machine nobody can look at.
+        const counts = Object.entries(now.counts).flatMap(([name, n]) => (typeof n === "number" && typeof before.counts[name] === "number" && n !== before.counts[name] ? [`${name} ${Math.round((n - (before.counts[name] as number)) * 100) / 100}`] : []));
+        t.diagnostic(`attempt ${attempt} failed, while the worker counted: ${counts.join(", ")}`);
         // One past its timeout has ended: another attempt would run beside the next test.
-        if (attempt === 4 || moved.length === 0 || t.signal.aborted) throw e;
-        t.diagnostic(`started over, since every live query ran again meanwhile (${moved.join(", ")}): ${e instanceof Error ? e.message : e}`);
+        if (attempt === 4 || wrong || moved.length === 0 || t.signal.aborted) throw e;
+        t.diagnostic(`started over, since queries ran again meanwhile for what the test did not do (${moved.join(", ")}): ${e instanceof Error ? e.message : e}`);
         // It may have failed with a transaction open, which holds what it had made: then its own failure stands.
         if (!(await cleared().then(() => true, () => false))) throw e;
         for (let i = 0; i < 200 && (await outsideReruns(url)).queries > before.queries; i++) await sleep(10);

@@ -24,7 +24,7 @@ async function takeServer(ports) {
       process.env.KYBER_TEST_PORT = String(port + 40); // The first of the ports a file's own servers take.
       const file = process.argv[1].replace(/^.*\/(?=test\/)/, "");
       console.log(`${file} has the server on port ${port}`);
-      process.once("exit", () => console.log(`${file} took ${Math.round(performance.now() / 1000)} s`));
+      process.once("exit", (code) => console.log(`${file} ${code ? "failed after" : "took"} ${Math.round(performance.now() / 1000)} s`));
       return;
     }
     if (Date.now() > deadline) throw new Error(`Every server has a file already: ${ports}`);

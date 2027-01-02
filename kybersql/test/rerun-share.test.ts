@@ -3,9 +3,9 @@
 // extension/src/worker.c). One whose runs take under 1 ms waits only while another query waits for the worker (share_waived),
 // which limits.test.ts tests. A database of its own, whose settings each test sets and whose worker it restarts to take them.
 import assert from "node:assert/strict";
-import { after, before, describe, test } from "node:test";
+import { after, before, describe } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, restartWorker, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, restartWorker, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -99,7 +99,7 @@ describe("kyber.rerun_max_share", { skip }, () => {
     }
   };
 
-  test("a query's wait is the size it was charged, never rounded up to a millisecond", { timeout: 180_000 }, async (t) => {
+  timedTest("a query's wait is the size it was charged, never rounded up to a millisecond", { timeout: 180_000 }, async (t) => {
     // The second write's commit must wake the worker, which marks the query dirty and waits for its time. Not preloaded, no
     // backend wakes it: from Postgres 16 a flush does, through the condition variable a logical walsender waits on, which only
     // max_wal_senders above 0 broadcasts; otherwise the worker finds the commit at its next look, every 10 ms.
@@ -160,7 +160,7 @@ describe("kyber.rerun_max_share", { skip }, () => {
     }
   };
 
-  test("an expensive query under constant writes is held to its share", { timeout: 300_000 }, async (t) => {
+  timedTest("an expensive query under constant writes is held to its share", { timeout: 300_000 }, async (t) => {
     const text = await calibrate(10, 5);
     await settings({ "kyber.rerun_max_share": "10" });
     const { wall, runs, spent, mean } = await constant(sql, text, 10, 2000);

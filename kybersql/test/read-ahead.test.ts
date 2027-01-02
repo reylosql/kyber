@@ -6,7 +6,7 @@ import { after, before, describe, test } from "node:test";
 import postgres from "../src/index.ts";
 import { faults } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -364,7 +364,7 @@ describe("reading ahead", { skip }, () => {
     }
   }
 
-  test("over an 80 ms round trip, a listener that reads ahead delivers commits 10 ms apart as they come, not a batch a round trip", async () => {
+  timedTest("over an 80 ms round trip, a listener that reads ahead delivers commits 10 ms apart as they come, not a batch a round trip", {}, async () => {
     const n = 80;
     const ahead = await stream({}, n);
     const one = await stream({ "kyber.read_ahead": "off" }, n);

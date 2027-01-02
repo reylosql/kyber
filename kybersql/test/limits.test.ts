@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, later, liveSkip, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, later, liveSkip, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -646,7 +646,7 @@ describe("a rerun's limits", { skip: server }, () => {
     assert.ok(limited <= 3, `${limited} reruns at a 10% share`);
   });
 
-  test("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 180_000 }, async (t) => {
+  timedTest("kyber.rerun_max_share holds a query whose runs take under 1 ms back only while another query waits: alone, it reflects commits a millisecond apart one by one", { timeout: 180_000 }, async (t) => {
     // Without the preload no backend's commit wakes the worker: from Postgres 16 the WAL's flush does, and before that it looks every 10 ms, past any commit a millisecond later.
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
     if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");
@@ -703,7 +703,7 @@ describe("a rerun's limits", { skip: server }, () => {
     }
   });
 
-  test("kyber.rerun_max_share still holds back a query whose runs take under 1 ms while another query waits for the worker", { timeout: 60_000 }, async (t) => {
+  timedTest("kyber.rerun_max_share still holds back a query whose runs take under 1 ms while another query waits for the worker", { timeout: 60_000 }, async (t) => {
     // The worker must read the second commit while the cheap query is still put off: before Postgres 16, without the preload, it may look 10 ms late, past the wait.
     const [{ v }] = (await sql.query<{ v: number }>("select current_setting('server_version_num')::int4 as v")) as [{ v: number }];
     if (!(await state()).preloaded && v < 160000) return t.skip("without the preload, a commit wakes the worker from Postgres 16");

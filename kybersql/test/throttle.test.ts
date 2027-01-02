@@ -168,6 +168,7 @@ describe("kyber.throttle", { skip }, () => {
   test("live queries of one statement with other throttles are other queries, on one plan", async () => {
     const text = "select id, v from t where id = $1";
     await using a = await sql.watch<Row>(text, [8], { throttle: 100 });
+    await a.sync(); // The worker counts a query once the turn of its first run is over.
     const before = await server();
     await using b = await sql.watch<Row>(text, [8], { throttle: 250 });
     await using c = await sql.watch<Row>(text, [8]);
@@ -183,6 +184,7 @@ describe("kyber.throttle", { skip }, () => {
   test("handles with one throttle share a subscription, and with another do not", async () => {
     const text = "select id, v from t where id = 9";
     await using a = await sql.watch<Row>(text, [], { throttle: 100 });
+    await a.sync();
     const before = await server();
     await using b = await sql.watch<Row>(text, [], { throttle: 100 });
     assert.equal((await server()).queries, before.queries);

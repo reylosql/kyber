@@ -111,7 +111,8 @@ describe("a statement the delta path refused", { skip }, () => {
     const b = await server();
     const [members, classified] = [b.family_queries - a.family_queries, b.classifications - a.classifications];
     assert.ok(members >= 200 * ids.length * 0.9, `most runs are a family's: ${members} of ${b.reruns - a.reruns}`);
-    assert.ok(classified <= 8, `it was classified ${classified} times for ${members} members' runs`);
+    // A message from elsewhere has each member run alone again until its generic plan is back, and classify as it does: some 20 more, where a classification at each member's run would be 4,000.
+    assert.ok(classified < 100, `it was classified ${classified} times for ${members} members' runs`);
     for (const [i, live] of lives.entries()) assert.deepEqual(live.data, await sql.query(text, [ids[i]]), `${ids[i]}: the result is a fresh run's`);
     await Promise.all(lives.map((l) => l.close()));
     for (let i = 0; i < 200 && (await server()).queries > 0; i++) await sleep(10);
