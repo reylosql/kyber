@@ -53,10 +53,13 @@ test("the client loads from a module with no address, and an error there names t
   t.after(() => hooks.deregister());
   for (const copy of ["", "?bundled"]) {
     const { postgres } = (await import(`../src/compat.ts${copy}`)) as typeof import("../src/compat.ts");
-    const sql = postgres("postgres://127.0.0.1:1/none"); // Never connected to.
-    const written = (q: unknown) => (q as { origin: string }).origin;
-    assert.match(written(sql`select 1`), /^Error\n.*bundle\.test\.ts[^\n]*$/, `sql${copy}`);
-    assert.match(written(sql.as({ role: "ada" })`select 1`), /^Error\n.*bundle\.test\.ts[^\n]*$/, `sql.as()${copy}`);
+    const sql = postgres("postgres://127.0.0.1:1/none"); // Where nothing answers.
+    for (const [name, s] of Object.entries({ "sql": sql, "sql.as()": sql.as({ role: "ada" }) })) {
+      const e = (await s`select 1`.catch((e: unknown) => e)) as Error & { code?: string };
+      assert.equal(e.code, "ECONNREFUSED", `${name}${copy}`);
+      assert.match(e.stack!, /\n.*bundle\.test\.ts/, `${name}${copy}`);
+    }
+    await sql.end();
   }
 });
 

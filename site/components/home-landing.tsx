@@ -991,7 +991,7 @@ export function HomeLanding({ stars }: { stars: string | null }) {
       ),
       note: (
         <>
-          Built on <code>postgres.js</code> 4.1 — decodes Postgres types, manages local row state, routes reads to LSN-synced replicas, and offloads live reruns to a Postgres 16+ physical standby.
+          Built on <code>postgres.js</code> 4.4 — decodes Postgres types, manages local row state, routes reads to LSN-synced replicas, and offloads live reruns to a Postgres 16+ physical standby.
         </>
       ),
       width: 'code',

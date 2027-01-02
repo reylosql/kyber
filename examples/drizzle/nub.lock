@@ -10,13 +10,13 @@ importers:
     dependencies:
       drizzle-orm:
         specifier: ~0.45.4
-        version: 0.45.4(postgres@4.1.1)
+        version: 0.45.4(postgres@4.4.0)
       kybersql:
         specifier: link:../../kybersql
         version: link:../../kybersql
       postgres:
-        specifier: 4.1.1
-        version: 4.1.1
+        specifier: 4.4.0
+        version: 4.4.0
     devDependencies:
       '@types/node':
         specifier: ^26.6.1
@@ -125,8 +125,8 @@ packages:
       sqlite3:
         optional: true
 
-  postgres@4.1.1:
-    resolution: {integrity: sha512-1kJDojqNZC+iTHHXh6eif0J98LUtyLAePe/qkW1GK35eh2JixlsAiIKq3FGI+xqI+SUGTNodzf7TScVeIIyUug==}
+  postgres@4.4.0:
+    resolution: {integrity: sha512-OR7jbRWqjJO0XIKDPkNF7la2bG0ANYGYsrdOsU/CuaPmU+ACp8KsUrlrRlXA6BghcImnLswCI3NZABcdguKs6w==}
     engines: {node: '>=18'}
 
   typescript@5.9.3:
@@ -143,11 +143,11 @@ snapshots:
     dependencies:
       undici-types: 8.9.0
 
-  drizzle-orm@0.45.4(postgres@4.1.1):
+  drizzle-orm@0.45.4(postgres@4.4.0):
     optionalDependencies:
-      postgres: 4.1.1
+      postgres: 4.4.0
 
-  postgres@4.1.1: {}
+  postgres@4.4.0: {}
 
   typescript@5.9.3: {}
 

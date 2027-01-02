@@ -1,5 +1,5 @@
 diff --git a/tests/batch.js b/tests/batch.js
-index 12fe6ba..ab3fe7c 100644
+index bb03323..1f7bf7b 100644
 --- a/tests/batch.js
 +++ b/tests/batch.js
 @@ -98,7 +98,7 @@ t('sql.batch sends its queries with one Sync in one write once prepared', async(
@@ -12,7 +12,7 @@ index 12fe6ba..ab3fe7c 100644
        writes++
        for (let i = 0; i < x.length; i += 1 + x.readInt32BE(i + 1))
 diff --git a/tests/connection.js b/tests/connection.js
-index cc6217d..6516fdb 100644
+index c81b6e7..aa317b1 100644
 --- a/tests/connection.js
 +++ b/tests/connection.js
 @@ -25,7 +25,7 @@ t('Uses default database with slash', async() => {
@@ -44,7 +44,7 @@ index cc6217d..6516fdb 100644
          const write = raw.write
          raw.serial = serial
          raw.write = function(data, ...rest) {
-@@ -407,7 +407,7 @@ t('Custom socket', {}, async() => {
+@@ -408,7 +408,7 @@ t('Custom socket', {}, async() => {
    const sql = postgres({
      socket: () => new Promise((resolve, reject) => {
        const socket = new net.Socket()
@@ -53,7 +53,7 @@ index cc6217d..6516fdb 100644
        socket.once('data', x => result = x[0])
        socket.on('error', reject)
        socket.on('connect', () => resolve(socket))
-@@ -460,7 +460,7 @@ t('Multiple hosts errors when all hosts are down', { timeout: 10 }, async() => {
+@@ -461,7 +461,7 @@ t('Multiple hosts errors when all hosts are down', { timeout: 10 }, async() => {
  t('Multiple hosts continues to next host after connect timeout', { timeout: 10 }, async() => {
    const server = net.createServer()
    await new Promise(r => server.listen(0, '127.0.0.1', r))
@@ -62,7 +62,7 @@ index cc6217d..6516fdb 100644
    const x = (await sql`select 1 as x`)[0].x
    server.close()
    await sql.end()
-@@ -471,7 +471,7 @@ t('prefer-standby connects to the primary when the standby host is down', { time
+@@ -472,7 +472,7 @@ t('prefer-standby connects to the primary when the standby host is down', { time
    const sql = postgres({
      ...options,
      host: ['localhost', 'localhost'],
@@ -71,7 +71,7 @@ index cc6217d..6516fdb 100644
      target_session_attrs: 'prefer-standby',
      connect_timeout: 1
    })
-@@ -481,14 +481,14 @@ t('prefer-standby connects to the primary when the standby host is down', { time
+@@ -482,14 +482,14 @@ t('prefer-standby connects to the primary when the standby host is down', { time
  })
  
  t('prefer-standby connects to a primary when no host is a standby', { timeout: 10 }, async() => {
@@ -88,7 +88,7 @@ index cc6217d..6516fdb 100644
    return ['CONNECTION_DESTROYED', await sql`select 1`.catch(e => e.code)]
  })
  
-@@ -517,7 +517,7 @@ t('prefer-standby tries every host for a standby before accepting a primary', {
+@@ -518,7 +518,7 @@ t('prefer-standby tries every host for a standby before accepting a primary', {
    const sql = postgres({
      ...options,
      host: ['localhost', '127.0.0.1'],
@@ -97,7 +97,7 @@ index cc6217d..6516fdb 100644
      target_session_attrs: 'prefer-standby'
    })
  
-@@ -554,7 +554,7 @@ t('A transaction runs on a new connection if the backend dies while fetching arr
+@@ -555,7 +555,7 @@ t('A transaction runs on a new connection if the backend dies while fetching arr
    process.on('unhandledRejection', onunhandled)
  
    const proxy = net.createServer(client => {
@@ -106,7 +106,7 @@ index cc6217d..6516fdb 100644
      client.on('data', x => {
        if (!killed && x.includes('pg_type')) {
          killed = true
-@@ -600,7 +600,7 @@ t('Clean closes while fetching array types reject transactions once connect_time
+@@ -601,7 +601,7 @@ t('Clean closes while fetching array types reject transactions once connect_time
    let attempts = 0
  
    const proxy = net.createServer(client => {
@@ -115,7 +115,7 @@ index cc6217d..6516fdb 100644
      attempts++
      client.on('data', x => x.includes('pg_type') ? (server.destroy(), client.end()) : server.write(x))
      server.on('data', x => client.writable && client.write(x))
-@@ -625,7 +625,7 @@ t('A transaction waiting for array types is retried after a clean close when con
+@@ -626,7 +626,7 @@ t('A transaction waiting for array types is retried after a clean close when con
      , closed = false
  
    const proxy = net.createServer(client => {
@@ -124,7 +124,7 @@ index cc6217d..6516fdb 100644
      attempts++
      client.on('data', x => !closed && x.includes('pg_type') ? (closed = true, server.destroy(), client.end()) : server.write(x))
      server.on('data', x => client.writable && client.write(x))
-@@ -646,7 +646,7 @@ t('A transaction waiting for array types is retried after a clean close when con
+@@ -647,7 +647,7 @@ t('A transaction waiting for array types is retried after a clean close when con
  async function closingTypes(times) {
    let closes = 0
    const proxy = net.createServer(client => {
@@ -133,7 +133,16 @@ index cc6217d..6516fdb 100644
      client.on('data', x => closes < times && x.includes('pg_catalog.pg_type') ? (closes++, server.destroy(), client.end()) : server.write(x))
      server.on('data', x => client.writable && client.write(x))
      client.on('error', () => server.destroy())
-@@ -878,7 +878,7 @@ t('A query cancelled while its connection starts up leaves the connection in the
+@@ -689,7 +689,7 @@ t('A lazy read of array types whose backend is terminated is retried after backo
+   await sql`create type test_mood as enum ('ok', 'sad')`
+   let killed = 0
+   const proxy = net.createServer(client => {
+-    const server = net.connect(options.port || 5432, options.host || 'localhost')
++    const server = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     client.on('data', x => !killed && x.includes('pg_catalog.pg_type')
+       ? (killed++, server.destroy(), client.end(errorResponse('FATAL', '57P01')))
+       : server.write(x)
+@@ -901,7 +901,7 @@ t('A query cancelled while its connection starts up leaves the connection in the
      let holding = phase === 'auth'
  
      const proxy = net.createServer(client => {
@@ -142,7 +151,7 @@ index cc6217d..6516fdb 100644
        client.on('data', x => (phase === 'types' && x.includes('pg_type') && (holding = true), server.write(x)))
        server.on('data', x => holding ? held.push(x) : client.write(x))
        client.on('error', () => server.destroy())
-@@ -936,7 +936,7 @@ t('sql.stats is current, not a snapshot from creation', async() => {
+@@ -973,7 +973,7 @@ t('sql.stats is current, not a snapshot from creation', async() => {
  
  t('A socket error without a close rejects the query in flight instead of hanging (#1246, #1089)', { timeout: 5 }, async() => {
    let raw
@@ -151,7 +160,7 @@ index cc6217d..6516fdb 100644
    await sql`select 1`
    const q = sql`select pg_sleep(2)`.then(() => 'done', e => e.code)
    await delay(100)
-@@ -1035,7 +1035,7 @@ t('A server that ends SCRAM without its signature is not trusted', async() => {
+@@ -1072,7 +1072,7 @@ t('A server that ends SCRAM without its signature is not trusted', async() => {
  t('A cancel request on a TLS connection is sent over TLS', { timeout: 10 }, async() => {
    const firsts = []
    const server = net.createServer(c => {
@@ -160,7 +169,7 @@ index cc6217d..6516fdb 100644
      let first = true
      c.on('data', d => (first && firsts.push(d.readInt32BE(4)), first = false, up.write(d)))
      up.on('data', d => c.write(d))
-@@ -1079,7 +1079,7 @@ t('sql.close() lets a running transaction and a reserved connection finish first
+@@ -1116,7 +1116,7 @@ t('sql.close() lets a running transaction and a reserved connection finish first
  })
  
  t('With several hosts every new connection tries the first host first, as in v3', async() => {
@@ -169,7 +178,7 @@ index cc6217d..6516fdb 100644
    const sql = postgres({ ...options, user: 'postgres', pass: '', db: 'postgres', host: hosts, max: 3 })
    const ports = []
    const reserved = []
-@@ -1089,7 +1089,7 @@ t('With several hosts every new connection tries the first host first, as in v3'
+@@ -1126,7 +1126,7 @@ t('With several hosts every new connection tries the first host first, as in v3'
      ports.push((await r`select inet_server_port() as p`)[0].p)
    }
    reserved.forEach(r => r.release())
@@ -178,7 +187,7 @@ index cc6217d..6516fdb 100644
    return [[first, first, first].join(), ports.join(), await sql.end()]
  })
  
-@@ -1191,7 +1191,7 @@ t('Connections refused for too many connections reject once connect_timeout has
+@@ -1246,7 +1246,7 @@ t('Connections refused for too many connections reject once connect_timeout has
  
  t('unref_sockets lets the process exit while connections are idle', { timeout: 20 }, async() => {
    const script = idle => [
@@ -187,7 +196,7 @@ index cc6217d..6516fdb 100644
      'const sql = postgres(' + JSON.stringify({ ...options, idle_timeout: 60, unref_sockets: idle }) + ')',
      'await sql`select 1`',
      'await sql.begin(sql => sql`select 2`)',
-@@ -1203,7 +1203,7 @@ t('unref_sockets lets the process exit while connections are idle', { timeout: 2
+@@ -1258,7 +1258,7 @@ t('unref_sockets lets the process exit while connections are idle', { timeout: 2
  
  t('The process exits after the last unlisten and stays while listening (#1022, #1298)', { timeout: 20 }, async() => {
    const script = unlisten => [
@@ -196,7 +205,7 @@ index cc6217d..6516fdb 100644
      'const sql = postgres(' + JSON.stringify(options) + ')',
      'const { unlisten } = await sql.listen("test", () => {})',
      unlisten ? 'await unlisten()' : '',
-@@ -1335,7 +1335,7 @@ async function hushable() {
+@@ -1449,7 +1449,7 @@ async function hushable() {
    let hushed = false
    const server = net.createServer(client => {
      sockets.add(client)
@@ -205,7 +214,7 @@ index cc6217d..6516fdb 100644
      sockets.add(upstream)
      client.on('data', x => hushed === true || upstream.write(x))
      upstream.on('data', x => hushed || client.write(x))
-@@ -1542,7 +1542,7 @@ t('A timed out query waiting behind an untimed one is ended when the server goes
+@@ -1656,7 +1656,7 @@ t('A timed out query waiting behind an untimed one is ended when the server goes
  t('A query waiting for types that times out rejects without closing its connection, and the type read is bounded', { timeout: 15 }, async() => {
    await sql`create type test_mood as enum ('ok', 'sad')`
    const proxy = net.createServer(client => {
@@ -214,11 +223,51 @@ index cc6217d..6516fdb 100644
      client.on('data', x => x.includes('pg_catalog.pg_type') || server.write(x))
      server.on('data', x => client.writable && client.write(x))
      client.on('error', () => server.destroy())
+@@ -1725,7 +1725,7 @@ t('An AbortSignal removes a waiting query and cancels a running one', { timeout:
+ 
+ t('A cancel that reaches the server after its query finished does not cancel the next query', { timeout: 10 }, async() => {
+   const server = net.createServer({ allowHalfOpen: true }, client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     let late = null
+     client.on('data', x => {
+       late === null && (late = x.length === 16 && x.readInt32BE(4) === 80877102 ? 300 : 0)
+@@ -1750,7 +1750,7 @@ t('A cancel that reaches the server after its query finished does not cancel the
+ 
+ t('A cancel through a proxy without half-close does not cancel the next query', { timeout: 10 }, async() => {
+   const server = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     client.once('data', x => setTimeout(() => (upstream.write(x), client.pipe(upstream)), 300))
+     upstream.pipe(client)
+     const drop = () => (client.destroy(), upstream.destroy())
+@@ -1769,7 +1769,7 @@ t('A cancel through a proxy without half-close does not cancel the next query',
+ 
+ t('A query cancelled while its parameter types are described is not run, alone or in a transaction (#1347)', { timeout: 10 }, async() => {
+   const server = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     client.pipe(upstream)
+     upstream.on('data', x => setTimeout(() => client.writable && client.write(x), 200))
+     const drop = () => (client.destroy(), upstream.destroy())
+diff --git a/tests/cursors.js b/tests/cursors.js
+index 47392ac..bb391c2 100644
+--- a/tests/cursors.js
++++ b/tests/cursors.js
+@@ -618,7 +618,7 @@ t('Async iterator cursor on a reserved connection in a transaction rejects when
+ t('Async iterator cursor rejects when its socket closes between batches without an ErrorResponse', async() => {
+   const sockets = []
+   const proxy = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     sockets.push(client, upstream)
+     client.on('data', x => upstream.write(x))
+     upstream.on('data', x => client.write(x))
 diff --git a/tests/listen.js b/tests/listen.js
-index 684696e..21bb9cb 100644
+index adc4e51..58174fb 100644
 --- a/tests/listen.js
 +++ b/tests/listen.js
-@@ -154,7 +154,7 @@ t('listen keeps retrying while a restarting server refuses connections', { timeo
+@@ -162,7 +162,7 @@ t('listen keeps retrying while a restarting server refuses connections', { timeo
    let server = null
    const open = port => new Promise(r => {
      server = net.createServer(client => {
@@ -227,11 +276,47 @@ index 684696e..21bb9cb 100644
        sockets.add(client).add(upstream)
        client.pipe(upstream).pipe(client)
        const drop = () => (client.destroy(), upstream.destroy())
+@@ -193,7 +193,7 @@ t('listen keeps retrying while a restarting server refuses connections', { timeo
+ t('unlisten while the server refuses connections resolves', { timeout: 20 }, async() => {
+   const sockets = new Set()
+   const server = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     sockets.add(client).add(upstream)
+     client.pipe(upstream).pipe(client)
+     const drop = () => (client.destroy(), upstream.destroy())
+@@ -216,7 +216,7 @@ t('unlisten while the server answers connections with an error resolves and stop
+   const sockets = new Set()
+       , retries = new Set()
+   let server = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     sockets.add(client).add(upstream)
+     client.pipe(upstream).pipe(client)
+     const drop = () => (client.destroy(), upstream.destroy())
+@@ -259,7 +259,7 @@ t('unlisten while the listener reconnects unlistens once the listen is back', {
+   let sent = ''
+     , slow = false
+   const server = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     sockets.add(client).add(upstream)
+     setTimeout(() => {
+       client.on('data', x => sent += x.toString('latin1'))
+@@ -287,7 +287,7 @@ t('unlisten while the listener reconnects unlistens once the listen is back', {
+ function proxy(slow) {
+   const sockets = new Set()
+   const server = net.createServer(client => {
+-    const upstream = net.connect(options.port || 5432, options.host || 'localhost')
++    const upstream = net.connect(options.port || +process.env.PGPORT || 5432, options.host || 'localhost')
+     sockets.add(client).add(upstream)
+     setTimeout(() => client.pipe(upstream).pipe(client), slow ? slow() : 0)
+     const drop = () => (client.destroy(), upstream.destroy())
 diff --git a/tests/prepared.js b/tests/prepared.js
-index 3411072..c8eb858 100644
+index 64acd5f..f9beef7 100644
 --- a/tests/prepared.js
 +++ b/tests/prepared.js
-@@ -567,7 +567,7 @@ t('Statements past the connection and pool limits are closed and prepared again
+@@ -644,7 +644,7 @@ async function full() {
  async function counted(fn) {
    let writes = 0
    const server = net.createServer(client => {
@@ -241,7 +326,7 @@ index 3411072..c8eb858 100644
      upstream.on('data', x => client.write(x))
      client.on('close', () => upstream.destroy())
 diff --git a/tests/reserve.js b/tests/reserve.js
-index 1915881..2aceb24 100644
+index c7c1344..30c1360 100644
 --- a/tests/reserve.js
 +++ b/tests/reserve.js
 @@ -147,7 +147,7 @@ t('Writing to a closed reserved connection rejects instead of crashing', async()
@@ -254,7 +339,7 @@ index 1915881..2aceb24 100644
      x.on('error', () => upstream.destroy())
      upstream.on('error', () => x.destroy())
 diff --git a/tests/startup.js b/tests/startup.js
-index 91720a2..13d3ecf 100644
+index 1d91bae..f3a8c15 100644
 --- a/tests/startup.js
 +++ b/tests/startup.js
 @@ -6,7 +6,7 @@ import { Query, Frames } from '../src/protocol.js'
@@ -275,7 +360,7 @@ index 91720a2..13d3ecf 100644
  )
  
  t('Startup rejects after connect_timeout', async() => {
-@@ -171,7 +171,7 @@ t('Startup destroys a TCP connection still in progress when connect_timeout pass
+@@ -186,7 +186,7 @@ t('Startup destroys a TCP connection still in progress when connect_timeout pass
      sockets.push(socket)
      return socket
    }
@@ -335,7 +420,7 @@ index 34284cb..f06ee97 100644
 +  }
  }
 diff --git a/tests/tracing.js b/tests/tracing.js
-index 6117942..ee7acbc 100644
+index 3001b76..7e1b1d1 100644
 --- a/tests/tracing.js
 +++ b/tests/tracing.js
 @@ -36,7 +36,7 @@ t('Tracing: a query publishes start, end, asyncStart and asyncEnd with what it r
@@ -347,7 +432,16 @@ index 6117942..ee7acbc 100644
        c.queued <= c.sent && c.sent <= c.firstByte && c.firstByte <= c.complete,
        c.parameters === undefined,
        x
-@@ -119,7 +119,7 @@ t('Tracing: connect publishes per attempt, with the backend pid or the error', a
+@@ -157,7 +157,7 @@ t('Tracing: a batch and a describe carry the connection they ran on', async() =>
+   await sql`select ${ 1 }::int as x`.describe()
+   stop()
+   const [batch, describe] = events.filter(x => x.event === 'asyncEnd').map(x => x.context)
+-      , ran = c => typeof c.connection === 'number' && c.port === (options.port || 5432) && typeof c.host === 'string'
++      , ran = c => typeof c.connection === 'number' && c.port === (options.port || +process.env.PGPORT || 5432) && typeof c.host === 'string'
+         && c.queued <= c.sent && c.sent <= c.firstByte && c.firstByte <= c.complete
+   return [
+     'null true select $1::int as x true',
+@@ -176,7 +176,7 @@ t('Tracing: connect publishes per attempt, with the backend pid or the error', a
    const ok = events.find(x => x.event === 'asyncEnd' && !x.context.error)
        , failed = events.find(x => x.event === 'error')
    return [

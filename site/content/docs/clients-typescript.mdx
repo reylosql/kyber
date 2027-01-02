@@ -1,10 +1,10 @@
 ---
 title: TypeScript (kybersql)
-description: Drop-in postgres.js 4.1 driver with live queries, Reylo Standard Queries, Drizzle, Kysely, Effect SQL, exact codecs, and tracing.
+description: Drop-in postgres.js 4.4 driver with live queries, Reylo Standard Queries, Drizzle, Kysely, Effect SQL, exact codecs, and tracing.
 ---
 
 
-Everything outside Kyber's live-query, identity, Standard Query, and replica additions is postgres.js 4.1 running unmodified (for [Python](/docs/clients/python), [Go](/docs/clients/go), [Rust](/docs/clients/rust), and [other languages](/docs/clients/more), see [Clients](/docs/clients)):
+Everything outside Kyber's live-query, identity, Standard Query, and replica additions is postgres.js 4.4 running unmodified (for [Python](/docs/clients/python), [Go](/docs/clients/go), [Rust](/docs/clients/rust), and [other languages](/docs/clients/more), see [Clients](/docs/clients)):
 
 ```ts
 import { postgres } from "kybersql";
@@ -15,7 +15,7 @@ await sql.begin(async (tx) => {
 });
 ```
 
-Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.1.1 test suite all work as documented.
+Helpers, `sql.begin()`, `reserve()`, `listen()`, error types, and the postgres.js 4.4.0 test suite all work as documented.
 
 To stream live queries to browsers, import [`sse()`](/docs/server-sent-events) or [`websocket()`](/docs/websockets) and read them in [React or plain JavaScript](/docs/browsers). For [tRPC and oRPC](/docs/recipes/trpc), import `generator()`. Bundlers include only what you import.
 

@@ -23,6 +23,7 @@ export interface Options {
   ssl: unknown;
   connect_timeout: number;
   channel_binding?: unknown;
+  require_auth?: string | null;
 }
 
 export interface Opening {
@@ -48,12 +49,18 @@ export interface First extends Batch {
 
 export type Endpoint = (opening: Opening, signal: AbortSignal) => Promise<Stream>;
 
+/** Whether libpq's `require_auth` allows a password in the clear: a list of the methods it allows or, each with a `!`, of those it doesn't. */
+function allowsPassword(methods: string | null | undefined): boolean {
+  const list = methods?.split(",").map((m) => m.trim());
+  return !list || (list[0]!.startsWith("!") ? !list.includes("!password") : list.includes("password"));
+}
+
 export function endpoint(o: Options): Endpoint | undefined {
   const { user, pass, database, host, port } = o;
   if (o.path || o.socket || o.open || o.target_session_attrs || host.length !== 1 || !host[0] || !port[0] ||
       typeof user !== "string" || typeof pass !== "string" || !pass || !database || (o.ssl !== "require" && o.ssl !== "verify-full") ||
-      // The request carries the password itself, which SCRAM with channel binding never sends.
-      o.channel_binding === "require") return;
+      // The request carries the password itself, which SCRAM never sends.
+      o.channel_binding === "require" || !allowsPassword(o.require_auth)) return;
   if (o.connection.client_encoding && !/^utf-?8$/i.test(o.connection.client_encoding)) return;
   const connection = { client_encoding: "UTF8", ...o.connection, application_name: "kybersql live" };
   const startup = Object.entries(connection).filter(([, value]) => value).map(([key, value]) => [key, String(value)]);
