@@ -526,7 +526,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
   });
 
   /**
-   * Sessions of their own, each committing the statement `each` says for its n-th turn, from once a hundred have committed until `stop`. Each waits a millisecond a session after each commit, so that together they commit under a thousand a second wherever a commit costs nothing: on CI's runners, whose fsync costs next to nothing, sessions with no pause at all granted on a domain faster than logical decoding reads it, on the unmodified worker too, and no commit showed for as long as they went on.
+   * Sessions of their own, each committing the statement `each` says for its n-th turn, from once a hundred have committed until `stop`. Each waits 8 ms after each commit: less than a run of `slow` takes, so that one comes in every such run even where the sessions commit together, and as few a second as that allows. Logical decoding sorts and searches every change to the catalog since the server last logged its running transactions, as it does each 15 seconds, for each new one: on an assertion build with eight servers on four CPUs, two sessions that waited 2 ms granted on a domain faster than it reads that, and a commit took up to 20 seconds to show, whatever the worker did.
    */
   const storm = async (sessions: number, each: (session: number, n: number) => string) => {
     const clients = [...Array(sessions).keys()].map(() => new Postgres(db, { max: 1 }));
@@ -536,7 +536,7 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
       for (let n = 0; !over; n++) {
         await c.query(each(session, n));
         made++;
-        await sleep(sessions);
+        await sleep(8);
       }
     });
     while (made < 100) await sleep(5);
@@ -570,8 +570,8 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
     // Slow enough that the storm's next commit comes in every run: a guard that counted those commits would hold it back for good.
     const text = slow("id, owner", "from notes order by id");
     const live = await reader.watch<Row>(text, []);
-    const { stop } = await storm(6, (session, n) =>
-      session < 4
+    const { stop } = await storm(3, (session, n) =>
+      session < 2
         ? `create or replace function unrelated_${session}() returns int language sql as 'select ${n}'`
         : "create temp table scratch (id int, mood text) on commit drop",
     );
