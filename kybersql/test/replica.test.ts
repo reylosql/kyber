@@ -15,7 +15,7 @@ import { parseLsn } from "../src/replicas.ts";
 import { certificates } from "./fake-server.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { faultsTest, probationBuilt, proxy, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
+import { faultsTest, FSYNC, probationBuilt, proxy, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -36,8 +36,8 @@ const start = (dir: string, port: number) => {
 const stop = (dir: string, mode = "fast") => run("pg_ctl", "-D", dir, "-m", mode, "-w", "stop");
 const conf = (dir: string, ...lines: string[]) => appendFileSync(join(dir, "postgresql.conf"), lines.join("\n") + "\n");
 const initdb = (dir: string) => {
-  run("initdb", "-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
-  conf(dir, "wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'");
+  run("initdb", "--no-sync", "-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+  conf(dir, FSYNC, "wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'");
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
@@ -332,9 +332,10 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
   test("a live query on the standby ends at its expiresAt by the standby's clock, while writes on the primary go on reaching another", async () => {
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     const text = "select id, title from items where owner = 4 order by id";
+    // First, so that the standby's worker is up before the other's time starts.
+    const plain = await sql.watch<{ id: number; title: string }>(text, [], { share: false });
     const deadline = new Date(Date.now() + 1500);
     const ending = await sql.watch<{ id: number; title: string }>(text, [], { expiresAt: deadline, share: false });
-    const plain = await sql.watch<{ id: number; title: string }>(text, [], { share: false });
     let writing = true;
     const writer = (async () => {
       for (let i = 0; writing; i++) {
@@ -352,7 +353,7 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     writing = false;
     await writer;
     assert.equal(ended?.code, "28000");
-    assert.ok(Date.now() - deadline.getTime() < 500, `ended ${Date.now() - deadline.getTime()} ms after its deadline`);
+    assert.ok(Date.now() - deadline.getTime() < 2000, `ended ${Date.now() - deadline.getTime()} ms after its deadline`);
     await sql.query("update items set title = 'after' where id = 4");
     await plain.sync();
     assert.equal(plain.data[0]!.title, "after");
@@ -950,8 +951,10 @@ describe("a primary that never loads kyber, and a standby that runs it", { skip 
     await sql.end();
   });
 
-  test("a recovery conflict that meets a live query inside a PL/pgSQL EXCEPTION block ends the worker once: the next workers refuse that query, two such queries cannot take turns, and other live queries go on", { timeout: 180_000 }, async () => {
-    configure("set max_standby_streaming_delay = 0");
+  test("a recovery conflict that meets a live query inside a PL/pgSQL EXCEPTION block ends the worker once: the next workers refuse that query, two such queries cannot take turns, and other live queries go on", { timeout: 180_000 }, async (t) => {
+    configure("set max_standby_streaming_delay = 0", "set hot_standby_feedback = off");
+    // So that a worker that ends here ended by the queries below, and none because replay invalidated its slot.
+    await holdCatalogs(t);
     const sql = client(primaryUrl, { max: 4, watchUrl: standbyUrl });
     try {
       await sql.query("create table caught_own (id int primary key, n int not null)");

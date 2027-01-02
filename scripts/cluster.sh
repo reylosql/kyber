@@ -7,6 +7,8 @@
 #
 # With KYBER_PRELOAD=1 the cluster preloads kyber (shared_preload_libraries), which live queries
 # run without but which gives DROP DATABASE its hook: install the extension for that Postgres first.
+# With KYBER_FSYNC=off it never waits for the disk, and loses nothing unless the machine itself goes
+# down: for tests, and not for a measurement.
 #
 # The superuser `postgres` connects without a password. Two more roles test the driver's
 # authentication over TCP: `kyber_scram` (SCRAM-SHA-256) and `kyber_md5` (MD5), each with the
@@ -18,7 +20,7 @@ case "${1:-}" in
     PORT="${3:?a free port}"
     DIR="/tmp/kyber-cluster-$PORT"
     if [ ! -d "$DIR" ]; then
-      LANG=en_US.UTF-8 "$BIN/initdb" -D "$DIR" -U postgres --auth=trust -E UTF8 --locale=C > "$DIR.initdb.log" 2>&1
+      LANG=en_US.UTF-8 "$BIN/initdb" --no-sync -D "$DIR" -U postgres --auth=trust -E UTF8 --locale=C > "$DIR.initdb.log" 2>&1
       echo "$BIN" > "$DIR/kyber-bin"
       cat >> "$DIR/postgresql.conf" <<EOF
 wal_level = logical
@@ -27,6 +29,7 @@ max_wal_senders = 40
 max_connections = 200
 password_encryption = 'scram-sha-256'
 EOF
+      if [ "${KYBER_FSYNC:-}" = off ]; then echo "fsync = off" >> "$DIR/postgresql.conf"; fi
       # It must be installed first.
       if [ -n "${KYBER_PRELOAD:-}" ]; then echo "shared_preload_libraries = 'kyber'" >> "$DIR/postgresql.conf"; fi
       # The specific roles first: pg_hba.conf takes the first line that matches.

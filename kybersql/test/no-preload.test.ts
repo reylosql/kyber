@@ -7,7 +7,7 @@ import { appendFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, freePort, liveSkip, raceWorkerStart, Reader, sameAsRun, sleep } from "./helpers.ts";
+import { faultsTest, freePort, FSYNC, liveSkip, raceWorkerStart, Reader, sameAsRun, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -79,8 +79,8 @@ describe("no preload: CREATE EXTENSION is the whole install", { skip: skipped, c
     port = await freePort(Number(new URL(url!).port) + 70);
     dir = `/tmp/kyber-no-preload-${port}`;
     rmSync(dir, { recursive: true, force: true });
-    execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
-    if (version < 19) appendFileSync(join(dir, "postgresql.conf"), "wal_level = logical\n");
+    execFileSync(join(bin, "initdb"), ["--no-sync", "-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
+    appendFileSync(join(dir, "postgresql.conf"), `${FSYNC}\n${version < 19 ? "wal_level = logical\n" : ""}`);
     pg(["start"]);
     admin = client(at("postgres"), { max: 2 });
   });

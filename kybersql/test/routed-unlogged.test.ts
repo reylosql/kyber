@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import postgres from "../src/index.ts";
-import { proxy, type Proxy } from "./helpers.ts";
+import { FSYNC, proxy, type Proxy } from "./helpers.ts";
 
 const routed = process.env.KYBER_TEST_ROUTED;
 const bin = process.env.KYBER_TEST_BIN;
@@ -46,8 +46,8 @@ before(async () => {
     root = mkdtempSync(join(tmpdir(), "kyber-routed-"));
     const primary = join(root, "primary");
     const standby = join(root, "standby");
-    run("initdb", "-D", primary, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
-    conf(primary, "wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'");
+    run("initdb", "--no-sync", "-D", primary, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+    conf(primary, FSYNC, "wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'");
     start(primary, base);
     run("psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", String(base), "-U", "postgres", "-d", "postgres", "-c", "create extension kyber");
     run("pg_basebackup", "-h", "127.0.0.1", "-p", String(base), "-U", "postgres", "-D", standby, "-R", "-X", "stream");

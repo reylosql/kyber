@@ -2631,6 +2631,8 @@ class Server {
   #first = true;
   readonly #routed: boolean;
   #stopped = false;
+  /** How many times stop() has closed the listener's connection: the read it closed fails once a live query opened since has the listener going again. */
+  #stops = 0;
   /** The results being applied, in the order they were read. */
   #applying: Promise<void> = Promise.resolve();
   /** The kyber.subscribe calls whose reply has not been read yet. */
@@ -3393,6 +3395,7 @@ class Server {
     // Whether the last reply asks for reads sent ahead: they go out at the top of the next turn, as every read does.
     let more = false;
     while (!this.#stopped) {
+      const stops = this.#stops;
       try {
         await faults.listen?.();
         if (this.#stopped) break;
@@ -3472,6 +3475,8 @@ class Server {
         this.#due = Infinity;
         more = false;
         if (this.#stopped) break;
+        // Nothing was lost: stop() closed the connection under it, and a live query opened before this was heard. The next read opens another.
+        if (stops !== this.#stops) continue;
         if (!retriable(e)) {
           this.#cannotRead(await explained(e, (t) => execute(this.#link.sql, t, [], true)));
           break;
@@ -3787,6 +3792,7 @@ class Server {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#stops++;
     // What the client's end() leaves, which the server would keep current for the channel's lease with nobody to read it. The link's end waits for this, and nothing here does.
     for (const sub of [...this.#ids.keys()]) void this.unsubscribe(sub);
     this.#stream?.close();

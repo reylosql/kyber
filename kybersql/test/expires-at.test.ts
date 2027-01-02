@@ -35,6 +35,8 @@ describe("kyber.expires_at", { skip }, () => {
     await sql.query("create extension kyber");
     await sql.query("create table t (id int primary key, v int not null)");
     await sql.query("insert into t select g, 0 from generate_series(1, 5) g");
+    // So that the worker is up before the first deadline is set.
+    await (await sql.watch<Row>(text, [])).close();
   });
   afterEach(() => {
     faults.unexpiring = undefined;
@@ -127,8 +129,8 @@ describe("kyber.expires_at", { skip }, () => {
   });
 
   test("shared handles with different deadlines are subscriptions of their own, each ending at its own", async () => {
-    const first = soon(800);
-    const second = soon(2000);
+    const first = soon(1000);
+    const second = soon(2500);
     await using a = await sql.watch<Row>(text, [], { expiresAt: first });
     await using b = await sql.watch<Row>(text, [], { expiresAt: second });
     await using c = await sql.watch<Row>(text, [], { expiresAt: second });
@@ -148,12 +150,12 @@ describe("kyber.expires_at", { skip }, () => {
   });
 
   test("as() gives every live query made as it the identity's deadline, and the earlier of two wins", async () => {
-    const session = soon(1000);
+    const session = soon(2500);
     const user = sql.as({ expiresAt: session });
     await using inherited = await user.watch<Row>(text, [], { share: false });
     // A later deadline of the watch's own cannot outlast the identity's.
     await using later = await user.watch<Row>(text, [], { share: false, expiresAt: soon(60_000) });
-    await using earlier = await user.watch<Row>(text, [], { share: false, expiresAt: soon(300) });
+    await using earlier = await user.watch<Row>(text, [], { share: false, expiresAt: soon(1000) });
     const e = record(earlier);
     const i = record(inherited);
     const l = record(later);
@@ -169,7 +171,7 @@ describe("kyber.expires_at", { skip }, () => {
   test("the compatible sql's as() carries the deadline to its live queries, tagged and plain", async () => {
     const compat = postgres(at(), { max: 2 });
     try {
-      const session = soon(800);
+      const session = soon(1500);
       const user = compat.as({ expiresAt: session });
       await using tagged = await user`select id, v from t where id <= 3 order by id`.watch();
       await using plain = await user.watch(text);
@@ -184,7 +186,7 @@ describe("kyber.expires_at", { skip }, () => {
   });
 
   test("a throttled live query ends at its deadline, not its next tick", async () => {
-    const deadline = soon(700);
+    const deadline = soon(1000);
     await using live = await sql.watch<Row>(text, [], { expiresAt: deadline, throttle: 60_000, share: false });
     const { ended } = record(live);
     await write(1);
@@ -196,7 +198,7 @@ describe("kyber.expires_at", { skip }, () => {
     // A throttle of a minute holds the write's delivery until the next whole minute, so this sync() is still waiting when the deadline comes, unless that minute turns before it. Past the turn, not to it: a timer can fire a few milliseconds early, and a first result worked out before the turn lets the write after it go at once.
     const left = 60_000 - (Date.now() % 60_000);
     if (left < 2000) await sleep(left + 100);
-    const deadline = soon(600);
+    const deadline = soon(1000);
     await using live = await sql.watch<Row>(text, [], { expiresAt: deadline, throttle: 60_000, share: false });
     await write(3);
     await assert.rejects(live.sync({ timeout: 5000 }), expired);

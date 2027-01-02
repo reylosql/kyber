@@ -156,6 +156,8 @@ class Source {
   }
 
   #connect(): void {
+    // The wait for it ended after the last subscriber left, and before delete() let go of it: one that comes by then connects.
+    if (!this.#subscribers.size) return void (this.#disconnect = undefined);
     const abort = new AbortController();
     const { signal } = abort;
     let heard = Date.now();
