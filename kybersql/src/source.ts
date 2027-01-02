@@ -1,7 +1,7 @@
 // What a page reads of `sse()`'s or `websocket()`'s, by its URL: one connection each, made again by itself, however much
 // of the page reads it with the same headers. browser.ts and react.ts are what an app imports; this is what they share. It
-// imports nothing of Node's, and nothing else of kybersql's but types and a constant.
-import { type Changes, type Events, HAVE } from "./wire.ts";
+// imports nothing of Node's, and nothing else of kybersql's but wire.ts.
+import { type Changes, type Events, HAVE, hexOf } from "./wire.ts";
 
 /**
  * `live`: `data` follows every commit. `connecting`: no result yet, or a connection was lost, this page's
@@ -156,6 +156,8 @@ class Source {
   }
 
   #connect(): void {
+    // The wait for it ended after the last subscriber left, and before delete() let go of it: one that comes by then connects.
+    if (!this.#subscribers.size) return void (this.#disconnect = undefined);
     const abort = new AbortController();
     const { signal } = abort;
     let heard = Date.now();
@@ -322,5 +324,5 @@ function edited(data: any, changes: Changes, owned: boolean): unknown {
 async function hashOf(data: unknown): Promise<string | undefined> {
   const { crypto } = globalThis as { crypto?: { subtle?: { digest(name: string, data: Uint8Array): Promise<ArrayBuffer> } } };
   const bytes = await crypto?.subtle?.digest("SHA-256", new TextEncoder().encode(JSON.stringify(data)));
-  return bytes && [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return bytes && hexOf(new Uint8Array(bytes));
 }

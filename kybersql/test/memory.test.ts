@@ -220,6 +220,8 @@ describe("what a client lets go of", { skip }, () => {
   });
 
   test("a client whose last live query failed lets go of the listener's connection, with no close", async () => {
+    // The last test's listener ends a moment after its last live query does.
+    for (let i = 0; i < 200 && (await listeners()) > 0; i++) await sleep(25);
     const before = await listeners();
     const live = await sql.watch("select 1 / x as v from mem_gone where id = 1", []);
     assert.equal(await listeners(), before + 1);

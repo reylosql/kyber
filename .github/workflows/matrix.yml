@@ -43,7 +43,7 @@ jobs:
           echo "$GITHUB_SHA on $GITHUB_REF_NAME: passed already = $passed" >> "$GITHUB_STEP_SUMMARY"
 
   postgres:
-    # Each major in three jobs: the tests on the one server, preloaded and not (CREATE EXTENSION alone), and the tests that start servers of their own; 14 and 18 again on a build of Postgres with assertions; and 18 on the commit ring, Postgres built with assertions from patches/postgres-18-kyber-core.patch, which nothing else builds. A tree with no mode without the preload skips those jobs.
+    # Each major in four jobs: the tests on a server they are given, preloaded and not (CREATE EXTENSION alone), the tests that start servers of their own, and the tests that need a build with faults planted; 14 and 18 again on a build of Postgres with assertions; and 18 on the commit ring, Postgres built with assertions from patches/postgres-18-kyber-core.patch, which nothing else builds. A tree with no mode without the preload skips those jobs.
     name: Postgres ${{ matrix.postgres }}, ${{ matrix.part }}${{ matrix.preload == 0 && ', not preloaded' || '' }}${{ matrix.server == 'cassert' && ', assertions' || '' }}${{ matrix.server == 'ring' && ', commit ring' || '' }}${{ matrix.beside == 1 && ', beside pgaudit, pg_stat_statements and auto_explain' || '' }}
     needs: tested
     if: needs.tested.outputs.passed != 'true'
@@ -56,30 +56,39 @@ jobs:
         include:
           - { postgres: 14, part: shared, preload: 1, server: pgdg }
           - { postgres: 14, part: own, preload: 1, server: pgdg }
+          - { postgres: 14, part: faults, preload: 1, server: pgdg }
           - { postgres: 14, part: shared, preload: 0, server: pgdg }
           - { postgres: 15, part: shared, preload: 1, server: pgdg }
           - { postgres: 15, part: own, preload: 1, server: pgdg }
+          - { postgres: 15, part: faults, preload: 1, server: pgdg }
           - { postgres: 15, part: shared, preload: 0, server: pgdg }
           - { postgres: 16, part: shared, preload: 1, server: pgdg }
           - { postgres: 16, part: own, preload: 1, server: pgdg }
+          - { postgres: 16, part: faults, preload: 1, server: pgdg }
           - { postgres: 16, part: shared, preload: 0, server: pgdg }
           - { postgres: 17, part: shared, preload: 1, server: pgdg }
           - { postgres: 17, part: own, preload: 1, server: pgdg }
+          - { postgres: 17, part: faults, preload: 1, server: pgdg }
           - { postgres: 17, part: shared, preload: 0, server: pgdg }
           - { postgres: 18, part: shared, preload: 1, server: pgdg }
           - { postgres: 18, part: own, preload: 1, server: pgdg }
+          - { postgres: 18, part: faults, preload: 1, server: pgdg }
           - { postgres: 18, part: shared, preload: 0, server: pgdg }
           - { postgres: 19, part: shared, preload: 1, server: pgdg }
           - { postgres: 19, part: own, preload: 1, server: pgdg }
+          - { postgres: 19, part: faults, preload: 1, server: pgdg }
           - { postgres: 19, part: shared, preload: 0, server: pgdg }
           # Beside the executor hooks of other extensions: Supabase preloads pgaudit, whose hook copies a statement's parameters, and a key the worker marked not null over no value crashed the server there.
           - { postgres: 18, part: shared, preload: 1, server: pgdg, beside: 1 }
           - { postgres: 14, part: shared, preload: 1, server: cassert, version: "14.24" }
           - { postgres: 14, part: own, preload: 1, server: cassert, version: "14.24" }
+          - { postgres: 14, part: faults, preload: 1, server: cassert, version: "14.24" }
           - { postgres: 18, part: shared, preload: 1, server: cassert, version: "18.6" }
           - { postgres: 18, part: own, preload: 1, server: cassert, version: "18.6" }
+          - { postgres: 18, part: faults, preload: 1, server: cassert, version: "18.6" }
           - { postgres: 18, part: shared, preload: 1, server: ring, version: "18.7" }
           - { postgres: 18, part: own, preload: 1, server: ring, version: "18.7" }
+          - { postgres: 18, part: faults, preload: 1, server: ring, version: "18.7" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -1,7 +1,7 @@
 // Expiry and connections as rows (extension/src/sweep.c): the column a table's rows expire by, the sweeper that deletes them, proxies that lapse and the connections and rows that end with them. A server of its own: it sweeps every 20 ms, restarts, and makes, copies, renames and drops databases.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { postgres } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
@@ -44,11 +44,11 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     server?.stop();
   });
 
-  const failure = async (db: Postgres, statement: string): Promise<{ message: string; detail?: string; hint?: string }> => {
+  const failure = async (db: Postgres, statement: string): Promise<{ message: string; code?: string; detail?: string; hint?: string }> => {
     try {
       await db.query(statement);
     } catch (e) {
-      return e as { message: string; hint?: string };
+      return e as { message: string; code?: string; detail?: string; hint?: string };
     }
     return { message: "" };
   };
@@ -125,6 +125,124 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
     assert.match(await refusal(other, "delete from kyber.expirations"), /permission denied/);
     assert.deepEqual(await other.query("select attname::text from kyber.expirations where relid = 'ex_owned'::regclass"), [{ attname: "ends" }]);
     for (const t of ["ex_domain", "ex_parted", "ex_owned"]) await admin.query(`select kyber.expiry('${t}', null)`);
+  });
+
+  test("a table with rows past their time already is refused, its rows left, unless told to delete them", async () => {
+    const table = async (name: string, ends = "now() + case when g <= 3 then -interval '1 day' else interval '1 day' end", n = 5) => {
+      await admin.query(`create table ${name} (id int primary key, ends timestamptz, made timestamptz default now())`);
+      await admin.query(`create index on ${name} (ends)`);
+      await admin.query(`create index on ${name} (made)`);
+      await admin.query(`insert into ${name} (id, ends) select g, ${ends} from generate_series(1, ${n}) g`);
+    };
+    const ids = async (name: string) => (await admin.query<{ id: number }>(`select id from ${name} order by id`)).map((r) => r.id);
+
+    await table("ex_past");
+    const refused = await failure(admin, "select kyber.expiry('ex_past', 'ends')");
+    assert.deepEqual(
+      [refused.code, refused.message, refused.detail, refused.hint],
+      [
+        "23514",
+        '3 rows of "ex_past" are already past "ends" and would be deleted at once',
+        'Kyber deletes each row once the time in its "ends" has passed.',
+        "To delete them: SELECT kyber.expiry('public.ex_past', 'ends', delete_expired => true);",
+      ],
+    );
+    // The column a mistake names: every row is past the time it was made.
+    assert.match(await refusal(admin, "select kyber.expiry('ex_past', 'made')"), /^5 rows of "ex_past" are already past "made"/);
+    for (const no of ["false", "null"]) assert.match(await refusal(admin, `select kyber.expiry('ex_past', 'ends', delete_expired => ${no})`), /^3 rows of "ex_past"/);
+    assert.equal(await expiry(admin, "ex_past"), null, "a refusal declares nothing");
+    await sleep(200);
+    assert.deepEqual(await ids("ex_past"), [1, 2, 3, 4, 5], "nor does it delete");
+    await admin.query(refused.hint!.replace("To delete them: ", ""));
+    await until("the expired rows swept", 5000, async () => (await count(admin, "ex_past")) === 2);
+    assert.deepEqual(await ids("ex_past"), [4, 5]);
+
+    // Again, as a migration is: the rows expire by the column already, so a sweep deletes what is past whatever this says. Not by another column.
+    await admin.query("create table ex_past_holder (held int references ex_past (id))");
+    await admin.query("insert into ex_past_holder values (4)");
+    await admin.query("update ex_past set ends = now() where id = 4");
+    await admin.query("select kyber.expiry('ex_past', 'ends')");
+    assert.deepEqual(await ids("ex_past"), [4, 5]);
+    assert.match(await refusal(admin, "select kyber.expiry('ex_past', 'made')"), /^2 rows of "ex_past" are already past "made"/);
+    assert.equal(await expiry(admin, "ex_past"), "ends");
+    await admin.query("select kyber.expiry('ex_past', null)");
+    assert.match(await refusal(admin, "select kyber.expiry('ex_past', 'ends')"), /^1 row of "ex_past" is already past "ends" and would be deleted at once$/, "once ended, it is asked anew");
+    const nothing = await failure(admin, "select kyber.expiry('ex_past', null, delete_expired => true)");
+    assert.deepEqual([nothing.code, nothing.message], ["22023", "delete_expired needs a column"]);
+
+    // A transaction that deletes them by its own now() first leaves none, however long it then takes.
+    const one = client(server.url, { max: 1 });
+    await table("ex_past_moving", "now() + case when g <= 3 then interval '100 ms' else interval '1 day' end");
+    await sleep(120);
+    await one.transaction(async (tx) => {
+      await tx.query("update ex_past_moving set ends = now() + interval '20 ms' where id = 4");
+      await tx.query("delete from ex_past_moving where ends <= now()");
+      await tx.query("select pg_sleep(0.05)");
+      await tx.query("select kyber.expiry('ex_past_moving', 'ends')");
+    });
+    await until("the row that expired meanwhile", 5000, async () => (await count(admin, "ex_past_moving")) === 1);
+    // And one whose snapshot predates a row that is past its time still finds it.
+    await table("ex_past_later", "now() + interval '1 day'");
+    await assert.rejects(
+      one.transaction(async (tx) => {
+        await tx.query("set transaction isolation level repeatable read");
+        await tx.query("select 1 from ex_past_later");
+        await admin.query("insert into ex_past_later values (6, now() - interval '1 day')");
+        await tx.query("select kyber.expiry('ex_past_later', 'ends')");
+      }),
+      /1 row of "ex_past_later" is already past "ends"/,
+    );
+
+    // A row of a partition counts. A name that needs quoting comes back in the hint as it must be written.
+    await admin.query(`create schema "ex S"`);
+    await admin.query(`create table "ex S"."it's" (id int, "Ends at" timestamptz) partition by range (id)`);
+    await admin.query(`create table ex_past_part partition of "ex S"."it's" for values from (0) to (100)`);
+    await admin.query(`create index on "ex S"."it's" ("Ends at")`);
+    await admin.query(`insert into "ex S"."it's" values (1, now() - interval '1 day'), (2, null)`);
+    const quoted = await failure(admin, `select kyber.expiry('"ex S"."it''s"', 'Ends at')`);
+    assert.equal(quoted.hint, `To delete them: SELECT kyber.expiry('"ex S"."it''s"', 'Ends at', delete_expired => true);`);
+    await admin.query(quoted.hint!.replace("To delete them: ", ""));
+    await until("the partition's row", 5000, async () => (await count(admin, "ex_past_part")) === 1);
+
+    // Past 100,000 it stops counting.
+    await table("ex_past_many", "now() - interval '1 day'", 100_001);
+    assert.match(await refusal(admin, "select kyber.expiry('ex_past_many', 'ends')"), /^more than 100000 rows of "ex_past_many" are already past "ends" and would be deleted at once$/);
+
+    // The rows are read as the table's owner: what planning that read runs, a CHECK constraint's function here, is not run as the superuser who calls.
+    await admin.query("create role ex_past_owner");
+    await admin.query("create function ex_past_who(int) returns boolean immutable language plpgsql as $$ begin raise notice 'run by %', current_user; return true; end $$");
+    await table("ex_past_owned", "now() + interval '1 day'");
+    await admin.query("alter table ex_past_owned add check (ex_past_who(1))");
+    await admin.query("alter table ex_past_owned owner to ex_past_owner");
+    const said: string[] = [];
+    const caller = client(server.url, { max: 1, onnotice: (n) => said.push(n.M ?? "") });
+    await caller.query("set constraint_exclusion = on");
+    await caller.query("select kyber.expiry('ex_past_owned', 'ends')");
+    assert.deepEqual([...new Set(said)], ["run by ex_past_owner"]);
+    for (const t of ["ex_past_moving", "ex_past_owned", `"ex S"."it''s"`]) await admin.query(`select kyber.expiry('${t}', null)`);
+  });
+
+  test("a database whose SQL is 0.3.0's goes on as it was until ALTER EXTENSION kyber UPDATE", async (t) => {
+    const available = await admin.query("select 1 from pg_available_extension_versions where name = 'kyber' and version = '0.3.0'");
+    if (available.length === 0) return t.skip("kyber 0.3.0's script is not installed");
+    await admin.query("drop database if exists ex_older with (force)");
+    await admin.query("create database ex_older");
+    const db = client(at("ex_older"), { max: 1 });
+    await db.query("create extension kyber version '0.3.0'");
+    for (const name of ["before", "after"]) {
+      await db.query(`create table ${name} (ends timestamptz)`);
+      await db.query(`create index on ${name} (ends)`);
+      await db.query(`insert into ${name} values (now() - interval '1 day'), (now() + interval '1 day')`);
+    }
+    await db.query("select kyber.expiry('before', 'ends')");
+    await until("the expired row swept", 5000, async () => (await count(db, "before")) === 1);
+    await db.query("alter extension kyber update");
+    assert.equal(await expiry(db, "before"), "ends", "its rows go on expiring");
+    await db.query("insert into before values (now())");
+    await until("the next one", 5000, async () => (await count(db, "before")) === 1);
+    assert.match(await refusal(db, "select kyber.expiry('after', 'ends')"), /^1 row of "after" is already past "ends"/);
+    await db.end();
+    await admin.query("drop database ex_older with (force)");
   });
 
   test("rows go once their time has passed, as the table's owner, and a live query sees them go", async () => {
@@ -963,7 +1081,7 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
       const began = Date.now();
       await holder.transaction(async (tx) => {
         await tx.query("select from ex_backlog where id = 1 for update");
-        await attacker.query("select kyber.expiry('ex_backlog', 'ends')");
+        await attacker.query("select kyber.expiry('ex_backlog', 'ends', delete_expired => true)");
         for (let i = 0; i < 3; i++) {
           await victim.query("insert into ex_backlog_other values (1, now())");
           await until("the other role's row", 3000, async () => (await count(victim, "ex_backlog_other")) === 0);
@@ -1242,74 +1360,6 @@ describe("expiry and connections", { skip, concurrency: false }, () => {
       server.restart(quick);
       admin = client(server.url, { max: 2 });
       await admin.query("drop database ex_ended with (force)");
-    }
-  });
-
-  /** The CPU time a process of this machine's server has spent, in ms: Linux's /proc/<pid>/schedstat, ps elsewhere. */
-  const cpuMs = (pid: number) => {
-    const stat = `/proc/${pid}/schedstat`;
-    if (existsSync(stat)) return Number(readFileSync(stat, "utf8").split(" ")[0]) / 1e6;
-    const [s, m, h] = execFileSync("ps", ["-o", "time=", "-p", String(pid)]).toString().trim().split(":").reverse().map(Number);
-    return (s! + m! * 60 + (h ?? 0) * 3600) * 1000;
-  };
-
-  test("20,000 rows that refuse, past what the sweeper holds, cost it under 5% of a core more once their table's wait reaches a minute: other rows, the table's newer ones and a lapsed proxy's go meanwhile, and the held ones within a minute once free", { timeout: 300_000 }, async (t) => {
-    // Before, as many held rows kept the sweeper busy for 29 s of every 30.
-    await admin.query("create table ex_flood (id int primary key, ends timestamptz not null)");
-    await admin.query("create index on ex_flood (ends)");
-    await admin.query("create table ex_flood_holder (held int references ex_flood (id) deferrable initially deferred)");
-    await admin.query("create index on ex_flood_holder (held)");
-    await admin.query("insert into ex_flood select g, now() + interval '1 hour' from generate_series(1, 20000) g");
-    await admin.query("insert into ex_flood_holder select g from generate_series(1, 20000) g");
-    await admin.query("create table ex_flood_others (id int, ends timestamptz)");
-    await admin.query("create index on ex_flood_others (ends)");
-    for (const table of ["ex_flood", "ex_flood_others"]) await admin.query(`select kyber.expiry('${table}', 'ends')`);
-    await admin.query("create table ex_flood_presence (c uuid references kyber.connections (id) on delete cascade)");
-    const since = readFileSync(server.log, "utf8").length;
-    /** The sweeper's, once it runs: kyber.expiry's commit asks for it. */
-    const sweeperPid = async () => {
-      let pid: number | undefined;
-      await until("the sweeper", 5000, async () => (pid = (await admin.query<{ pid: number }>("select pid from pg_stat_activity where backend_type = 'kyber sweeper' and datname = 'postgres'"))[0]?.pid) !== undefined);
-      return pid!;
-    };
-    /** The share of a core a process has taken since a moment: its CPU time then, and when that was. */
-    const shareSince = (p: number, then: number, from: number) => (cpuMs(p) - then) / (Date.now() - from);
-    try {
-      // What sweeping every 20 ms costs on this machine, with nothing refused: 1 to 2% of a core on a small cloud machine.
-      const quiet = await sweeperPid();
-      const [quietCpu, quietFrom] = [cpuMs(quiet), Date.now()];
-      await sleep(10_000);
-      const idle = shareSince(quiet, quietCpu, quietFrom);
-      await admin.query("update ex_flood set ends = now() - interval '1 second'");
-      await until("the refusal logged", 10_000, async () => /expired rows of public\.ex_flood: [^\n]*violates foreign key constraint/.test(readFileSync(server.log, "utf8").slice(since)));
-      // The table's wait, a second at first, doubles at each turn that still meets more than the sweeper holds: a minute after about 63 s.
-      await sleep(70_000);
-      const pid = await sweeperPid();
-      const cpu = cpuMs(pid);
-      const started = Date.now();
-
-      await admin.query("insert into ex_flood_others values (1, now())");
-      await until("another table's row", 3000, async () => (await count(admin, "ex_flood_others")) === 0);
-      await lapsingWith(admin, "ex_flood_presence");
-      await until("a lapsed proxy's connection's row", 4000, async () => (await count(admin, "ex_flood_presence")) === 0);
-      await admin.query("insert into ex_flood values (30001, now())");
-      await until("the table's own row that expired since", 3000, async () => (await rows("ex_flood", "id = 30001")) === 0);
-
-      // A full turn of the table's, 0.4 s, and then of a late owner's, a second, each minute.
-      await sleep(started + 60_000 - Date.now());
-      const share = shareSince(pid, cpu, started);
-      t.diagnostic(`the sweeper's share of a core: ${(100 * share).toFixed(1)}%, and ${(100 * idle).toFixed(1)}% with nothing refused`);
-      assert.ok(share - idle < 0.05, `the sweeper took ${(100 * share).toFixed(1)}% of a core, and ${(100 * idle).toFixed(1)}% with nothing refused`);
-      assert.equal(await count(admin, "ex_flood"), 20000, "every held row stays");
-
-      // The table's wait, a minute at most, then the 10,000 rows it held, 1,000 a turn.
-      const freed = Date.now();
-      await admin.query("delete from ex_flood_holder");
-      await until("the held rows once free", heldWait + 15_000, async () => (await count(admin, "ex_flood")) === 0);
-      t.diagnostic(`the held rows went ${Date.now() - freed} ms after they were freed`);
-    } finally {
-      for (const table of ["ex_flood", "ex_flood_others"]) await admin.query(`select kyber.expiry('${table}', null)`);
-      await admin.query("drop table ex_flood_holder, ex_flood, ex_flood_others, ex_flood_presence");
     }
   });
 

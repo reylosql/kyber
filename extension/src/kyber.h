@@ -134,6 +134,8 @@ extern int kyber_gates;
 extern int kyber_family_pause;
 /* How long the worker stops at the end of each run alone, counted as time the machine kept it from the CPU, from kyber.preempt_pause, so that a test sees what the share charges such a run. */
 extern int kyber_preempt_pause;
+/* How much more run delay, in ms, the worker reads each time than the kernel counted, from kyber.delay_faults, so that a test sees what the share charges a turn on a machine whose kernel counts too much. */
+extern int kyber_delay_faults;
 /* How long a statement rests off the delta path before it is weighed again, from kyber.rest_ms, so that a test sees a rest end by its age. */
 extern int kyber_rest_ms;
 /* Which measured run on the delta path costs a second more, from kyber.run_cost_faults, so that a test sees one slow measure. */
@@ -345,11 +347,13 @@ extern void kyber_refuse_in_worker(void);
  */
 extern int64 kyber_next_id(void);
 extern bool kyber_may_act_as(Oid member, Oid role);
+extern bool kyber_may_execute(Oid role, Oid fn);
 extern bool kyber_is_worker(void);
 extern bool kyber_worker_running(void);
 extern bool kyber_worker_reads_ring(void);
 extern bool kyber_flushes_async_commits(void);
 extern bool kyber_settings_may_end_session(bool may);
+extern void kyber_connect(Oid dboid);
 
 /* tick.c: loss windows, and the flusher that keeps them */
 extern void kyber_tick_init(void);

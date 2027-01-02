@@ -430,7 +430,7 @@ const runSeed = async (seed: number): Promise<number> => {
   for (const s of schema(p).split(/;\n/)) if (s.trim()) await admin.query(s);
   // From 1 to 50 ms by table and seed, apart from the seeded stream, so that the run is the same one as without the flag.
   if (args["loss-windows"]) for (const [i, t] of ["a", "b", "c", "n", "dead", "e"].entries()) await admin.query(`select kyber.loss_window('${p}_${t}', '${1 + ((seed * 7 + i * 13) % 50)} ms')`);
-  if (args.expiry) await admin.query(`select kyber.expiry('${p}_a', 'ts')`);
+  if (args.expiry) await admin.query(`select kyber.expiry('${p}_a', 'ts', delete_expired => true)`);
 
   await replayed();
   const lives: Tracked[] = [];

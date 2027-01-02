@@ -27,7 +27,7 @@ describe("runs in parallel", { skip: server }, () => {
   const drop = () => dropWithWorker(admin, name);
   // A patched Postgres's commit ring wakes a query by what its run locked, which the leader takes and a parallel worker's reads would not add to: there every run stays serial (worker.c).
   const here = { ring: false };
-  // The worker publishes its counts at the end of each pass, after the result a sync waits for: a reading waits for what the test made.
+  // A reading waits for the runs the test made.
   const reach = async (from: Counts, runs: number, parallel?: number) => {
     await until(`${runs} runs and ${parallel ?? "any"} in parallel`, async () => {
       const c = await counts();

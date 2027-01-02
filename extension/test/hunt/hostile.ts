@@ -350,7 +350,7 @@ test("expiry and connections: NULLs, every kind of relation and column, other ro
   const toast = q(`select reltoastrelid::regclass::text from pg_class where oid = 'h_ex'::regclass`).out;
   for (const rel of ["null", "0", "4294967295", "'pg_class'", "'pg_largeobject'", "'h_ex_ends'", "'h_ex_seq'", "'h_ex_view'", "'h_ex_parted'", "'h_ex_part'", `'${toast}'`, "'kyber.proxies'", "'kyber.connections'", "'kyber.expirations'"]) {
     const table = rel.startsWith("'") ? `${rel}::regclass` : `${rel}::oid::regclass`;
-    for (const c of ["null", "''", "'ends'", "'local'", "'n'", "'t'", "'xmin'", "'ctid'", "'tableoid'", "'nope'", `'${"x".repeat(100)}'`, "'........pg.dropped.2........'", "'expires_at'"]) q(`select kyber.expiry(${table}, ${c}::name)`);
+    for (const c of ["null", "''", "'ends'", "'local'", "'n'", "'t'", "'xmin'", "'ctid'", "'tableoid'", "'nope'", `'${"x".repeat(100)}'`, "'........pg.dropped.2........'", "'expires_at'"]) for (const more of ["", ", true", ", null"]) q(`select kyber.expiry(${table}, ${c}::name${more})`);
     q(`select kyber.expiry(${table})`);
   }
   q(`create temp table h_ex_temp (ends timestamptz); create index on h_ex_temp (ends); select kyber.expiry('h_ex_temp', 'ends'); select kyber.expiry('pg_temp.h_ex_temp')`);

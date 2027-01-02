@@ -718,6 +718,24 @@ Postgres's own functions run a user's code for a value's type with no node of th
   - The parser makes a literal's value, and the planner can fold its node away: `statement_folds` gives each identity a plan of its own for one.
   - A verdict read from the catalog holds only as of the invalidations taken in (`verdict_epoch`). The plan cache keeps a plan through a new cast, a send function given to a type and the new language of a function no node names, so the plan's lifetime is not the verdict's. Every message the worker hears moves it. Sorting a temporary table's messages from the rest was built and measured, and bought nothing.
 
+### What a login brings a process of kyber's own
+
+A background process logs in as any session does, as the bootstrap superuser, and takes what `ALTER SYSTEM`, `ALTER DATABASE … SET` and that role's `ALTER ROLE … SET` give: settings their owner chose for clients. What a process's own work needs is set before it connects, with `PGC_S_OVERRIDE`, as autovacuum sets its own. No login's value, reload or `RESET` takes the place of one set so. A value set after the connection is a list of what someone thought of, applied once the login has already run under the rest.
+
+- **Taught by:**
+  - `ALTER DATABASE … SET default_transaction_read_only = on`, for a database whose clients should only read, stopped every expiry in it, and dropped every coalesced write, though each had been acknowledged. The sweeper put a few settings back after its login, and this was not one of them.
+  - A sweep of every setting then found three more. `row_security = off` dropped each coalesced write under a policy. Under `session_replication_role = replica` an expired row went without its cascade or its triggers, and left the rows that referenced it. With `lock_timeout` set for the server, a live worker could not wait for the transactions open as it made its slot, and no live query started.
+  - A run applies its role's settings with a `SET`, where a login passes over a value that no longer holds. `temp_tablespaces` is an error in a `SET` and not at a login, so naming one that was gone failed every live query in the database.
+  - The sweeper's own `lock_timeout`, a second, was first pinned before its login too, and the login waits for the database's lock. Of two `CREATE DATABASE … TEMPLATE` of one database that overlapped, the first let its sweeper go and the second still held the lock: the sweeper gave up, and no other was started.
+  - With `default_transaction_isolation = serializable`, read-only and deferrable set for the server, a transaction's snapshot waits until no serializable one that writes is open. The launcher took one to ask every database for work, so a long transaction anywhere kept a sweeper from every database.
+- **Check:**
+  - A new background process connects through `kyber_connect`, and nothing else calls `BackgroundWorkerInitializeConnection`.
+  - A setting its work cannot do without is pinned before that call, with the reason beside it. Any other stays the database's: a user's trigger reads it, `default_transaction_isolation` included.
+  - A process that runs no one else's code pins `default_transaction_isolation` too, as autovacuum does.
+  - A limit on what its work may wait for is set after that call, still with `PGC_S_OVERRIDE`. Connecting waits as long as it takes.
+  - One pinned in the live worker is one a run may not ask about (`held_by_worker`), and so is one a run is set to something other than its subscriber's text, as `temp_tablespaces` is without a tablespace that is gone. A run gets every other from its role and its subscriber.
+  - `test/login-settings.test.ts` puts every setting `pg_settings` lists at other values, for a database and for the server. One that takes text needs its values added to that test.
+
 ### Role changes
 
 Undo a role change in the reverse order of making it: restore the user and security context set for a rerun before setting the session user back.
@@ -926,6 +944,7 @@ A C function may read only the arguments its SQL declaration passes. So the inst
 - **Check:**
   - A diff to `sql/kyber--*.sql` that changes a signature of a released version adds a version.
   - `PG_NARGS()` guards any optional trailing argument.
+  - An update script drops no function a released version declared, for a drop takes its grants, and so undoes a lock-down, and fails where a view calls it. `CREATE OR REPLACE` adds no argument, so a new one is a function of its own beside the old, which asks for `EXECUTE` on the old (`kyber_declare_expiry`): a new function starts with `EXECUTE` for every role. `lockdown.test.ts` updates from every release's script and compares each function's grants.
   - A function that returns a row builds it from the declared row type (`get_call_result_type`), so a library newer than a database's declaration returns the columns that declaration names.
 
 ### The server patch's functions and the library

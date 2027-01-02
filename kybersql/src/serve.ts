@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 import type { AdaptedQuery } from "./adapted.ts";
 import { asked, type Foreign, level, type Open, type Own, type Queries, type ResultOf, type ResultsOf, type ServeClient } from "./asked.ts";
 import type { PostgresQuery, StandardQueryV1 } from "./standard.ts";
-import { type Changes, type Edit, type Events, HAVE, type LiveResponse, type LiveSent } from "./wire.ts";
+import { asSent, type Changes, type Edit, type Events, HAVE, type LiveResponse, type LiveSent } from "./wire.ts";
 import { type Deadline, type LiveBatch, type LiveQuery, type RowEvent, sharedBy, tap, type ValueEvent } from "./live.ts";
 import { unref } from "./timers.ts";
 
@@ -225,9 +225,11 @@ function changesOf({ events, txids }: { events: readonly (RowEvent<unknown> | Va
   return { events: edits, txids };
 }
 
-/** JSON for the browser: as `JSON.stringify` writes it but for what JSON has no form for, which is written as Postgres's JSON writes it. */
+const sent = asSent((b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("hex"));
+
+/** JSON for the browser. Most results hold nothing JSON has no form for, and are written faster with nothing to ask at each value. */
 function stringify(value: unknown): string {
-  return JSON.stringify(needsWire(value) ? wire(value) : value) ?? "null";
+  return JSON.stringify(value, needsWire(value) ? sent : undefined) ?? "null";
 }
 
 /** Whether a value holds a bigint, bytes or a number that is not finite. */
@@ -242,16 +244,6 @@ function needsWire(v: unknown): boolean {
   }
   for (const k in v) if (needsWire((v as Record<string, unknown>)[k])) return true;
   return false;
-}
-
-function wire(v: unknown): unknown {
-  if (typeof v === "bigint") return String(v);
-  if (typeof v === "number") return Number.isFinite(v) ? v : String(v);
-  if (typeof v !== "object" || v === null) return v;
-  if (ArrayBuffer.isView(v)) return `\\x${Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("hex")}`;
-  if (Array.isArray(v)) return v.map(wire);
-  if (typeof (v as { toJSON?: unknown }).toJSON === "function") return v;
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, wire(x)]));
 }
 
 // ---------------------------------------------------------------------------------------------
