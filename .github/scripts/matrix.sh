@@ -245,7 +245,7 @@ if [ "$part" = shared ]; then
 fi
 
 # Files run in the order given, the longest first, so that none has most of its time left when the others end: these by how long each took, the rest by size, which says about as much.
-own=(test/slot-server.test.ts test/expiry-held.test.ts test/replica.test.ts test/expiry.test.ts test/coalesce.test.ts test/server.test.ts test/registration.test.ts test/loss-window.test.ts test/wraparound.test.ts test/sweepers.test.ts)
+own=(test/slot-server.test.ts test/expiry-held.test.ts test/replica.test.ts test/sweepers.test.ts test/expiry.test.ts test/coalesce.test.ts test/server.test.ts test/loss-window.test.ts test/wraparound.test.ts test/registration.test.ts)
 if [ "$part" = own ]; then
   files=("${own[@]}")
 else
