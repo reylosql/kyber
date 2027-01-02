@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import postgres, { exact, type LiveTrace } from "../src/index.ts";
+import { sharedBy } from "../src/live.ts";
 import { Postgres } from "./reference/index.ts";
 import { dropWithWorker, later, liveSkip, sleep } from "./helpers.ts";
 
@@ -151,6 +152,34 @@ describe("the postgres.js-compatible sql", { skip }, () => {
       await c.end();
     }
   });
+
+  for (const [name, transform] of Object.entries({ "no transform": undefined, "one that renames columns": postgres.camel, "one that changes values alone": { value: { from: (x: unknown) => x } } }))
+    for (const plain of [false, true])
+      test(`a query's own parsers, with ${name}${plain ? ", left out by .transform(false)" : ""}: given the same columns awaited and live, and one subscription for live queries alike`, { skip: noLive }, async () => {
+        const c = postgres(db, { max: 2, onnotice: () => {}, ...(transform && { transform }) });
+        try {
+          const query = (parsers: Parameters<ReturnType<typeof c>["parsers"]>[0]) => {
+            const q = c`select 1::int4 as snake_case, 'x'::text as b`.parsers(parsers);
+            return plain ? q.transform(false) : q;
+          };
+          /** What a parser function is given of each column. A live query's has no table: kyber names none. */
+          const given: unknown[][] = [[], []];
+          const into = (columns: unknown[]) => query((column, i) => (columns.push([i, { ...column, parser: !!column.parser, decode: undefined, table: 0, number: 0 }]), null));
+          await into(given[0]!);
+          await using _ = await into(given[1]!).watch();
+          assert.deepEqual(given[1], given[0]);
+          assert.equal(given[0]!.length, 2);
+
+          const own = { 23: (x: string) => `read:${x}` };
+          await using one = await query(own).watch();
+          await using two = await query(own).watch();
+          await using other = await query({ ...own }).watch();
+          assert.equal(sharedBy(two).subscription, sharedBy(one).subscription);
+          assert.notEqual(sharedBy(other).subscription, sharedBy(one).subscription, "parsers of another object may read otherwise");
+        } finally {
+          await c.end();
+        }
+      });
 
   for (const config of CONFIGS) {
     test(`${config.name}: a live query's rows are the awaited query's, first and after a change`, { skip: noLive }, async () => {

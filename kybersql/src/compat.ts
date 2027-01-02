@@ -959,18 +959,26 @@ async function liveStatement(p: Parts, q: Query, adapted: AdaptedQuery.Props | u
       rowwise: !result,
       cardinality: result ? "maybeOne" : "many",
     };
-  } else statement = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: !own ? options : q.untransformed ? {} : own, rowwise: true };
+  } else statement = { text, params, decode: (rows, fields) => readRows(rows, fields, options, own), source: !own ? options : q.untransformed ? untransformed(own) : own, rowwise: true };
   statement.learn = (fields, h) => (fields.some((f) => f.type >= FIRST_NORMAL_OID) ? p.types?.learn(h, fields.map((f) => f.type)) : undefined);
   if (check) statement.check = check;
   return statement;
 }
 
-/** An instance's options with no `transform`, by which a live query of `.transform(false)` reads its rows, and shares a subscription only with its like. */
+/** An instance's options with no `transform`, by which a live query of `.transform(false)` reads its rows, and shares a subscription only with its like. A transform that renames columns still has each one's `_name` given to a parser, as postgres.js has it. */
 const WITHOUT_TRANSFORM = new WeakMap<Parsed, Parsed>();
 function withoutTransform(options: Parsed): Parsed {
   let plain = WITHOUT_TRANSFORM.get(options);
-  if (!plain) WITHOUT_TRANSFORM.set(options, (plain = { ...options, transform: { undefined: options.transform.undefined, column: {}, value: {}, row: {} } }));
+  if (!plain) WITHOUT_TRANSFORM.set(options, (plain = { ...options, transform: { undefined: options.transform.undefined, column: options.transform.column.from ? { from: (name) => name } : {}, value: {}, row: {} } }));
   return plain;
+}
+
+/** What live queries of `.transform(false)` with the same `.parsers()` share a subscription by: one object for each `own`, and not `own`, which those with the transform share by. */
+const UNTRANSFORMED = new WeakMap<object, object>();
+function untransformed(own: object): object {
+  let source = UNTRANSFORMED.get(own);
+  if (!source) UNTRANSFORMED.set(own, (source = {}));
+  return source;
 }
 
 /** The names of the built-in types, by oid, as typeNames gives them: they never change. */
