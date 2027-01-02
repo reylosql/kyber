@@ -3,7 +3,7 @@
 // oracles (aggregates-oracle, aggregates-joins, aggregates-policies) read. The oracles have files of their own so that CI
 // runs them beside each other: in one file they took longer than every other test together.
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep, steadyTests } from "./helpers.ts";
+import { dropWithWorker, liveSkip, sleep, steadyTests, wrongResult } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 
 export const url = process.env.KYBER_TEST_PG;
@@ -100,7 +100,7 @@ export function database(name: string, settings: Record<string, string | number>
       try {
         return await body(i);
       } catch (e) {
-        if (i === 3 || (await unsettled()) === before) throw e;
+        if (i === 3 || wrongResult(e) || (await unsettled()) === before) throw e;
       }
     }
   };

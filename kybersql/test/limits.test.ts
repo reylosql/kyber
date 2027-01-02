@@ -19,6 +19,12 @@ describe("a rerun's limits", { skip: server }, () => {
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
   type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
   const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { preloaded: boolean; worker: number; epoch: number; reruns: number; deltas: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
+  /** The worker's figures once it has counted a run since `before`: it does so as the run's batch ends, after the result has gone out. */
+  const counted = async (before: { reruns: number }) => {
+    let after = await state();
+    for (const until = Date.now() + 5000; after.reruns === before.reruns && Date.now() < until; after = await state()) await sleep(2);
+    return after;
+  };
 
   // One subscription, read through kyber.next.
   class Live {
@@ -724,9 +730,7 @@ describe("a rerun's limits", { skip: server }, () => {
           const before = await state();
           await sql.query("update a set v = abs(v) + 1 where id = 5");
           assert.ok((await cheap.next())?.edits);
-          // The worker counts a run once its batch is over, after its result has gone out.
-          let after = await state();
-          for (const until = Date.now() + 5000; after.reruns === before.reruns && Date.now() < until; after = await state()) await sleep(2);
+          const after = await counted(before);
           assert.equal(after.worker, before.worker, "the worker that counted the run is the one that ran before it");
           assert.ok(after.reruns > before.reruns, "the worker never counted the run");
           ran = after.run_ms - before.run_ms;
@@ -738,9 +742,10 @@ describe("a rerun's limits", { skip: server }, () => {
         // A slow run after a fast one: charged at most twice the last run's time and 10 ms, which the role's 1 percent makes a wait
         // of up to a second, longer than any client takes to commit again; and the fast run before it still counts it as a query
         // whose runs take under 1 ms.
+        const fast = await state();
         await sql.query("update a set v = -abs(v) - 1 where id = 5");
         assert.ok((await cheap.next())?.edits);
-        const before = await state();
+        const before = await counted(fast);
         // One commit reaches both while the cheap query is put off: the other is due as the worker reads it, so the cheap one does not run in its batch, and runs in the next, which nothing else waits for.
         await sql.query("with w as (update a set v = abs(v) + 1 where id = 5 returning 1) update b set v = v + 1 where id = 5");
         assert.ok((await other.next())?.edits);
@@ -769,7 +774,7 @@ describe("a rerun's limits", { skip: server }, () => {
         const before = await state();
         await sql.query(`update a set v = ${i} where id = 3`);
         assert.ok((await live.next())?.edits);
-        const after = await state();
+        const after = await counted(before);
         const took = after.run_ms - before.run_ms;
         const wait = after.run_wait_ms - before.run_wait_ms;
         assert.ok(took >= 10, `the run took ${took} ms, its pause among them`);

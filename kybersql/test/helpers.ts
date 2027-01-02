@@ -363,8 +363,15 @@ export function unordered(text: string): string {
   return at < 0 ? text : text.slice(0, at).trimEnd();
 }
 
-/** The failures that say a live query's rows are not a fresh run's, which no load explains: `startingOver` lets each stand. */
+/** The failures `sameRows` raised. */
 const wrongResults = new WeakSet<Error>();
+
+/** Whether a failure is of what a live query delivered, which nothing the worker counts explains: rows that are not a fresh run's (`sameRows`), or an assertion whose line reads the query's `data`. A test that starts over lets it stand. */
+export function wrongResult(e: unknown): boolean {
+  if (wrongResults.has(e as Error)) return true;
+  const [, file, line] = /\/test\/([a-z-]+\.test\.ts):(\d+)/.exec((e as Error | undefined)?.stack ?? "") ?? [];
+  return file !== undefined && /\.data\b/.test(readFileSync(new URL(file, import.meta.url), "utf8").split("\n")[Number(line) - 1] ?? "");
+}
 
 /**
  * Holds rows a live query delivered to a fresh run of its statement: in order where the statement
@@ -519,7 +526,7 @@ export function startingOver(url: string, fn: Body, clear: () => Promise<() => P
         // Those it left open, which may read a table that stays: whatever counts next would count their runs too.
         await Promise.race([Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {}))), sleep(5000)]);
         const moved = (Object.keys(now.all) as (keyof Outside)[]).filter((why) => now.all[why] > before.all[why] && (why !== "settings" || now.loaded !== before.loaded));
-        const wrong = wrongResults.has(e as Error) || now.mismatches > before.mismatches;
+        const wrong = wrongResult(e) || now.mismatches > before.mismatches;
         // What else the worker counted, for a failure on a machine nobody can look at.
         const counts = Object.entries(now.counts).flatMap(([name, n]) => (typeof n === "number" && typeof before.counts[name] === "number" && n !== before.counts[name] ? [`${name} ${Math.round((n - (before.counts[name] as number)) * 100) / 100}`] : []));
         t.diagnostic(`attempt ${attempt} failed, while the worker counted: ${counts.join(", ")}`);
