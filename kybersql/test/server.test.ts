@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
+import { faultsTest, onRing, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -547,6 +547,7 @@ describe("on a server of its own", { skip }, () => {
       const live = await db.watch<{ x: number }>("select 1 as x");
       const worker = await workerOf(db);
       const [{ pid }] = (await session.query<{ pid: number }>("select pg_backend_pid() as pid")) as [{ pid: number }];
+      if (await onRing(session)) await session.query("select kyber.watch_register('server-test')");
       const over = (e: unknown) => /ran past kyber\.rerun_timeout \(1000 ms\)/.test((e as Error).message);
       const ended = [assert.rejects(db.watch("select pg_sleep(5)::text as s"), over), assert.rejects(session.query("select kyber.watch_exec(8805, 'select pg_sleep(5)::text as s')"), over)];
       for (const p of [worker, pid]) {
