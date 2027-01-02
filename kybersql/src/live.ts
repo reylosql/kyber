@@ -465,7 +465,7 @@ export const delivery = { fast: true };
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
   override name = "LiveError";
-  /** The server's SQLSTATE, where the error that ended the live query is the server's: 42501 for a revoked grant, 0A000 for a query no commit can report. */
+  /** The server's SQLSTATE, where the error that ended the live query is the server's: 42501 for a revoked grant, 0A000 for a query no commit can report; and 42704 where the database has no kyber extension. */
   declare readonly code?: string;
 
   constructor(message?: string, options?: { cause?: unknown; code?: string | undefined }) {
@@ -2457,7 +2457,8 @@ export const faults: {
 async function check(conn: PgClient): Promise<void> {
   const there = (text: string): Promise<Result> => execute(conn, text, []);
   const row = (await there("select current_setting('wal_level'), current_setting('server_version_num')::int from pg_extension where extname = 'kyber'")).rows[0];
-  if (!row) throw new LiveError(NOT_INSTALLED);
+  // Postgres's own code for an extension a database doesn't have (`extension "kyber" does not exist`).
+  if (!row) throw new LiveError(NOT_INSTALLED, { code: "42704" });
   const [walLevel, version] = row;
   // From Postgres 19 the worker's slot can switch on logical WAL at replica.
   if (walLevel === "logical" || (walLevel === "replica" && Number(version) >= 190000)) return;
