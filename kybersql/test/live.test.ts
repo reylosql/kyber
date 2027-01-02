@@ -774,6 +774,8 @@ describe("one rerun per shared query", { skip }, () => {
     const restart = () => restartWorker(admin, "kyber_test_shared");
     // A gap no batch could miss: what it gathers is plain, and so is a commit it holds.
     await admin.query("alter database kyber_test_shared set kyber.pass_gap_ms = 200");
+    // No checks in the worker's spare time: each is a batch of its own, which the gap does not govern, and one that gave way to a commit is counted as a batch and not as a check.
+    await admin.query("alter database kyber_test_shared set kyber.delta_scrub_share = 0");
     await restart();
     // Closed whatever happens: a live query left open would start the worker again the moment a later test ends it.
     let opened: { close(): Promise<unknown> } | undefined;
@@ -795,15 +797,15 @@ describe("one rerun per shared query", { skip }, () => {
       await live.sync();
       const b = await server();
       assert.ok(b.gap_waits > a.gap_waits, "the burst's passes waited for more");
-      // The batches that took the commits in: a scrub, a batch of its own, checks what the path built in the worker's spare time, which the gap does not
-      // govern, and a slower runner leaves more of. 17 to 19 of about 35 here with the gap, and 180 of about 340 without it.
-      const took = b.batches - b.scrubs - (a.batches - a.scrubs);
-      assert.ok(took < 40, `300 commits in ${took} batches, besides ${b.scrubs - a.scrubs} scrubs`);
+      const took = b.batches - a.batches;
+      // 19 to 32 with the gap, which begins once some 20 have come close together, and 300 or more without it.
+      assert.ok(took < 100, `300 commits in ${took} batches`);
       await sameAsRun(live.data, sql, text);
     } finally {
       await opened?.close();
       await sql.query("delete from messages where id >= 10100 and id < 10500");
       await admin.query("alter database kyber_test_shared reset kyber.pass_gap_ms");
+      await admin.query("alter database kyber_test_shared reset kyber.delta_scrub_share");
       await restart();
     }
   });
