@@ -253,7 +253,8 @@ describe("the statements a live query repeats", { skip }, () => {
       await using w = await watched();
       await onListener(w.live, async (conn) => void (await conn.unsafe(discard, [], { prepare: false })));
       for (let i = 0; i < 3; i++) await write(w.live);
-      const prepared = await preparedOn(w.live);
+      // With a read sent ahead behind it, the first read after the discard runs again unnamed, and the next is named.
+      const prepared = await namedAgain(w.live);
       assert.equal(prepared.length, 1, JSON.stringify(prepared));
       // Prepared anew after the discard: fewer runs than the live query's reads in all.
       assert.ok(prepared[0]!.generic_plans + prepared[0]!.custom_plans <= 6, JSON.stringify(prepared));
