@@ -124,6 +124,7 @@ const routesFor = (command: 'build' | 'serve') => {
     ...blogPosts.map((name) => route(`blog/${name}.md`, 'routes/blog-markdown.ts', { id: `markdown/blog/${name}.md` })),
     ...blogPosts.map((name) => route(`og/blog/${name}.png`, 'routes/blog-og.tsx', { id: `og/blog/${name}` })),
     route('search.json', 'routes/search.ts'),
+    route('llms-full.txt', 'routes/llms-full.ts'),
     ...docsRoutes({
       page: false,
       llms: 'routes/llms.ts',

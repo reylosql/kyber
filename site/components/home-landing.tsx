@@ -863,7 +863,7 @@ function Foot() {
       </div>
       <div className="kh-foot-bottom">
         <div className="kh-foot-legal">
-          <span className="kh-foot-copy">© 2026 Pullfrog, Inc.</span>
+          <span className="kh-foot-copy">© 2027 Pullfrog, Inc.</span>
           <span className="kh-foot-sep" aria-hidden="true">
             ·
           </span>

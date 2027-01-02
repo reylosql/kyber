@@ -11,7 +11,7 @@ Kyber turns any Postgres `SELECT` into a live subscription inside Postgres 14 to
 
 - Docs: https://kybersql.com/docs
 - Recipes: https://kybersql.com/docs#recipes
-- Full docs as Markdown: https://kybersql.com/llms.txt
+- Docs as Markdown: https://kybersql.com/llms.txt
 
 ## Patterns
 
@@ -21,7 +21,7 @@ Pick the table setup, query shape, and fan-out model for the workload, then read
 | --- | --- | --- | --- | --- |
 | Feeds, chat, activity logs | Logged table with index on `(scope, sort_col, id)` | `WHERE scope = $1 ORDER BY sort_col DESC, id DESC LIMIT $2`; keyset window for older pages | One `.watch()` per room, broadcast serialized batches; authorize at join | [`references/queries-and-delta.md`](references/queries-and-delta.md) |
 | Dashboards, counters, leaderboards | Logged table; `REPLICA IDENTITY FULL` only if a query reads over 100k rows of a table with updates or deletes | `GROUP BY` columns or expressions (1 table, or 2–5 under inner and left joins), or partitioned window with unique index | Share one `.watch()` per dashboard view | [`references/queries-and-delta.md`](references/queries-and-delta.md) |
-| Live cursors, multiplayer drawing | `UNLOGGED` table + `kyber.track()`, rolling ~300 ms `trail jsonb` | Ordered scan over active cursors; separate logged table for durable strokes | One upstream WebSocket per browser, 30–50 ms server batch upsert, one `.watch()` fanned out | [`references/presence-and-cursors.md`](references/presence-and-cursors.md) |
+| Live cursors, multiplayer drawing | `UNLOGGED` table + `kyber.track()`, one row per app server; separate logged table for finished strokes | Every server's row, in one query all servers share | One upstream WebSocket per browser, one frame per server every 50 ms, one `.watch()` fanned out | [`references/presence-and-cursors.md`](references/presence-and-cursors.md) |
 | Presence, leases, sessions, high-churn counters | `kyber.track()`, `kyber.loss_window()`, `coalesced => true`, or `kyber.expiry()` + `kyber.connections` | Standard indexed `SELECT` with deterministic `ORDER BY` | One `.watch()` per room; `sql.openConnection()` for socket-bound rows | [`references/ephemeral-state.md`](references/ephemeral-state.md) |
 | Private per-user views | Logged tables with Postgres RLS policies | `` sql.as({ role, settings })`...`.watch(...) `` | One watch per distinct user identity; Postgres filters per subscriber | [`references/identities-and-production.md`](references/identities-and-production.md) |
 

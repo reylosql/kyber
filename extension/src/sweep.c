@@ -95,6 +95,12 @@
 /* How long after a launcher was asked for the next is, had it not come up; and after there was no worker for one. */
 #define LAUNCHER_START_MS 10000
 #define LAUNCHER_AGAIN_MS 1000
+/*
+ * How long after a server's start its first launcher asks every database for work from before it. That
+ * takes a process in each, and the server may have started for a session that waits: with one processor
+ * and 12 databases, asking at once made that session's first answer 40 ms later.
+ */
+#define FIRST_LOOK_MS 1000
 /* How long after a sweeper that ended before it had connected the next starts, at most: the pause doubles from SWEEPER_AGAIN_MS. */
 #define SWEEPER_AGAIN_MAX_MS 60000
 /* How many sweepers in a row end before they connected for a database not known to have work to be let go. */
@@ -310,7 +316,8 @@ typedef struct KyberSweep
 	bool		launcher_due;	/* there may be work, and no launcher runs: the next transaction to commit asks for one (ask_launcher) */
 	TimestampTz launcher_not_before;	/* and not before then: one was just asked for */
 	TimestampTz launcher_refused;	/* when it was last logged that there was no worker for one */
-	bool		rescan;			/* every database is to be asked whether it has work */
+	bool		launched;		/* a launcher has come up since the server's start */
+	TimestampTz rescan_at;		/* when every database is to be asked whether it has work: DT_NOBEGIN for at once, DT_NOEND for never */
 	bool		queued;			/* coalesced writes were queued since the launcher last read their queues */
 	bool		prepared_opens; /* a transaction prepared since the server's start opens a database to sweepers */
 	int			nasked;
@@ -370,8 +377,8 @@ sweep_shmem_startup(void)
 	{
 		memset(sweep, 0, KYBER_SWEEP_SIZE());
 		SpinLockInit(&sweep->mutex);
-		/* Work committed before the server's start, or a promotion, is in its tables, and no commit will ask for it. */
-		sweep->rescan = true;
+		/* The first launcher sets it, for work from before. */
+		sweep->rescan_at = DT_NOEND;
 		/* At the server's start the postmaster starts the launcher kyber_sweep_init registered. After a crash that one may have ended long since, and the next commit asks for another. */
 		if (made)
 			sweep->launcher_due = true;
@@ -487,7 +494,7 @@ want_sweeper(Oid dboid, bool rows)
 			for (i = 0; i < sweep->nasked && sweep->asked[i] != dboid; i++)
 				;
 			if (i == ASKED_MAX)
-				sweep->rescan = true;
+				sweep->rescan_at = DT_NOBEGIN;
 			else if (i == sweep->nasked)
 				sweep->asked[sweep->nasked++] = dboid;
 		}
@@ -517,7 +524,7 @@ want_every_sweeper(void)
 	Latch	   *latch;
 
 	SpinLockAcquire(&sweep->mutex);
-	sweep->rescan = true;
+	sweep->rescan_at = DT_NOBEGIN;
 	latch = sweep->launcher;
 	if (latch == NULL)
 		sweep->launcher_due = true;
@@ -949,7 +956,7 @@ launcher_exit(int code, Datum arg)
 	if (sweep->launcher == MyLatch)
 	{
 		sweep->launcher = NULL;
-		sweep->rescan = true;
+		sweep->rescan_at = DT_NOBEGIN;
 	}
 	SpinLockRelease(&sweep->mutex);
 }
@@ -1113,13 +1120,14 @@ take_back(SweepSlot *slot, TimestampTz now)
 		ask_waiting(w != NULL ? w : add_waiting(dboid, now), now);
 }
 
-/* Takes in what happened since the launcher last looked: the sweepers that ended, and the databases commits asked for. */
-static void
+/* Takes in what happened since the launcher last looked: the sweepers that ended, and the databases commits asked for. Returns when every database is to be asked next (rescan_at). */
+static TimestampTz
 take_in(TimestampTz now)
 {
 	Oid			asked[ASKED_MAX];
 	int			nasked;
 	bool		rescan;
+	TimestampTz rescan_at;
 	KyberWritesDue *queued;
 	int			nqueued;
 	int			i;
@@ -1129,8 +1137,10 @@ take_in(TimestampTz now)
 	nasked = sweep->nasked;
 	memcpy(asked, sweep->asked, sizeof(Oid) * nasked);
 	sweep->nasked = 0;
-	rescan = sweep->rescan;
-	sweep->rescan = false;
+	rescan = sweep->rescan_at <= now;
+	if (rescan)
+		sweep->rescan_at = DT_NOEND;
+	rescan_at = sweep->rescan_at;
 	SpinLockRelease(&sweep->mutex);
 	for (i = 0; i < kyber_max_databases; i++)
 		take_back(&sweep->slots[i], now);
@@ -1169,6 +1179,7 @@ take_in(TimestampTz now)
 	}
 	if (queued != NULL)
 		pfree(queued);
+	return rescan_at;
 }
 
 /* Ends the process of a slow row that is to stay. The row waits for none of it: a process that ends by itself says how long the next try is off. One that has not come up looks itself (long_row_expires). */
@@ -1449,7 +1460,7 @@ launcher_done(void)
 	if (nwaiting > 0)
 		return false;
 	SpinLockAcquire(&sweep->mutex);
-	done = !sweep->rescan && !sweep->queued && sweep->nasked == 0;
+	done = sweep->rescan_at == DT_NOEND && !sweep->queued && sweep->nasked == 0;
 	for (i = 0; i < kyber_max_databases && done; i++)
 		done = !OidIsValid(sweep->slots[i].dboid);
 	if (done)
@@ -1461,6 +1472,7 @@ launcher_done(void)
 void
 kyber_launcher_main(Datum arg)
 {
+	TimestampTz first_look;
 	bool		first;
 
 	pqsignal(SIGTERM, die);
@@ -1474,6 +1486,7 @@ kyber_launcher_main(Datum arg)
 	/* No database: it reads pg_database, which is shared, and nothing else. */
 	kyber_connect(InvalidOid);
 	launcher_cxt = AllocSetContextCreate(TopMemoryContext, "kyber launcher", ALLOCSET_DEFAULT_SIZES);
+	first_look = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), FIRST_LOOK_MS);
 	SpinLockAcquire(&sweep->mutex);
 	/* Two can be asked for: by a commit, and by the postmaster, which starts one that ended in an error again. */
 	first = sweep->launcher == NULL;
@@ -1482,6 +1495,10 @@ kyber_launcher_main(Datum arg)
 		sweep->launcher = MyLatch;
 		sweep->launcher_due = false;
 		sweep->launcher_not_before = 0;
+		/* Work committed before the server's start, or a promotion, is in its tables, and no commit will ask for it. */
+		if (!sweep->launched)
+			sweep->rescan_at = Min(sweep->rescan_at, first_look);
+		sweep->launched = true;
 	}
 	SpinLockRelease(&sweep->mutex);
 	/* With exit code 0, for good: the postmaster forgets it. */
@@ -1493,6 +1510,7 @@ kyber_launcher_main(Datum arg)
 	for (;;)
 	{
 		TimestampTz now = GetCurrentTimestamp();
+		TimestampTz rescan_at;
 		TimestampTz look;
 
 		CHECK_FOR_INTERRUPTS();
@@ -1501,8 +1519,8 @@ kyber_launcher_main(Datum arg)
 			ConfigReloadPending = false;
 			ProcessConfigFile(PGC_SIGHUP);
 		}
-		take_in(now);
-		look = give_places(now);
+		rescan_at = take_in(now);
+		look = Min(give_places(now), rescan_at);
 		if (launcher_done())
 			proc_exit(0);
 		/* Each second as well: a sweeper that never came up is let go, and one with no worker is tried again. */
