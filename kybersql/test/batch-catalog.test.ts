@@ -835,7 +835,8 @@ describe("a batch's snapshot and the catalog", { skip }, () => {
           if (!(await locks("l.granted and a.backend_type = 'kyber worker'"))) return;
           await anyChange();
           held = later(migration.transaction(async (tx) => void (await tx.query("lock table notes in access exclusive mode"), await sleep(3000))));
-          await until("the migration waits for the table", () => locks("not l.granted and l.mode = 'AccessExclusiveLock'"));
+          // Behind the run, or with the table already: at its gate too the run waits 50 ms at most, which a busy machine can take to get here.
+          await until("the migration asks for the table", () => locks("l.mode = 'AccessExclusiveLock'"));
         },
         () => held !== undefined,
       );
