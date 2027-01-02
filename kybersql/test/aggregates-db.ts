@@ -3,7 +3,7 @@
 // oracles (aggregates-oracle, aggregates-joins, aggregates-policies) read. The oracles have files of their own so that CI
 // runs them beside each other: in one file they took longer than every other test together.
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, liveSkip, sleep, steadyTests, wrongResult } from "./helpers.ts";
+import { dropWithWorker, liveSkip, ofCounts, sleep, steadyTests } from "./helpers.ts";
 import { standbyFor } from "./standby.ts";
 
 export const url = process.env.KYBER_TEST_PG;
@@ -90,17 +90,16 @@ export function database(name: string, settings: Record<string, string | number>
    * A test of what writes cost, from its start again where one of them cost what says nothing of the path: an invalidation, or the breaker on a loaded machine, sent it to a run; or reads of groups not held had cost what reading every group at once does, as they soon do where a run is cheap beside them, and its turn was that read (a whole fold), which counts neither a group's read nor its move. Such a run leaves the statement's kept aggregates to be made again, by `held` where the test needs them, and every count after it is another. The worker counts each, so an attempt is judged by those counts, whichever way its body reads what a write cost. A body told which attempt it is writes other rows in each, or names its tables for it.
    */
   const steady = async (body: (attempt: number) => Promise<void>, held?: () => Promise<unknown>) => {
-    const unsettled = async () => {
-      const { delta_revalidations, delta_breaks, whole_folds } = await server();
-      return JSON.stringify({ delta_revalidations, delta_breaks, whole_folds });
-    };
     for (let i = 0; ; i++) {
       if (i > 0) await held?.();
-      const before = await unsettled();
+      const before = await server();
       try {
         return await body(i);
       } catch (e) {
-        if (i === 3 || wrongResult(e) || (await unsettled()) === before) throw e;
+        const now = await server();
+        const moved = (["delta_revalidations", "delta_breaks", "whole_folds"] as const).some((count) => now[count] !== before[count]);
+        // Eight attempts: some of these statements read every group at once in one attempt of four.
+        if (i === 7 || !moved || !ofCounts(e, now) || now.delta_mismatches > before.delta_mismatches) throw e;
       }
     }
   };

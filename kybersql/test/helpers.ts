@@ -363,14 +363,60 @@ export function unordered(text: string): string {
   return at < 0 ? text : text.slice(0, at).trimEnd();
 }
 
-/** The failures `sameRows` raised. */
-const wrongResults = new WeakSet<Error>();
+/** What tests call what they work out from the worker's counts, beside the counts' own names. */
+const WORKED_OUT = ["cost", "costs", "kept", "seeds", "folded", "lands", "took", "onPath", "reran", "rerunsSince", "rested", "back"];
+/** What says of a live query's rows that they were wrong, or holds them. */
+const OF_ROWS = /\b(data|repairCount|digest|delta_mismatches|probation_failures|off_path|off_path_statements)\b/;
+/** Of the numbers in kyber.server(), those that say which worker counted, not what it did. */
+const OF_THE_WORKER = ["worker", "epoch"];
 
-/** Whether a failure is of what a live query delivered, which nothing the worker counts explains: rows that are not a fresh run's (`sameRows`), or an assertion whose line reads the query's `data`. A test that starts over lets it stand. */
-export function wrongResult(e: unknown): boolean {
-  if (wrongResults.has(e as Error)) return true;
-  const [, file, line] = /\/test\/([a-z-]+\.test\.ts):(\d+)/.exec((e as Error | undefined)?.stack ?? "") ?? [];
-  return file !== undefined && /\.data\b/.test(readFileSync(new URL(file, import.meta.url), "utf8").split("\n")[Number(line) - 1] ?? "");
+/** Where a string, a template or a regular expression that starts at `at` ends. */
+function afterLiteral(source: string, at: number): number {
+  const quote = source[at];
+  for (let i = at + 1, set = false; i < source.length; i++) {
+    const c = source[i];
+    if (c === "\\") i++;
+    else if (quote === "/" && (c === "[" || c === "]")) set = c === "[";
+    else if (c === quote && !set) return i + 1;
+    else if (quote === "`" && c === "$" && source[i + 1] === "{") i = callAt(source, i + 1).end - 1;
+  }
+  return source.length;
+}
+
+/** The code from `at` to the end of the first bracket it opens, less what its strings say, and where it ends. */
+function callAt(source: string, at: number): { code: string; end: number } {
+  let code = "";
+  for (let i = at, depth = 0; i < source.length; ) {
+    const c = source[i]!;
+    if (c === '"' || c === "'" || c === "`" || (c === "/" && /[(,=:!&|?[{]\s*$/.test(code))) i = afterLiteral(source, i);
+    else {
+      code += c;
+      i++;
+      if ("([{".includes(c)) depth++;
+      else if (")]}".includes(c) && --depth === 0) return { code, end: i };
+    }
+  }
+  return { code: "", end: source.length };
+}
+
+/**
+ * Whether a failure is of an assertion about what the worker did, which a busy machine changes: one that compares a count in
+ * `server`, what kyber.server() says, or what a test works out from them, and none of a live query's rows. A test may start
+ * over on such a failure alone. Every other stands, one about what a live query delivered among them, however it was written:
+ * nothing the worker counts explains rows that are wrong, and a second attempt would hide that they were.
+ */
+export function ofCounts(e: unknown, server: object): boolean {
+  const [, file, line, column] = /\/test\/([\w.-]+\.ts):(\d+):(\d+)/.exec((e as Error | undefined)?.stack ?? "") ?? [];
+  if (!(e instanceof assert.AssertionError) || file === undefined) return false;
+  const source = readFileSync(new URL(file, import.meta.url), "utf8");
+  const at = source.split("\n").slice(0, Number(line) - 1).reduce((n, l) => n + l.length + 1, 0) + Number(column) - 1;
+  const { code } = callAt(source, at);
+  const names = new Set(code.match(/[A-Za-z_]\w*/g) ?? []);
+  const counts = Object.entries(server).flatMap(([name, n]) => (typeof n === "number" && !OF_THE_WORKER.includes(name) ? [name] : []));
+  if (OF_ROWS.test(code) || ![...counts, ...WORKED_OUT].some((name) => names.has(name))) return false;
+  // What it compares may be a name for the rows, or a function that reads them: each name's last definition before it says.
+  const above = source.slice(0, at).split("\n").reverse();
+  return ![...names].some((name) => OF_ROWS.test(above.find((l) => new RegExp(`\\b(?:const|let)\\b[^=]*\\b${name}\\b[^=]*=`).test(l))?.replace(/^[^=]*=/, "") ?? ""));
 }
 
 /**
@@ -380,13 +426,8 @@ export function wrongResult(e: unknown): boolean {
  */
 export function sameRows(actual: unknown, fresh: unknown, text: string, message?: string): void {
   const equal = (a: unknown, b: unknown) => {
-    try {
-      if (message === undefined) assert.deepEqual(a, b);
-      else assert.deepEqual(a, b, message);
-    } catch (e) {
-      wrongResults.add(e as Error);
-      throw e;
-    }
+    if (message === undefined) assert.deepEqual(a, b);
+    else assert.deepEqual(a, b, message);
   };
   if (ordered(text) || !Array.isArray(actual) || !Array.isArray(fresh)) return equal(actual, fresh);
   const key = (row: unknown) => inspect(row, { depth: Infinity, sorted: true, breakLength: Infinity, maxArrayLength: Infinity, maxStringLength: Infinity });
@@ -512,7 +553,7 @@ LiveManager.prototype.subscribe = function (...of) {
 };
 
 /**
- * A test's body that counts what a database's worker does, from its start again where the count was not of its own doing. A role changed or the settings reloaded, by any session on the server, runs every live query again and lets go of what the worker keeps for each, in the middle of whatever the body counts; and on a busy machine the worker times a run as cheaper than the probe the body counts on. The worker of the database at `url` counts those too, so a body that fails while that moved is run again, three times at most, after `clear`, and the test's log says what moved. One that fails while it stood still fails, and so does one whose live query's rows were wrong, whatever moved: what comes every time, such as a probe that costs more than it did, fails every attempt. Not for a body that changes a role or reloads the settings itself, which would move the count each time, and hide a failure that is its own.
+ * A test's body that counts what a database's worker does, from its start again where the count was not of its own doing. A role changed or the settings reloaded, by any session on the server, runs every live query again and lets go of what the worker keeps for each, in the middle of whatever the body counts; and on a busy machine the worker times a run as cheaper than the probe the body counts on. The worker of the database at `url` counts those too, so a body that fails while that moved is run again, three times at most, after `clear`, and the test's log says what moved. One that fails while it stood still fails, and so does one whose failure is not of a count (`ofCounts`), whatever moved: what comes every time, such as a probe that costs more than it did, fails every attempt. Not for a body that changes a role or reloads the settings itself, which would move the count each time, and hide a failure that is its own.
  */
 export function startingOver(url: string, fn: Body, clear: () => Promise<() => Promise<unknown>>): (t: TestContext) => Promise<void> {
   return async (t) => {
@@ -526,12 +567,12 @@ export function startingOver(url: string, fn: Body, clear: () => Promise<() => P
         // Those it left open, which may read a table that stays: whatever counts next would count their runs too.
         await Promise.race([Promise.all(mine.map((live) => live.then((l) => l.close()).catch(() => {}))), sleep(5000)]);
         const moved = (Object.keys(now.all) as (keyof Outside)[]).filter((why) => now.all[why] > before.all[why] && (why !== "settings" || now.loaded !== before.loaded));
-        const wrong = wrongResult(e) || now.mismatches > before.mismatches;
+        const standing = !ofCounts(e, now.counts) || now.mismatches > before.mismatches;
         // What else the worker counted, for a failure on a machine nobody can look at.
         const counts = Object.entries(now.counts).flatMap(([name, n]) => (typeof n === "number" && typeof before.counts[name] === "number" && n !== before.counts[name] ? [`${name} ${Math.round((n - (before.counts[name] as number)) * 100) / 100}`] : []));
         t.diagnostic(`attempt ${attempt} failed, while the worker counted: ${counts.join(", ")}`);
         // One past its timeout has ended: another attempt would run beside the next test.
-        if (attempt === 4 || wrong || moved.length === 0 || t.signal.aborted) throw e;
+        if (attempt === 4 || standing || moved.length === 0 || t.signal.aborted) throw e;
         t.diagnostic(`started over, since queries ran again meanwhile for what the test did not do (${moved.join(", ")}): ${e instanceof Error ? e.message : e}`);
         // It may have failed with a transaction open, which holds what it had made: then its own failure stands.
         if (!(await cleared().then(() => true, () => false))) throw e;
