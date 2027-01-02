@@ -1,9 +1,9 @@
 {
-  "commit": "c1eb27e",
-  "source": "c3e49c530b980dae319cc0f548934df9feda37b7df568e960050bb5cb979cb92",
+  "commit": "c1eb27e+license-8f1eedb",
+  "source": "c4fa8d1519f369209056b9707cb66f25a087f3ad26ea24975b4ce33e860cd1b3",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
-    "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
+    "LICENSE": "2d2ab1ee4e564bf907f6958c68eeeec000d5ee385a6e36680c96301938d51920",
     "README.md": "73f353ae29c23a9f23f461470bcbfec2306b6c22ffda08da403e44d7d0697469",
     "THIRD_PARTY_LICENSES": "ff59669cf1b96d6290dc8d75db93f493b4f0b3168b0154d98d65fe6f3df95fe6",
     "dist/base.css": "c6c8d7bd9df8b6d864d558102c15d648533492a7ce6b5b7ad5f7d2479b644f4f",
