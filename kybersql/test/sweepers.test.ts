@@ -136,7 +136,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     await db.query("insert into t values (1, now() - interval '1 second')");
     await sleep(200);
     assert.equal(await count(db, "t"), 1, "nothing expires it");
-    await db.query("select kyber.expiry('t', 'ends')");
+    await db.query("select kyber.expiry('t', 'ends', delete_expired => true)");
     t.diagnostic(`the first expired row went ${await until("the row", 5000, async () => (await count(db, "t")) === 0)} ms after kyber.expiry()`);
     await db.query("select kyber.expiry('t', null)");
     await idle();
@@ -189,7 +189,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
       server.crash(quick, () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, down + 100 - Date.now())));
       admin = client(server.url, { max: 2 });
       for (const c of [alone, asked]) c.db = client(at(c.name), { max: 1 });
-      await asked.db.query("select kyber.expiry('t', 'ends')");
+      await asked.db.query("select kyber.expiry('t', 'ends', delete_expired => true)");
       const first = await went(asked, before);
       const then = await went(alone, down);
       t.diagnostic(`after the start, the commit's row went at ${first} ms, and the other database's at ${then} ms`);
@@ -206,7 +206,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     await db.query("select kyber.expiry('t', null)");
     await idle();
     await db.query("insert into t values (1, now())");
-    server.psql(`\\c ${name}\nbegin; select kyber.expiry('t', 'ends'); prepare transaction 'sw';`);
+    server.psql(`\\c ${name}\nbegin; select kyber.expiry('t', 'ends', delete_expired => true); prepare transaction 'sw';`);
     await sleep(200);
     assert.deepEqual([await launchers(), await count(db, "t")], [0, 1], "not before");
     await db.query("commit prepared 'sw'");
@@ -236,7 +236,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
       const ends = busy.map((c) => c.query("select pg_sleep($1)", [seconds]).catch(() => {}));
       await until("both workers taken", 5000, async () => (await count(admin, "pg_stat_activity where backend_type = 'parallel worker'")) === 2);
       await copy.db.query("insert into t values (1, now()) on conflict do nothing");
-      await copy.db.query("select kyber.expiry('t', 'ends')");
+      await copy.db.query("select kyber.expiry('t', 'ends', delete_expired => true)");
       await until("the refusal logged", 2000, async () => log().includes("could not start kyber's launcher"));
       assert.deepEqual([await launchers(), await count(copy.db, "t")], [0, 1]);
       return Promise.all(ends);
@@ -361,7 +361,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
       await crowd.db.query(`insert into r${i} values (1, now())`);
       await crowd.db.query(`insert into h${i} values (1)`);
     }
-    await crowd.db.query("select kyber.expiry(format('r%s', i)::regclass, 'ends') from generate_series(0, 39) i");
+    await crowd.db.query("select kyber.expiry(format('r%s', i)::regclass, 'ends', delete_expired => true) from generate_series(0, 39) i");
 
     await slow.db.query("create function slow() returns trigger language plpgsql as $$ begin perform pg_sleep(tg_argv[0]::float8); return old; end $$");
     for (const [owner, seconds] of [["sw_first", 2], ["sw_second", 1.3]] as const) {
@@ -403,8 +403,8 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     await db.query("create trigger slow before delete on t for each row execute function slow()");
     await db.query("insert into t values (1, now())");
     for (const [statement, undo] of [
-      ["select kyber.expiry('t', null)", "select kyber.expiry('t', 'ends')"],
-      ["select kyber.expiry('t', 'later')", "select kyber.expiry('t', 'ends')"],
+      ["select kyber.expiry('t', null)", "select kyber.expiry('t', 'ends', delete_expired => true)"],
+      ["select kyber.expiry('t', 'later')", "select kyber.expiry('t', 'ends', delete_expired => true)"],
       [`alter database ${name} is_template true`, `alter database ${name} is_template false`],
     ] as const) {
       await until("the process that deletes it", 10_000, async () => (await deletes()).length === 1);
@@ -426,7 +426,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
     await db.query("insert into held values (1)");
     await until("the other database's turn", 5000, async () => (await sweepers()).map((s) => s.datname).join() === "sw_1");
     await db.query("insert into t values (1, now())");
-    await db.query("select kyber.expiry('t', 'ends')");
+    await db.query("select kyber.expiry('t', 'ends', delete_expired => true)");
     await until("the expired row", 5000, async () => (await count(db, "t")) === 0);
     assert.equal(await count(db, "held"), 0, "the write still waits");
     await drop(all);
@@ -445,7 +445,7 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
       // Its turn comes for this write alone, and nothing asks for another.
       await db.query("insert into held values (1, $1) on conflict (id) do update set n = excluded.n", [i]);
       await until("its turn", 5000, async () => (await sweepers()).map((s) => s.datname).join() === "sw_0");
-      await db.query("select kyber.expiry('t', 'ends')");
+      await db.query("select kyber.expiry('t', 'ends', delete_expired => true)");
       await until("the expired row", 5000, async () => (await count(db, "t")) === 0);
       await db.query("select kyber.expiry('t', null)");
     }
