@@ -13,7 +13,7 @@ describe("a read set's terms in the worker's session", { skip }, () => {
   const db = url ? Object.assign(new URL(url), { pathname: `/${name}` }).href : "";
   const admin = new Postgres(url!, { max: 1 });
   const sql = new Postgres(db, { max: 6 });
-  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; probes: number; coarse_queries: { statement: string }[] };
+  const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { reruns: number; deltas: number; delta_breaks: number; probes: number; coarse_queries: { statement: string }[] };
   const worker = async () => ((await admin.query<{ pid: number }>(`select pid from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`)) as { pid: number }[]).map((r) => r.pid);
   const drop = async () => {
     await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where datname = '${name}' and backend_type = 'kyber worker'`);
@@ -288,12 +288,13 @@ describe("a read set's terms in the worker's session", { skip }, () => {
       // The worker publishes its counts at the end of a pass, after it has delivered the first result: a sync is answered by a later one.
       await live.sync();
       assert.deepEqual((await server()).coarse_queries.filter((q) => q.statement === text), [], "it reads its index by a term");
-      const before = (await server()).reruns;
+      const { reruns: before, delta_breaks: broke } = await server();
       if (await onRing(sql)) {
         // On the commit ring no term is asked: a new row waits in the index's pending list, which every scan locks whole, so each insert reaches the query, and a probe by the row's key decides.
         // That probe asks the function of the deep row, where the index would not: it gives way to a run at its bound, a second, and from then on the query's changes run with no probe, as a term that took too long stays a match.
         const probes: number[] = [];
         const runs: number[] = [];
+        const breaks: number[] = [];
         for (const [i, row] of [[1, "[5]"], [2, `${"[".repeat(100)}1${"]".repeat(100)}`], [3, "[6]"]] as const) {
           const was = (await server()).probes;
           await sql.query("insert into held_up values ($1, $2::jsonb)", [9000 + i, row]);
@@ -301,9 +302,11 @@ describe("a read set's terms in the worker's session", { skip }, () => {
           const now = await server();
           probes.push(now.probes - was);
           runs.push(now.reruns - before);
+          breaks.push(now.delta_breaks - broke);
         }
         assert.deepEqual(probes, [1, 0, 0], "the deep row's probe gave way, uncounted, and the row after it ran with none");
         assert.deepEqual(runs, [0, 1, 2], "the first row's probe decided, and the deep row and the row after it ran");
+        assert.deepEqual(breaks, [0, 1, 2], "each of those runs is counted as one the path's cost made");
         assert.deepEqual(live.data, []);
         await by.alive();
         return;

@@ -2344,7 +2344,8 @@ describe("the delta path", { skip }, () => {
     await lives[2]!.sync();
     await slow.sync();
     const b = await server();
-    if (b.delta_revalidations === a.delta_revalidations) {
+    // On the commit ring a probe has a second, which the slow one can need where other files share the machine: its run is a break.
+    if (b.delta_revalidations === a.delta_revalidations && b.delta_breaks === a.delta_breaks) {
       assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 3], "the one that failed ran, alone, and the slow one took its change");
       // The queries probed before the one that failed keep what their probes found: each row is probed once, the slow one's among them.
       assert.equal(b.probes - a.probes, 3, "no probe again");

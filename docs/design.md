@@ -598,7 +598,7 @@ Because the stream digest only verifies the client against the worker, Kyber che
 The `kyber.server()` function exposes delta-path metrics alongside run stats, each counted by the time the result it made can be read:
 
 - **Activity and timing:** `deltas`, `reruns`, `probes` (keys run), `probe_ms`, `probe_wait_ms`, `run_ms`, `run_wait_ms`, `family_probes`, and `family_probe_queries`.
-- **Classification and lifecycle:** `delta_queries` (active on path), `classifications` (including refusals), `delta_breaks`, `delta_rests`, `delta_returns`, and `delta_revalidations` (runs caused by invalidations: stale classification, pending catalog change in decoding, yielding probe, unseeded run after invalidation, or invalidated check).
+- **Classification and lifecycle:** `delta_queries` (active on path), `classifications` (including refusals), `delta_breaks` (runs taken because applying the changes would have cost more, or because a probe met its time limit on the commit ring), `delta_rests`, `delta_returns`, and `delta_revalidations` (runs caused by invalidations: stale classification, pending catalog change in decoding, yielding probe, unseeded run after invalidation, or invalidated check).
 - **Verification and off-path tracking:** `delta_checks`, `delta_mismatches`, `probation_passes` and `probation_failures` (both only in test builds), `off_path`, and `off_path_statements` (latest eight off-path statements with `why` set to `probation`, `check`, or `scrub`, visible like `coarse_queries` to subscribed roles and `pg_read_all_stats`).
 - **Aggregates:** `maintained`, `folds`, `whole_folds`, and `member_seeds`.
 

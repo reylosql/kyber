@@ -407,7 +407,7 @@ typedef struct KyberDb
 	pg_atomic_uint64 unbounded_started;	/* of those, the ones that wrote no table with a loss window, whose flush only the WAL writer would bring */
 	pg_atomic_uint64 unbounded_done;	/* and those of them that have ended */
 	int32		ndelta;			/* queries on the delta path */
-	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more */
+	uint64		delta_breaks;	/* turns a query ran because applying its changes would have cost more, or a probe met its bound on the commit ring (probe_cap_ms) */
 	uint64		delta_rests;	/* times a statement's queries left the path because its commits kept changing whole results */
 	uint64		delta_rest_holds;	/* turns that changed a whole result and did not count toward a rest, a run costing more than probing (weigh_whole_turn) */
 	uint64		delta_returns;	/* and came back to it */
@@ -7267,7 +7267,10 @@ core_ring_try_delta(LiveQuery *q, const KyberRingTxnHeader *hdr, const char *cha
 	if (q->delta->probe_overran_ms > 0)
 	{
 		if (probe_cap_ms(q) <= q->delta->probe_overran_ms)
+		{
+			delta_breaks++;
 			return false;
+		}
 		q->delta->probe_overran_ms = 0;
 	}
 	plan = q->kept->delta;
@@ -20460,7 +20463,10 @@ probe_reserve:
 			elog(DEBUG1, "kyber: a probe gave way to a run: %s", e->message);
 		/* Past its bound on the commit ring: the query's changes run until its runs grow past it (probe_cap_ms). */
 		if (rerun_capped && e->sqlerrcode == ERRCODE_QUERY_CANCELED && rerun_deadline != 0 && GetCurrentTimestamp() >= rerun_deadline && failed->delta != NULL)
+		{
 			failed->delta->probe_overran_ms = rerun_limit_ms;
+			delta_breaks++;
+		}
 		/* A family probe's own error, not a lock's or an invalidation's: its statement's queries are probed one at a time from now on, each with its own error. */
 		if (family_running && !blocked && !probe_met_invalidation && !(in_recovery && is_recovery_conflict(e)) && k->delta != NULL)
 			kyber_delta_family_unusable(k->delta);
@@ -21055,7 +21061,7 @@ run_batch(void)
 			{
 				LiveQuery  *q = lfirst(lc);
 
-				if (q->weighed == batch_number)
+				if (!q->dead && q->weighed == batch_number)
 					will_probe |= probe_in_batch(q, batch);
 			}
 		/* What it decoded reached queries the list does not hold. The snapshot shows it, so they take their turns in this batch where its caps allow it, on the path as any other. */
