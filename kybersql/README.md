@@ -309,10 +309,11 @@ Both functions take the same query arguments: an object of queries (`sse(req, { 
 
 - **Options and sharing:** Both accept `throttle`, `expiresAt`, and `onError` (called when a query ends, or when one cannot start on a `ServerResponse` or a WebSocket), and share one live query and one JSON encoding across all viewers of the same query and identity. Bundlers keep only whichever function you import.
 - **Reconnects and values:** Sends the full result once and row edits thereafter, reconnects automatically, sends only SQLSTATE codes on Postgres errors, and encodes `Date`, `bigint`, and `bytea` as JSON strings.
+- **First render:** Pass rows your server has already read as `useLive(url, { initialData })`. They show until the first live result, and in server-rendered HTML. A component takes only the first it gets, so give it a new `key` for another URL's rows.
 - **Sign-out:** Load a new page (`window.location.replace()`) when someone signs out. A client-side redirect keeps the page's connections, and the next person could see the last person's rows.
 - **Limits:** HTTP/1.1 allows six connections per origin across all of a browser's tabs, and the site's other requests wait once live queries hold them all (use HTTP/2, `websocket()`, or multiplexed queries). Your route owns auth and WebSocket `Origin` checks, and `sql.as(user)` tracks one live query per distinct identity.
 
-In Next.js, keep `sql` on `globalThis` so that `next dev` doesn't open more connections on each edit. The [Next.js recipe](https://kybersql.com/docs/recipes/nextjs) covers that, cookie sessions, and shutdowns.
+In Next.js, keep `sql` on `globalThis` so that `next dev` doesn't open more connections on each edit. The [Next.js recipe](https://kybersql.com/docs/recipes/nextjs) covers that, server-rendered rows, cookie sessions, and shutdowns.
 
 For tRPC or oRPC subscriptions that stream an async generator, pass the query and the subscription's `signal` to `generator()` (yields the full result on each change; use `sse()` or `websocket()` outside those frameworks for row-level diffs):
 

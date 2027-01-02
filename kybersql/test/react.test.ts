@@ -4,12 +4,13 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { Window } from "happy-dom";
+import type { LiveResponse } from "../src/wire.ts";
 import { sleep } from "./helpers.ts";
 
 const window = new Window();
 Object.assign(globalThis, { window, document: window.document, addEventListener: window.addEventListener.bind(window), IS_REACT_ACT_ENVIRONMENT: true });
 const { act, createElement, StrictMode } = await import("react");
-const { createRoot } = await import("react-dom/client");
+const { createRoot, hydrateRoot } = await import("react-dom/client");
 const { renderToString } = await import("react-dom/server");
 const { useLive } = await import("../src/react.ts");
 
@@ -124,4 +125,58 @@ test("a page that is back asks again at once, live or waiting to retry", async (
   assert.equal(await askedOn("resume", "pageshow"), 1, "a page gone back to hears both");
   assert.equal(element.textContent, "live");
   await act(() => root.unmount());
+});
+
+test("the rows a server rendered are shown until the first result, and never for another URL or other headers", async () => {
+  type Todo = { id: number; title: string };
+  type Props = { path: string | null; rows?: string; as?: string; key?: string };
+  const seen = new Set<unknown>();
+  const List = ({ path, rows, as }: Props) => {
+    // New objects at each render, as an app that builds them in its component passes.
+    const initialData = rows === undefined ? rows : [{ id: 1, title: rows }];
+    const { data, status } = useLive<Todo[]>(path && base + path, { initialData, ...(as && { headers: { authorization: as } }) });
+    if (status === "connecting" && data) seen.add(data);
+    return createElement("p", null, `${status}:${data?.map((t) => t.title).join(",")}`);
+  };
+  const html = renderToString(createElement(List, { path: "/a", rows: "rendered" }));
+  assert.equal(html, "<p>connecting:rendered</p>");
+  const element = window.document.createElement("div");
+  element.innerHTML = html;
+  const mismatches: unknown[] = [];
+  const root = await act(() => hydrateRoot(element as never, createElement(List, { path: "/a", rows: "rendered" }), { onRecoverableError: (e) => mismatches.push(e) }));
+  /** What the page shows right after it is given these, before anything can have arrived. */
+  const shown = async (props: Props) => {
+    await act(() => root.render(createElement(List, props)));
+    return element.textContent;
+  };
+  await settle();
+  assert.deepEqual(mismatches, []);
+  assert.equal(element.textContent, "live:first of /a");
+  assert.equal(await shown({ path: "/b", rows: "rendered" }), "connecting:undefined", "they are /a's");
+  // Until /a's own connection is dropped, a turn after its last reader left, its live result is still there to show.
+  await settle();
+  assert.equal(await shown({ path: "/a", rows: "rendered" }), "connecting:undefined", "and out of date since /a's own came");
+
+  assert.equal(await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" }), "connecting:ada's first", "another component takes its own");
+  seen.clear();
+  await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" });
+  await shown({ path: "/mine", rows: "ada's first", as: "ada", key: "2" });
+  assert.ok(seen.size < 2, "one array until the result, for an effect that depends on it");
+  assert.equal(await shown({ path: "/mine", rows: "ada's first", as: "bob", key: "2" }), "connecting:undefined", "never somebody else's");
+  await settle();
+  assert.equal(element.textContent, "live:bob's");
+
+  assert.equal(await shown({ path: null, rows: "later", key: "3" }), "connecting:undefined", "no URL, no rows");
+  assert.equal(await shown({ path: "/c", rows: "later", key: "3" }), "connecting:later", "nor are they lost");
+  await act(() => root.unmount());
+});
+
+test("a server component's own rows are shown as the browser is sent them", () => {
+  const GET = (): LiveResponse<{ id: bigint; at: Date; bytes: Uint8Array }[]> => undefined!;
+  const rows = [{ id: 9007199254740993n, at: new Date(0), bytes: new Uint8Array([1, 255]) }];
+  const List = () => {
+    const { data } = useLive<typeof GET>("/own", { initialData: rows });
+    return createElement("p", null, JSON.stringify(data));
+  };
+  assert.equal(renderToString(createElement(List)).replaceAll("&quot;", '"'), '<p>[{"id":"9007199254740993","at":"1970-01-01T00:00:00.000Z","bytes":"\\\\x01ff"}]</p>');
 });
