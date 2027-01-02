@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { dropWithWorker, faultsTest, later, liveSkip, sleep, timedTest } from "./helpers.ts";
+import { dropWithWorker, faultsTest, later, liveSkip, onRing, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const server = await liveSkip(url);
@@ -609,11 +609,32 @@ describe("a rerun's limits", { skip: server }, () => {
     await other.close();
   });
 
+  test("a worker's counts are its own from when it says it is running: none of the one before it", async () => {
+    const live = await new Live().subscribe("select id, v from a where id = 7");
+    assert.ok((await live.next())?.rows);
+    const last = await counted({ reruns: 0 });
+    await live.close();
+    await restart();
+    // The next worker says it is running, then makes its slot, which waits for every transaction open as it begins to.
+    const next = await admin.transaction(async (tx) => {
+      await tx.query("select pg_current_xact_id()");
+      const next = later(new Live().subscribe("select id, v from a where id = 7"));
+      let now = await state();
+      for (const deadline = Date.now() + 20_000; (now.worker === 0 || now.worker === last.worker) && Date.now() < deadline; now = await state()) await sleep(5);
+      assert.ok(now.worker !== 0 && now.worker !== last.worker, "a worker of its own");
+      if (!(await onRing(sql))) assert.deepEqual([now.reruns, now.batches, now.run_ms], [0, 0, 0], "nothing counted yet");
+      return { live: next };
+    });
+    const again = await next.live;
+    assert.ok((await again.next())?.rows);
+    await again.close();
+  });
+
   test("commits that reach a query during its rerun cost one more rerun, not one each", async () => {
     await limits({ "kyber.rerun_max_share": "100" });
     const live = await new Live().subscribe("select busy(0.4), v from a where id = 6");
     assert.ok((await live.next())?.rows);
-    const before = (await state()).reruns;
+    const before = (await counted({ reruns: 0 })).reruns;
     await sql.query("update a set v = v + 1 where id = 6");
     await sleep(100);
     for (let i = 0; i < 10; i++) await sql.query("update a set v = v + 1 where id = 6");

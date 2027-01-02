@@ -765,27 +765,10 @@ kyber_flushes_async_commits(void)
 	return kyber_preloaded;
 }
 
-/* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
-static KyberDb *
-claim_slot(KyberDb *db, Oid dboid)
+/* A worker's counts, all from zero: a slot's as a database takes it, and a worker's as it says it is running, or what the one before it counted would stand under its pid until it first published its own (publish_progress). Not what outlives a worker: the queries it refuses, the statements off the path, and how often workers ended to give back memory. Under the mutex. */
+static void
+clear_counts(KyberDb *db)
 {
-	db->dboid = dboid;
-	pg_atomic_fetch_add_u64(&shared->claims, 1);
-	db->slot = SLOT_NONE;
-	db->failure[0] = '\0';
-	db->closing_until = 0;
-	db->latch = NULL;
-	db->requests = InvalidDsaPointer;
-	db->sweep = false;
-	db->processed = InvalidXLogRecPtr;
-	db->processed_free = InvalidXLogRecPtr;
-	db->floors_writing = false;
-	/* None of the last database's floors: the table itself is kept, to be written by the next. */
-	db->nsub_floors = 0;
-	db->sub_floors_all = true;
-	db->sync_wanted = InvalidXLogRecPtr;
-	db->sync_asked = 0;
-	db->sync_done = 0;
 	db->nqueries = 0;
 	db->nsubs = 0;
 	db->reruns = 0;
@@ -794,8 +777,6 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->conflicts = 0;
 	db->replay_waits = 0;
 	db->replay_misses = 0;
-	db->nrefused = 0;
-	db->refused_next = 0;
 	db->checks = 0;
 	db->ncoarse = 0;
 	db->ncoarse_rows = 0;
@@ -826,8 +807,6 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->delta_mismatches = 0;
 	db->delta_revalidations = 0;
 	db->classifications = 0;
-	db->recycles = 0;
-	db->recycled_at = 0;
 	db->probation_passes = 0;
 	db->probation_failures = 0;
 	db->scrubs = 0;
@@ -835,6 +814,34 @@ claim_slot(KyberDb *db, Oid dboid)
 	db->turns = 0;
 	db->pass_gap_ms = 0;
 	db->gap_waits = 0;
+}
+
+/* Gives a slot to a database, with nothing of the one that had it before. Under the mutex. */
+static KyberDb *
+claim_slot(KyberDb *db, Oid dboid)
+{
+	db->dboid = dboid;
+	pg_atomic_fetch_add_u64(&shared->claims, 1);
+	db->slot = SLOT_NONE;
+	db->failure[0] = '\0';
+	db->closing_until = 0;
+	db->latch = NULL;
+	db->requests = InvalidDsaPointer;
+	db->sweep = false;
+	db->processed = InvalidXLogRecPtr;
+	db->processed_free = InvalidXLogRecPtr;
+	db->floors_writing = false;
+	/* None of the last database's floors: the table itself is kept, to be written by the next. */
+	db->nsub_floors = 0;
+	db->sub_floors_all = true;
+	db->sync_wanted = InvalidXLogRecPtr;
+	db->sync_asked = 0;
+	db->sync_done = 0;
+	clear_counts(db);
+	db->nrefused = 0;
+	db->refused_next = 0;
+	db->recycles = 0;
+	db->recycled_at = 0;
 	db->noff_path = 0;
 	return db;
 }
@@ -22800,8 +22807,7 @@ kyber_worker_main(Datum arg)
 	my_db->gear = 0;
 	my_db->failure[0] = '\0';
 	sync_read = sync_done = my_db->sync_done = my_db->sync_asked;
-	my_db->ncoarse = 0;
-	my_db->ncoarse_rows = 0;
+	clear_counts(my_db);
 	SpinLockRelease(&shared->mutex);
 
 	/*
