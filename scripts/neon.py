@@ -18,7 +18,7 @@ COMPUTE = "neondatabase/compute-node-v17@sha256:13ab146d3e7bbabb25a8532f315ac443
 FORK = "1e01fcea2a6b38180021aa83e0051d95286d9096"
 NET, P = "kyber-neon", "kyber-neon-"
 PS_API = "http://127.0.0.1:9898"
-PORT = "55433"
+PORT = "15433"
 
 
 def log(*a):

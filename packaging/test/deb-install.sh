@@ -24,7 +24,7 @@ check="$(mktemp -d)"
 cp "$here/first-change.mjs" "$check/"
 (cd "$check" && echo '{ "private": true, "type": "module" }' > package.json && npm install --no-audit --no-fund --loglevel=error "$tgz" > /dev/null)
 
-port=55400
+port=15400  # below the range Linux takes outgoing connections from (32768 up), one of which can hold a port there
 failed=0
 for major in "$@"; do
   port=$((port + 1))

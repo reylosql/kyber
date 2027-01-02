@@ -11,7 +11,7 @@ ext_image="${1:?a CNPG extension image}"
 pg_image="${2:?a base postgres image (e.g. postgres:18)}"
 tgz="$(cd "$(dirname "${3:?the packed kybersql}")" && pwd)/$(basename "$3")"
 here="$(cd "$(dirname "$0")" && pwd)"
-port=55519
+port=15519
 
 work="$(mktemp -d)"
 ext_dir="$work/ext"
