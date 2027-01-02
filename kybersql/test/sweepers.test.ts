@@ -292,8 +292,8 @@ describe("the launcher and the sweepers' places", { skip, concurrency: false }, 
       const all = await copies(10);
       const { usual, seen, late } = await measure(all, 12);
       assert.deepEqual(seen, names(all), "a sweeper seen in each");
-      // A sweeper hands its place on as it begins to exit, so a look can see it beside the one that has the place.
-      assert.ok(usual <= places, `${usual} sweepers at once`);
+      // A sweeper hands its place on as it begins to exit, so a look can see it beside the one that has the place. What the server logs, below, counts the places themselves.
+      assert.ok(usual <= places + 1, `${usual} sweepers at once`);
       // One sweeper a tenth of a second gives its place to the next: under a second for eight that wait, with room for a loaded machine.
       assert.ok(late < 5000, `a row went ${late} ms late`);
       t.diagnostic(`a row went at most ${late} ms late, ten databases in ${places} places`);
