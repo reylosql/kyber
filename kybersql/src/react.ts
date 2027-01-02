@@ -30,7 +30,7 @@ export function useLive<T = unknown>(url: string | null | undefined | false | 0 
   const latest = useRef(options);
   useEffect(() => void (latest.current = options));
   const key = url ? keyOf(url, options) : "";
-  const initial = useRef<{ key: string; data: Served<T> }>(undefined);
+  const initial = useRef<{ key: string; data?: Served<T> }>(undefined);
   // As the browser will be sent it: a `Date` is a string there.
   if (key && !initial.current && options.initialData !== undefined) initial.current = { key, data: JSON.parse(JSON.stringify(options.initialData, asSent(hexOf))) };
   const state = useSyncExternalStore(
@@ -42,6 +42,6 @@ export function useLive<T = unknown>(url: string | null | undefined | false | 0 
   if (!key || shown?.key !== key) return state;
   if (state.data === undefined) return { ...state, data: shown.data } as LiveState<Served<T>>;
   // Out of date from here on, for this URL read again later as well.
-  shown.key = "";
+  initial.current = { key: "" };
   return state;
 }
