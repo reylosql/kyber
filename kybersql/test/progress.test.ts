@@ -239,9 +239,11 @@ faultsTest("waiting for decoding after DDL costs neither an expensive query nor 
         for (let i = 0; i < 50; i++) {
           const rows = await db.query<{ seq: string; sub: string; body: string }>("select seq::text, sub::text, body from kyber.next($1, $2, 200, $3)", [channel, after, slow.epoch]);
           for (const row of rows) {
-            if (row.sub === "-1") continue;
+            const body = JSON.parse(row.body);
+            // A proof, or word that the worker is still making its slot.
+            if (row.sub === "-1" || (row.sub === "0" && body.waiting)) continue;
             after = row.seq;
-            return { sub: row.sub, body: JSON.parse(row.body) };
+            return { sub: row.sub, body };
           }
         }
         assert.fail("no delivery");
