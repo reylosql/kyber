@@ -171,6 +171,9 @@ export async function freePort(start: number): Promise<number> {
   throw new Error(`No free port from ${start}`);
 }
 
+/** A server's `fsync`, for a test that writes its configuration itself: off where CI's machines would wait for their disks (scripts/cluster.sh). */
+export const FSYNC = `fsync = ${process.env.KYBER_FSYNC ?? "on"}`;
+
 /** Starts one on the first free port from 50 above the test server's. */
 export async function ownServer(testUrl: string): Promise<OwnServer> {
   const bin = await bindir(testUrl);

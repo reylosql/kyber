@@ -10,7 +10,7 @@ import { after, before, describe, test } from "node:test";
 import { type LiveQuery, type LiveWait } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { freePort, liveSkip, Reader, sameAsRun } from "./helpers.ts";
+import { freePort, FSYNC, liveSkip, Reader, sameAsRun } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skipped = await liveSkip(url);
@@ -105,9 +105,9 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
     dir = `/tmp/kyber-slot-${port}`;
     pg(["-m", "immediate", "stop"], true);
     rmSync(dir, { recursive: true, force: true });
-    execFileSync(join(bin, "initdb"), ["-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
+    execFileSync(join(bin, "initdb"), ["--no-sync", "-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], { stdio: "ignore", env: { ...process.env, LANG: "en_US.UTF-8" } });
     // Its tests count the delta path's own changes: none is run on probation as well. On the patched Postgres's commit ring the worker reads no WAL and holds no slot, and the slot is what this file tests: its server decodes, but for the ring's own case at the end.
-    appendFileSync(join(dir, "postgresql.conf"), `shared_preload_libraries = 'kyber'\nkyber.delta_probation = 0\n${version < 19 ? "wal_level = logical\n" : ""}${ring ? "kyber.core_mode = logical\n" : ""}`);
+    appendFileSync(join(dir, "postgresql.conf"), `${FSYNC}\nshared_preload_libraries = 'kyber'\nkyber.delta_probation = 0\n${version < 19 ? "wal_level = logical\n" : ""}${ring ? "kyber.core_mode = logical\n" : ""}`);
     pg(["start"]);
     admin = client(at("postgres"), { max: 2 });
   });

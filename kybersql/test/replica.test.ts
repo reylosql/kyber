@@ -15,7 +15,7 @@ import { parseLsn } from "../src/replicas.ts";
 import { certificates } from "./fake-server.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { faultsTest, probationBuilt, proxy, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
+import { faultsTest, FSYNC, probationBuilt, proxy, Reader, sameAsRun, sleep, warmProofs } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -36,8 +36,8 @@ const start = (dir: string, port: number) => {
 const stop = (dir: string, mode = "fast") => run("pg_ctl", "-D", dir, "-m", mode, "-w", "stop");
 const conf = (dir: string, ...lines: string[]) => appendFileSync(join(dir, "postgresql.conf"), lines.join("\n") + "\n");
 const initdb = (dir: string) => {
-  run("initdb", "-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
-  conf(dir, "wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'");
+  run("initdb", "--no-sync", "-D", dir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+  conf(dir, FSYNC, "wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'");
 };
 const version = bin ? Number(run("pg_config", "--version").match(/PostgreSQL (\d+)/)![1]) : 0;
 
