@@ -7,7 +7,7 @@ image="${1:?an image}"
 tgz="$(cd "$(dirname "${2:?the packed kybersql}")" && pwd)/$(basename "$2")"
 here="$(cd "$(dirname "$0")" && pwd)"
 name="kyber-check-$$"
-port=55499
+port=15499
 
 check="$(mktemp -d)"
 cp "$here/first-change.mjs" "$here/ml-kem.mjs" "$check/"

@@ -411,8 +411,8 @@ jobs:
         run: |
           sudo packaging/pgdg.sh server 18
           sudo apt-get install -y -qq ./dist/postgresql-18-kyber_*_amd64.deb > /dev/null
-          KYBER_PRELOAD=1 scripts/cluster.sh start /usr/lib/postgresql/18/bin 54318
-          /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 54318 -U postgres -qXc "CREATE EXTENSION kyber"
+          KYBER_PRELOAD=1 scripts/cluster.sh start /usr/lib/postgresql/18/bin 15318
+          /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 15318 -U postgres -qXc "CREATE EXTENSION kyber"
       - name: Node ${{ matrix.node }}${{ matrix.below && format(', and {0} below it', matrix.below) || '' }}
         run: |
           for v in ${{ matrix.node }} ${{ matrix.below }}; do
@@ -420,7 +420,7 @@ jobs:
           done
           floor="$RUNNER_TEMP/node-v${{ matrix.node }}-linux-x64/bin"
           (cd readme && PATH="$floor:$PATH" npm install --no-audit --no-fund --loglevel=error ../pkg/kybersql-*.tgz > /dev/null)
-          echo "DATABASE_URL=postgres://postgres@127.0.0.1:54318/postgres" >> "$GITHUB_ENV"
+          echo "DATABASE_URL=postgres://postgres@127.0.0.1:15318/postgres" >> "$GITHUB_ENV"
           echo "FLOOR=$floor" >> "$GITHUB_ENV"
       - name: The README's examples and the install check, from the packed package
         run: |
@@ -451,9 +451,9 @@ jobs:
           echo "- Node ${{ matrix.below }}: a live query works, and \`await using\` fails: Symbol.asyncDispose is not defined" >> "$GITHUB_STEP_SUMMARY"
       - name: The driver's tests on Node ${{ matrix.node }}
         env:
-          KYBER_TEST_PG: postgres://postgres@127.0.0.1:54318/postgres
+          KYBER_TEST_PG: postgres://postgres@127.0.0.1:15318/postgres
           KYBER_TEST_BIN: /usr/lib/postgresql/18/bin
-          KYBER_TEST_PORT: "54358"
+          KYBER_TEST_PORT: "15358"
         run: |
           # Where the compiled tests look for scripts/cluster.sh, two directories up.
           ln -sfn ../../scripts/cluster.sh kybersql/scripts/cluster.sh
@@ -503,11 +503,11 @@ jobs:
         run: |
           sudo packaging/pgdg.sh server 18
           sudo apt-get install -y -qq ./dist/postgresql-18-kyber_*_amd64.deb > /dev/null
-          scripts/cluster.sh start /usr/lib/postgresql/18/bin 54318
-          /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 54318 -U postgres -qXc "CREATE EXTENSION kyber"
+          scripts/cluster.sh start /usr/lib/postgresql/18/bin 15318
+          /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 15318 -U postgres -qXc "CREATE EXTENSION kyber"
       - name: The packed package in Cloudflare's runtime, and in a CommonJS bundle
         env:
-          DATABASE_URL: postgres://postgres@127.0.0.1:54318/postgres
+          DATABASE_URL: postgres://postgres@127.0.0.1:15318/postgres
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/workers" && cd "$RUNNER_TEMP/workers"

@@ -204,7 +204,7 @@ jobs:
         working-directory: examples/draw
         env:
           KYBER_TEST_BIN: /usr/lib/postgresql/18/bin
-          KYBER_TEST_PORT: "55440"
+          KYBER_TEST_PORT: "15440"
 
   neon:
     # Neon's own changes to Postgres, on its public storage and compute images (scripts/neon.py): the extension built against Neon's fork of 17.5, which predates GetXLogInsertEndRecPtr(), its regression suite on a Neon primary, its install by a user's role through the trusted control file, and a live query on a Neon read replica, whose decoding Neon's WAL reader would hold forever.
