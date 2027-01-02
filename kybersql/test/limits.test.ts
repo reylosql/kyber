@@ -811,8 +811,8 @@ describe("a rerun's limits", { skip: server }, () => {
         const took = after.run_ms - before.run_ms;
         const wait = after.run_wait_ms - before.run_wait_ms;
         assert.ok(took >= 10, `the run took ${took} ms, its pause among them`);
-        // Nine times what it took less the pause, where nine times the whole would be 90 ms and more. The margin is the rounding of the three-decimal figures these are read from.
-        assert.ok(wait <= 9 * (took - 10) + 0.05, `a run of ${took} ms, 10 ms of it paused, put its query off for ${wait} ms`);
+        // Nine times what it took less the pause, where nine times the whole would be 90 ms and more. The margin is a millisecond of the pause: a run is charged its CPU time at least, which starts a little before the time it took does.
+        assert.ok(wait <= 9 * (took - 9), `a run of ${took} ms, 10 ms of it paused, put its query off for ${wait} ms`);
       }
       await live.close();
     } finally {
