@@ -14433,6 +14433,8 @@ can_run(LiveQuery *q)
 	return false;
 }
 
+static void put_counts(void);
+
 /* Wakes the clients waiting on what this worker queued: on their channels, and any that wait for a position. */
 static void
 wake_clients(void)
@@ -14440,6 +14442,10 @@ wake_clients(void)
 	bool		woke;
 
 	alias_flush();
+	/* First, so that whoever has a result finds the run that made it counted in kyber.server(). */
+	SpinLockAcquire(&shared->mutex);
+	put_counts();
+	SpinLockRelease(&shared->mutex);
 	woke = kyber_channels_wake();
 	/* What was queued is published: an alias names only a body of its own publication. */
 	if (alias_cxt != NULL)
@@ -21915,6 +21921,49 @@ sync_answered(void)
 /* What the floors published last were made of, exactly: each query put off, where it had gotten, and its subscriptions. */
 static StringInfo floors_made_of = NULL;
 
+/* What the worker has counted so far, as kyber.server() shows it. Under the shared mutex. */
+static void
+put_counts(void)
+{
+	my_db->reruns = reruns;
+	memcpy(my_db->reruns_of_all, reruns_of_all, sizeof(my_db->reruns_of_all));
+	my_db->parallel_runs = parallel_runs;
+	my_db->conflicts = conflicts;
+	my_db->replay_waits = replay_waits;
+	my_db->replay_misses = replay_misses;
+	my_db->checks = dctx ? kyber_decoder_checks(dctx) : 0;
+	my_db->families = families;
+	my_db->family_queries = family_queries;
+	my_db->family_probes = family_probes;
+	my_db->family_probe_queries = family_probe_queries;
+	my_db->deltas = deltas;
+	my_db->probes = probes;
+	my_db->maintained = maintained;
+	my_db->folds = folds;
+	my_db->member_seeds = member_seeds;
+	my_db->whole_folds = whole_folds;
+	my_db->probe_ms = probe_ms;
+	my_db->probe_wait_ms = probe_wait_ms;
+	my_db->run_ms = run_ms;
+	my_db->run_wait_ms = run_wait_ms;
+	my_db->delta_breaks = delta_breaks;
+	my_db->delta_rests = delta_rests;
+	my_db->delta_rest_holds = delta_rest_holds;
+	my_db->delta_returns = delta_returns;
+	my_db->delta_checks = delta_checks;
+	my_db->delta_mismatches = delta_mismatches;
+	my_db->delta_revalidations = delta_revalidations;
+	my_db->classifications = classifications;
+#ifdef KYBER_PROBATION
+	my_db->probation_passes = probation_passes;
+	my_db->probation_failures = probation_failures;
+#endif
+	my_db->scrubs = scrubs;
+	my_db->batches = batch_number;
+	my_db->turns = turn_number;
+	my_db->gap_waits = gap_waits;
+}
+
 /*
  * How far this worker has gotten: every commit up to `decoded` was decoded, and every query it
  * reached ran again and wrote its results, but for the queries still waiting on one. Clients
@@ -22070,50 +22119,14 @@ publish_progress(XLogRecPtr decoded)
 	}
 	my_db->nqueries = (int32) hash_get_num_entries(queries);
 	my_db->nsubs = (int32) hash_get_num_entries(subs);
-	my_db->reruns = reruns;
-	memcpy(my_db->reruns_of_all, reruns_of_all, sizeof(my_db->reruns_of_all));
-	my_db->parallel_runs = parallel_runs;
-	my_db->conflicts = conflicts;
-	my_db->replay_waits = replay_waits;
-	my_db->replay_misses = replay_misses;
-	my_db->checks = dctx ? kyber_decoder_checks(dctx) : 0;
 	my_db->ncoarse = ncoarse;
 	my_db->memory = budget_used();
 	my_db->max_memory = budget_limit();
 	my_db->decoding = decoding;
-	my_db->families = families;
-	my_db->family_queries = family_queries;
-	my_db->family_probes = family_probes;
-	my_db->family_probe_queries = family_probe_queries;
 	my_db->nplans = nkept;
-	my_db->deltas = deltas;
-	my_db->probes = probes;
-	my_db->maintained = maintained;
-	my_db->folds = folds;
-	my_db->member_seeds = member_seeds;
-	my_db->whole_folds = whole_folds;
-	my_db->probe_ms = probe_ms;
-	my_db->probe_wait_ms = probe_wait_ms;
-	my_db->run_ms = run_ms;
-	my_db->run_wait_ms = run_wait_ms;
 	my_db->ndelta = on_path;
-	my_db->delta_breaks = delta_breaks;
-	my_db->delta_rests = delta_rests;
-	my_db->delta_rest_holds = delta_rest_holds;
-	my_db->delta_returns = delta_returns;
-	my_db->delta_checks = delta_checks;
-	my_db->delta_mismatches = delta_mismatches;
-	my_db->delta_revalidations = delta_revalidations;
-	my_db->classifications = classifications;
-#ifdef KYBER_PROBATION
-	my_db->probation_passes = probation_passes;
-	my_db->probation_failures = probation_failures;
-#endif
-	my_db->scrubs = scrubs;
-	my_db->batches = batch_number;
-	my_db->turns = turn_number;
 	my_db->pass_gap_ms = gap_in_force();
-	my_db->gap_waits = gap_waits;
+	put_counts();
 	SpinLockRelease(&shared->mutex);
 	if (advanced && wanted)
 		ConditionVariableBroadcast(&my_db->cv);

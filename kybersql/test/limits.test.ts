@@ -19,12 +19,6 @@ describe("a rerun's limits", { skip: server }, () => {
   type Body = { error?: string; code?: string; rows?: string[][]; edits?: unknown[]; cols?: unknown[]; n?: number };
   type Warning = { kind: "slow" | "delayed"; ms: number; message: string };
   const state = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { preloaded: boolean; worker: number; epoch: number; reruns: number; deltas: number; queries: number; batches: number; run_ms: number; probe_ms: number; run_wait_ms: number; probe_wait_ms: number };
-  /** The worker's figures once it has counted a run since `before`: it does so as the run's batch ends, after the result has gone out. */
-  const counted = async (before: { reruns: number }) => {
-    let after = await state();
-    for (const until = Date.now() + 5000; after.reruns === before.reruns && Date.now() < until; after = await state()) await sleep(2);
-    return after;
-  };
 
   // One subscription, read through kyber.next.
   class Live {
@@ -609,10 +603,28 @@ describe("a rerun's limits", { skip: server }, () => {
     await other.close();
   });
 
+  test("a run is counted by the time its result is there to read", async () => {
+    await limits({ "kyber.rerun_max_share": "100" });
+    // `offset 0` keeps it off the delta path: each change is a run.
+    const live = await new Live().subscribe("select id, v from a where id = 7 offset 0");
+    assert.ok((await live.next())?.rows);
+    for (let i = 0, ran = (await state()).reruns; i < 200; i++) {
+      await sql.query("update a set v = v + 1 where id = 7");
+      // The result and the count in one statement, with no round trip between them.
+      const text = "select r.seq::text, kyber.server()::json ->> 'reruns' as reruns from kyber.next($1::bigint, $2::bigint, 5000, $3::bigint) r where r.sub = $4::bigint";
+      const [row] = (await sql.query(text, [live.channel, live.after, live.epoch, live.id])) as unknown as { seq: string; reruns: string }[];
+      assert.ok(row, `result ${i + 1} came`);
+      live.after = Number(row.seq);
+      assert.ok(Number(row.reruns) > ran, `result ${i + 1} came before its run was counted: ${row.reruns} runs`);
+      ran = Number(row.reruns);
+    }
+    await live.close();
+  });
+
   test("a worker's counts are its own from when it says it is running: none of the one before it", async () => {
     const live = await new Live().subscribe("select id, v from a where id = 7");
     assert.ok((await live.next())?.rows);
-    const last = await counted({ reruns: 0 });
+    const last = await state();
     await live.close();
     await restart();
     // The next worker says it is running, then makes its slot, which waits for every transaction open as it begins to.
@@ -634,7 +646,7 @@ describe("a rerun's limits", { skip: server }, () => {
     await limits({ "kyber.rerun_max_share": "100" });
     const live = await new Live().subscribe("select busy(0.4), v from a where id = 6");
     assert.ok((await live.next())?.rows);
-    const before = (await counted({ reruns: 0 })).reruns;
+    const before = (await state()).reruns;
     await sql.query("update a set v = v + 1 where id = 6");
     await sleep(100);
     for (let i = 0; i < 10; i++) await sql.query("update a set v = v + 1 where id = 6");
@@ -659,8 +671,8 @@ describe("a rerun's limits", { skip: server }, () => {
       const reruns = (await state()).reruns - before;
       await sql.query(`update a set v = 1000 where id = ${id}`);
       let last = "";
-      // A rerun that changes nothing, as an autovacuum's ANALYZE of the table causes, comes as an empty edit after it: the last body with something in it is the one that shows the commit.
-      for (let body = await live.next(5000); body; body = await live.next(1500)) if (!(body.edits && body.edits.length === 0)) last = JSON.stringify(body);
+      // A rerun that changes nothing, as an autovacuum's ANALYZE of the table causes, comes as an empty edit after it: the last body with something in it is the one that shows the commit, by its rows, since it also names transactions, one of which can have that number.
+      for (let body = await live.next(5000); body; body = await live.next(1500)) if (!(body.edits && body.edits.length === 0)) last = JSON.stringify(body.rows ?? body.edits);
       assert.match(last, /"1000"/, "the last commit reaches it");
       await live.close();
       return reruns;
@@ -696,7 +708,8 @@ describe("a rerun's limits", { skip: server }, () => {
           const body = await live.next(1000);
           if (body?.edits?.length) {
             results++;
-            last = JSON.stringify(body);
+            // What it changes alone: a body also names its transactions, and the 10,500th of the server is among these where it has made some 10,000.
+            last = JSON.stringify(body.edits);
             heard = Date.now();
           }
         }
@@ -751,7 +764,7 @@ describe("a rerun's limits", { skip: server }, () => {
           const before = await state();
           await sql.query("update a set v = abs(v) + 1 where id = 5");
           assert.ok((await cheap.next())?.edits);
-          const after = await counted(before);
+          const after = await state();
           assert.equal(after.worker, before.worker, "the worker that counted the run is the one that ran before it");
           assert.ok(after.reruns > before.reruns, "the worker never counted the run");
           ran = after.run_ms - before.run_ms;
@@ -763,10 +776,9 @@ describe("a rerun's limits", { skip: server }, () => {
         // A slow run after a fast one: charged at most twice the last run's time and 10 ms, which the role's 1 percent makes a wait
         // of up to a second, longer than any client takes to commit again; and the fast run before it still counts it as a query
         // whose runs take under 1 ms.
-        const fast = await state();
         await sql.query("update a set v = -abs(v) - 1 where id = 5");
         assert.ok((await cheap.next())?.edits);
-        const before = await counted(fast);
+        const before = await state();
         // One commit reaches both while the cheap query is put off: the other is due as the worker reads it, so the cheap one does not run in its batch, and runs in the next, which nothing else waits for.
         await sql.query("with w as (update a set v = abs(v) + 1 where id = 5 returning 1) update b set v = v + 1 where id = 5");
         assert.ok((await other.next())?.edits);
@@ -795,7 +807,7 @@ describe("a rerun's limits", { skip: server }, () => {
         const before = await state();
         await sql.query(`update a set v = ${i} where id = 3`);
         assert.ok((await live.next())?.edits);
-        const after = await counted(before);
+        const after = await state();
         const took = after.run_ms - before.run_ms;
         const wait = after.run_wait_ms - before.run_wait_ms;
         assert.ok(took >= 10, `the run took ${took} ms, its pause among them`);
