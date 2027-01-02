@@ -101,6 +101,25 @@ describe("a live query's handle", { skip }, () => {
     await db.query("drop table st");
   });
 
+  test("a live query opened as the client's last one closes does not wait as for a lost connection", { timeout: 60_000 }, async (t) => {
+    const open = () => db.watch("select 1 as one", []);
+    /** How many times the client waited to read again. */
+    let waited = 0;
+    const real = setTimeout;
+    t.mock.method(globalThis, "setTimeout", ((f: () => void, ms?: number, ...args: []) => (ms === 200 && waited++, real(f, ms, ...args))) as typeof setTimeout);
+    // The listener's connection closes with the last live query, under the read a sync leaves waiting, and the next opens a few turns later: one in fifteen or so before that read has failed.
+    for (let i = 0; i < 120; i++) {
+      const last = await open();
+      await last.sync();
+      void last.close();
+      for (let turn = 0; turn < i % 24; turn++) await new Promise((r) => setImmediate(r));
+      const next = await open();
+      assert.equal(next.status, "live");
+      await next.close();
+    }
+    assert.equal(waited, 0);
+  });
+
   test("status is connecting while the listener has lost its connection, and live again once it reads", { timeout: 60_000 }, async () => {
     await db.query("create table sl (id int primary key)");
     const live = await db.watch<{ id: number }>("select id from sl order by id");
