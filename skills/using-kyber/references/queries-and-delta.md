@@ -66,10 +66,10 @@ await head.close();
 head = wider;
 ```
 
-Widening sends every loaded row again. In a long list, split at the last row instead. Reopen the rows down to it as a range, and start the next page below:
+Widening sends every loaded row again. In a long list, split a full page at its last row instead. Reopen the rows down to it as a range, and start the next page below:
 
 ```ts
-const last = head.data.at(-1)!;
+const last = head.data.at(-1)!; // a full page always has one
 const above = await sql<Message[]>`
   select id, author, body, sent_at
   from messages
@@ -86,7 +86,7 @@ const older = await sql<Message[]>`
 await head.close();
 ```
 
-Only the last page keeps `LIMIT`. A live `LIMIT` page with another page below it loses a row from both whenever an insert pushes its last row off, and shows a row twice whenever a delete pulls one up. Before loading a third page, reopen the second with both bounds.
+Only the last page keeps `LIMIT`. A live `LIMIT` page with another page below it loses a row from both whenever an insert pushes its last row off, and shows a row twice whenever a delete pulls one up. Before loading a third page, reopen the second with both bounds. The top range grows with every new row, so go back to `LIMIT` when the reader returns to the top.
 
 Avoid `OFFSET` in live feeds, because `OFFSET` disables the delta path and forces a full rerun on every matching commit.
 
