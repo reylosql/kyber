@@ -1126,6 +1126,8 @@ A coalesced table buffers writes in shared memory for up to its loss window, the
 
 Rows can expire automatically based on a `timestamptz` column registered via `kyber.expiry(table, column)` (stored in `kyber.expirations`). Because deletions commit normally, live queries see every expiry as an ordinary delete.
 
+Registering a table with rows already past that time is refused unless the call says `delete_expired => true`: the next sweep would delete them, so naming `created_at` by mistake would empty the table. The check counts up to 100,000 of them through the column's index, as the table's owner. It reads the clock as the transaction's `now()`, so a migration that deletes them by `now()` and registers the table in one transaction passes. It doesn't ask again about a column the table already expires by, so a migration can run twice. A restore's `INSERT` into `kyber.expirations` isn't asked either: the rows were expiring where the dump was taken.
+
 ### The expiry sweeper and launcher
 
 One launcher worker coordinates per-database sweepers that delete expired rows without letting a lock, a foreign key or one owner's slow triggers stall everyone else's:

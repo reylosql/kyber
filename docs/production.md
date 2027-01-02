@@ -255,6 +255,7 @@ Rows can automatically expire at a timestamp column, and per-client rows can dis
 SELECT kyber.expiry('sessions', 'expires_at');
 ```
 
+- **Rows already expired:** the call is refused if any row is already past that time. Check that you named the right column, since `created_at` would empty the table. Then delete those rows yourself, or pass `delete_expired => true`. Running the call again on a table that already expires by that column always works.
 - **Timing:** expired rows delete within `kyber.sweep_interval` (100 ms) while the sweeper keeps up. After a server starts or is promoted, each database's sweeper starts 1 second later, and rows that expire before then wait for it. A commit there that calls `kyber.expiry()`, opens or renews a proxy, or queues a coalesced write starts it at once. Connection-owned rows delete within the proxy lapse plus one sweep after the process dies.
 - **Requirements:** Kyber preloaded, one server-wide launcher worker, one sweeper per active database, and up to one `kyber delete` worker per database while a slow row is being deleted (all counted against `max_worker_processes`). If no worker slot is free, Postgres logs a message and rows wait. A sweeper exits when its database has no expiring or coalesced table and no open proxy, and the launcher when no sweeper runs. The next commit that needs them starts them.
 - **Cost:** one indexed `DELETE` transaction per table per sweep. Live queries observe each delete as an ordinary commit.

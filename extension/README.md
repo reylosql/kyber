@@ -153,6 +153,14 @@ SELECT kyber.expiry('sessions');                -- expires_at, or null for none
 SELECT kyber.expiry('sessions', null);          -- ends it
 ```
 
+If some rows are already past that time, the call is refused, because the next sweep would delete them all:
+
+```text
+ERROR:  3 rows of "sessions" are already past "expires_at" and would be deleted at once
+DETAIL:  Kyber deletes each row once the time in its "expires_at" has passed.
+HINT:  To delete them: SELECT kyber.expiry('public.sessions', 'expires_at', delete_expired => true);
+```
+
 - **Eligibility:** Table owner (or member), non-temporary table without `FORCE ROW LEVEL SECURITY`, indexed `timestamptz` leading column, and Kyber preloaded.
 - **Sweeper workers:** One server-wide launcher plus one sweeper per database with an expiring table, a coalesced table or an open proxy, and up to one `kyber delete` worker per database while a slow row is being deleted (all counted against `max_worker_processes`). Sweepers delete as table owners every `kyber.sweep_interval` (default `100 ms`, reloadable). A sweeper exits when its database has none of these left, and the launcher when no sweeper runs. The next commit that needs them starts them.
 - **More databases than sweepers:** Sweepers cap at `kyber.max_databases`, or at what `max_worker_processes` leaves. Past that, databases take turns, and each waits about 0.1 s for every database that waits with it. The launcher logs it.
@@ -239,7 +247,8 @@ Because the worker's logical slot is temporary, nothing outlives a stopped serve
 | `kyber.server() → text` | Returns JSON telemetry for this database's worker and preloaded subsystems (fields below; counts require `pg_read_all_stats` privileges). |
 | `kyber.loss_window(table, interval, coalesced) → interval` | Configures a table's loss window (1 ms–1 min; `null`/`0` disables) and optional [coalesced writes](#coalesced-writes). |
 | `kyber.loss_window(table) → interval` | Returns the table's loss window (`0` if none). |
-| `kyber.expiry(table, column) → name` | Configures automatic row [expiry](#expiry-and-connections) on a `timestamptz` column (`null` disables). |
+| `kyber.expiry(table, column) → name` | Configures automatic row [expiry](#expiry-and-connections) on a `timestamptz` column (`null` disables). Refused (`23514`) if any row is already past that time, unless the table already expires by that column. |
+| `kyber.expiry(table, column, delete_expired) → name` | The same. With `delete_expired => true`, rows already past that time are deleted too. Needs `EXECUTE` on the form above as well. |
 | `kyber.expiry(table) → name` | Returns the table's expiry column (`null` if none). |
 | `kyber.track(table)` | Installs or re-enables triggers to track an [unlogged table](#unlogged-tables). |
 | `kyber.open_proxy(lapse) → text` | Opens a connection proxy (default `30 s`, 1 s–1 day) and returns its token ([connections](#connections)). |

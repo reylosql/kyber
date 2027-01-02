@@ -345,6 +345,7 @@ extern void kyber_refuse_in_worker(void);
  */
 extern int64 kyber_next_id(void);
 extern bool kyber_may_act_as(Oid member, Oid role);
+extern bool kyber_may_execute(Oid role, Oid fn);
 extern bool kyber_is_worker(void);
 extern bool kyber_worker_running(void);
 extern bool kyber_worker_reads_ring(void);
