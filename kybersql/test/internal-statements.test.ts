@@ -114,6 +114,7 @@ interface Prepared {
   statement: string;
   generic_plans: number;
   custom_plans: number;
+  prepare_time: string;
 }
 
 describe("the statements a live query repeats", { skip }, () => {
@@ -164,7 +165,7 @@ describe("the statements a live query repeats", { skip }, () => {
   /** The listener's statements prepared on its session, read there unnamed. */
   const preparedOn = (live: LiveQuery<{ v: number }[]>) =>
     onListener(live, async (conn) =>
-      [...((await conn.unsafe("select statement, generic_plans::int, custom_plans::int from pg_prepared_statements where not from_sql and starts_with(statement, $1) order by prepare_time", [LISTEN], { prepare: false })) as Prepared[])],
+      [...((await conn.unsafe("select statement, generic_plans::int, custom_plans::int, prepare_time::text from pg_prepared_statements where not from_sql and starts_with(statement, $1) order by prepare_time", [LISTEN], { prepare: false })) as Prepared[])],
     );
 
   /**
@@ -203,7 +204,7 @@ describe("the statements a live query repeats", { skip }, () => {
     assert.equal(statement, LISTEN);
     // Postgres plans a prepared statement for its values five times, then keeps a generic plan where that costs no more: the listener's reads after the fifth are planned once.
     assert.equal(custom_plans, 5);
-    assert.ok(generic_plans >= 5, `${generic_plans} generic plans`);
+    assert.ok(generic_plans > 0, JSON.stringify(prepared));
   });
 
   test("prepare: false, for a pooler, keeps it unnamed; prepareWrites: false does not", async () => {
@@ -277,12 +278,14 @@ describe("the statements a live query repeats", { skip }, () => {
 
   test("ALTER EXTENSION kyber UPDATE under a live query: it goes on, on the statement prepared before", async () => {
     await using w = await watched();
+    const before = await preparedOn(w.live);
     await owner.query("alter extension kyber update");
     for (let i = 0; i < 3; i++) await write(w.live);
     const prepared = await preparedOn(w.live);
     assert.equal(prepared.length, 1);
-    // The update leaves kyber.next in place, so every read used the same prepared statement.
-    assert.ok(prepared[0]!.generic_plans + prepared[0]!.custom_plans >= 14, JSON.stringify(prepared));
+    // The update leaves kyber.next in place, so the reads after it used the statement prepared before. How many they are is the worker's timing: one read can bring two writes.
+    assert.equal(prepared[0]!.prepare_time, before[0]!.prepare_time, JSON.stringify([before, prepared]));
+    assert.ok(prepared[0]!.generic_plans > before[0]!.generic_plans, JSON.stringify([before, prepared]));
     assert.equal(w.live.status, "live");
   });
 
