@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { LiveError } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
-import { faultsTest, type OwnServer, ownServer, ownServerSkip, sleep } from "./helpers.ts";
+import { faultsTest, type OwnServer, ownServer, ownServerSkip, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await ownServerSkip(url);
@@ -60,7 +60,7 @@ describe("on a server of its own", { skip }, () => {
     }
   });
 
-  test("a commit decoded before it is visible is shown as soon as it is, with the worker idle, by a query its share put off", async () => {
+  timedTest("a commit decoded before it is visible is shown as soon as it is, with the worker idle, by a query its share put off", {}, async () => {
     const local = { connection: { synchronous_commit: "local" } };
     const admin = new Postgres(server.url, { max: 2, ...local });
     const database = new URL(server.url).pathname.slice(1);

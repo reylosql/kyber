@@ -97,9 +97,12 @@ describe("awaitTxId's oracle", { skip }, () => {
       heavy ??= await calibrate(sql);
       const shared = await sql.watch<{ owner: number; n: number; s: number }>("select owner, count(*)::int as n, coalesce(sum(v), 0)::int as s from po_rows group by owner order by owner");
       // Catalog changes the worker must take in. A dropped column keeps its number, of the 1,600 a table may have, so
-      // most rounds set and drop a default, which invalidates the table and spends none.
+      // most rounds set and drop a default, which invalidates the table and spends none. Each round leaves twice the time
+      // it took before the next: where a commit's flush takes 60 ms, one every 20 ms had the table locked most of the time,
+      // and a query whose reruns each met a lock, put off for twice as long each time, went more than 25 s without one.
       const ddl = (async () => {
         for (let round = 0; !stop; round++) {
+          const began = performance.now();
           if (round % 8 === 0 && round < 8 * 800) {
             await sql.query("alter table po_rows add column spare integer");
             await sql.query("alter table po_rows drop column spare");
@@ -107,7 +110,7 @@ describe("awaitTxId's oracle", { skip }, () => {
             await sql.query("alter table po_rows alter column v set default 0");
             await sql.query("alter table po_rows alter column v drop default");
           }
-          await sleep(20);
+          await sleep(Math.max(20, 2 * (performance.now() - began)));
         }
       })().catch(fail);
       // A worker that ends: every client subscribes again to the next, under a new epoch. Every other one ends wherever it

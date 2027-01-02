@@ -465,7 +465,7 @@ export const delivery = { fast: true };
 /** Why a statement cannot be live, or why a live query stopped. */
 export class LiveError extends Error {
   override name = "LiveError";
-  /** The server's SQLSTATE, where the error that ended the live query is the server's: 42501 for a revoked grant, 0A000 for a query no commit can report. */
+  /** The server's SQLSTATE, where the error that ended the live query is the server's: 42501 for a revoked grant, 0A000 for a query no commit can report; and 42704 where the database has no kyber extension. */
   declare readonly code?: string;
 
   constructor(message?: string, options?: { cause?: unknown; code?: string | undefined }) {
@@ -1262,11 +1262,19 @@ function identity(k: unknown): string {
 }
 
 /**
- * A role refused one of kyber's functions, as a lock-down does that revokes them from PUBLIC (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): what happened and what to grant, naming the role this client calls them as. Anything else as it is.
+ * Why a call to one of kyber's functions failed, where the server's own words don't say what to do. Anything else as it is.
+ *
+ * - The database has no kyber extension, or no longer has it: what to install.
+ * - The role was refused the function, as a lock-down does that revokes them from PUBLIC (`REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber FROM PUBLIC`): what to grant, naming the role this client calls them as.
  */
-async function lockedOut(e: unknown, query: (text: string) => Promise<Result>): Promise<unknown> {
-  const m = /^permission denied for function (subscribe|unsubscribe|next|position|server|log_standby_snapshot)$/.exec((e as { message?: string } | undefined)?.message ?? "");
-  if ((e as { code?: string } | undefined)?.code !== "42501" || !m) return e;
+async function explained(e: unknown, query: (text: string) => Promise<Result>): Promise<unknown> {
+  const { code, message } = (e ?? {}) as { code?: string; message?: string };
+  if (code === "3F000" || code === "42883") {
+    const there = await query("select 1 from pg_extension where extname = 'kyber'").then((r) => r.rows.length > 0, () => true);
+    return there ? e : notInstalled(e);
+  }
+  const m = /^permission denied for function (subscribe|unsubscribe|next|position|server|log_standby_snapshot)$/.exec(message ?? "");
+  if (code !== "42501" || !m) return e;
   const role = await query("select quote_ident(current_user::text)").then((r) => r.rows[0]![0]!, () => "the role this client connects as");
   return new LiveError(`This client's role may not use live queries: permission denied for kyber.${m[1]}(), which this database's administrator has revoked. GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA kyber TO ${role} allows it.`, { cause: e, code: "42501" });
 }
@@ -1302,7 +1310,9 @@ const RATE_MIN_MS = 100;
  */
 const AHEAD_WAIT_MS = 1000;
 
-const NOT_INSTALLED = "Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.";
+/** A database without the extension, under Postgres's own code for one it does not have (`extension "kyber" does not exist`). */
+const notInstalled = (cause?: unknown): LiveError =>
+  new LiveError("Live queries need the kyber extension, which this database does not have: install its files on the server, then CREATE EXTENSION kyber.", { ...(cause ? { cause } : {}), code: "42704" });
 
 export class LiveManager {
   #notifications: (() => void)[] | undefined;
@@ -1415,7 +1425,7 @@ export class LiveManager {
   async #position(deadline = Infinity, timeout = Infinity, cause?: unknown): Promise<bigint> {
     const asked = execute(this.#link.sql, "select kyber.position()::text", [], true, true).then(
       (r) => parseLsn(r.rows[0]![0]!),
-      async (e) => Promise.reject(await lockedOut(e, (t) => this.#query(t))),
+      async (e) => Promise.reject(await explained(e, (t) => this.#query(t))),
     );
     const position = await by(deadline, asked);
     if (position === undefined) throw catchUpTimeout(timeout, cause);
@@ -2457,7 +2467,7 @@ export const faults: {
 async function check(conn: PgClient): Promise<void> {
   const there = (text: string): Promise<Result> => execute(conn, text, []);
   const row = (await there("select current_setting('wal_level'), current_setting('server_version_num')::int from pg_extension where extname = 'kyber'")).rows[0];
-  if (!row) throw new LiveError(NOT_INSTALLED);
+  if (!row) throw notInstalled();
   const [walLevel, version] = row;
   // From Postgres 19 the worker's slot can switch on logical WAL at replica.
   if (walLevel === "logical" || (walLevel === "replica" && Number(version) >= 190000)) return;
@@ -2621,6 +2631,8 @@ class Server {
   #first = true;
   readonly #routed: boolean;
   #stopped = false;
+  /** How many times stop() has closed the listener's connection: the read it closed fails once a live query opened since has the listener going again. */
+  #stops = 0;
   /** The results being applied, in the order they were read. */
   #applying: Promise<void> = Promise.resolve();
   /** The kyber.subscribe calls whose reply has not been read yet. */
@@ -2722,7 +2734,7 @@ class Server {
       return epoch === this.#epoch && (!sub || this.#ids.get(sub) === id);
     } catch (e) {
       // #persist owns the deadline and the reason for a failed attempt, including a lost reserve.
-      throw await lockedOut(e, (t) => execute(h, t, []));
+      throw await explained(e, (t) => execute(h, t, []));
     } finally {
       h.release();
     }
@@ -2782,7 +2794,7 @@ class Server {
       if (this.#expired(told)) return { status, reached: false };
       return { status, reached: parseLsn(processed) >= parseLsn(r.rows[0]![4] as string) };
     } catch (e) {
-      throw await lockedOut(e, (t) => execute(h, t, []));
+      throw await explained(e, (t) => execute(h, t, []));
     } finally {
       h.release();
     }
@@ -3274,7 +3286,7 @@ class Server {
         await new Promise((r) => unref(setTimeout(r, 200)));
         return this.#subscribe(sub);
       }
-      this.#fail(sub, await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
+      this.#fail(sub, await explained(e, (t) => execute(this.#link.sql, t, [], true)));
     }
   }
 
@@ -3383,6 +3395,7 @@ class Server {
     // Whether the last reply asks for reads sent ahead: they go out at the top of the next turn, as every read does.
     let more = false;
     while (!this.#stopped) {
+      const stops = this.#stops;
       try {
         await faults.listen?.();
         if (this.#stopped) break;
@@ -3462,8 +3475,10 @@ class Server {
         this.#due = Infinity;
         more = false;
         if (this.#stopped) break;
+        // Nothing was lost: stop() closed the connection under it, and a live query opened before this was heard. The next read opens another.
+        if (stops !== this.#stops) continue;
         if (!retriable(e)) {
-          this.#cannotRead(await lockedOut(e, (t) => execute(this.#link.sql, t, [], true)));
+          this.#cannotRead(await explained(e, (t) => execute(this.#link.sql, t, [], true)));
           break;
         }
         // A connection lost or a server restarting, not a read cancelled and asked again at once.
@@ -3777,6 +3792,7 @@ class Server {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#stops++;
     // What the client's end() leaves, which the server would keep current for the channel's lease with nobody to read it. The link's end waits for this, and nothing here does.
     for (const sub of [...this.#ids.keys()]) void this.unsubscribe(sub);
     this.#stream?.close();

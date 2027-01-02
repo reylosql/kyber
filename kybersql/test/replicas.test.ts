@@ -10,7 +10,7 @@ import { after, before, describe, test } from "node:test";
 import { postgres, type StandardQueryV1 } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { formatLsn, lastRecordEnd, parseLsn, readOnly, replicaFault } from "../src/replicas.ts";
-import { sleep } from "./helpers.ts";
+import { FSYNC, sleep } from "./helpers.ts";
 
 const bin = process.env.KYBER_TEST_BIN;
 const base = Number(process.env.KYBER_TEST_PORT ?? 0);
@@ -149,9 +149,9 @@ describe("a primary and two read replicas", { skip }, () => {
   };
 
   before(async () => {
-    run("initdb", "-D", primaryDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+    run("initdb", "--no-sync", "-D", primaryDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
     // A record no commit flushes reaches the replicas within wal_writer_delay: 10 ms, well inside the 50 ms a read waits for a replica.
-    conf(primaryDir, "wal_level = replica", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s", "wal_writer_delay = 10ms");
+    conf(primaryDir, FSYNC, "wal_level = replica", "max_wal_senders = 10", "max_replication_slots = 10", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s", "wal_writer_delay = 10ms");
     start(primaryDir, primaryPort);
     primary = client(urlOf(primaryPort), { max: 4 });
     await primary.query("select pg_create_physical_replication_slot('a')");
@@ -525,8 +525,8 @@ describe("a primary and two read replicas", { skip }, () => {
   test("a standby of another primary is never read on, and is named in a warning", { timeout: 60_000 }, async () => {
     const otherDir = join(root, "other");
     const otherStandbyDir = join(root, "other-standby");
-    run("initdb", "-D", otherDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
-    conf(otherDir, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'");
+    run("initdb", "--no-sync", "-D", otherDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+    conf(otherDir, FSYNC, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'");
     start(otherDir, otherPort);
     try {
       // Further along in WAL than the primary, as a busier server is, so that the replay check alone would pass it.
@@ -688,8 +688,8 @@ describe("a primary and two read replicas", { skip }, () => {
     const forkDir = join(root, "fork-promoted");
     const cascadeDir = join(root, "fork-cascade");
     const cascadePort = base + 5;
-    run("initdb", "-D", otherDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
-    conf(otherDir, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s");
+    run("initdb", "--no-sync", "-D", otherDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C");
+    conf(otherDir, FSYNC, "wal_level = replica", "max_wal_senders = 4", "listen_addresses = '127.0.0.1'", "wal_receiver_status_interval = 1s");
     start(otherDir, otherPort);
     const started = [otherDir];
     try {

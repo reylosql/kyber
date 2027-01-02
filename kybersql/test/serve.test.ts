@@ -430,10 +430,10 @@ describe("serve", { skip }, () => {
     await websocket(slow, home());
     try {
       queued = 0;
-      const watcher = await todos().watch();
-      // Each commit delivered before the next is made, as the worker may take several made together at once.
-      await writeBoth(3, () => watcher.sync());
-      await watcher.close();
+      const watchers = [await home().todos.watch(), await home().lists.watch()];
+      // Each commit delivered to both before the next is made, as the worker may take several made together at once.
+      await writeBoth(3, () => Promise.all(watchers.map((w) => w.sync())));
+      for (const w of watchers) await w.close();
       assert.equal(data.length, 2, "the result, and the first commit it had room for");
       assert.deepEqual((data[1] as [string, { at: string }[]])[1].map((c) => c.at).sort(), ["lists", "todos"]);
       queued = 0;
@@ -1022,6 +1022,24 @@ describe("serve", { skip }, () => {
     // Each tries at 0 s, and then about 0.2, 0.6, 1.3 and 2.8 s, and once more where the other came back first.
     assert.ok(asked <= 12, `asked ${asked} times`);
     for (const stop of stops) stop();
+  });
+
+  test("a wait to connect again that ends as its last reader leaves connects nothing, and a reader that comes then does", async (t) => {
+    let asked = 0;
+    const { base } = await listen((_, res) => (++asked === 1 ? void res.writeHead(503).end() : void sse(res, todos())));
+    let again: (() => void) | undefined;
+    const real = setTimeout;
+    // The wait, which ends when the test says.
+    t.mock.method(globalThis, "setTimeout", ((f: () => void, ms?: number, ...args: []) => (f.name === "again" ? real((again = f), 60_000) : real(f, ms, ...args))) as typeof setTimeout);
+    const stop = watch(base, () => {});
+    await until(() => !!again, "it waits to connect again");
+    stop();
+    again!();
+    let status = "";
+    const next = watch(base, () => {}, { onStatus: (s) => (status = s.status) });
+    await until(() => status === "live", "the next reader connects");
+    assert.equal(asked, 2);
+    next();
   });
 
   test("a generator throws why its query never began, or ended", async () => {

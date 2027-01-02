@@ -2344,7 +2344,8 @@ describe("the delta path", { skip }, () => {
     await lives[2]!.sync();
     await slow.sync();
     const b = await server();
-    if (b.delta_revalidations === a.delta_revalidations) {
+    // On the commit ring a probe has a second, which the slow one can need where other files share the machine: its run is a break.
+    if (b.delta_revalidations === a.delta_revalidations && b.delta_breaks === a.delta_breaks) {
       assert.deepEqual([b.reruns - a.reruns, b.deltas - a.deltas], [1, 3], "the one that failed ran, alone, and the slow one took its change");
       // The queries probed before the one that failed keep what their probes found: each row is probed once, the slow one's among them.
       assert.equal(b.probes - a.probes, 3, "no probe again");
@@ -2547,7 +2548,7 @@ describe("the delta path", { skip }, () => {
       await sql.query(`update ${other} set title = 'c' where id = 33`);
       // Its sync would wait for the blocked one's commit, which comes first.
       await otherReader.next(5000);
-      // Probed or run: the blocked query tries again 200 ms after its commit, as this write comes, and a commit that lands while a batch starts reaches its queries in the batch's catch-up, after the batch chose what it probes, so they run (turn_probes). Either is a fresh run's.
+      // Probed or run: the blocked query tries again 200 ms after its commit, as this write comes, and the worker may take both in one batch or find a run cheaper. Either is a fresh run's.
       await sameAsRun(onOther.data, sql, otherText, "the other table's live query carried on");
       assert.equal(onOther.repairCount, 0);
       assert.equal(reader.drain().length, 0, "the blocked query shows nothing");
@@ -2831,6 +2832,64 @@ describe("the delta path", { skip }, () => {
   }
 
   // A check changes nothing and sends nothing, so a commit that lands while it reads a large result goes first: the check stops, and runs whole once the worker is free.
+  faultsTest("a commit that lands as a batch begins takes the path in it, its query there for a check or not there at all, which a build with -DKYBER_FAULTS pauses a batch to show", { timeout: 120_000 }, async () => {
+    const [t, u] = [await table(), await table()];
+    const text = (of: string) => `select id, title, n from ${of} where owner = 5 order by id`;
+    // Each batch stops once its queries are listed, before its snapshot: a commit made then is one the snapshot shows and the batch's catch-up hands over.
+    await admin.query("alter database kyber_test_delta set kyber.snapshot_pause = 1000");
+    await restart();
+    try {
+      const live = await sql.watch(text(t), []);
+      await live.sync({ timeout: 20_000 });
+      const write = (of: string) => sql.query(`update ${of} set n = n + 1 where id = 5`);
+      /** The worker's stop before a batch's snapshot it is in, counted from its start, or 0. */
+      const stop = async () => {
+        const [row] = await admin.query<{ query: string }>("select query from pg_stat_activity where datname = 'kyber_test_delta' and backend_type = 'kyber worker' and wait_event = 'PgSleep'");
+        return Number(/^kyber\.snapshot_pause (\d+)$/.exec(row?.query ?? "")?.[1] ?? 0);
+      };
+      const until = async (stopped: boolean) => {
+        for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(5)) {
+          const n = await stop();
+          if (n > 0 === stopped) return n;
+        }
+        return assert.fail(stopped ? "the worker never stopped before a batch's snapshot" : "the worker never left its stop");
+      };
+      /** Writes to `t` in the stop of the batch `begin` brings, and says what it cost beside what `begin` did. */
+      const late = async (begin: () => Promise<unknown>, sync: () => Promise<unknown>, besides: number, what: string) => {
+        for (let attempt = 1; ; attempt++) {
+          await begin();
+          const at = await until(true);
+          const a = await server();
+          await write(t);
+          const within = (await stop()) === at;
+          await sync();
+          const b = await server();
+          await sameAsRun(live.data, sql, text(t), [], what);
+          // Again where the write came too late for that stop, or an invalidation sent a query to a run.
+          if (attempt < 5 && (!within || b.delta_revalidations > a.delta_revalidations)) continue;
+          return assert.deepEqual({ reruns: b.reruns - a.reruns, deltas: b.deltas - a.deltas }, { reruns: 0, deltas: 1 + besides }, what);
+        }
+      };
+      // A change's check comes a second after it, in a batch of its own.
+      await late(async () => {
+        await byPath(() => write(t), () => live.sync({ timeout: 20_000 }), 1, "the change whose check begins a batch");
+        await until(false);
+      }, () => live.sync({ timeout: 20_000 }), 0, "a commit as the batch of its own query's check begins");
+      const other = await sql.watch(text(u), []);
+      const both = () => Promise.all([live.sync({ timeout: 20_000 }), other.sync({ timeout: 20_000 })]);
+      await late(async () => {
+        await both();
+        await until(false);
+        await write(u);
+      }, both, 1, "a commit as the batch of another query's change begins");
+      assert.equal(live.repairCount + other.repairCount, 0);
+      await Promise.all([live.close(), other.close()]);
+    } finally {
+      await admin.query("alter database kyber_test_delta reset kyber.snapshot_pause");
+      await restart();
+    }
+  });
+
   faultsTest("a check gives way to a commit that lands while it runs, and runs whole after it, the scrub's too", { timeout: 90_000 }, async (t) => {
     const [{ preloaded, version }] = (await sql.query<{ preloaded: boolean; version: number }>(
       "select (kyber.server()::json->>'preloaded')::boolean as preloaded, current_setting('server_version_num')::int as version",
@@ -3305,7 +3364,8 @@ describe("the delta path", { skip }, () => {
     // The first change ties the classification to the plan; from the second the probes serve.
     // On a non-preloaded server all three inserts can land in one batch, so an invalidation
     // (such as autovacuum) meeting insert 51 or that batch re-runs all members instead of
-    // probing (counted in delta_revalidations); wait it out as byPath() does.
+    // probing (counted in delta_revalidations); wait it out as byPath() does. So does an insert
+    // that comes while a probe of the one before it reads, on the commit ring (delta_breaks).
     await sql.query("insert into delta_msg values (51, 1, 'new')");
     await check("a message");
     let nextId = 52;
@@ -3315,9 +3375,9 @@ describe("the delta path", { skip }, () => {
       await check("three more");
       const b = await server();
       const ran = b.reruns - a.reruns;
-      const counted = b.delta_revalidations - a.delta_revalidations;
+      const counted = b.delta_revalidations - a.delta_revalidations + (b.delta_breaks - a.delta_breaks);
       const took = b.deltas - a.deltas;
-      assert.ok(ran <= counted, `no identity ran but for an invalidation counted: ${ran} runs (${counted} counted)`);
+      assert.ok(ran <= counted, `no identity ran but for an invalidation or a break counted: ${ran} runs (${counted} counted)`);
       if (took >= 10) break;
       assert.ok(tries < 4 && ran > 0 && ran <= counted, `the members' windows took the messages: ${took} deltas (${ran} runs, ${counted} counted)`);
     }

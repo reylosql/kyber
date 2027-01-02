@@ -83,14 +83,18 @@ export const reduce = async (plan: Plan, found: Failure, run: (plan: Plan) => Pr
   // The query that failed, alone: what the worker counts is then its own, and says which path it took. Beside others that is all of theirs together.
   const others = found.query !== undefined && plan.queries.length > 1;
   for (const start of others ? [alone(plan, found.query!), plan] : [plan]) {
+    // It fails every time once `of` replays in a row fail the same way as each other. One before them may not: a catalog change from before, still on its way through decoding, sends a replay to a run that the next ones have no need of.
     const failures: Failure[] = [];
-    for (let i = 0; i < of; i++) {
+    for (let i = 0, row = 0; i < 2 * of && row < of && (i < of || failures.length > 0); i++) {
       const failure = await replay(start);
-      if (failure && sameFailure(start === plan ? failure : { ...failure, path: found.path, handoff: found.handoff }, found)) failures.push(failure);
+      const same = failure && sameFailure(start === plan ? failure : { ...failure, path: found.path, handoff: found.handoff }, found);
+      row = !same ? 0 : row > 0 && sameFailure(failure, failures.at(-1)!) ? row + 1 : 1;
+      if (same) failures.push(failure);
+      steady = row === of;
     }
     if (!failures[0]) continue;
-    taken.push({ plan: start, failure: failures[0] });
-    steady = failures.length === of;
+    const times = (one: Failure) => failures.filter((f) => sameFailure(f, one)).length;
+    taken.push({ plan: start, failure: failures.reduce((most, f) => (times(f) >= times(most) ? f : most)) });
     break;
   }
   if (!taken[0]) return undefined;

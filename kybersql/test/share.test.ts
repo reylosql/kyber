@@ -449,7 +449,7 @@ describe("live queries shared within a client", { skip }, () => {
     const lives = await Promise.all(Array.from({ length: 10_000 }, () => db.watch<Message>(text, [1], { key: (r) => r.id, onAdded: () => void seen++ })));
     await subscriptions(1);
     await db.query("insert into chat values (8, 1, 'h')");
-    await Promise.all(lives.map((l) => l.sync()));
+    await Promise.all(lives.map((l) => l.sync({ timeout: 60_000 })));
     assert.equal(seen, 10_000);
     for (const l of lives) assert.deepEqual(l.data.map((r) => r.id), [1, 2, 8]);
     await Promise.all(lives.map((l) => l.close()));

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { type LiveQuery } from "../src/index.ts";
 import { Postgres } from "./reference/index.ts";
 import { faults } from "../src/live.ts";
-import { dropWithWorker, faultsTest, liveSkip, sameAsRun, sleep } from "./helpers.ts";
+import { dropWithWorker, faultsTest, liveSkip, sameAsRun, sleep, timedTest } from "./helpers.ts";
 
 const url = process.env.KYBER_TEST_PG;
 const skip = await liveSkip(url);
@@ -229,7 +229,7 @@ faultsTest("a commit the batch's catch-up brought to some of its queries still r
 // share, for 90 ms at 10 percent, and its turn counted as an expensive one's, which has a batch of its own, at any share.
 for (const [turns, path] of [["runs", "off"], ["probes", "on"], ["probes, its runs slow", "on"]] as const)
   for (const share of [10, 100])
-    test(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async (t) => {
+    timedTest(`a commit's results reach their client together after one of its queries was slow once: ${turns}, at a share of ${share}`, { skip, timeout: 120_000 }, async (t) => {
       await withSettings([`kyber.delta_path = ${path}`, `kyber.rerun_max_share = ${share}`], async (db) => {
         // Slow for a negative number, by some 15 ms on this machine: 10 make a turn slow, and many more, as a fixed loop takes on a build with sanitizers, would have the next turn run its query in full, for longer than a batch may take. No query of its own, which would take a probe to a run.
         const slowly = (loops: number) => db.query(`create or replace function slowly(n int) returns int language plpgsql immutable as 'begin if n < 0 then for i in 1..${Math.round(loops)} loop null; end loop; end if; return n; end'`);
@@ -319,15 +319,11 @@ test("a live query with together: false delivers a commit without waiting for a 
       },
     });
     medium = await db.watch<{ n: number }>(slow, []);
-    // The worker publishes its counts at the end of a pass, after it has delivered that pass's first results: a sync is answered by a later one.
-    const queries = async (last: LiveQuery<{ n: number }[]>) => {
-      await last.sync();
-      return ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;
-    };
-    const before = await queries(medium);
+    const queries = async () => ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;
+    const before = await queries();
     // The same statement, waiting: a query of its own in the worker.
     const waits = await db.watch<{ n: number }>(cheap, []);
-    assert.equal(await queries(waits), before + 1);
+    assert.equal(await queries(), before + 1);
     for (let i = 1; i <= 20; i++) {
       const [{ x }] = (await db.query<{ x: string }>("with w as (update pub_apart set n = $1 where id = 1 returning 1) select pg_current_xact_id()::text as x from (select count(*) from w) c", [i])) as [{ x: string }];
       await fast.awaitTxId(x);
