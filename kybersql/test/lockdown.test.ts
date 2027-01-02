@@ -14,6 +14,7 @@ const skip = await liveSkip(url);
 const dumps = skip ? false : existsSync(`${await bindir(url!)}/pg_dump`);
 const name = "kyber_test_lockdown";
 const restored = "kyber_test_lockdown_restored";
+const updated = "kyber_test_lockdown_updated";
 const role = (s: string) => `kyberlock_${s}`;
 const [APP, APP2, OTHER, IDENT, INHERITS, NOINHERIT, SLOW, NOSET] = ["app", "app2", "other", "ident", "inherits", "noinherit", "slow", "noset"].map(role) as [string, string, string, string, string, string, string, string];
 const roles = [INHERITS, NOINHERIT, NOSET, APP, APP2, OTHER, IDENT, SLOW];
@@ -32,7 +33,7 @@ describe("who may start a live query", { skip }, () => {
     return clients.get(k)!;
   };
   const drop = async () => {
-    for (const db of [name, restored]) await dropWithWorker(admin, db);
+    for (const db of [name, restored, updated]) await dropWithWorker(admin, db);
     for (const r of roles) await admin.query(`drop role if exists ${r}`);
   };
   before(async () => {
@@ -261,6 +262,45 @@ describe("who may start a live query", { skip }, () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("ALTER EXTENSION kyber UPDATE from each release keeps every function's grants, and what depends on it, and a form the update adds is no way round them", async (t) => {
+    const from = await admin.query<{ version: string }>("select version from pg_available_extension_versions where name = 'kyber' and version <> (select default_version from pg_available_extensions where name = 'kyber') order by version");
+    if (from.length === 0) return t.skip("no earlier release's script is installed");
+    const grants = (db: Postgres) => db.query<{ fn: string; oid: string; acl: string }>("select oid::regprocedure::text as fn, oid::text, proacl::text as acl from pg_proc where pronamespace = 'kyber'::regnamespace order by 1");
+    for (const { version } of from) {
+      await dropWithWorker(admin, updated);
+      await admin.query(`create database ${updated} template template0`);
+      const db = new Postgres(at(updated), { max: 1 });
+      try {
+        await db.query(`create extension kyber version '${version}'`);
+        await db.query("revoke execute on all functions in schema kyber from public");
+        await db.query(`grant execute on all functions in schema kyber to ${APP}`);
+        // A view on each function a view can call: none may have to go for the update.
+        await db.query("create view uses_expiry as select kyber.expiry(c.oid::regclass, null::name) as by_column, kyber.expiry(c.oid::regclass) as by_table, kyber.loss_window(c.oid::regclass) as lost from pg_class c");
+        const before = await grants(db);
+        await db.query("alter extension kyber update");
+        const now = new Map((await grants(db)).map((g) => [g.fn, g]));
+        assert.deepEqual(before.map((g) => now.get(g.fn) ?? g.fn), before, `from ${version}`);
+
+        // The form of kyber.expiry with delete_expired came in 0.4.0, with EXECUTE for every role as any new function: it asks for the older form's.
+        for (const [who, may] of [[OTHER, false], [APP, true]] as const) {
+          await db.query(`create schema ${who} authorization ${who}`);
+          const c = as(who, updated);
+          await c.query(`create table ${who}.t (ends timestamptz)`);
+          await c.query(`create index on ${who}.t (ends)`);
+          for (const call of [`'${who}.t', null`, `'${who}.t', null, false`, `'${who}.t', null, delete_expired => false`]) {
+            if (may) await c.query(`select kyber.expiry(${call})`);
+            else await assert.rejects(c.query(`select kyber.expiry(${call})`), /permission denied for function expiry/, call);
+          }
+        }
+      } finally {
+        await db.end();
+        for (const r of [OTHER, APP]) await as(r, updated).end();
+        for (const r of [OTHER, APP]) clients.delete(`${updated}/${r}`);
+      }
+    }
+    await dropWithWorker(admin, updated);
   });
 
   test("ALTER EXTENSION kyber UPDATE keeps the lock-down; DROP and CREATE EXTENSION start it over", async () => {

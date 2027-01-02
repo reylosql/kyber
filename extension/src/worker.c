@@ -1690,8 +1690,9 @@ subscribe_function(void)
 	return LookupFuncName(list_make2(makeString("kyber"), makeString("subscribe")), 5, args, true);
 }
 
-static bool
-may_execute(Oid role, Oid fn)
+/* Whether a role may call a function: sweep.c's too. */
+bool
+kyber_may_execute(Oid role, Oid fn)
 {
 #if PG_VERSION_NUM >= 160000
 	return object_aclcheck(ProcedureRelationId, fn, role, ACL_EXECUTE) == ACLCHECK_OK;
@@ -1722,7 +1723,7 @@ subscription_refusal(Oid owner, Oid role, Oid subscribe)
 
 		return name ? psprintf("permission to subscribe as role \"%s\" denied", name) : "the role this live query runs as no longer exists";
 	}
-	if (OidIsValid(subscribe) && !may_execute(owner, subscribe))
+	if (OidIsValid(subscribe) && !kyber_may_execute(owner, subscribe))
 	{
 		const char *name = GetUserNameFromId(owner, true);
 

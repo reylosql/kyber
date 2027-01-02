@@ -96,6 +96,12 @@ SELECT kyber.expiry('sessions', 'expires_at');
 SELECT kyber.expiry('sessions', null); -- stop automatic expiry
 ```
 
+If the table already has expired rows, Kyber refuses to register it. Pass `delete_expired => true` to delete them:
+
+```sql
+SELECT kyber.expiry('sessions', 'expires_at', delete_expired => true);
+```
+
 To tie presence rows to a live client socket or app process, reference `kyber.connections` with `ON DELETE CASCADE`:
 
 ```sql
