@@ -16,7 +16,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
   const sql = new Postgres(db, { max: 4 });
   const server = async () => JSON.parse(((await sql.query<{ s: string }>("select kyber.server() as s")) as [{ s: string }])[0].s) as { queries: number; subscriptions: number; reruns: number; plans: number; families: number; family_queries: number; coarse: number };
   /**
-   * A reading of the worker's counts that the worker has caught up to, for the test `t`. The worker publishes its counts at the end of each pass: a first result is delivered before its query is counted, and a query that was closed is counted until the worker takes that in and frees its plan. A sync is answered by a pass that began after it was asked, so each reading first syncs a query of its own. That query stays open until the test ends and is counted in every reading alike, so readings are compared with each other and none is taken alone.
+   * A reading of the worker's counts that the worker has caught up to, for the test `t`. The worker publishes how many queries, subscriptions and plans it has at the end of each pass: a first result is delivered before its query is counted, and a query that was closed is counted until the worker takes that in and frees its plan. A sync is answered by a pass that began after it was asked, so each reading first syncs a query of its own. That query stays open until the test ends and is counted in every reading alike, so readings are compared with each other and none is taken alone.
    */
   const settling = async (t: TestContext) => {
     const held = await sql.watch("select 1 as settled", []);
@@ -1120,7 +1120,7 @@ describe("queries that differ by parameters or identity", { skip }, () => {
         await first.sync();
         await first.close();
         live = await sql.watch<{ id: number }>("select id from comes_back where owner = 1 order by id", [], { key: (r) => r.id });
-        // A result is delivered before the worker publishes its counts. A run an invalidation met, an autovacuum's on a busy server, leaves its query off the path until its next run, which counts it in delta_revalidations.
+        // A result is delivered before the worker publishes how many queries are on the path. A run an invalidation met, an autovacuum's on a busy server, leaves its query off the path until its next run, which counts it in delta_revalidations.
         const paths = async () => (await server()) as unknown as { delta_queries: number; delta_revalidations: number };
         for (let tries = 0; ; tries++) {
           const before = await paths();

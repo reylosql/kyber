@@ -243,7 +243,7 @@ test("a live query with together: false delivers a commit without waiting for a 
       },
     });
     medium = await db.watch<{ n: number }>(slow, []);
-    // The worker publishes its counts at the end of a pass, after it has delivered that pass's first results: a sync is answered by a later one.
+    // The worker publishes how many queries it has at the end of a pass, after it has delivered that pass's first results: a sync is answered by a later one.
     const queries = async (last: LiveQuery<{ n: number }[]>) => {
       await last.sync();
       return ((await db.query<{ n: number }>("select (kyber.server()::jsonb->>'queries')::int as n")) as [{ n: number }])[0].n;

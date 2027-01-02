@@ -1331,8 +1331,6 @@ describe("aggregates on the delta path", { skip: primaryOnly }, () => {
         await sql.query(`insert into ${b} values ${Array.from({ length: 200 }, (_, n) => `(${n}, ${its(1 + (n % 4))})`).join()}`);
         const text = `select a.id % 3 as g, count(*) as c, count(b.id) as n from ${a} a left join ${b} b on ${on} group by 1 order by 1`;
         const live = (await sql.watch(text)) as Live;
-        // The worker counts a run once its turn is over, after its result has gone out: this one's first is counted by now.
-        await live.sync();
         const before = await server();
         for (const write of [
           `insert into ${b} values (1000, ${its(5)})`,

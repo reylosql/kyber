@@ -965,7 +965,7 @@ describe("the worker's slot, on a server of its own", { skip: skipped, concurren
       const text = "select id, v, b from t where id <= 3 order by id";
       const onPath = (await server()).delta_queries;
       live = await sql.watch<{ id: number; v: number; b: number | null }>(text, []);
-      // A result is delivered before the worker publishes its counts.
+      // A result is delivered before the worker publishes how many queries are on the path.
       await live.sync();
       assert.equal((await server()).delta_queries, onPath + 1, "the query takes the path");
       const fresh_ = () => sql.query<{ id: number; v: number; b: number | null }>(text);

@@ -792,8 +792,6 @@ describe("the index by value", { skip }, () => {
       const ids = (rows: readonly { id: number }[]) => rows.map((r) => r.id).sort();
       const live = await client.watch<{ id: number }>(text, []);
       assert.deepEqual(ids(live.data), [2]);
-      // Its first run is counted once its turn is over, after the result has gone out.
-      await live.sync();
       // An enum's own functions are Postgres's, so the setting is what it was for every row: another owner's row in the room asks no run of the query.
       const before = await server();
       await sql.query("insert into m_flip (id, room, owner) values (4, 1, 3)");
